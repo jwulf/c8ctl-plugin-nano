@@ -319,3 +319,49 @@ test('static mode is unchanged: an explicit url needs no resolver and connects i
   assert.equal(fake.transports.length, 1);
   assert.match(fake.last().url, /^ws:\/\/localhost:8080\/agentic/);
 });
+
+test('#369 a close racing an error yields exactly one disconnect notification per connection', async () => {
+  const fake = makeFakeTransportFactory();
+  const states = [];
+  const connect = await createRawEmitConnect({
+    url: URL,
+    transportFactory: fake.factory,
+    onConnectionState: (s) => states.push(s),
+  });
+  const client = connect();
+  fake.transports[0].fireOpen();
+  assert.deepEqual(states, ['connected']);
+
+  // error → close → (duplicate) close on the SAME transport connection.
+  const t0 = fake.transports[0];
+  t0.hooks.onError(new Error('boom'));
+  t0.drop();
+  t0.drop();
+  assert.deepEqual(states, ['connected', 'disconnected'], 'one disconnect for one connection');
+
+  await tick();
+  assert.equal(fake.transports.length, 2, 'the duplicate close did not schedule a second reconnect');
+
+  // A permanent close right after a transient drop does not re-report it either.
+  client.close();
+  assert.deepEqual(states, ['connected', 'disconnected']);
+  await tick();
+  assert.equal(fake.transports.length, 2, 'no reconnect after the permanent close');
+});
+
+test('#369 after close() the transport leaves no active handles (the process can exit)', async () => {
+  const fake = makeFakeTransportFactory();
+  const connect = await createRawEmitConnect({ url: URL, transportFactory: fake.factory });
+  const client = connect();
+  fake.transports[0].fireOpen();
+
+  const timersBefore = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  // A drop schedules a reconnect timer; close() before it fires must clear it.
+  fake.transports[0].drop();
+  client.close();
+  const timersAfter = process.getActiveResourcesInfo().filter((r) => r === 'Timeout').length;
+  assert.ok(timersAfter <= timersBefore, `no reconnect timer survives close (before=${timersBefore}, after=${timersAfter})`);
+
+  await tick();
+  assert.equal(fake.transports.length, 1, 'the cleared reconnect never ran');
+});

@@ -108,6 +108,11 @@ function makeEmitSocket(url, transportFactory, getSteerRoute, log) {
       onMessageCb(bytes);
     },
     onClose() {
+      // At most ONE disconnect per transport connection (issue #369): a close
+      // racing an error (or a transport that reports close twice) must not
+      // re-enter the emit client's close handler, which would double-notify
+      // liveness listeners and schedule a second reconnect.
+      if (closed) return;
       closed = true;
       onCloseCb();
     },
@@ -171,8 +176,35 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
   const openSubs = [];
   const closeSubs = [];
 
+  // Reconnect timers (issue #369). The emit client's default scheduler is a bare
+  // `setTimeout(run, 0)` that is neither tracked nor unref'd, so a reconnect
+  // pending at teardown kept an otherwise-finished worker alive. Track every
+  // timer, unref it (a pending reconnect alone never holds the event loop
+  // open), and clear them all on the permanent close.
+  const timers = new Set();
+  const schedule = (run) => {
+    if (permanentlyClosed) return;
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (permanentlyClosed) return;
+      run();
+    }, 0);
+    timer.unref?.();
+    timers.add(timer);
+  };
+  const clearTimers = () => {
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+  };
+
+  // Last state reported to the liveness observer: consecutive duplicates (a
+  // transient drop followed by the permanent close) collapse into one
+  // `disconnected` notification.
+  let lastState = null;
   const notifyState = (state) => {
     if (typeof onConnectionState !== 'function') return;
+    if (state === lastState) return;
+    lastState = state;
     try {
       onConnectionState(state);
     } catch (err) {
@@ -183,6 +215,7 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
   const client = new AgenticEmitClient({
     connect: () => makeEmitSocket(channelUrl, transportFactory, () => steerHolder.route, log),
     peerAdvertisement,
+    schedule,
     onOpen() {
       // Fires AFTER the client's resync on every (re)connect. Track liveness on
       // each, but resolve the single-shot RawEmitClient `onOpen` (which drives
@@ -273,6 +306,7 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
       // Mark closed BEFORE teardown so the client's transient onClose observer
       // no-ops and only this permanent path notifies subscribers + liveness.
       permanentlyClosed = true;
+      clearTimers();
       try {
         client.close();
       } catch {

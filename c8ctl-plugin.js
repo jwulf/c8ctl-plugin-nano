@@ -19066,6 +19066,9 @@ async function runSupervisorDaemon() {
         const gone = await awaitPidExit(predecessorPid, { timeoutMs: SUPERVISOR_HANDOFF_RETIRE_WAIT_MS });
         if (!gone) dlog(`predecessor pid ${predecessorPid} did not retire within ${SUPERVISOR_HANDOFF_RETIRE_WAIT_MS}ms — exiting anyway`);
       }
+      // #367 review: a timer (e.g. clearTimer observing the predecessor exit)
+      // may have re-persisted supervisor.json during the wait — clear it again.
+      clearSupervisorState();
     }
     process.exit(0);
   };

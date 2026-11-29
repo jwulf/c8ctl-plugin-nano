@@ -19984,15 +19984,68 @@ async function supervisorAddCmd(req, flags, ctx) {
   if (failed > 0) process.exit(1);
 }
 
-async function supervisorRemoveCmd(req) {
+/**
+ * #216: build the daemon `remove` request for a CLI/console removal. Drain is
+ * the default (finish in-flight jobs, then exit — matching `supervisor stop`,
+ * #202); `--force` opts into the fast abort (in-flight jobs yield → retryable).
+ * The daemon's own default stays force for back-compat with older clients and
+ * the reconcile path, so the CLI always sends `force` explicitly.
+ */
+export function buildRemoveRequest(target, flags) {
+  return { op: 'remove', target, force: coerceBool(flags?.force, false) };
+}
+
+/** #216: parse interactive-console `remove <target> [--force|-f]` tokens. */
+export function parseConsoleRemoveArgs(parts) {
+  let force = false;
+  let target = null;
+  for (const t of parts || []) {
+    if (t === '--force' || t === '-f') force = true;
+    else if (target == null && t) target = t;
+  }
+  return { target, force };
+}
+
+/**
+ * #216: wait (indefinitely — `--force` is the escape hatch) until every worker
+ * in `ids` has left the supervisor's status, streaming the shrinking in-flight
+ * count. Returns true when drained, false when the daemon vanished/unreachable.
+ */
+export async function waitForWorkersDrained(ids, logger, { label, fetchWorkers = fetchSupervisorWorkers, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  const set = new Set(ids);
+  let last = null;
+  for (;;) {
+    const snap = await fetchWorkers();
+    if (!snap.running || !snap.reachable) return false;
+    const remaining = (snap.workers || []).filter((w) => w && set.has(w.id));
+    if (remaining.length === 0) {
+      if (last !== null) logger.info(`${label} drained.`);
+      return true;
+    }
+    const inFlight = countSupervisorInFlight(remaining);
+    const key = `${remaining.length}/${inFlight}`;
+    if (key !== last) {
+      last = key;
+      logger.info(`Draining ${label} — ${remaining.length} worker(s) still finishing ${inFlight} in-flight job(s). Rerun with --force to abort.`);
+    }
+    await sleep(300);
+  }
+}
+
+async function supervisorRemoveCmd(req, flags) {
   const logger = getLogger();
   const target = req.positional[1];
-  if (!target) { logger.error('Usage: c8ctl nano supervisor remove <id|profile|all>'); process.exit(1); }
+  if (!target) { logger.error('Usage: c8ctl nano supervisor remove <id|profile|all> [--force] [--no-wait]'); process.exit(1); }
   if (!await liveSupervisor()) { logger.error('Supervisor is not running.'); process.exit(1); }
-  const res = await supervisorRequest({ op: 'remove', target });
-  if (res.ok && res.removed.length > 0) logger.info(`Removed worker(s): ${res.removed.join(', ')}.`);
-  else if (res.ok) { logger.warn(`No worker matched "${target}".`); }
-  else { logger.error(res.error); process.exit(1); }
+  const request = buildRemoveRequest(target, flags);
+  const res = await supervisorRequest(request);
+  if (!res.ok) { logger.error(res.error); process.exit(1); }
+  if (res.removed.length === 0) { logger.warn(`No worker matched "${target}".`); return; }
+  if (request.force) { logger.info(`Removed worker(s): ${res.removed.join(', ')} (aborted in-flight work).`); return; }
+  logger.info(`Draining worker(s): ${res.removed.join(', ')} — finishing in-flight jobs before exit.`);
+  if (flags?.wait === false || coerceBool(flags?.['no-wait'], false)) return;
+  const ok = await waitForWorkersDrained(res.removed, logger, { label: `worker(s) ${res.removed.join(', ')}` });
+  if (!ok) { logger.error('Supervisor became unreachable while draining — check `nano supervisor status`.'); process.exit(1); }
 }
 
 async function supervisorRestartCmd(req) {
@@ -20547,7 +20600,7 @@ async function attachSupervisorConsole(state) {
         case '': break;
         case 'help':
           out('Commands: status | add <profile> [--name <worker>] [--instances <n>] [work flags] |');
-          out('          remove <id|profile|all> | restart <id|profile|all> | reload-credentials [id|profile|all] |');
+          out('          remove <id|profile|all> [--force] (drains by default) | restart <id|profile|all> | reload-credentials [id|profile|all] |');
           out('          logs [id] | detach | stop | help');
           break;
         case 'status': sock.write(encodeFrame({ op: 'status' })); break;
@@ -20569,9 +20622,9 @@ async function attachSupervisorConsole(state) {
           break;
         }
         case 'remove': case 'rm': {
-          const target = parts.shift();
-          if (!target) { out('usage: remove <id|profile|all>'); break; }
-          sock.write(encodeFrame({ op: 'remove', target }));
+          const { target, force } = parseConsoleRemoveArgs(parts);
+          if (!target) { out('usage: remove <id|profile|all> [--force]  (drains by default)'); break; }
+          sock.write(encodeFrame({ op: 'remove', target, force }));
           break;
         }
         case 'restart': {
@@ -21252,7 +21305,7 @@ async function supervisorCommand(req, flags, ctx) {
       return;
     case 'remove':
     case 'rm':
-      await supervisorRemoveCmd(req);
+      await supervisorRemoveCmd(req, flags);
       return;
     case 'restart':
       await supervisorRestartCmd(req);
@@ -21993,16 +22046,59 @@ async function workforceRemoveCmd(req, flags, manifestName) {
   const logger = getLogger();
   const profile = req.positional[1];
   if (!profile) {
-    logger.error('Usage: c8ctl nano workforce remove <profile|all> [--manifest <manifest>]');
+    logger.error('Usage: c8ctl nano workforce remove <profile|all> [--stop [--force]] [--manifest <manifest>]');
     process.exit(1);
   }
+  const stop = coerceBool(flags?.stop, false);
   const manifest = readWorkforceManifestStrict(manifestName);
-  if (!manifest) { logger.warn(`Workforce "${manifestName}" does not exist — nothing to remove.`); return; }
-  const { manifest: next, removed } = removeManifestEntry(manifest, profile);
-  if (removed.length === 0) { logger.warn(`No entry for "${profile}" in workforce "${manifestName}".`); return; }
-  writeWorkforceManifest(next);
-  if (profile === 'all') logger.info(`Cleared workforce "${manifestName}" (${removed.length} entr${removed.length === 1 ? 'y' : 'ies'} removed).`);
-  else logger.info(`Removed "${profile}" from workforce "${manifestName}".`);
+  let removed = [];
+  if (!manifest) logger.warn(`Workforce "${manifestName}" does not exist — nothing to remove.`);
+  else {
+    const r = removeManifestEntry(manifest, profile);
+    removed = r.removed;
+    if (removed.length === 0) logger.warn(`No entry for "${profile}" in workforce "${manifestName}".`);
+    else {
+      writeWorkforceManifest(r.manifest);
+      if (profile === 'all') logger.info(`Cleared workforce "${manifestName}" (${removed.length} entr${removed.length === 1 ? 'y' : 'ies'} removed).`);
+      else logger.info(`Removed "${profile}" from workforce "${manifestName}".`);
+    }
+  }
+  // #216: `--stop` additionally stops the matching LIVE owned workers atomically
+  // (drain by default, `--force` aborts) without touching the rest of the fleet.
+  if (!stop) return;
+  if (!await liveSupervisor()) { logger.info('Supervisor is not running — no live workers to stop.'); return; }
+  const { running, reachable, workers: live } = await fetchSupervisorWorkers();
+  if (!running) { logger.info('Supervisor is not running — no live workers to stop.'); return; }
+  if (!reachable) { logger.error('Supervisor status socket is unreachable — cannot enumerate live workers to stop.'); process.exit(1); }
+  const ids = selectWorkforceLiveWorkers(live, manifestName, listWorkforceManifestNames(), profile);
+  if (ids.length === 0) { logger.info(`No live "${profile}" workers from workforce "${manifestName}" are running.`); return; }
+  const force = coerceBool(flags?.force, false);
+  let hadError = false;
+  const stopped = [];
+  for (const id of ids) {
+    const res = await supervisorRequest(buildRemoveRequest(id, { force }));
+    if (res && res.ok) { stopped.push(id); logger.info(force ? `Removed worker "${id}" (aborted in-flight work).` : `Draining worker "${id}"...`); }
+    else { logger.error(`Could not ${force ? 'remove' : 'drain'} "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
+  }
+  if (!force && stopped.length > 0) await waitForWorkersDrained(stopped, logger, { label: `"${profile}" in workforce "${manifestName}"` });
+  if (hadError) process.exit(1);
+}
+
+/**
+ * #216: live worker ids owned by `manifestName` whose profile matches `profile`
+ * (or every owned worker for `all`). Same ownership rules as `workforce stop`:
+ * longest-prefix manifest match + live-profile name-collision guard.
+ */
+export function selectWorkforceLiveWorkers(live, manifestName, manifestNames, profile) {
+  return (live || [])
+    .filter((w) => w && typeof w.id === 'string' && isWorkforceOwnedWorker(w.id, manifestName, manifestNames))
+    .filter((w) => {
+      const embedded = workforceProfileFromWorkerName(manifestName, w.id);
+      if (embedded != null && w.profile != null && w.profile !== embedded) return false;
+      if (profile === 'all') return true;
+      return (w.profile ?? embedded) === profile;
+    })
+    .map((w) => w.id);
 }
 
 async function workforceListCmd(req, flags, manifestName) {
@@ -22190,21 +22286,7 @@ async function workforceStopCmd(req, flags, manifestName) {
       if (res && res.ok) logger.info(`Draining worker "${id}"...`);
       else { logger.error(`Could not drain "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
     }
-    const ownedSet = new Set(owned);
-    let lastInFlight = null;
-    for (;;) {
-      const snap = await fetchSupervisorWorkers();
-      if (!snap.running || !snap.reachable) break;
-      const remaining = (snap.workers || []).filter((w) => w && ownedSet.has(w.id));
-      if (remaining.length === 0) break;
-      const inFlight = countSupervisorInFlight(remaining);
-      if (inFlight !== lastInFlight) {
-        lastInFlight = inFlight;
-        logger.info(`Draining "${manifestName}" — ${remaining.length} worker(s) still finishing ${inFlight} in-flight job(s). Rerun with --force to abort.`);
-      }
-      await new Promise((r) => setTimeout(r, 300));
-    }
-    if (lastInFlight !== null) logger.info(`Workforce "${manifestName}" drained.`);
+    await waitForWorkersDrained(owned, logger, { label: `workforce "${manifestName}"` });
   }
   // If no supervised workers remain, stop the daemon too — but only when the
   // status socket actually answered. A `{ workers: [] }` from an *unreachable*

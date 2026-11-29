@@ -420,8 +420,25 @@ test('runSupervisorServiceAnchor: a retiring predecessor cannot mask a crashed s
   const { spawned, proc, exits } = await startAnchor();
   proc.emit('SIGUSR2');
   spawned[1].emitExit(2);   // successor crashes mid-handover
-  spawned[0].emitExit(0);   // predecessor retires cleanly
+  spawned[0].emitExit(86);  // predecessor retires on the handover (SUPERVISOR_HANDOVER_EXIT_CODE)
   assert.deepEqual(exits, [2]);
+});
+
+test('runSupervisorServiceAnchor: a normal handover retirement is not reported as a failure', async () => {
+  const { spawned, proc, exits } = await startAnchor();
+  proc.emit('SIGUSR2');
+  spawned[0].emitExit(86);  // predecessor retires; successor keeps serving
+  assert.deepEqual(exits, []);
+  spawned[1].emitExit(0);   // later operator stop of the successor
+  assert.deepEqual(exits, [0]);
+});
+
+test('runSupervisorServiceAnchor: a socket-based stop after a rolled-back upgrade exits cleanly, whatever the timing', async () => {
+  const { spawned, proc, exits } = await startAnchor();
+  proc.emit('SIGUSR2');
+  spawned[1].emitExit(1);   // failed upgrade; predecessor rolls back and keeps serving
+  spawned[0].emitExit(0);   // immediately after, `supervisor stop` via the control socket (anchor not signalled)
+  assert.deepEqual(exits, [0]);
 });
 
 test('runSupervisorServiceAnchor: an operator stop after a failed successor still exits cleanly', async () => {
@@ -434,11 +451,9 @@ test('runSupervisorServiceAnchor: an operator stop after a failed successor stil
 });
 
 test('runSupervisorServiceAnchor: a later clean exit of a re-adopted predecessor is not reported as a crash', async () => {
-  let t = 1000;
-  const { spawned, proc, exits } = await startAnchor({ now: () => t, handoverFailureWindowMs: 60_000 });
+  const { spawned, proc, exits } = await startAnchor();
   proc.emit('SIGUSR2');
   spawned[1].emitExit(1);   // failed upgrade; predecessor keeps serving
-  t += 3_600_000;           // long after, operator stops the daemon PID directly
-  spawned[0].emitExit(0);
+  spawned[0].emitExit(0);   // long after, operator stops the daemon PID directly
   assert.deepEqual(exits, [0]);
 });

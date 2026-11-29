@@ -19444,7 +19444,9 @@ async function runSupervisorDaemon() {
     if (monitorTimer) { try { clearInterval(monitorTimer); } catch { /* ignore */ } monitorTimer = null; }
     if (quiesceKeepalive) { try { clearInterval(quiesceKeepalive); } catch { /* ignore */ } quiesceKeepalive = null; }
     if (successorWatchTimer) { try { clearInterval(successorWatchTimer); } catch { /* ignore */ } successorWatchTimer = null; }
-    process.exit(0);
+    // #361: a dedicated status tells the service anchor this exit is a handover
+    // retirement, not an operator stop (see runSupervisorServiceAnchor).
+    process.exit(SUPERVISOR_HANDOVER_EXIT_CODE);
   });
   dlog(`supervisor daemon up (pid ${process.pid}) — control ${socketPath}`);
 
@@ -20904,6 +20906,13 @@ function installedServiceUsesAnchor(platform = osPlatform()) {
 }
 
 /**
+ * Exit status of a daemon that retires because its upgrade successor took over
+ * (SIGUSR1). Distinct from 0 so the service anchor can tell a handover
+ * retirement from an intentional stop without guessing from timing (#361).
+ */
+const SUPERVISOR_HANDOVER_EXIT_CODE = 86;
+
+/**
  * Pure policy for `supervisor upgrade` (issue #361): how the successor daemon is
  * started.
  *  - 'detached' — no service installed: the CLI spawns a detached successor
@@ -20955,17 +20964,10 @@ async function runSupervisorServiceAnchor(deps = {}) {
   const file = deps.anchorFile || getSupervisorServiceAnchorFile();
   const exit = deps.exit || ((c) => process.exit(c));
   const proc = deps.process || process;
-  const now = deps.now || Date.now;
-  // How long after a successor's failure the predecessor's clean exit still
-  // counts as the handover's retirement (and so must report the failure). Past
-  // this the predecessor has resumed serving, and a later clean exit (e.g. an
-  // operator stop that signals the daemon PID directly) is intentional.
-  const failureWindowMs = deps.handoverFailureWindowMs ?? 60_000;
   const children = new Map(); // pid -> ChildProcess
   let current = null;          // pid of the newest daemon child
   let lastCode = 0;
   let pendingFailure = null;   // status of a daemon that failed while another survived
-  let pendingFailureAt = 0;
   let stopping = false;
 
   const persist = () => {
@@ -20993,15 +20995,23 @@ async function runSupervisorServiceAnchor(deps = {}) {
     persist();
     child.on('exit', (code, signal) => {
       children.delete(child.pid);
-      const status = typeof code === 'number' ? code : (signal ? 1 : 0);
+      const raw = typeof code === 'number' ? code : (signal ? 1 : 0);
+      // The daemon tells us explicitly WHY it exited cleanly: a handover
+      // retirement (SIGUSR1 from its successor) exits with
+      // SUPERVISOR_HANDOVER_EXIT_CODE; any other clean exit (an operator stop,
+      // whether via our signal, the control socket, or a direct kill) exits 0.
+      const retired = raw === SUPERVISOR_HANDOVER_EXIT_CODE;
+      const status = retired ? 0 : raw;
       lastCode = status;
       // A daemon that fails while another is still alive (e.g. a successor that
-      // crashed mid-handover) must not be masked by the survivor's later clean
-      // exit: unless the operator stopped the service, report the failure so a
-      // crash-only restart policy brings the fleet back.
-      if (status !== 0 && children.size > 0) { pendingFailure = status; pendingFailureAt = now(); }
-      else if (status === 0 && children.size === 0 && pendingFailure != null && !stopping
-        && now() - pendingFailureAt <= failureWindowMs) lastCode = pendingFailure;
+      // crashed mid-handover) must not be masked when the survivor then retires
+      // on that handover: unless the operator stopped the service, report the
+      // failure so a crash-only restart policy brings the fleet back. A plain
+      // clean exit (not a retirement) is intentional and never promoted — e.g.
+      // `supervisor stop` over the socket after a rolled-back upgrade.
+      if (status !== 0 && children.size > 0) pendingFailure = status;
+      else if (retired && children.size === 0 && pendingFailure != null && !stopping) lastCode = pendingFailure;
+      else if (status === 0 && !retired) pendingFailure = null;
       if (current === child.pid) {
         // The newest daemon went away. If an older one is still alive (a failed
         // successor while the predecessor keeps serving), track it again.

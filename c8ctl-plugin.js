@@ -22080,7 +22080,10 @@ async function workforceRemoveCmd(req, flags, manifestName) {
     if (res && res.ok) { stopped.push(id); logger.info(force ? `Removed worker "${id}" (aborted in-flight work).` : `Draining worker "${id}"...`); }
     else { logger.error(`Could not ${force ? 'remove' : 'drain'} "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
   }
-  if (!force && stopped.length > 0) await waitForWorkersDrained(stopped, logger, { label: `"${profile}" in workforce "${manifestName}"` });
+  if (!force && stopped.length > 0) {
+    const drained = await waitForWorkersDrained(stopped, logger, { label: `"${profile}" in workforce "${manifestName}"` });
+    if (!drained) { logger.error('Supervisor became unreachable while draining — could not confirm the workers stopped; check `nano supervisor status`.'); hadError = true; }
+  }
   if (hadError) process.exit(1);
 }
 
@@ -22286,7 +22289,8 @@ async function workforceStopCmd(req, flags, manifestName) {
       if (res && res.ok) logger.info(`Draining worker "${id}"...`);
       else { logger.error(`Could not drain "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
     }
-    await waitForWorkersDrained(owned, logger, { label: `workforce "${manifestName}"` });
+    const drained = await waitForWorkersDrained(owned, logger, { label: `workforce "${manifestName}"` });
+    if (!drained) { logger.error('Supervisor became unreachable while draining — could not confirm the workers stopped; check `nano supervisor status`.'); hadError = true; }
   }
   // If no supervised workers remain, stop the daemon too — but only when the
   // status socket actually answered. A `{ workers: [] }` from an *unreachable*

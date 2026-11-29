@@ -17861,6 +17861,9 @@ async function runSupervisorDaemon() {
   // again. So persist() is suppressed while quiesced UNLESS forced (the quiesce
   // snapshot and the final handed-over snapshot are the two deliberate writes).
   let handedOver = false;
+  // #361 review: a stop (signal) received while quiesced for an upgrade. Kept
+  // until the handoff resolves: rollback runs it, handover forwards it.
+  let pendingUpgradeStop = null;
   // #351 review: suppress desired-fleet writes while the inventory is being
   // reconstructed (restore / upgrade adoption) so a crash mid-loop can't leave a
   // partial fleet.json; an explicit stop sets `fleetCleared` so the final
@@ -18756,7 +18759,12 @@ async function runSupervisorDaemon() {
     // handoff can finish. The socket `stop` op refuses earlier (the `upgrading`
     // check in handleRequest) and never reaches here.
     if (upgrading) {
-      dlog(`ignoring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the successor owns the fleet now`);
+      // #361 review: do not LOSE the stop. A service stop that lands mid-handover
+      // (the anchor SIGTERMs every daemon child) may kill a successor that has
+      // not installed its handlers yet, and our `once` signal handler is already
+      // consumed — so record it: a rollback performs it, a handover forwards it.
+      if (!pendingUpgradeStop && !handedOver) pendingUpgradeStop = { signal: signal || 'SIGTERM', force };
+      dlog(`deferring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the stop is performed after a rollback or forwarded to the successor on handover`);
       return;
     }
     if (shutdownStarted) {
@@ -18989,6 +18997,12 @@ async function runSupervisorDaemon() {
       startWorker(w);
     }
     persist();
+    if (pendingUpgradeStop) {
+      const { signal, force } = pendingUpgradeStop;
+      pendingUpgradeStop = null;
+      dlog(`daemon upgrade rollback: performing the ${signal} stop received during the handover`);
+      shutdown(signal, { force });
+    }
   };
 
   const handleRequest = async (req, sock) => {
@@ -19446,6 +19460,18 @@ async function runSupervisorDaemon() {
     if (successorWatchTimer) { try { clearInterval(successorWatchTimer); } catch { /* ignore */ } successorWatchTimer = null; }
     // #361: a dedicated status tells the service anchor this exit is a handover
     // retirement, not an operator stop (see runSupervisorServiceAnchor).
+    // #361 review: a stop that arrived during the handover belongs to the
+    // successor now. Forward it over the control socket (it owns it by now) —
+    // never as a signal: if the stop already reached it, its `once` handler is
+    // consumed and a second SIGTERM would kill it without draining the fleet.
+    // A signal stop keeps the desired fleet, hence keepFleet.
+    if (pendingUpgradeStop) {
+      const { signal, force } = pendingUpgradeStop;
+      pendingUpgradeStop = null;
+      dlog(`daemon upgrade: forwarding the ${signal} stop received during the handover to the successor`);
+      forwardStopToSuccessor(socketPath, { force }).finally(() => process.exit(SUPERVISOR_HANDOVER_EXIT_CODE));
+      return;
+    }
     process.exit(SUPERVISOR_HANDOVER_EXIT_CODE);
   });
   dlog(`supervisor daemon up (pid ${process.pid}) — control ${socketPath}`);
@@ -19766,6 +19792,34 @@ function supervisorConnect(socketPath, { timeoutMs = SUPERVISOR_CONNECT_TIMEOUT_
 }
 
 /** Send one request and collect frames until a `final:true` frame arrives. */
+/**
+ * #361 review: hand a stop received mid-handover to the successor over its
+ * control socket. Resolves (never rejects) once the successor answers with its
+ * first frame, the connection fails, or `timeoutMs` passes — the predecessor
+ * only needs the request delivered, not the (streamed) stop to finish.
+ */
+function forwardStopToSuccessor(socketPath, { force = true, timeoutMs = 3000 } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    let sock = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sock && sock.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    try {
+      sock = createConnection(socketPath);
+      sock.on('connect', () => { try { sock.write(encodeFrame({ op: 'stop', force, keepFleet: true })); } catch { finish(false); } });
+      sock.on('data', () => finish(true));
+      sock.on('error', () => finish(false));
+      sock.on('close', () => finish(false));
+    } catch { finish(false); }
+  });
+}
+
 function supervisorRequest(req, { socketPath, timeoutMs, responseTimeoutMs = SUPERVISOR_RESPONSE_TIMEOUT_MS } = {}) {
   const path = socketPath || (readSupervisorState()?.socket) || getSupervisorSocketPath();
   return new Promise((resolve, reject) => {

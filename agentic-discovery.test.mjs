@@ -168,7 +168,7 @@ test('discoverAgenticHubs discovers a remote (LAN) engine against the engine hos
   // engine host discovered by the resolver.
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8080', scheme: 'http:',
+    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'merlin.local',
   }]);
   assert.equal(fetchedUrl, 'http://merlin.local:8080/console/api/projects', 'reads the remote engine projects API');
   assert.equal(probedHost, '192.168.0.21', 'probes the engine host address, not the worker loopback');
@@ -264,7 +264,7 @@ test('discoverAgenticHubs prefers the console app-view WS tunnel on the engine p
   });
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8080', scheme: 'http:',
+    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'merlin.local',
   }]);
 });
 
@@ -318,7 +318,7 @@ test('discoverAgenticHubs probes the tunnel leg with wss:// for an https engine 
   });
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8443', scheme: 'https:',
+    via: 'tunnel', enginePort: '8443', scheme: 'https:', engineHost: 'merlin.local',
   }]);
   const tunnelProbe = probes.find((p) => p.pathPrefix === '/console/app-view/Nano_Workforce');
   assert.equal(tunnelProbe.secure, true, 'tunnel leg must probe over wss:// for an https engine');
@@ -567,7 +567,7 @@ test('discoverAgenticHubs prefers a routable address when the resolver returns l
   });
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8080', scheme: 'http:',
+    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'merlin.local',
   }]);
 });
 

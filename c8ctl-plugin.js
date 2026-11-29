@@ -12265,6 +12265,117 @@ function normalizeProjectApps(projects) {
 }
 
 /**
+ * Map a `ws(s)://` (or `http(s)://`) URL to its HTTP origin, or null.
+ * @param {string} url
+ * @returns {string|null}
+ */
+function agenticWsHttpOrigin(url) {
+  try {
+    const u = new URL(String(url));
+    const proto = u.protocol === 'wss:' ? 'https:' : u.protocol === 'ws:' ? 'http:' : u.protocol;
+    if (proto !== 'http:' && proto !== 'https:') return null;
+    return `${proto}//${u.host}`;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Registry of discovered tunnel credential aliases (issue #365), keyed by the
+ * ROUTED origin. `record` only adds/refreshes (a config without `authUrl` is a
+ * no-op, never a clear), so background rediscovery can't strip the alias a
+ * live client's reconnect depends on. `lookup(wsUrl)` returns the alias for
+ * that exact routed origin (or null); the same-origin gate still applies.
+ */
+function createAgenticAuthAliasRegistry() {
+  const byOrigin = new Map();
+  return {
+    record(cfg) {
+      if (!cfg || !cfg.authUrl || !cfg.url) return;
+      const o = agenticWsHttpOrigin(cfg.url);
+      if (o) byOrigin.set(o, { authUrl: cfg.authUrl, routedUrl: cfg.url });
+    },
+    lookup(wsUrl) {
+      const o = agenticWsHttpOrigin(wsUrl);
+      return (o && byOrigin.get(o)) || null;
+    },
+  };
+}
+
+/**
+ * Resolve the engine auth headers for an agentic WebSocket upgrade to `wsUrl`
+ * (issue #365) from the SAME source as the REST path (`createEngineAuthResolver`:
+ * injected `authHeaders` → `NANO_REST_TOKEN`/agentic-token fallback → c8ctl
+ * profile SDK headers, i.e. Basic / OAuth). Same-origin gate: credentials are
+ * only sent when the WS target's origin matches the engine REST origin (the
+ * c8ctl profile `restAddress`, else the broker REST base) — never to a foreign
+ * host. Fail-open: any error resolves `undefined` (connect without auth).
+ * Called per (re)connect, so OAuth tokens refresh.
+ *
+ * @param {string} wsUrl
+ * @param {{ camunda?: object, authHeaders?: object|Function, authUrl?: string, routedUrl?: string, env?: object }} [opts]
+ * @returns {Promise<Record<string,string>|undefined>}
+ */
+async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders, authUrl, routedUrl, env = process.env } = {}) {
+  try {
+    let target = agenticWsHttpOrigin(wsUrl);
+    if (!target) return undefined;
+    // Discovery routes the channel to the engine's RESOLVED address (an IP),
+    // while the credential gate must compare the engine's trusted HOSTNAME
+    // origin. `authUrl` is that hostname URL; `routedUrl` is the exact URL the
+    // discovery routed to. The alias applies ONLY when `wsUrl` is that routed
+    // origin and scheme+port match, so it can only re-label that one host.
+    if (authUrl && routedUrl && agenticWsHttpOrigin(routedUrl) === target) {
+      const alias = agenticWsHttpOrigin(authUrl);
+      const routed = new URL(target);
+      if (alias) {
+        const a = new URL(alias);
+        if (a.protocol === routed.protocol && a.port === routed.port) target = alias;
+      }
+    }
+    let engineOrigins = [];
+    try {
+      const ra = camunda && typeof camunda.getConfig === 'function' ? camunda.getConfig()?.restAddress : undefined;
+      if (typeof ra === 'string' && ra) engineOrigins.push(ra);
+    } catch { /* no SDK config */ }
+    // Profile-aware: explicit overrides win, else the profile restAddress; the
+    // localhost default is trusted only when no engine base is available.
+    try { engineOrigins.push(resolveWorkerEngineBase(camunda, env)); } catch { /* none */ }
+    if (!engineOrigins.some((o) => sameOrigin(target, o))) return undefined;
+    const restToken = authHeaders ? undefined : (resolveBrokerRestConfig(env, { baseUrl: target }).token || undefined);
+    const resolve = createEngineAuthResolver({ camunda, authHeaders, token: restToken, targetUrl: target });
+    if (!resolve) return undefined;
+    const h = await resolve();
+    return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * After a failed tunnel WS probe, check whether the engine rejected the
+ * upgrade for AUTH (issue #365). A browser-style WebSocket hides the non-101
+ * status, so issue a plain GET of the same path (http scheme, same headers) and
+ * report a 401/403. Any other outcome / error → null. Bounded by `timeoutMs`.
+ * @returns {Promise<number|null>}
+ */
+async function probeAgenticAuthStatus(httpUrl, { fetchImpl = globalThis.fetch, headers, timeoutMs = AGENTIC_DISCOVERY_TIMEOUT_MS } = {}) {
+  if (typeof fetchImpl !== 'function') return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetchImpl(httpUrl, { signal: controller.signal, ...(headers ? { headers } : {}) });
+    try { if (res && res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* best effort */ }
+    const status = res && Number(res.status);
+    return status === 401 || status === 403 ? status : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
  * Probe whether a `/agentic` endpoint answers a WebSocket upgrade. Connects to
  * `ws(s)://<host>:<port><pathPrefix>/agentic?token=…` (host defaults to
  * `127.0.0.1`; a bare IPv6 literal is bracketed for the URL authority) and
@@ -12283,7 +12394,10 @@ function normalizeProjectApps(projects) {
  * fail the tunnel and force the direct-port fallback (see {@link discoverAgenticHubs}).
  *
  * @param {number|string} port the port the WS connects to (app port, or engine port for the tunnel)
- * @param {{ host?: string, token?: string, WebSocketImpl?: Function, timeoutMs?: number, pathPrefix?: string, secure?: boolean }} [opts]
+ * `headers` (issue #365) are sent on the upgrade (`new WebSocket(url, { headers })`)
+ * — the caller resolves them through the same-origin gate.
+ *
+ * @param {{ host?: string, token?: string, WebSocketImpl?: Function, timeoutMs?: number, pathPrefix?: string, secure?: boolean, headers?: Record<string,string> }} [opts]
  * @returns {Promise<boolean>}
  */
 function probeAgenticChannel(port, {
@@ -12293,8 +12407,10 @@ function probeAgenticChannel(port, {
   timeoutMs = AGENTIC_DISCOVERY_TIMEOUT_MS,
   pathPrefix = '',
   secure = false,
+  headers,
 } = {}) {
   if (typeof WebSocketImpl !== 'function') return Promise.resolve(false);
+  const hasHeaders = !!(headers && typeof headers === 'object' && Object.keys(headers).length > 0);
   const wsScheme = secure ? 'wss' : 'ws';
   const url = `${wsScheme}://${wsHostPart(host)}:${port}${pathPrefix}/agentic?token=${encodeURIComponent(token)}`;
   return new Promise((resolve) => {
@@ -12309,7 +12425,7 @@ function probeAgenticChannel(port, {
     };
     const timer = setTimeout(() => finish(false), timeoutMs);
     try {
-      ws = new WebSocketImpl(url);
+      ws = hasHeaders ? new WebSocketImpl(url, { headers }) : new WebSocketImpl(url);
       ws.onopen = () => finish(true);
       ws.onerror = () => finish(false);
       ws.onclose = () => finish(false);
@@ -12415,12 +12531,13 @@ async function raceProbeCandidates(port, {
   staggerMs = 250,
   pathPrefix = '',
   secure = false,
+  headers,
 } = {}) {
   const list = Array.isArray(hosts) ? hosts.filter(Boolean) : [];
   if (list.length === 0) return null;
   if (list.length === 1) {
     try {
-      return (await wsProbe(port, { host: list[0], token, timeoutMs, pathPrefix, secure })) ? list[0] : null;
+      return (await wsProbe(port, { host: list[0], token, timeoutMs, pathPrefix, secure, ...(headers ? { headers } : {}) })) ? list[0] : null;
     } catch {
       return null;
     }
@@ -12437,7 +12554,7 @@ async function raceProbeCandidates(port, {
     };
     const start = (host) => {
       Promise.resolve()
-        .then(() => wsProbe(port, { host, token, timeoutMs, pathPrefix, secure }))
+        .then(() => wsProbe(port, { host, token, timeoutMs, pathPrefix, secure, ...(headers ? { headers } : {}) }))
         .catch(() => false)
         .then((ok) => {
           if (ok) done(host);
@@ -12490,6 +12607,7 @@ async function discoverAgenticHubs(engineBaseUrl, {
   timeoutMs = AGENTIC_DISCOVERY_TIMEOUT_MS,
   fetchTimeoutMs = timeoutMs,
   probeTimeoutMs = timeoutMs,
+  diagnostics,
 } = {}) {
   if (typeof fetchImpl !== 'function' || typeof engineBaseUrl !== 'string' || !engineBaseUrl.trim()) {
     return [];
@@ -12550,6 +12668,20 @@ async function discoverAgenticHubs(engineBaseUrl, {
   // connect) reuse that fast, routable address rather than re-resolving to the
   // slow link-local path.
   const candidates = await resolveProbeCandidates(probeHost, { lookupImpl });
+  // Issue #365: the tunnel leg rides the ENGINE's own origin, so it carries the
+  // engine auth (profile Basic / OAuth) via the same resolver + same-origin gate
+  // as the REST path. Resolved against the engine URL (not a resolved IP
+  // candidate) so the gate compares real origins. The direct leg targets a
+  // different port (another origin) and gets none.
+  // Bounded by `probeTimeoutMs` (a stalled OAuth/profile lookup must never block
+  // discovery — and so worker startup); on expiry probe without headers.
+  const wsHeadersFor = (u) => {
+    let timer;
+    return Promise.race([
+      resolveAgenticWsAuthHeaders(u, { camunda, authHeaders }),
+      new Promise((r) => { timer = setTimeout(() => r(undefined), probeTimeoutMs); }),
+    ]).finally(() => clearTimeout(timer));
+  };
   const settled = await Promise.all(apps.map(async (app) => {
     try {
       // Tunnel-first (#97): confirm the channel over the console app-view WS
@@ -12557,9 +12689,12 @@ async function discoverAgenticHubs(engineBaseUrl, {
       // used — so the app's direct port need not be reachable. A pre-#1054
       // engine 501s the upgrade and the probe fails; we then fall back to the
       // app's direct port (unchanged #96 path).
+      const tunnelPath = `/console/app-view/${encodeURIComponent(app.project)}`;
+      const tunnelHeaders = await wsHeadersFor(`${engineScheme}//${engineUrl.host}${tunnelPath}/agentic`);
       const tunnelHost = await raceProbeCandidates(enginePort, {
         hosts: candidates,
         token,
+        ...(tunnelHeaders ? { headers: tunnelHeaders } : {}),
         timeoutMs: probeTimeoutMs,
         wsProbe,
         pathPrefix: `/console/app-view/${encodeURIComponent(app.project)}`,
@@ -12569,7 +12704,16 @@ async function discoverAgenticHubs(engineBaseUrl, {
         secure: engineScheme === 'https:',
       });
       if (tunnelHost) {
-        return { ...app, host: tunnelHost, via: 'tunnel', enginePort, scheme: engineScheme };
+        return { ...app, host: tunnelHost, via: 'tunnel', enginePort, scheme: engineScheme, engineHost: host };
+      }
+      // Say WHY the tunnel failed when it was an auth rejection (issue #365), so
+      // the advisory doesn't misreport an authed engine as "not discoverable".
+      if (diagnostics && typeof diagnostics === 'object' && !diagnostics.authRejected) {
+        const status = await probeAgenticAuthStatus(
+          `${base}${tunnelPath}/agentic?token=${encodeURIComponent(token)}`,
+          { fetchImpl, headers: tunnelHeaders, timeoutMs: probeTimeoutMs },
+        );
+        if (status) diagnostics.authRejected = { status, project: app.project, sentAuth: !!tunnelHeaders };
       }
       const directHost = await raceProbeCandidates(app.port, {
         hosts: candidates,
@@ -12620,7 +12764,8 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
   // Explicit target wins verbatim and skips discovery entirely.
   if (base.explicitUrl) return { status: 'connect', config: base };
 
-  const hubs = await discoverAgenticHubs(base.url, { token: base.token, camunda, ...opts });
+  const diagnostics = {};
+  const hubs = await discoverAgenticHubs(base.url, { token: base.token, camunda, diagnostics, ...opts });
 
   // The host to suggest in operator-facing messages: the engine's own host
   // (bracketed if an IPv6 literal, so the suggested URL authority is valid), so a
@@ -12632,7 +12777,7 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
   } catch { /* keep the loopback default */ }
 
   if (hubs.length === 1) {
-    const { project, port, host, via, enginePort, scheme } = hubs[0];
+    const { project, port, host, via, enginePort, scheme, engineHost } = hubs[0];
     // A tunnel hub rides the console app-view WS bridge on the engine's own port
     // (#97): `<scheme>//<engineHost>:<enginePort>/console/app-view/<project>`, to
     // which `buildAgenticUrl` appends `/agentic`. A direct hub keeps the #96
@@ -12641,9 +12786,15 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
     const url = via === 'tunnel'
       ? `${scheme}//${wsHostPart(host)}:${enginePort}/console/app-view/${encodeURIComponent(project)}`
       : `http://${wsHostPart(host)}:${port}`;
+    // The routed URL uses the winning resolved address; `authUrl` keeps the
+    // engine's trusted hostname for the credential same-origin gate (#365).
+    const authUrl = via === 'tunnel' && engineHost
+      ? `${scheme}//${wsHostPart(engineHost)}:${enginePort}/console/app-view/${encodeURIComponent(project)}`
+      : undefined;
     const config = {
       ...base,
       url,
+      ...(authUrl ? { authUrl } : {}),
       discovered: { project, port, host },
     };
     // Cache the known-good hub so a later blip self-heals from cache (#133-C).
@@ -12665,6 +12816,19 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
   if (cache && typeof cache.get === 'function') {
     const cached = cache.get(base.url);
     if (cached) return { status: 'connect', config: { ...cached, fromCache: true } };
+  }
+  if (diagnostics.authRejected) {
+    const { status, project, sentAuth } = diagnostics.authRejected;
+    return {
+      status: 'advisory',
+      authRejected: status,
+      message: `agentic visibility at ${base.url} was rejected with HTTP ${status} on the `
+        + `console app-view channel for project ${project} (the projects API answered) — `
+        + (sentAuth
+          ? 'the engine refused the configured engine credentials; check NANO_REST_TOKEN (it takes precedence when set) or the c8ctl profile auth (e.g. CAMUNDA_AUTH_STRATEGY / basic credentials). '
+          : 'no engine credentials were sent; configure the c8ctl profile auth (e.g. CAMUNDA_AUTH_STRATEGY=BASIC) for this engine. ')
+        + 'Continuing without it.',
+    };
   }
   return {
     status: 'advisory',
@@ -14254,9 +14418,16 @@ async function workAgent(req, flags, ctx) {
   // startup worker (a cold-start discovery miss during an engine hiccup) upgrades
   // to `connected` without a restart when the hub reappears. The shared cache lets
   // a later transient miss reuse the last known-good hub (#133-C).
+  // Trusted engine-hostname URL for the current discovered tunnel (#365); the
+  // routed URL may be a resolved IP, which the credential gate would reject.
+  // Bound per ROUTED origin and only ever added/refreshed, never cleared by a
+  // later (background) rediscovery: a live client's reconnect must keep its
+  // credentials even if rediscovery misses or moves the hub (#365 follow-up).
+  const agenticAuthAliases = createAgenticAuthAliasRegistry();
   const resolveAgenticConnectConfig = async () => {
     const t = await resolveAgenticTarget({ camunda, logger, cache: agenticDiscoveryCache });
     if (t && t.status === 'connect') {
+      agenticAuthAliases.record(t.config);
       return { url: t.config.url, token: t.config.token, credential: t.config.credential };
     }
     return null;
@@ -14273,6 +14444,7 @@ async function workAgent(req, flags, ctx) {
   switch (agenticTarget.status) {
     case 'connect':
       agenticCfg = agenticTarget.config;
+      agenticAuthAliases.record(agenticCfg);
       // 'connecting' until the socket actually opens (wired on the channel
       // lifecycle below). Carry the resolved mode/target/discovery so the
       // supervisor can show WHERE presence is being announced (#99).
@@ -14354,6 +14526,10 @@ async function workAgent(req, flags, ctx) {
         ...(agenticCfg
           ? { url: agenticCfg.url, token: agenticCfg.token, credential: agenticCfg.credential }
           : { resolveConfig: resolveAgenticConnectConfig }),
+        // Issue #365: send the engine auth (profile Basic / OAuth) on the channel
+        // upgrade, re-resolved on every (re)connect so OAuth tokens refresh;
+        // same-origin gated (no creds to a foreign host).
+        wsAuthHeaders: (wsUrl) => resolveAgenticWsAuthHeaders(wsUrl, { camunda, ...(agenticAuthAliases.lookup(wsUrl) || {}) }),
         // Keep the activity marker's agentic status honest across the single
         // connection's open/drop transitions (#99) — the direct analogue of the
         // retired createWorkChannel onConnect/onDisconnect marker wiring.
@@ -24343,7 +24519,7 @@ export { setConfig, unsetConfig, readConfig, writeConfig, getConfigFile, SETTING
 export { buildNpmInvocation };
 export { resolveAgenticConfig, LOCAL_AGENTIC_TOKEN };
 export { resolveAgenticSetting, PROTOCOLS, PERMISSION_MODES };
-export { resolveAgenticTarget, discoverAgenticHubs, probeAgenticChannel, normalizeProjectApps, isLoopbackHost };
+export { resolveAgenticTarget, discoverAgenticHubs, probeAgenticChannel, normalizeProjectApps, isLoopbackHost, resolveAgenticWsAuthHeaders, createAgenticAuthAliasRegistry };
 export {
   orderProbeAddresses,
   resolveProbeCandidates,

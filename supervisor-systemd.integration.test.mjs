@@ -175,6 +175,9 @@ async function bringUp(h, { install = false } = {}) {
   // before `add`, or `add` could spawn a competing detached daemon.
   await until('anchor child serving', async () => { const st = await h.status(); return st && st.daemon?.pid === h.anchor()?.child; });
   ok(h.cli('add', 'it-worker'));
+  // Worker readiness: poll (bounded by until's timeout) until the daemon reports
+  // the worker, so a later handover never races a still-starting worker.
+  await until('worker ready', async () => { const st = await h.status(); return !!st && (st.workers || []).some((w) => w.profile === 'it-worker'); });
   return { mainPid: h.props().MainPID, restarts: Number(h.props().NRestarts) };
 }
 
@@ -189,9 +192,11 @@ async function untilAdopting(h, oldChild) {
     if (!a || a.child === oldChild) return false;
     const st = await h.status();
     return !!st && st.daemon?.pid === a.child && st.upgrade?.state === 'adopting'
-      && (st.workers || []).some((w) => w.profile === 'it-worker');
+      && (st.workers || []).some((w) => w.profile === 'it-worker')
+      // Two children (ack gate still open) is part of the polled readiness
+      // condition, not an immediate assert racing worker readiness.
+      && (h.anchor()?.children || []).length >= 2;
   });
-  assert.ok((h.anchor()?.children || []).length >= 2, 'handover (ack gate) must still be open');
 }
 
 /**

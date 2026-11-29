@@ -19791,7 +19791,6 @@ function supervisorConnect(socketPath, { timeoutMs = SUPERVISOR_CONNECT_TIMEOUT_
   });
 }
 
-/** Send one request and collect frames until a `final:true` frame arrives. */
 /**
  * #361 review: hand a stop received mid-handover to the successor over its
  * control socket. Resolves (never rejects) once the successor answers with its
@@ -19820,6 +19819,7 @@ function forwardStopToSuccessor(socketPath, { force = true, timeoutMs = 3000 } =
   });
 }
 
+/** Send one request and collect frames until a `final:true` frame arrives. */
 function supervisorRequest(req, { socketPath, timeoutMs, responseTimeoutMs = SUPERVISOR_RESPONSE_TIMEOUT_MS } = {}) {
   const path = socketPath || (readSupervisorState()?.socket) || getSupervisorSocketPath();
   return new Promise((resolve, reject) => {

@@ -108,6 +108,11 @@ function makeEmitSocket(url, transportFactory, getSteerRoute, log) {
       onMessageCb(bytes);
     },
     onClose() {
+      // At most ONE disconnect per transport connection (issue #369): a close
+      // racing an error (or a transport that reports close twice) must not
+      // re-enter the emit client's close handler, which would double-notify
+      // liveness listeners and schedule a second reconnect.
+      if (closed) return;
       closed = true;
       onCloseCb();
     },
@@ -171,8 +176,35 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
   const openSubs = [];
   const closeSubs = [];
 
+  // Reconnect timers (issue #369). The emit client's default scheduler is a bare
+  // `setTimeout(run, 0)` that is neither tracked nor unref'd, so a reconnect
+  // pending at teardown kept an otherwise-finished worker alive. Track every
+  // timer, unref it (a pending reconnect alone never holds the event loop
+  // open), and clear them all on the permanent close.
+  const timers = new Set();
+  const schedule = (run) => {
+    if (permanentlyClosed) return;
+    const timer = setTimeout(() => {
+      timers.delete(timer);
+      if (permanentlyClosed) return;
+      run();
+    }, 0);
+    timer.unref?.();
+    timers.add(timer);
+  };
+  const clearTimers = () => {
+    for (const timer of timers) clearTimeout(timer);
+    timers.clear();
+  };
+
+  // Last state reported to the liveness observer: consecutive duplicates (a
+  // transient drop followed by the permanent close) collapse into one
+  // `disconnected` notification.
+  let lastState = null;
   const notifyState = (state) => {
     if (typeof onConnectionState !== 'function') return;
+    if (state === lastState) return;
+    lastState = state;
     try {
       onConnectionState(state);
     } catch (err) {
@@ -183,6 +215,7 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
   const client = new AgenticEmitClient({
     connect: () => makeEmitSocket(channelUrl, transportFactory, () => steerHolder.route, log),
     peerAdvertisement,
+    schedule,
     onOpen() {
       // Fires AFTER the client's resync on every (re)connect. Track liveness on
       // each, but resolve the single-shot RawEmitClient `onOpen` (which drives
@@ -273,6 +306,7 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
       // Mark closed BEFORE teardown so the client's transient onClose observer
       // no-ops and only this permanent path notifies subscribers + liveness.
       permanentlyClosed = true;
+      clearTimers();
       try {
         client.close();
       } catch {
@@ -289,6 +323,118 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
     },
     supportsClaimRelease,
     supportsSteer,
+  };
+}
+
+// Upper bound on resolving the WS auth headers for one (re)connect (issue #365).
+// A hung OAuth token endpoint must not wedge the channel in `connecting`: on
+// timeout we proceed WITHOUT auth (fail-open, like the REST resolver), and the
+// next reconnect re-resolves.
+export const WS_AUTH_RESOLVE_TIMEOUT_MS = 10_000;
+
+function normaliseIncomingBytes(data) {
+  if (data instanceof Uint8Array) return data;
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  return undefined;
+}
+
+/**
+ * A `TransportFactory` (same contract as `@nanobpm/urban-agent-client`'s
+ * `websocketTransport`) that sends engine auth headers on the WebSocket upgrade
+ * (issue #365). The upstream transport opens a bare `new WebSocket(url)`
+ * (nanobpm/nano-ide#655), which a Basic/OAuth-protected engine 401s; this one
+ * opens `new WebSocket(url, { headers })` (Node's undici WebSocket accepts
+ * `headers`). `getHeaders(url)` is called on EVERY transport construction — i.e.
+ * every (re)connect — so a rotating OAuth token refreshes. It is the caller's
+ * job (the same-origin gate) to return nothing for a foreign host.
+ *
+ * Header resolution is async, so the returned transport is live immediately and
+ * the socket opens once headers settle; `send` before open throws (as upstream).
+ *
+ * @param {(url: string) => (Promise<Record<string,string>|undefined>|Record<string,string>|undefined)} getHeaders
+ * @param {{ WebSocketImpl?: Function, resolveTimeoutMs?: number }} [opts]
+ * @returns {import('@nanobpm/urban-agent-client').TransportFactory}
+ */
+export function createAuthedWebsocketTransport(getHeaders, {
+  WebSocketImpl = globalThis.WebSocket,
+  resolveTimeoutMs = WS_AUTH_RESOLVE_TIMEOUT_MS,
+} = {}) {
+  return (url, hooks) => {
+    if (typeof WebSocketImpl !== 'function') {
+      throw new Error('No global WebSocket is available. Run on Node >= 22.6 or pass a custom transport factory.');
+    }
+    let socket = null;
+    let localClose = false;
+    let closedBeforeOpen = false;
+    const resolveHeaders = async () => {
+      if (typeof getHeaders !== 'function') return undefined;
+      let timer;
+      try {
+        return await Promise.race([
+          Promise.resolve().then(() => getHeaders(url)),
+          new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), resolveTimeoutMs); }),
+        ]);
+      } catch {
+        return undefined;
+      } finally {
+        clearTimeout(timer);
+      }
+    };
+    resolveHeaders().then((headers) => {
+      if (closedBeforeOpen) return;
+      const h = headers && typeof headers === 'object' && Object.keys(headers).length > 0 ? headers : undefined;
+      try {
+        socket = h ? new WebSocketImpl(url, { headers: h }) : new WebSocketImpl(url);
+      } catch (err) {
+        hooks.onError(err instanceof Error ? err : new Error(String(err)));
+        hooks.onClose({ reason: 'transport construction failed', local: false });
+        return;
+      }
+      try { socket.binaryType = 'arraybuffer'; } catch { /* best effort */ }
+      // Exactly one onClose per socket. Node 22's undici WebSocket fires
+      // `error` but never `close` when the handshake is rejected (e.g. a 401
+      // upgrade), so a pre-open error synthesises the close itself —
+      // otherwise the caller would wait forever and never reconnect.
+      let opened = false;
+      let closeReported = false;
+      const reportClose = (ev) => {
+        if (closeReported) return;
+        closeReported = true;
+        hooks.onClose(ev);
+      };
+      socket.addEventListener('open', () => { opened = true; hooks.onOpen(); });
+      socket.addEventListener('message', (event) => {
+        const bytes = normaliseIncomingBytes(event.data);
+        if (bytes !== undefined) hooks.onFrame(bytes);
+        else hooks.onError(new Error('agentic channel received a non-binary message; expected one binary frame per message'));
+      });
+      socket.addEventListener('error', (event) => {
+        hooks.onError(new Error('agentic channel transport error', { cause: event }));
+        if (!opened) reportClose({ code: 1006, reason: 'connection failed before open', local: localClose });
+      });
+      socket.addEventListener('close', (event) => {
+        reportClose({ code: event?.code, reason: event?.reason, local: localClose });
+      });
+    });
+    return {
+      send(bytes) {
+        const OPEN = typeof WebSocketImpl.OPEN === 'number' ? WebSocketImpl.OPEN : 1;
+        if (!socket || socket.readyState !== OPEN) throw new Error('agentic channel is not open');
+        socket.send(bytes);
+      },
+      close(code, reason) {
+        localClose = true;
+        if (!socket) {
+          if (closedBeforeOpen) return;
+          closedBeforeOpen = true;
+          // Mirror the upstream transport: close() always yields one local close event.
+          hooks.onClose({ code, reason, local: true });
+          return;
+        }
+        socket.close(code, reason);
+      },
+    };
   };
 }
 
@@ -328,10 +474,17 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
  * @returns {Promise<() => import('./supervisor.dist.js').RawEmitClient>} a synchronous
  *   `connect` factory. In self-heal (`resolveConfig`) mode it may THROW when the
  *   hub is not yet discoverable — by contract that drives `superviseAgentic`'s retry.
+ *
+ * `opts.wsAuthHeaders(wsUrl)` (issue #365), when supplied and no explicit
+ * `transportFactory` is injected, swaps the bare upstream transport for
+ * {@link createAuthedWebsocketTransport}, re-resolving headers on every
+ * (re)connect. `opts.WebSocketImpl` overrides the socket class (tests).
  */
 export async function createRawEmitConnect(opts) {
-  const { url, token, credential, remoteAdvertisement, transportFactory, logger, onConnectionState, resolveConfig } =
-    opts || {};
+  const {
+    url, token, credential, remoteAdvertisement, transportFactory, logger, onConnectionState, resolveConfig,
+    wsAuthHeaders, WebSocketImpl,
+  } = opts || {};
   const hasResolver = typeof resolveConfig === 'function';
   const hasStaticUrl = typeof url === 'string' && url.trim() !== '';
   if (!hasResolver && !hasStaticUrl) {
@@ -340,7 +493,10 @@ export async function createRawEmitConnect(opts) {
     );
   }
 
-  const factory = transportFactory ?? (await loadAgenticClient()).websocketTransport;
+  const factory = transportFactory
+    ?? (typeof wsAuthHeaders === 'function'
+      ? createAuthedWebsocketTransport(wsAuthHeaders, WebSocketImpl ? { WebSocketImpl } : {})
+      : (await loadAgenticClient()).websocketTransport);
 
   // Static mode: a fixed, known URL (explicit NANO_AGENTIC_URL or an
   // already-discovered hub). The channel URL is built once; the emit client owns

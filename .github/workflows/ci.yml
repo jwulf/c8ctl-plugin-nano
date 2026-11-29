@@ -39,3 +39,36 @@ jobs:
 
       - name: Test
         run: npm test
+
+  # Issue #371: the daemon handover (upgrade/stop races) against a REAL
+  # `systemd --user` manager — not the modelled tests. Enables lingering so the
+  # runner user has a user manager, then runs the opt-in integration test.
+  systemd-it:
+    name: Supervisor handover under real systemd
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Start a systemd --user manager
+        run: |
+          sudo loginctl enable-linger "$(id -un)"
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          for i in $(seq 1 30); do
+            s=$(XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-system-running || true)
+            case "$s" in running|degraded) break;; esac
+            sleep 1
+          done
+
+      - name: Handover integration test (real systemd)
+        env:
+          NANO_SYSTEMD_IT: '1'
+        run: node --test --test-timeout=300000 supervisor-systemd.integration.test.mjs

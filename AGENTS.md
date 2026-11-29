@@ -554,7 +554,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   last daemon exits, with that status (crash-restart / clean-stop semantics kept).
   `chooseUpgradeHandover` picks `detached` (no service) / `service` (anchor owns
   the running daemon) / `refuse` (legacy `__daemon` unit, or daemon outside the
-  anchor) — refuse prints the `supervisor install` migration. `status` surfaces a code update the running daemon hasn't
+  anchor) — refuse prints the `supervisor install` migration.
+  **Real-systemd coverage (issue #371):** `supervisor-systemd.integration.test.mjs`
+  installs the real `systemd --user` unit and asserts upgrade-then-stop and
+  stop-during-upgrade (via `supervisor stop` and `systemctl --user stop`) leave
+  the unit `inactive`/`success` with `NRestarts` unchanged. Opt-in
+  (`NANO_SYSTEMD_IT=1`, Linux); run by the CI `systemd-it` job, skipped by `npm test`. `status` surfaces a code update the running daemon hasn't
   adopted: the frame carries `pluginVersion` (the version on disk, re-read each
   call) alongside the daemon's running `version`, and the render flags "update
   available — run `supervisor reload` … and `supervisor upgrade`" when they

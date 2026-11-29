@@ -67,6 +67,7 @@ jobs:
             case "$s" in running|degraded) break;; esac
             sleep 1
           done
+          case "$s" in running|degraded) ;; *) echo "::error::systemd --user manager not usable (state: $s)"; exit 1;; esac
 
       - name: Handover integration test (real systemd)
         env:

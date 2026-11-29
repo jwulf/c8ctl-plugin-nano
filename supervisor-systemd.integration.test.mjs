@@ -199,8 +199,14 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
     // The handover is open once the anchor has spawned the successor.
     await until('successor spawned', () => { const a = h.anchor(); return a && a.child !== oldChild && (a.children || []).length >= 2; });
     const stop = h.cliAsync('stop');
+    let stopOut = '';
+    stop.stdout.on('data', (d) => { stopOut += d; });
+    stop.stderr.on('data', (d) => { stopOut += d; });
     const stopDone = new Promise((r) => stop.on('exit', r));
-    await sleep(500); // let the stop request reach the daemon before the ack (ordering is not required for the assertion)
+    // Only release the ack once the daemon has ANSWERED the stop with its draining
+    // frame, so the stop provably lands inside the still-gated handover.
+    await until('stop draining response', () => /No jobs in flight — stopping|Draining —/.test(stopOut));
+    assert.ok((h.anchor()?.children || []).length >= 2, 'handover must still be open when the stop is accepted');
     h.releaseAck(true);
     assert.equal(await stopDone, 0, 'supervisor stop exits 0');
     await assertStoppedNoRestart(h, before);
@@ -216,7 +222,8 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
     await until('successor spawned', () => { const a = h.anchor(); return a && a.child !== oldChild && (a.children || []).length >= 2; });
     const stop = spawn('systemctl', ['--user', 'stop', h.unit]);
     const stopDone = new Promise((r) => stop.on('exit', r));
-    await sleep(500);
+    // Release the ack only once systemd has begun the stop, so it provably lands mid-handover.
+    await until('unit deactivating', () => ['deactivating', 'inactive'].includes(h.props().ActiveState));
     h.releaseAck(true);
     assert.equal(await stopDone, 0, 'systemctl --user stop exits 0');
     await assertStoppedNoRestart(h, before);

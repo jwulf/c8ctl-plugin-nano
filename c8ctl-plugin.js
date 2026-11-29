@@ -17678,7 +17678,20 @@ async function runSupervisorDaemon() {
   // daemon child) must not kill it by signal (the anchor would read a crash)
   // nor touch the socket/state. Exit 0 untouched: the quiesced predecessor sees
   // the successor gone, rolls back and performs the stop it deferred.
+  // A signal sent ONLY to this successor (e.g. directly to its pid) would never
+  // reach the predecessor, which then rolls back with no deferred stop and keeps
+  // the fleet running — so forward it to the live predecessor first. Its stop
+  // handlers are persistent (`process.on`) and idempotent while quiesced, so a
+  // duplicate from the service anchor is harmless.
   const bootStopHandler = (sig) => {
+    if (predecessorPid && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
+      try {
+        process.kill(predecessorPid, sig);
+        dlogBoot(`upgrade mode: forwarded ${sig} to predecessor pid ${predecessorPid}`);
+      } catch (err) {
+        dlogBoot(`upgrade mode: could not forward ${sig} to predecessor pid ${predecessorPid}: ${err?.message || err}`);
+      }
+    }
     dlogBoot(`upgrade mode: ${sig} before adoption — exiting untouched; the predecessor rolls back and performs the stop`);
     process.exit(0);
   };

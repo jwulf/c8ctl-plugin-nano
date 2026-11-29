@@ -2098,6 +2098,7 @@ test('#367: a stop before adoption — a booting successor exits 0 and leaves th
   // A "predecessor" that is alive but never answers prepare-upgrade keeps the
   // successor in its boot window (no socket, no real handlers yet).
   const pred = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  const predExited = new Promise((r) => pred.once('exit', (code, signal) => r({ code, signal })));
   t.after(() => {
     try { process.kill(pred.pid, 'SIGKILL'); } catch { /* ignore */ }
     restoreEnv('C8CTL_NANO_ENTRY', prevEntry);
@@ -2126,6 +2127,9 @@ test('#367: a stop before adoption — a booting successor exits 0 and leaves th
   assert.ok(!existsSync(mod.getSupervisorSocketPath()), 'never bound or removed the control socket');
   assert.equal(readFileSync(stateFile, 'utf8'), stateBody, 'the predecessor state file is untouched');
   assert.match(daemonLog(mod), /before adoption — exiting untouched/);
+  // A successor-only signal must not be lost: it is forwarded to the predecessor.
+  assert.deepEqual(await predExited, { code: null, signal: 'SIGTERM' }, 'the stop was forwarded to the predecessor');
+  assert.match(daemonLog(mod), new RegExp(`forwarded SIGTERM to predecessor pid ${pred.pid}`));
 });
 
 test('#367: a stop during the handover with a worker down — rollback stops the fleet without respawning it', async (t) => {

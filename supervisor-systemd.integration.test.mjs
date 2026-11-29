@@ -189,7 +189,7 @@ async function untilAdopting(h, oldChild) {
     if (!a || a.child === oldChild) return false;
     const st = await h.status();
     return !!st && st.daemon?.pid === a.child && st.upgrade?.state === 'adopting'
-      && (st.workers || []).some((w) => w.id === 'it-worker');
+      && (st.workers || []).some((w) => w.profile === 'it-worker');
   });
   assert.ok((h.anchor()?.children || []).length >= 2, 'handover (ack gate) must still be open');
 }

@@ -457,3 +457,60 @@ test('runSupervisorServiceAnchor: a later clean exit of a re-adopted predecessor
   spawned[0].emitExit(0);   // long after, operator stops the daemon PID directly
   assert.deepEqual(exits, [0]);
 });
+
+// ---- issue #367: stops and restarts across a handover ----------------------
+
+test('#367 runSupervisorServiceAnchor: a successor killed by the forwarded stop does not turn the stop into a failure', async () => {
+  const { spawned, proc, exits } = await startAnchor();
+  proc.emit('SIGUSR2');
+  proc.emit('SIGTERM');                     // service stop mid-handover
+  assert.deepEqual(spawned[0].killed, ['SIGTERM']);
+  assert.deepEqual(spawned[1].killed, ['SIGTERM']);
+  spawned[0].emitExit(0);                   // predecessor rolls back and stops the fleet
+  spawned[1].emitExit(null, 'SIGTERM');     // successor still booting, killed by the signal
+  assert.deepEqual(exits, [0], 'a stopped service exits 0, so launchd KeepAlive does not restart it');
+});
+
+test('#367 runSupervisorServiceAnchor: a stop that lands while the successor is the last daemon also exits cleanly', async () => {
+  const { spawned, proc, exits } = await startAnchor();
+  proc.emit('SIGUSR2');
+  spawned[0].emitExit(86);                  // handover done
+  proc.emit('SIGTERM');
+  spawned[1].emitExit(null, 'SIGTERM');
+  assert.deepEqual(exits, [0]);
+});
+
+test('#367 runSupervisorServiceAnchor: daemon children learn the anchor pid (handover exit code is anchor-only)', async () => {
+  const { SUPERVISOR_ANCHOR_PID_ENV } = await import('./c8ctl-plugin.js');
+  const { spawned, proc } = await startAnchor();
+  proc.emit('SIGUSR2');
+  for (const c of spawned) assert.equal(c.env[SUPERVISOR_ANCHOR_PID_ENV], String(proc.pid));
+});
+
+test('#367: a handover under systemd leaves the unit active with no restart', async () => {
+  // The unit's main process is the anchor; KillMode=mixed signals only it, and
+  // Restart=on-failure restarts only when the main process exits non-zero.
+  const unit = buildSystemdUserUnit({ exec: '/usr/bin/node', entry: '/opt/c8ctl/index.js', env: {} });
+  assert.match(unit, /ExecStart=.* nano supervisor __service$/m);
+  assert.match(unit, /^Type=simple$/m);
+  assert.match(unit, /^KillMode=mixed$/m);
+  assert.match(unit, /^Restart=on-failure$/m);
+  // A minimal model of systemd for this unit.
+  const systemd = { active: true, restarts: 0 };
+  const { spawned, proc, exits } = await startAnchor({
+    exit: (code) => { systemd.active = false; if (code !== 0) systemd.restarts++; },
+  });
+  proc.emit('SIGUSR2');                     // `supervisor upgrade`
+  spawned[0].emitExit(86);                  // predecessor retires on the handover
+  assert.equal(systemd.active, true, 'the unit stays active: its main process (the anchor) is still running');
+  assert.equal(systemd.restarts, 0, 'no restart');
+  assert.deepEqual(exits, []);
+  // A second upgrade, then a service stop: one clean exit, still no restart.
+  proc.emit('SIGUSR2');
+  spawned[1].emitExit(86);
+  assert.equal(systemd.active, true);
+  proc.emit('SIGTERM');
+  spawned[2].emitExit(0);
+  assert.equal(systemd.active, false);
+  assert.equal(systemd.restarts, 0);
+});

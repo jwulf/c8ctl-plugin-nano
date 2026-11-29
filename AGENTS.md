@@ -544,7 +544,19 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   last daemon exits, with that status (crash-restart / clean-stop semantics kept).
   `chooseUpgradeHandover` picks `detached` (no service) / `service` (anchor owns
   the running daemon) / `refuse` (legacy `__daemon` unit, or daemon outside the
-  anchor) — refuse prints the `supervisor install` migration. `status` surfaces a code update the running daemon hasn't
+  anchor) — refuse prints the `supervisor install` migration. **Stops across a
+  handover (issue #367)** — never lost, fleet stopped exactly once: a quiesced
+  predecessor DEFERS a signal stop (`pendingUpgradeStop`); a rollback performs it
+  WITHOUT respawning down workers, a handover forwards it over the socket (falling
+  back to SIGTERM on the successor pid). Daemon signal handlers are `on` (shutdown
+  is idempotent), so a repeated stop can't kill a daemon mid-cleanup. A successor
+  still in its boot window exits 0 untouched on a stop (`bootStopHandler`); a
+  successor stopped mid-handoff SIGUSR1-releases its predecessor after stopping the
+  fleet (so it retires instead of rolling back and respawning). The retirement exit
+  code 86 is used only under the anchor (`handoverExitCode`, via
+  `NANO_SUPERVISOR_ANCHOR_PID`) — elsewhere 0, so no unit sees a failure; the
+  anchor counts a child killed by the stop signal it forwarded as a clean exit.
+  `status` surfaces a code update the running daemon hasn't
   adopted: the frame carries `pluginVersion` (the version on disk, re-read each
   call) alongside the daemon's running `version`, and the render flags "update
   available — run `supervisor reload` … and `supervisor upgrade`" when they

@@ -17673,6 +17673,18 @@ async function runSupervisorDaemon() {
   // binding (awaitSnapshotCompat). The adoption below reuses this inventory
   // instead of re-reading the state file unchecked.
   let validatedUpgradeSnapshot = null;
+  // #367: until this successor binds the socket and installs its real signal
+  // handlers, a stop (e.g. the service anchor forwarding SIGTERM to every
+  // daemon child) must not kill it by signal (the anchor would read a crash)
+  // nor touch the socket/state. Exit 0 untouched: the quiesced predecessor sees
+  // the successor gone, rolls back and performs the stop it deferred.
+  const bootStopHandler = (sig) => {
+    dlogBoot(`upgrade mode: ${sig} before adoption — exiting untouched; the predecessor rolls back and performs the stop`);
+    process.exit(0);
+  };
+  if (upgradeMode) {
+    for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, bootStopHandler);
+  }
   if (upgradeMode) {
     const t0 = Date.now();
     dlogBoot(`upgrade mode: waiting for the current daemon to quiesce (pid from ${getSupervisorStateFile()})`);
@@ -18814,6 +18826,15 @@ async function runSupervisorDaemon() {
     try { server.close(); } catch { /* ignore */ }
     if (osPlatform() !== 'win32') { try { rmSync(socketPath, { force: true }); } catch { /* ignore */ } }
     clearSupervisorState();
+    // #367: a successor stopped while its handoff is still open (predecessor
+    // quiesced, not yet released). The stop already stopped the fleet here, so
+    // release the predecessor (SIGUSR1: retire without touching workers) —
+    // otherwise it would see this daemon gone, roll back and RESPAWN the fleet
+    // the operator just stopped.
+    if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
+      dlog(`stopped during the upgrade handoff — releasing predecessor pid ${predecessorPid} so it retires instead of rolling back`);
+      try { process.kill(predecessorPid, 'SIGUSR1'); } catch { /* already gone */ }
+    }
     process.exit(0);
   };
 
@@ -18983,6 +19004,9 @@ async function runSupervisorDaemon() {
         workers.delete(id);
       }
     }
+    // #367: a stop deferred during the handover is performed below — never
+    // respawn a worker just to stop it again (the fleet is stopped exactly once).
+    const stopAfterRollback = !!pendingUpgradeStop;
     for (const w of [...workers.values()]) {
       if (w.restartTimer || (w.pid && isPidAlive(w.pid))) continue;
       if (w.removeOnExit) {
@@ -18991,7 +19015,7 @@ async function runSupervisorDaemon() {
         dlog(`worker '${w.id}' removed (drained during the aborted upgrade)`);
         continue;
       }
-      if (w.stopping || w.configFailed) continue;
+      if (w.stopping || w.configFailed || stopAfterRollback) continue;
       if (w.adoptTimer) { try { clearInterval(w.adoptTimer); } catch { /* ignore */ } w.adoptTimer = null; }
       dlog(`daemon upgrade rollback: worker '${w.id}' was down while quiesced — rescheduling`);
       startWorker(w);
@@ -19432,13 +19456,17 @@ async function runSupervisorDaemon() {
   recordSocketIdentity();
   armSocketOwnershipCheck();
 
-  process.once('SIGTERM', () => shutdown('SIGTERM'));
-  process.once('SIGINT', () => shutdown('SIGINT'));
+  // #367: `on`, not `once` — shutdown() is idempotent, so a repeated stop (a
+  // deferred stop forwarded by a retiring predecessor, a second service stop)
+  // can never hit Node's default action and kill the daemon mid-cleanup.
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.removeListener(sig, bootStopHandler);
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+  process.on('SIGINT', () => shutdown('SIGINT'));
   // SIGHUP (controlling terminal/session gone) must also drain children rather
   // than let Node's default terminate the daemon and orphan the fleet. SIGKILL
   // and hard crashes still can't run this — the per-worker parent-death
   // watchdog is the backstop for those.
-  process.once('SIGHUP', () => shutdown('SIGHUP'));
+  process.on('SIGHUP', () => shutdown('SIGHUP'));
   // #309: SIGUSR1 is the upgrade handoff's "the successor owns the fleet — exit
   // WITHOUT touching the workers" signal. It is ONLY meaningful after a
   // `prepare-upgrade` quiesce (the successor sends it once it has adopted the
@@ -19469,10 +19497,18 @@ async function runSupervisorDaemon() {
       const { signal, force } = pendingUpgradeStop;
       pendingUpgradeStop = null;
       dlog(`daemon upgrade: forwarding the ${signal} stop received during the handover to the successor`);
-      forwardStopToSuccessor(socketPath, { force }).finally(() => process.exit(SUPERVISOR_HANDOVER_EXIT_CODE));
+      const successorPid = upgradeInfo?.successorPid;
+      forwardStopToSuccessor(socketPath, { force }).then((delivered) => {
+        // #367: never lose it. The successor's signal handlers are idempotent
+        // (`on`), so a SIGTERM fallback is safe even if it already got one.
+        if (!delivered && Number.isInteger(successorPid) && successorPid > 0) {
+          dlog(`daemon upgrade: the stop could not be forwarded over the socket — signalling successor pid ${successorPid}`);
+          try { process.kill(successorPid, 'SIGTERM'); } catch { /* already gone */ }
+        }
+      }).finally(() => process.exit(handoverExitCode()));
       return;
     }
-    process.exit(SUPERVISOR_HANDOVER_EXIT_CODE);
+    process.exit(handoverExitCode());
   });
   dlog(`supervisor daemon up (pid ${process.pid}) — control ${socketPath}`);
 
@@ -19607,6 +19643,7 @@ async function runSupervisorDaemon() {
       const ackDeadline = Date.now() + SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS;
       let reportedIncomplete = false;
       while (pending.size > 0) {
+        if (shutdownStarted) return; // #367: shutdown() releases the predecessor itself
         if (!isPidAlive(predecessorPid)) break; // predecessor gone — nothing left to release
         for (const [id, p] of [...pending]) {
           const w = workers.get(id);
@@ -19659,6 +19696,7 @@ async function runSupervisorDaemon() {
         }
       }
       pending.clear();
+      if (shutdownStarted) return; // #367: shutdown() releases the predecessor itself
       // Release the old daemon: it persists a final snapshot and exits 0 without
       // touching the workers. If it is already gone (crashed mid-handoff), the
       // workers are still adopted here — nothing more to do.
@@ -20965,6 +21003,20 @@ function installedServiceUsesAnchor(platform = osPlatform()) {
  * retirement from an intentional stop without guessing from timing (#361).
  */
 const SUPERVISOR_HANDOVER_EXIT_CODE = 86;
+/** Env var the service anchor sets on its daemon children (its own pid). */
+const SUPERVISOR_ANCHOR_PID_ENV = 'NANO_SUPERVISOR_ANCHOR_PID';
+
+/**
+ * #367: the exit status of a handover retirement. Only a daemon whose PARENT is
+ * the service anchor uses SUPERVISOR_HANDOVER_EXIT_CODE; anywhere else (detached,
+ * or a legacy unit running `__daemon` as the service main process) a non-zero
+ * status would read as a failure and make Restart=on-failure/KeepAlive restart
+ * the service, so the retirement exits 0.
+ */
+function handoverExitCode({ env = process.env, ppid = process.ppid } = {}) {
+  const anchor = Number(env[SUPERVISOR_ANCHOR_PID_ENV]);
+  return Number.isInteger(anchor) && anchor > 0 && anchor === ppid ? SUPERVISOR_HANDOVER_EXIT_CODE : 0;
+}
 
 /**
  * Pure policy for `supervisor upgrade` (issue #361): how the successor daemon is
@@ -21023,6 +21075,7 @@ async function runSupervisorServiceAnchor(deps = {}) {
   let lastCode = 0;
   let pendingFailure = null;   // status of a daemon that failed while another survived
   let stopping = false;
+  const forwarded = new Set(); // signals forwarded to the daemon children
 
   const persist = () => {
     try {
@@ -21033,7 +21086,7 @@ async function runSupervisorServiceAnchor(deps = {}) {
 
   const launch = (extraEnv = {}) => {
     const child = spawnFn(exec, [entry, 'nano', 'supervisor', '__daemon'], {
-      env: { ...process.env, ...extraEnv },
+      env: { ...process.env, [SUPERVISOR_ANCHOR_PID_ENV]: String(proc.pid), ...extraEnv },
       stdio: 'inherit',
     });
     // A failed spawn yields a ChildProcess without a PID that later emits
@@ -21049,7 +21102,11 @@ async function runSupervisorServiceAnchor(deps = {}) {
     persist();
     child.on('exit', (code, signal) => {
       children.delete(child.pid);
-      const raw = typeof code === 'number' ? code : (signal ? 1 : 0);
+      // #367: a child killed by the stop signal WE forwarded (e.g. a successor
+      // still booting, before its handlers exist) was stopped, not crashed —
+      // never let it turn a service stop into a failure (launchd would restart).
+      const killedByStop = typeof code !== 'number' && signal && stopping && forwarded.has(signal);
+      const raw = typeof code === 'number' ? code : (signal && !killedByStop ? 1 : 0);
       // The daemon tells us explicitly WHY it exited cleanly: a handover
       // retirement (SIGUSR1 from its successor) exits with
       // SUPERVISOR_HANDOVER_EXIT_CODE; any other clean exit (an operator stop,
@@ -21083,6 +21140,7 @@ async function runSupervisorServiceAnchor(deps = {}) {
   for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
     proc.on(sig, () => {
       stopping = true;
+      forwarded.add(sig);
       for (const c of children.values()) { try { c.kill(sig); } catch { /* gone */ } }
     });
   }
@@ -24537,6 +24595,9 @@ export {
   chooseUpgradeHandover,
   upgradeRefusalMessage,
   runSupervisorServiceAnchor,
+  handoverExitCode,
+  SUPERVISOR_HANDOVER_EXIT_CODE,
+  SUPERVISOR_ANCHOR_PID_ENV,
   installedServiceUsesAnchor,
   SUPERVISOR_SERVICE_VERB,
   supervisorServiceInstalled,

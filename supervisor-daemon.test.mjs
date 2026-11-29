@@ -2548,6 +2548,35 @@ test('#373 review: concurrent pending-stop writers never lose a clear-fleet reco
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
+test('#373 adversarial: stale-lock break is atomic and never deletes a fresh lock', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-break-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'lk');
+    // fresh lock: not broken
+    fs.writeFileSync(lock, 'A');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), false);
+    assert.equal(fs.existsSync(lock), true);
+    // stale lock: broken exactly once
+    const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), true);
+    assert.equal(fs.existsSync(lock), false);
+    // second breaker (its stat raced) finds nothing to break
+    assert.throws(() => mod.breakStalePendingStopLock(lock, 5000));
+    // a waiter whose stat saw a stale lock but a fresh one was swapped in keeps it
+    fs.writeFileSync(lock, 'fresh');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'fresh');
+    assert.deepEqual(fs.readdirSync(HOME).filter((f) => f.includes('.stale.')), []);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
 test('#373 review: a held pending-stop lock serializes the writer; a stale lock is broken', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-lock-'));
   const prev = process.env.C8CTL_NANO_HOME;

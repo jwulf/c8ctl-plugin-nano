@@ -17486,6 +17486,27 @@ function getSupervisorPendingStopFile() {
 // wait bound still writes (best effort) rather than dropping the stop.
 const PENDING_STOP_LOCK_WAIT_MS = 2000;
 const PENDING_STOP_LOCK_STALE_MS = 5000;
+// #373 adversarial: breaking a stale lock must be atomic. A check-then-rm lets
+// waiter B (which stat'ed the OLD stale lock) delete waiter A's FRESH lock, so
+// both would hold it. Instead rename the observed lock aside (only one renamer
+// can move a given file) and verify the moved file is the same stale inode we
+// observed; if it is not (a fresh lock was swapped in), put it back via
+// link (never clobbers) and do not break.
+export function breakStalePendingStopLock(lock, staleMs) {
+  const seen = statSync(lock);
+  if (Date.now() - seen.mtimeMs <= staleMs) return false;
+  const aside = `${lock}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  try { renameSync(lock, aside); } catch { return false; }
+  let moved;
+  try { moved = statSync(aside); } catch { return false; }
+  if (moved.ino !== seen.ino || moved.dev !== seen.dev || Date.now() - moved.mtimeMs <= staleMs) {
+    try { linkSync(aside, lock); } catch { /* a newer holder already re-created it */ }
+    try { rmSync(aside, { force: true }); } catch { /* best effort */ }
+    return false;
+  }
+  try { rmSync(aside, { force: true }); } catch { /* best effort */ }
+  return true;
+}
 export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS } = {}) {
   const lock = `${getSupervisorPendingStopFile()}.lock`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by the write */ }
@@ -17495,7 +17516,7 @@ export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, st
   for (;;) {
     try { closeSync(openSync(lock, 'wx', 0o600)); held = true; break; } catch (err) {
       if (err?.code !== 'EEXIST') break;
-      try { if (Date.now() - statSync(lock).mtimeMs > staleMs) { rmSync(lock, { force: true }); continue; } } catch { continue; }
+      try { if (breakStalePendingStopLock(lock, staleMs)) continue; } catch { continue; }
       if (Date.now() >= deadline) break;
       Atomics.wait(sleeper, 0, 0, 10);
     }

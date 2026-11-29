@@ -166,3 +166,22 @@ test('#365 channel connect transport sends the auth header, re-resolved on every
     });
   } finally { await stub.close(); }
 });
+
+test('#365 close() before headers resolve fires onClose once (local) and never opens a socket', async () => {
+  let constructed = 0;
+  class FakeWS { constructor() { constructed++; } addEventListener() {} close() {} }
+  let release;
+  const pending = new Promise((r) => { release = r; });
+  const factory = createAuthedWebsocketTransport(() => pending, { WebSocketImpl: FakeWS });
+  const closes = [];
+  const t = factory('ws://127.0.0.1:1/agentic', {
+    onOpen: () => {}, onFrame: () => {}, onError: () => {},
+    onClose: (ev) => closes.push(ev),
+  });
+  t.close(1000, 'bye');
+  t.close(1000, 'again');
+  release({ authorization: 'Bearer x' });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(closes, [{ code: 1000, reason: 'bye', local: true }]);
+  assert.equal(constructed, 0);
+});

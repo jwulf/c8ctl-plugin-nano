@@ -379,7 +379,13 @@ export function createAuthedWebsocketTransport(getHeaders, {
       },
       close(code, reason) {
         localClose = true;
-        if (!socket) { closedBeforeOpen = true; return; }
+        if (!socket) {
+          if (closedBeforeOpen) return;
+          closedBeforeOpen = true;
+          // Mirror the upstream transport: close() always yields one local close event.
+          hooks.onClose({ code, reason, local: true });
+          return;
+        }
         socket.close(code, reason);
       },
     };

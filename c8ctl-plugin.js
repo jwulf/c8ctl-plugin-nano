@@ -12801,7 +12801,7 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
       message: `agentic visibility at ${base.url} was rejected with HTTP ${status} on the `
         + `console app-view channel for project ${project} (the projects API answered) — `
         + (sentAuth
-          ? 'the engine refused the c8ctl profile credentials; check the profile auth (e.g. CAMUNDA_AUTH_STRATEGY / basic credentials). '
+          ? 'the engine refused the configured engine credentials; check NANO_REST_TOKEN (it takes precedence when set) or the c8ctl profile auth (e.g. CAMUNDA_AUTH_STRATEGY / basic credentials). '
           : 'no engine credentials were sent; configure the c8ctl profile auth (e.g. CAMUNDA_AUTH_STRATEGY=BASIC) for this engine. ')
         + 'Continuing without it.',
     };

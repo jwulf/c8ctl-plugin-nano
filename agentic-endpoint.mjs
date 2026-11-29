@@ -358,7 +358,18 @@ export function createAuthedWebsocketTransport(getHeaders, {
         return;
       }
       try { socket.binaryType = 'arraybuffer'; } catch { /* best effort */ }
-      socket.addEventListener('open', () => hooks.onOpen());
+      // Exactly one onClose per socket. Node 22's undici WebSocket fires
+      // `error` but never `close` when the handshake is rejected (e.g. a 401
+      // upgrade), so a pre-open error synthesises the close itself —
+      // otherwise the caller would wait forever and never reconnect.
+      let opened = false;
+      let closeReported = false;
+      const reportClose = (ev) => {
+        if (closeReported) return;
+        closeReported = true;
+        hooks.onClose(ev);
+      };
+      socket.addEventListener('open', () => { opened = true; hooks.onOpen(); });
       socket.addEventListener('message', (event) => {
         const bytes = normaliseIncomingBytes(event.data);
         if (bytes !== undefined) hooks.onFrame(bytes);
@@ -366,9 +377,10 @@ export function createAuthedWebsocketTransport(getHeaders, {
       });
       socket.addEventListener('error', (event) => {
         hooks.onError(new Error('agentic channel transport error', { cause: event }));
+        if (!opened) reportClose({ code: 1006, reason: 'connection failed before open', local: localClose });
       });
       socket.addEventListener('close', (event) => {
-        hooks.onClose({ code: event?.code, reason: event?.reason, local: localClose });
+        reportClose({ code: event?.code, reason: event?.reason, local: localClose });
       });
     });
     return {

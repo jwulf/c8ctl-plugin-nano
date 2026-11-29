@@ -2367,3 +2367,19 @@ test('#367 escalation: a pending-stop record is keyed to its successor pid', asy
     assert.equal(mod.readSupervisorPendingStop(4242), null);
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#367 escalation: a stale pending-stop record never matches a later handover (pid reuse)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s367-stale-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100 }), true);
+    assert.equal(mod.readSupervisorPendingStop(4242, { predecessorPid: 200 }), null, 'a different predecessor ignores the stale record');
+    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }), { signal: 'SIGTERM', force: true });
+    mod.clearSupervisorPendingStop({ successorPid: 9999 });
+    assert.notEqual(mod.readSupervisorPendingStop(4242), null, 'a scoped clear leaves another successor\'s record');
+    mod.clearSupervisorPendingStop({ successorPid: 4242 });
+    assert.equal(mod.readSupervisorPendingStop(4242), null, 'a scoped clear drops its own record');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});

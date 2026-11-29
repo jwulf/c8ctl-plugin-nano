@@ -17490,16 +17490,26 @@ export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', 
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
 }
 /** The recorded stop for `successorPid` (null when none / another pid's / unreadable). */
-export function readSupervisorPendingStop(successorPid) {
+// When `predecessorPid` is given the record must also name it: a stale record
+// (left by an earlier handover that never reached its clear) cannot match a
+// later handover just because the OS reused the successor's pid.
+export function readSupervisorPendingStop(successorPid, { predecessorPid } = {}) {
   try {
     const rec = JSON.parse(readFileSync(getSupervisorPendingStopFile(), 'utf8'));
     if (!rec || rec.successorPid !== successorPid) return null;
+    if (predecessorPid !== undefined && rec.predecessorPid !== predecessorPid) return null;
     const signal = ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(rec.signal) ? rec.signal : 'SIGTERM';
     return { signal, force: rec.force !== false };
   } catch { return null; }
 }
-export function clearSupervisorPendingStop() {
-  try { rmSync(getSupervisorPendingStopFile(), { force: true }); } catch { /* best effort */ }
+/** Remove the record; with `successorPid`, only when it is that successor's. */
+export function clearSupervisorPendingStop({ successorPid } = {}) {
+  try {
+    if (successorPid !== undefined) {
+      let rec = null;
+      try { rec = JSON.parse(readFileSync(getSupervisorPendingStopFile(), 'utf8')); } catch { /* unreadable/absent */ }
+      if (rec && rec.successorPid !== successorPid) return;
+    } rmSync(getSupervisorPendingStopFile(), { force: true }); } catch { /* best effort */ }
 }
 
 function clearSupervisorState() {
@@ -19053,8 +19063,7 @@ async function runSupervisorDaemon() {
     // (handoff not yet retired) RECORDS the stop first, so if this process dies
     // before the predecessor retires, the predecessor's rollback performs the
     // stop instead of reviving the fleet.
-    const handoffStopRecorded = predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)
-      && recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force, predecessorPid });
+    if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force, predecessorPid });
     // Let any in-flight mutation finish before we snapshot the worker set, so
     // an add/restart racing the shutdown can't leave an orphaned child behind.
     try { await opQueue; } catch { /* mutation already logged */ }
@@ -19112,7 +19121,10 @@ async function runSupervisorDaemon() {
     }
     // #367 escalation: drop the record only once the predecessor is gone; a
     // still-live predecessor needs it to perform the stop on rollback.
-    if (handoffStopRecorded && !(predecessorPid != null && isPidAlive(predecessorPid))) clearSupervisorPendingStop();
+    // Cleared on EVERY exit path once the predecessor is gone (not only when this
+    // shutdown wrote it), so a record from an earlier boot-window stop can't outlive
+    // its handover.
+    if (!(predecessorPid != null && isPidAlive(predecessorPid))) clearSupervisorPendingStop({ successorPid: process.pid });
     process.exit(0);
   };
 
@@ -19285,7 +19297,7 @@ async function runSupervisorDaemon() {
     // #367 escalation: a stop the dead successor RECORDED (it was stopped and may
     // have stopped the fleet before dying) is this daemon's stop now — perform
     // it, never revive the fleet.
-    const recordedStop = readSupervisorPendingStop(deadSuccessorPid);
+    const recordedStop = readSupervisorPendingStop(deadSuccessorPid, { predecessorPid: process.pid });
     if (recordedStop) {
       dlog(`daemon upgrade rollback: successor pid ${deadSuccessorPid} recorded a ${recordedStop.signal} stop — performing it instead of reviving the fleet`);
       if (!pendingUpgradeStop) pendingUpgradeStop = recordedStop;

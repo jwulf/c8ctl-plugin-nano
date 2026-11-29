@@ -2296,3 +2296,32 @@ test('#367 review: forwardStopToSuccessor reports delivery only for an accepted 
     assert.equal(await run((c) => c.end('garbage\n')), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// #367 review: a successor stopped mid-handoff must not exit before its released
+// predecessor retires (else the predecessor's successor-watch rolls back and
+// respawns the stopped fleet).
+test('#367 review: awaitPidExit waits for a slow-to-retire predecessor', async () => {
+  const { awaitPidExit } = await import('./c8ctl-plugin.js');
+  const { spawn } = await import('node:child_process');
+  // A "predecessor" whose event loop is busy for ~400ms before it exits.
+  const child = spawn(process.execPath, ['-e', 'const t=Date.now();while(Date.now()-t<400){}process.exit(0)'], { stdio: 'ignore' });
+  const started = Date.now();
+  const gone = await awaitPidExit(child.pid, { timeoutMs: 5000, pollMs: 20, isAlive: () => child.exitCode === null && child.signalCode === null });
+  assert.equal(gone, true, 'resolves once the predecessor is gone');
+  assert.ok(Date.now() - started >= 300, 'did not return before the predecessor retired');
+});
+
+test('#367 review: awaitPidExit is bounded when the predecessor never retires', async () => {
+  const { awaitPidExit } = await import('./c8ctl-plugin.js');
+  let t = 0;
+  const gone = await awaitPidExit(1234, { timeoutMs: 100, pollMs: 10, isAlive: () => true, now: () => t, sleep: async (ms) => { t += ms; } });
+  assert.equal(gone, false);
+  assert.ok(t >= 100 && t <= 120);
+});
+
+test('#367 review: awaitPidExit returns immediately for an already-dead pid', async () => {
+  const { awaitPidExit } = await import('./c8ctl-plugin.js');
+  let slept = false;
+  assert.equal(await awaitPidExit(1, { isAlive: () => false, sleep: async () => { slept = true; } }), true);
+  assert.equal(slept, false);
+});

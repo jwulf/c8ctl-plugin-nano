@@ -1229,6 +1229,23 @@ function parseRequest(args, flags) {
 // ---------------------------------------------------------------------------
 
 /** True if a process with `pid` is currently alive. */
+// #367 review: how long a successor stopped mid-handoff waits for its
+// released predecessor to retire before exiting anyway.
+const SUPERVISOR_HANDOFF_RETIRE_WAIT_MS = 10_000;
+
+/**
+ * Poll until `pid` is no longer alive or `timeoutMs` elapses. Resolves `true`
+ * when the process is gone, `false` on timeout. `isAlive`/`sleep` are seams.
+ */
+export async function awaitPidExit(pid, { timeoutMs = 10_000, pollMs = 50, isAlive = isPidAlive, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), now = Date.now } = {}) {
+  const deadline = now() + Math.max(0, timeoutMs);
+  for (;;) {
+    if (!isAlive(pid)) return true;
+    if (now() >= deadline) return false;
+    await sleep(pollMs);
+  }
+}
+
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -19037,7 +19054,18 @@ async function runSupervisorDaemon() {
     // the operator just stopped.
     if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
       dlog(`stopped during the upgrade handoff — releasing predecessor pid ${predecessorPid} so it retires instead of rolling back`);
-      try { process.kill(predecessorPid, 'SIGUSR1'); } catch { /* already gone */ }
+      let signalled = false;
+      try { process.kill(predecessorPid, 'SIGUSR1'); signalled = true; } catch { /* already gone */ }
+      // #367 review: do NOT exit until the predecessor has retired. Its
+      // successor-watch polls our pid; if we vanish before its event loop runs
+      // the SIGUSR1 handler, it sees a dead successor first, rolls back and
+      // respawns the fleet we just stopped. Staying alive keeps that watch quiet
+      // until the handover is processed (bounded so a wedged predecessor can't
+      // pin this exit forever).
+      if (signalled) {
+        const gone = await awaitPidExit(predecessorPid, { timeoutMs: SUPERVISOR_HANDOFF_RETIRE_WAIT_MS });
+        if (!gone) dlog(`predecessor pid ${predecessorPid} did not retire within ${SUPERVISOR_HANDOFF_RETIRE_WAIT_MS}ms — exiting anyway`);
+      }
     }
     process.exit(0);
   };

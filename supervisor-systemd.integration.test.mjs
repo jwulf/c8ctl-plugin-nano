@@ -72,14 +72,19 @@ function writeEntry(path) {
     `if (argv[0] === 'nano' && argv[1] === 'work') {`,
     `  const { installParentDeathWatchdog } = await import(${JSON.stringify(pluginUrl)});`,
     `  const dp = Number.parseInt(process.env.NANO_SUPERVISOR_DAEMON_PID ?? '', 10);`,
-    `  installParentDeathWatchdog({ intervalMs: 200, parentPid: Number.isInteger(dp) ? dp : undefined });`,
+    `  const wd = installParentDeathWatchdog({ intervalMs: 200, parentPid: Number.isInteger(dp) ? dp : undefined });`,
     // SIGUSR2 is either a watchdog RETARGET (an upgrade: the successor pid rides
-    // the '<activity>.upgrade' sidecar) — deliberately never acked, holding the
-    // handover open — or a graceful DRAIN (a stop): idle, so exit at once.
+    // the '<activity>.upgrade' sidecar) or a graceful DRAIN (a stop: idle, so
+    // exit at once). A retarget is GATED: the stand-in acks it (re-arms the real
+    // watchdog at the successor and stamps 'watchdogPid', as the real worker
+    // does) only once the test creates NANO_IT_RELEASE_ACK — so the handover is
+    // held open for exactly as long as the test needs to land a stop inside it.
     `  process.on('SIGUSR2', async () => {`,
     `    const fs = await import('node:fs'); const f = process.env.NANO_SUPERVISOR_ACTIVITY_FILE;`,
-    `    let retarget = false; try { retarget = !!fs.readFileSync(f + '.upgrade', 'utf8').trim(); fs.rmSync(f + '.upgrade', { force: true }); } catch {}`,
-    `    if (!retarget) process.exit(0);`,
+    `    let up = 0; try { up = Number.parseInt(fs.readFileSync(f + '.upgrade', 'utf8').trim(), 10); } catch {}`,
+    `    if (!(up > 0)) process.exit(0);`,
+    `    while (!fs.existsSync(process.env.NANO_IT_RELEASE_ACK)) await new Promise((r) => setTimeout(r, 50));`,
+    `    if (wd && wd.retarget(up)) { try { fs.rmSync(f + '.upgrade', { force: true }); fs.writeFileSync(f, JSON.stringify({ pid: process.pid, readyAt: Date.now(), signalReadyAt: Date.now(), jobs: [], watchdogPid: wd.watchedPid() })); } catch {} }`,
     `  });`,
     `  try { const fs = await import('node:fs'); const p = await import('node:path'); const f = process.env.NANO_SUPERVISOR_ACTIVITY_FILE; if (f) { fs.mkdirSync(p.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify({ pid: process.pid, readyAt: Date.now(), signalReadyAt: Date.now(), jobs: [] })); } } catch {}`,
     `  setInterval(() => {}, 1 << 30);`,
@@ -100,7 +105,8 @@ async function setup(t) {
     ...process.env,
     C8CTL_NANO_HOME: join(W, 'home'),
     C8CTL_NANO_ENTRY: entry,
-    NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS: '8000',
+    NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS: '30000',
+    NANO_IT_RELEASE_ACK: join(W, 'release-ack'),
   };
   delete env.C8CTL_NANO_SERVICE_DIR; // the real ~/.config/systemd/user, which systemd reads
   delete env.NANO_TEST_RUNNER_PID;
@@ -124,7 +130,8 @@ async function setup(t) {
   };
   const anchorFile = join(env.C8CTL_NANO_HOME, 'supervisor-service-anchor.json');
   const anchor = () => { try { return JSON.parse(readFileSync(anchorFile, 'utf8')); } catch { return null; } };
-  return { W, env, cli, cliAsync, unit, props, anchor };
+  const releaseAck = (on) => { if (on) writeFileSync(env.NANO_IT_RELEASE_ACK, '1'); else rmSync(env.NANO_IT_RELEASE_ACK, { force: true }); };
+  return { releaseAck, W, env, cli, cliAsync, unit, props, anchor };
 }
 
 const ok = (r) => assert.equal(r.status, 0, `exit ${r.status}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
@@ -163,16 +170,15 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
   await t.test('upgrade-then-stop', async () => {
     const before = await bringUp(h, { install: true });
     const oldChild = h.anchor().child;
+    h.releaseAck(true); // acks flow freely: the handover completes
     const up = h.cli('upgrade');
     console.log('[upgrade]', up.status, up.stdout, up.stderr);
-    // The stand-in never acks, so the handover either completes after the ack
-    // timeout or rolls back — both must keep the unit up under the same anchor.
-    assert.ok([0, 1].includes(up.status), `upgrade exit ${up.status}: ${up.stderr}`);
+    ok(up);
+    await until('old daemon retired', () => { const a = h.anchor(); return a && a.child !== oldChild && (a.children || []).length === 1; });
     const mid = h.props();
     assert.equal(mid.ActiveState, 'active', `unit must survive the handover: ${JSON.stringify(mid)}`);
     assert.equal(mid.MainPID, before.mainPid, 'the anchor (main pid) must not change across a handover');
     assert.equal(Number(mid.NRestarts), before.restarts);
-    if (up.status === 0) assert.notEqual(h.anchor().child, oldChild, 'a completed upgrade swaps the anchor child');
     ok(h.cli('stop'));
     await assertStoppedNoRestart(h, before);
     assert.equal(existsSync(join(h.env.C8CTL_NANO_HOME, 'supervisor.json')), false, 'stop clears supervisor.json');
@@ -181,11 +187,16 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
   await t.test('stop-during-upgrade (supervisor stop)', async () => {
     const before = await bringUp(h);
     const oldChild = h.anchor().child;
+    h.releaseAck(false); // hold the handover open: the worker withholds its ack
     const up = h.cliAsync('upgrade');
     const upDone = new Promise((r) => up.on('exit', r));
     // The handover is open once the anchor has spawned the successor.
     await until('successor spawned', () => { const a = h.anchor(); return a && a.child !== oldChild && (a.children || []).length >= 2; });
-    ok(h.cli('stop'));
+    const stop = h.cliAsync('stop');
+    const stopDone = new Promise((r) => stop.on('exit', r));
+    await sleep(500); // let the stop request reach the daemon before the ack (ordering is not required for the assertion)
+    h.releaseAck(true);
+    assert.equal(await stopDone, 0, 'supervisor stop exits 0');
     await assertStoppedNoRestart(h, before);
     await upDone;
   });
@@ -193,11 +204,15 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
   await t.test('stop-during-upgrade (systemctl --user stop)', async () => {
     const before = await bringUp(h);
     const oldChild = h.anchor().child;
+    h.releaseAck(false); // hold the handover open: the worker withholds its ack
     const up = h.cliAsync('upgrade');
     const upDone = new Promise((r) => up.on('exit', r));
     await until('successor spawned', () => { const a = h.anchor(); return a && a.child !== oldChild && (a.children || []).length >= 2; });
-    const r = spawnSync('systemctl', ['--user', 'stop', h.unit], { encoding: 'utf8', timeout: 120_000 });
-    assert.equal(r.status, 0, r.stderr);
+    const stop = spawn('systemctl', ['--user', 'stop', h.unit]);
+    const stopDone = new Promise((r) => stop.on('exit', r));
+    await sleep(500);
+    h.releaseAck(true);
+    assert.equal(await stopDone, 0, 'systemctl --user stop exits 0');
     await assertStoppedNoRestart(h, before);
     await upDone;
   });

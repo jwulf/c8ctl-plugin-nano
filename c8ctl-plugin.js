@@ -17486,46 +17486,91 @@ function getSupervisorPendingStopFile() {
 // wait bound still writes (best effort) rather than dropping the stop.
 const PENDING_STOP_LOCK_WAIT_MS = 2000;
 const PENDING_STOP_LOCK_STALE_MS = 5000;
-// #373 adversarial: breaking a stale lock must be atomic. A check-then-rm lets
-// waiter B (which stat'ed the OLD stale lock) delete waiter A's FRESH lock, so
-// both would hold it. Instead rename the observed lock aside (only one renamer
-// can move a given file) and verify the moved file is the same stale inode we
-// observed; if it is not (a fresh lock was swapped in), put it back via
-// link (never clobbers) and do not break.
-export function breakStalePendingStopLock(lock, staleMs) {
+// #373 adversarial/review: breaking a stale lock must never displace a LIVE
+// owner's lock. Every breaker first takes a tiny O_EXCL guard (`<lock>.break`);
+// under the guard it re-reads the lock and removes it only if it is still the
+// very file it observed as stale (same dev/ino AND same owner token, still past
+// the stale bound). Only breakers remove another process's lock, and they are
+// serialized by the guard, so a fresh lock created after our stat is never
+// touched — no rename-aside / restore window exists in which a second writer
+// could acquire. Owners release only a lock still carrying their own token.
+function readLockToken(path) { try { return readFileSync(path, 'utf8'); } catch { return null; } }
+export function breakStalePendingStopLock(lock, staleMs, { afterStat } = {}) {
   const seen = statSync(lock);
   if (Date.now() - seen.mtimeMs <= staleMs) return false;
-  const aside = `${lock}.stale.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
-  try { renameSync(lock, aside); } catch { return false; }
-  let moved;
-  try { moved = statSync(aside); } catch { return false; }
-  if (moved.ino !== seen.ino || moved.dev !== seen.dev || Date.now() - moved.mtimeMs <= staleMs) {
-    try { linkSync(aside, lock); } catch { /* a newer holder already re-created it */ }
-    try { rmSync(aside, { force: true }); } catch { /* best effort */ }
+  const seenToken = readLockToken(lock);
+  if (typeof afterStat === 'function') afterStat();
+  const guard = `${lock}.break`;
+  try { closeSync(openSync(guard, 'wx', 0o600)); } catch (err) {
+    // A guard whose breaker died mid-break (it holds it for microseconds) is
+    // reclaimed once past the stale bound; this attempt still does not break.
+    if (err?.code === 'EEXIST') {
+      try { if (Date.now() - statSync(guard).mtimeMs > staleMs) rmSync(guard, { force: true }); } catch { /* raced */ }
+    }
     return false;
   }
-  try { rmSync(aside, { force: true }); } catch { /* best effort */ }
-  return true;
+  try {
+    let now;
+    try { now = statSync(lock); } catch { return false; }
+    if (now.ino !== seen.ino || now.dev !== seen.dev || Date.now() - now.mtimeMs <= staleMs) return false;
+    if (readLockToken(lock) !== seenToken) return false;
+    rmSync(lock, { force: true });
+    return true;
+  } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
 }
-export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS } = {}) {
+// Runs `fn` ONLY while holding the lock. If the lock cannot be acquired within
+// `waitMs`, `fn` is NOT run (no unowned mutation of the shared record); instead
+// `onTimeout()` runs (default: throw) so callers can preserve their intent
+// without touching the shared file.
+export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout } = {}) {
   const lock = `${getSupervisorPendingStopFile()}.lock`;
-  try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by the write */ }
+  try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced below */ }
   const deadline = Date.now() + waitMs;
+  const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
   let held = false;
   const sleeper = new Int32Array(new SharedArrayBuffer(4));
   for (;;) {
-    try { closeSync(openSync(lock, 'wx', 0o600)); held = true; break; } catch (err) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      try { writeFileSync(fd, token); } finally { closeSync(fd); }
+      held = true; break;
+    } catch (err) {
       if (err?.code !== 'EEXIST') break;
-      try { if (breakStalePendingStopLock(lock, staleMs)) continue; } catch { continue; }
+      let broke = false;
+      try { broke = breakStalePendingStopLock(lock, staleMs); } catch { broke = true; /* vanished: retry acquire */ }
+      if (broke) continue;
       if (Date.now() >= deadline) break;
       Atomics.wait(sleeper, 0, 0, 10);
     }
   }
-  try { return fn(); } finally { if (held) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } } }
+  if (!held) {
+    if (typeof onTimeout === 'function') return onTimeout();
+    throw new Error('could not acquire the pending-stop lock');
+  }
+  try { return fn(); } finally {
+    if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
+  }
+}
+// Independent intent records: when the lock cannot be acquired, a stop is
+// preserved in its own uniquely-named file (never a shared read/modify/write).
+// Readers merge them monotonically with the main record, so no stop is lost.
+const PENDING_STOP_INTENT_PREFIX = `${SUPERVISOR_PENDING_STOP_FILE}.intent.`;
+function listPendingStopIntents() {
+  try { return readdirSync(getStateHome()).filter((f) => f.startsWith(PENDING_STOP_INTENT_PREFIX) && f.endsWith('.json')).map((f) => join(getStateHome(), f)); } catch { return []; }
+}
+function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
+  const target = join(getStateHome(), `${PENDING_STOP_INTENT_PREFIX}${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.json`);
+  const tmp = `${target}.tmp`;
+  try {
+    mkdirSync(getStateHome(), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
+    renameSync(tmp, target);
+    return true;
+  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
 }
 export function recordSupervisorPendingStop(opts = {}) {
   if (!Number.isInteger(opts.successorPid) || opts.successorPid <= 0) return false;
-  return withPendingStopLock(() => recordSupervisorPendingStopLocked(opts));
+  return withPendingStopLock(() => recordSupervisorPendingStopLocked(opts), { onTimeout: () => writePendingStopIntent(opts) });
 }
 function recordSupervisorPendingStopLocked({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
   const target = getSupervisorPendingStopFile();
@@ -17558,17 +17603,35 @@ function recordSupervisorPendingStopLocked({ successorPid, signal = 'SIGTERM', f
 // (left by an earlier handover that never reached its clear) cannot match a
 // later handover just because the OS reused the successor's pid.
 export function readSupervisorPendingStop(successorPid, { predecessorPid } = {}) {
-  try {
-    const rec = JSON.parse(readFileSync(getSupervisorPendingStopFile(), 'utf8'));
-    if (!rec || rec.successorPid !== successorPid) return null;
-    if (predecessorPid !== undefined && rec.predecessorPid !== predecessorPid) return null;
-    const signal = ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(rec.signal) ? rec.signal : 'SIGTERM';
-    return { signal, force: rec.force !== false, clearFleet: rec.clearFleet === true };
-  } catch { return null; }
+  const SIGS = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  let out = null;
+  for (const file of [getSupervisorPendingStopFile(), ...listPendingStopIntents()]) {
+    let rec;
+    try { rec = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    if (!rec || rec.successorPid !== successorPid) continue;
+    if (predecessorPid !== undefined && rec.predecessorPid !== predecessorPid) continue;
+    const r = { signal: SIGS.includes(rec.signal) ? rec.signal : 'SIGTERM', force: rec.force !== false, clearFleet: rec.clearFleet === true };
+    // Monotonic merge: main record's signal first, force/clearFleet sticky.
+    out = out ? { signal: out.signal, force: out.force || r.force, clearFleet: out.clearFleet || r.clearFleet } : r;
+  }
+  return out;
 }
 /** Remove the record; with `successorPid`, only when it is that successor's. */
 export function clearSupervisorPendingStop(opts = {}) {
-  withPendingStopLock(() => clearSupervisorPendingStopLocked(opts));
+  // Intent files are uniquely named (no shared RMW), so they are safe to clear
+  // without the lock; the shared main record is only removed while owned.
+  clearPendingStopIntents(opts);
+  withPendingStopLock(() => clearSupervisorPendingStopLocked(opts), { onTimeout: () => undefined });
+}
+function clearPendingStopIntents({ successorPid } = {}) {
+  for (const file of listPendingStopIntents()) {
+    if (successorPid !== undefined) {
+      let rec = null;
+      try { rec = JSON.parse(readFileSync(file, 'utf8')); } catch { /* unreadable */ }
+      if (rec && rec.successorPid !== successorPid) continue;
+    }
+    try { rmSync(file, { force: true }); } catch { /* best effort */ }
+  }
 }
 function clearSupervisorPendingStopLocked({ successorPid } = {}) {
   try {

@@ -2570,7 +2570,20 @@ test('#373 adversarial: stale-lock break is atomic and never deletes a fresh loc
     fs.writeFileSync(lock, 'fresh');
     assert.equal(mod.breakStalePendingStopLock(lock, 5000), false);
     assert.equal(fs.readFileSync(lock, 'utf8'), 'fresh');
-    assert.deepEqual(fs.readdirSync(HOME).filter((f) => f.includes('.stale.')), []);
+    // #373 review: a live owner's lock swapped in between our stat and the break is never displaced
+    fs.rmSync(lock); fs.writeFileSync(lock, 'dead'); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { afterStat: () => { fs.rmSync(lock); fs.writeFileSync(lock, 'live'); } }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'live', 'live owner lock left in place');
+    assert.throws(() => fs.openSync(lock, 'wx'), /EEXIST/, 'no second writer can acquire');
+    // even a swapped-in lock that is itself old (same token-less timing) is only broken if it is the observed file
+    fs.rmSync(lock); fs.writeFileSync(lock, 'dead2'); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { afterStat: () => { fs.rmSync(lock); fs.writeFileSync(lock, 'other'); fs.utimesSync(lock, old, old); } }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other');
+    // a concurrent breaker holding the guard blocks this break
+    fs.writeFileSync(`${lock}.break`, '');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), false);
+    assert.equal(fs.existsSync(lock), true);
+    fs.rmSync(`${lock}.break`);
   } finally {
     if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
     rmSync(HOME, { recursive: true, force: true });
@@ -2585,11 +2598,20 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
     const mod = await import(pluginUrl);
     const order = [];
     mod.withPendingStopLock(() => {
-      // Nested acquisition cannot get the lock; it waits out its bound then proceeds best-effort.
-      mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50 });
+      // #373 review: nested acquisition cannot get the lock; fn must NOT run unowned.
+      assert.throws(() => mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50 }), /could not acquire/);
+      assert.equal(mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50, onTimeout: () => 'timed-out' }), 'timed-out');
+      // A stop recorded while the lock is held elsewhere is preserved as an independent intent, not dropped.
+      assert.equal(mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: true }), true);
       order.push('outer');
     });
-    assert.deepEqual(order, ['inner', 'outer']);
+    assert.deepEqual(order, ['outer']);
+    assert.deepEqual(mod.readSupervisorPendingStop(9, { predecessorPid: 2 }), { signal: 'SIGTERM', force: true, clearFleet: true });
+    // keep-fleet main record + clear-fleet intent merge monotonically
+    mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: false });
+    assert.equal(mod.readSupervisorPendingStop(9, { predecessorPid: 2 }).clearFleet, true);
+    mod.clearSupervisorPendingStop({ successorPid: 9 });
+    assert.equal(mod.readSupervisorPendingStop(9), null);
     const { writeFileSync: wf, utimesSync: ut, existsSync: ex } = await import('node:fs');
     const lock = join(HOME, 'supervisor-stop-pending.json.lock');
     wf(lock, '');

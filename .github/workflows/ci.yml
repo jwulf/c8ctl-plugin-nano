@@ -71,6 +71,7 @@ jobs:
       - name: Handover integration test (real systemd)
         env:
           NANO_SYSTEMD_IT: '1'
+          NANO_SYSTEMD_IT_DUMP: '1'
         run: node --test --test-timeout=300000 supervisor-systemd.integration.test.mjs
 
       - name: Dump user journal on failure

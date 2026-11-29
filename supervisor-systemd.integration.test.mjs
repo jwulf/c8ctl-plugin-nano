@@ -120,6 +120,11 @@ async function setup(t) {
   if (prevHome === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prevHome;
   assert.match(unit, /^c8ctl-nano-supervisor-[0-9a-f]{8}\.service$/);
   t.after(() => {
+    // CI diagnostics: the daemon's own logs live in the state home, not the journal.
+    if (process.env.NANO_SYSTEMD_IT_DUMP === '1') {
+      const r = spawnSync('sh', ['-c', 'for f in $(find "$1" -name "*.log" -o -name "*.json" | sort); do echo "=== $f"; tail -n 200 "$f"; done', 'sh', env.C8CTL_NANO_HOME], { encoding: 'utf8' });
+      console.log(r.stdout);
+    }
     cli('uninstall');
     spawnSync('systemctl', ['--user', 'reset-failed', unit]);
     rmSync(W, { recursive: true, force: true });

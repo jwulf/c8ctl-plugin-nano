@@ -12291,13 +12291,26 @@ function agenticWsHttpOrigin(url) {
  * Called per (re)connect, so OAuth tokens refresh.
  *
  * @param {string} wsUrl
- * @param {{ camunda?: object, authHeaders?: object|Function, env?: object }} [opts]
+ * @param {{ camunda?: object, authHeaders?: object|Function, authUrl?: string, routedUrl?: string, env?: object }} [opts]
  * @returns {Promise<Record<string,string>|undefined>}
  */
-async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders, env = process.env } = {}) {
+async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders, authUrl, routedUrl, env = process.env } = {}) {
   try {
-    const target = agenticWsHttpOrigin(wsUrl);
+    let target = agenticWsHttpOrigin(wsUrl);
     if (!target) return undefined;
+    // Discovery routes the channel to the engine's RESOLVED address (an IP),
+    // while the credential gate must compare the engine's trusted HOSTNAME
+    // origin. `authUrl` is that hostname URL; `routedUrl` is the exact URL the
+    // discovery routed to. The alias applies ONLY when `wsUrl` is that routed
+    // origin and scheme+port match, so it can only re-label that one host.
+    if (authUrl && routedUrl && agenticWsHttpOrigin(routedUrl) === target) {
+      const alias = agenticWsHttpOrigin(authUrl);
+      const routed = new URL(target);
+      if (alias) {
+        const a = new URL(alias);
+        if (a.protocol === routed.protocol && a.port === routed.port) target = alias;
+      }
+    }
     let engineOrigins = [];
     try {
       const ra = camunda && typeof camunda.getConfig === 'function' ? camunda.getConfig()?.restAddress : undefined;
@@ -12636,7 +12649,15 @@ async function discoverAgenticHubs(engineBaseUrl, {
   // as the REST path. Resolved against the engine URL (not a resolved IP
   // candidate) so the gate compares real origins. The direct leg targets a
   // different port (another origin) and gets none.
-  const wsHeadersFor = (u) => resolveAgenticWsAuthHeaders(u, { camunda, authHeaders });
+  // Bounded by `probeTimeoutMs` (a stalled OAuth/profile lookup must never block
+  // discovery — and so worker startup); on expiry probe without headers.
+  const wsHeadersFor = (u) => {
+    let timer;
+    return Promise.race([
+      resolveAgenticWsAuthHeaders(u, { camunda, authHeaders }),
+      new Promise((r) => { timer = setTimeout(() => r(undefined), probeTimeoutMs); }),
+    ]).finally(() => clearTimeout(timer));
+  };
   const settled = await Promise.all(apps.map(async (app) => {
     try {
       // Tunnel-first (#97): confirm the channel over the console app-view WS
@@ -12659,7 +12680,7 @@ async function discoverAgenticHubs(engineBaseUrl, {
         secure: engineScheme === 'https:',
       });
       if (tunnelHost) {
-        return { ...app, host: tunnelHost, via: 'tunnel', enginePort, scheme: engineScheme };
+        return { ...app, host: tunnelHost, via: 'tunnel', enginePort, scheme: engineScheme, engineHost: host };
       }
       // Say WHY the tunnel failed when it was an auth rejection (issue #365), so
       // the advisory doesn't misreport an authed engine as "not discoverable".
@@ -12732,7 +12753,7 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
   } catch { /* keep the loopback default */ }
 
   if (hubs.length === 1) {
-    const { project, port, host, via, enginePort, scheme } = hubs[0];
+    const { project, port, host, via, enginePort, scheme, engineHost } = hubs[0];
     // A tunnel hub rides the console app-view WS bridge on the engine's own port
     // (#97): `<scheme>//<engineHost>:<enginePort>/console/app-view/<project>`, to
     // which `buildAgenticUrl` appends `/agentic`. A direct hub keeps the #96
@@ -12741,9 +12762,15 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
     const url = via === 'tunnel'
       ? `${scheme}//${wsHostPart(host)}:${enginePort}/console/app-view/${encodeURIComponent(project)}`
       : `http://${wsHostPart(host)}:${port}`;
+    // The routed URL uses the winning resolved address; `authUrl` keeps the
+    // engine's trusted hostname for the credential same-origin gate (#365).
+    const authUrl = via === 'tunnel' && engineHost
+      ? `${scheme}//${wsHostPart(engineHost)}:${enginePort}/console/app-view/${encodeURIComponent(project)}`
+      : undefined;
     const config = {
       ...base,
       url,
+      ...(authUrl ? { authUrl } : {}),
       discovered: { project, port, host },
     };
     // Cache the known-good hub so a later blip self-heals from cache (#133-C).
@@ -14367,9 +14394,13 @@ async function workAgent(req, flags, ctx) {
   // startup worker (a cold-start discovery miss during an engine hiccup) upgrades
   // to `connected` without a restart when the hub reappears. The shared cache lets
   // a later transient miss reuse the last known-good hub (#133-C).
+  // Trusted engine-hostname URL for the current discovered tunnel (#365); the
+  // routed URL may be a resolved IP, which the credential gate would reject.
+  let agenticAuthAlias = null; // { authUrl, routedUrl }
   const resolveAgenticConnectConfig = async () => {
     const t = await resolveAgenticTarget({ camunda, logger, cache: agenticDiscoveryCache });
     if (t && t.status === 'connect') {
+      agenticAuthAlias = t.config.authUrl ? { authUrl: t.config.authUrl, routedUrl: t.config.url } : null;
       return { url: t.config.url, token: t.config.token, credential: t.config.credential };
     }
     return null;
@@ -14386,6 +14417,7 @@ async function workAgent(req, flags, ctx) {
   switch (agenticTarget.status) {
     case 'connect':
       agenticCfg = agenticTarget.config;
+      agenticAuthAlias = agenticCfg.authUrl ? { authUrl: agenticCfg.authUrl, routedUrl: agenticCfg.url } : null;
       // 'connecting' until the socket actually opens (wired on the channel
       // lifecycle below). Carry the resolved mode/target/discovery so the
       // supervisor can show WHERE presence is being announced (#99).
@@ -14470,7 +14502,7 @@ async function workAgent(req, flags, ctx) {
         // Issue #365: send the engine auth (profile Basic / OAuth) on the channel
         // upgrade, re-resolved on every (re)connect so OAuth tokens refresh;
         // same-origin gated (no creds to a foreign host).
-        wsAuthHeaders: (wsUrl) => resolveAgenticWsAuthHeaders(wsUrl, { camunda }),
+        wsAuthHeaders: (wsUrl) => resolveAgenticWsAuthHeaders(wsUrl, { camunda, ...(agenticAuthAlias || {}) }),
         // Keep the activity marker's agentic status honest across the single
         // connection's open/drop transitions (#99) — the direct analogue of the
         // retired createWorkChannel onConnect/onDisconnect marker wiring.

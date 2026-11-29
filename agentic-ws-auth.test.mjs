@@ -185,3 +185,47 @@ test('#365 close() before headers resolve fires onClose once (local) and never o
   assert.deepEqual(closes, [{ code: 1000, reason: 'bye', local: true }]);
   assert.equal(constructed, 0);
 });
+
+test('#365 hostname engine: tunnel config keeps an authUrl so the IP-routed channel still gets creds', async () => {
+  const stub = await startStub();
+  try {
+    const host = `localhost:${stub.port}`;
+    await withHome({}, { nanoUrl: `http://${host}` }, async () => {
+      const camunda = camundaFor(`http://${host}`);
+      const res = await resolveAgenticTarget({
+        camunda,
+        probeTimeoutMs: 3000,
+        lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }],
+      });
+      assert.equal(res.status, 'connect');
+      assert.match(res.config.url, /127\.0\.0\.1/);
+      assert.equal(res.config.authUrl, `http://${host}/console/app-view/Workforce`);
+      // Without the alias the IP origin fails the gate; with it, creds flow.
+      assert.equal(await resolveAgenticWsAuthHeaders(`ws://127.0.0.1:${stub.port}/console/app-view/Workforce/agentic`, { camunda }), undefined);
+      assert.deepEqual(await resolveAgenticWsAuthHeaders(`ws://127.0.0.1:${stub.port}/console/app-view/Workforce/agentic`,
+        { camunda, authUrl: res.config.authUrl, routedUrl: res.config.url }), { Authorization: BASIC });
+      // The alias can only relabel the host: a different port is not trusted.
+      assert.equal(await resolveAgenticWsAuthHeaders('ws://127.0.0.1:1/agentic', { camunda, authUrl: res.config.authUrl, routedUrl: res.config.url }), undefined);
+      assert.equal(await resolveAgenticWsAuthHeaders(`ws://127.0.0.2:${stub.port}/agentic`, { camunda, authUrl: res.config.authUrl, routedUrl: res.config.url }), undefined, 'other host');
+    });
+  } finally { await stub.close(); }
+});
+
+test('#365 a stalled auth-header lookup cannot block discovery past probeTimeoutMs', async () => {
+  const stub = await startStub();
+  try {
+    await withHome({}, null, async () => {
+      const camunda = {
+        getConfig: () => ({ restAddress: `${stub.origin}/v2` }),
+        getAuthHeaders: async () => ({ Authorization: BASIC }),
+      };
+      let calls = 0;
+      const stalling = { ...camunda, getAuthHeaders: () => { calls += 1; return new Promise(() => {}); } };
+      const t0 = Date.now();
+      const hubs = await discoverAgenticHubs(stub.origin, { camunda: stalling, probeTimeoutMs: 300, wsProbe: async () => false, fetchImpl: async () => ({ ok: true, json: async () => PROJECTS, status: 200 }) });
+      assert.ok(calls >= 1, 'header lookup was attempted');
+      assert.ok(Date.now() - t0 < 5000);
+      assert.deepEqual(hubs, []);
+    });
+  } finally { await stub.close(); }
+});

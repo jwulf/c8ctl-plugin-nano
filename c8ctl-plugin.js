@@ -20955,10 +20955,17 @@ async function runSupervisorServiceAnchor(deps = {}) {
   const file = deps.anchorFile || getSupervisorServiceAnchorFile();
   const exit = deps.exit || ((c) => process.exit(c));
   const proc = deps.process || process;
+  const now = deps.now || Date.now;
+  // How long after a successor's failure the predecessor's clean exit still
+  // counts as the handover's retirement (and so must report the failure). Past
+  // this the predecessor has resumed serving, and a later clean exit (e.g. an
+  // operator stop that signals the daemon PID directly) is intentional.
+  const failureWindowMs = deps.handoverFailureWindowMs ?? 60_000;
   const children = new Map(); // pid -> ChildProcess
   let current = null;          // pid of the newest daemon child
   let lastCode = 0;
   let pendingFailure = null;   // status of a daemon that failed while another survived
+  let pendingFailureAt = 0;
   let stopping = false;
 
   const persist = () => {
@@ -20992,8 +20999,9 @@ async function runSupervisorServiceAnchor(deps = {}) {
       // crashed mid-handover) must not be masked by the survivor's later clean
       // exit: unless the operator stopped the service, report the failure so a
       // crash-only restart policy brings the fleet back.
-      if (status !== 0 && children.size > 0) pendingFailure = status;
-      else if (status === 0 && children.size === 0 && pendingFailure != null && !stopping) lastCode = pendingFailure;
+      if (status !== 0 && children.size > 0) { pendingFailure = status; pendingFailureAt = now(); }
+      else if (status === 0 && children.size === 0 && pendingFailure != null && !stopping
+        && now() - pendingFailureAt <= failureWindowMs) lastCode = pendingFailure;
       if (current === child.pid) {
         // The newest daemon went away. If an older one is still alive (a failed
         // successor while the predecessor keeps serving), track it again.

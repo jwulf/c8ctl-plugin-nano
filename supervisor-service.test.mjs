@@ -394,14 +394,14 @@ test('runSupervisorServiceAnchor: a failed successor falls back to tracking the 
   assert.equal(JSON.parse(readFileSync(anchorFile, 'utf8')).child, spawned[0].pid);
 });
 
-async function startAnchor() {
+async function startAnchor(extra = {}) {
   const { mkdtempSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const anchorFile = join(mkdtempSync(join(tmpdir(), 'anchor-')), 'a.json');
   const f = fakeChildFactory();
   const proc = fakeProc();
   const exits = [];
-  await runSupervisorServiceAnchor({ invocation: { exec: 'node', entry: 'e.js' }, spawn: f.spawnFn, anchorFile, exit: (c) => exits.push(c), process: proc });
+  await runSupervisorServiceAnchor({ invocation: { exec: 'node', entry: 'e.js' }, spawn: f.spawnFn, anchorFile, exit: (c) => exits.push(c), process: proc, ...extra });
   return { ...f, proc, exits, anchorFile };
 }
 
@@ -429,6 +429,16 @@ test('runSupervisorServiceAnchor: an operator stop after a failed successor stil
   proc.emit('SIGUSR2');
   spawned[1].emitExit(1);
   proc.emit('SIGTERM');
+  spawned[0].emitExit(0);
+  assert.deepEqual(exits, [0]);
+});
+
+test('runSupervisorServiceAnchor: a later clean exit of a re-adopted predecessor is not reported as a crash', async () => {
+  let t = 1000;
+  const { spawned, proc, exits } = await startAnchor({ now: () => t, handoverFailureWindowMs: 60_000 });
+  proc.emit('SIGUSR2');
+  spawned[1].emitExit(1);   // failed upgrade; predecessor keeps serving
+  t += 3_600_000;           // long after, operator stops the daemon PID directly
   spawned[0].emitExit(0);
   assert.deepEqual(exits, [0]);
 });

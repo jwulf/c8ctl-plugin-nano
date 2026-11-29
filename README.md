@@ -1281,7 +1281,8 @@ c8ctl nano supervisor reload                        # adopt new code fleet-wide 
 c8ctl nano supervisor reload reviewer               # reload just one worker/profile
 c8ctl nano supervisor upgrade                       # roll the DAEMON itself onto the on-disk code (adopts the running workers — no drain, no killed jobs)
 c8ctl nano supervisor reload-credentials            # after `gh auth login`/refresh: every worker re-reads its gh token now (async; old token served until the re-read lands; no drain)
-c8ctl nano supervisor remove coder                 # stop + drop a worker (also: `all`)
+c8ctl nano supervisor remove coder                 # drain (finish in-flight jobs) then drop a worker (also: `all`); shows as `draining` in status
+c8ctl nano supervisor remove coder --force         # abort in-flight jobs (they yield → retryable) and drop it now
 c8ctl nano supervisor logs reviewer --follow       # tail a worker's log (or the daemon's)
 c8ctl nano supervisor stop                          # stop the daemon and every worker (clears the saved fleet)
 c8ctl nano supervisor stop --keep-fleet             # stop, but keep the saved fleet for the next start
@@ -1634,6 +1635,7 @@ c8ctl nano workforce status               # desired vs actual, per worker (+ --j
 c8ctl nano workforce stop                 # remove this manifest's workers (+ stop an empty daemon)
 c8ctl nano workforce reload               # hot-adopt new code into this manifest's workers (rolling, zero downtime)
 c8ctl nano workforce remove qwen          # drop an entry ("all" clears the manifest)
+c8ctl nano workforce remove qwen --stop   # …and drain-stop its live workers (--force aborts); rest of the fleet untouched
 ```
 
 Every subcommand takes `--manifest <name>` (default `default`) to select which

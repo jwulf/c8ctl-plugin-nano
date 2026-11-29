@@ -17556,10 +17556,13 @@ export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, st
 // Readers merge them monotonically with the main record, so no stop is lost.
 const PENDING_STOP_INTENT_PREFIX = `${SUPERVISOR_PENDING_STOP_FILE}.intent.`;
 function listPendingStopIntents() {
-  try { return readdirSync(getStateHome()).filter((f) => f.startsWith(PENDING_STOP_INTENT_PREFIX) && f.endsWith('.json')).map((f) => join(getStateHome(), f)); } catch { return []; }
+  // Sorted by name: names lead with a zero-padded timestamp, so the EARLIEST
+  // recorded signal is merged first (first signal wins, as with the old record).
+  try { return readdirSync(getStateHome()).filter((f) => f.startsWith(PENDING_STOP_INTENT_PREFIX) && f.endsWith('.json')).sort().map((f) => join(getStateHome(), f)); } catch { return []; }
 }
+let pendingStopIntentSeq = 0;
 function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
-  const target = join(getStateHome(), `${PENDING_STOP_INTENT_PREFIX}${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.json`);
+  const target = join(getStateHome(), `${PENDING_STOP_INTENT_PREFIX}${String(Date.now()).padStart(15, '0')}.${String(++pendingStopIntentSeq).padStart(6, '0')}.${process.pid}.${Math.random().toString(36).slice(2)}.json`);
   const tmp = `${target}.tmp`;
   try {
     mkdirSync(getStateHome(), { recursive: true });
@@ -17570,33 +17573,11 @@ function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true
 }
 export function recordSupervisorPendingStop(opts = {}) {
   if (!Number.isInteger(opts.successorPid) || opts.successorPid <= 0) return false;
-  return withPendingStopLock(() => recordSupervisorPendingStopLocked(opts), { onTimeout: () => writePendingStopIntent(opts) });
-}
-function recordSupervisorPendingStopLocked({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
-  const target = getSupervisorPendingStopFile();
-  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  // #373: stop intent is monotonic within one handover. A second record for the
-  // SAME (successor, predecessor) pair — e.g. the predecessor's deferred signal
-  // stop and the successor's explicit `stop` — MERGES: clear-fleet and force are
-  // sticky, the first signal is kept. A later record can never weaken an earlier
-  // one (a keep-fleet signal stop must not resurrect a cleared fleet).
-  let merged = { signal, force: force !== false, clearFleet: clearFleet === true };
-  try {
-    const prev = JSON.parse(readFileSync(target, 'utf8'));
-    if (prev && prev.successorPid === successorPid && (prev.predecessorPid ?? null) === (predecessorPid ?? null)) {
-      merged = {
-        signal: ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(prev.signal) ? prev.signal : signal,
-        force: merged.force || prev.force !== false,
-        clearFleet: merged.clearFleet || prev.clearFleet === true,
-      };
-    }
-  } catch { /* absent/unreadable — fresh record */ }
-  try {
-    mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, ...merged, at: new Date().toISOString() }), { mode: 0o600 });
-    renameSync(tmp, target);
-    return true;
-  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+  // #373 review: EVERY writer records its stop as an independent, uniquely
+  // named intent file — there is no shared read/modify/write at all, so no
+  // lock race (stale-lock break, release, re-acquire) can ever lose a
+  // clear-fleet or force record. Readers merge intents monotonically.
+  return writePendingStopIntent(opts);
 }
 /** The recorded stop for `successorPid` (null when none / another pid's / unreadable). */
 // When `predecessorPid` is given the record must also name it: a stale record
@@ -19186,6 +19167,10 @@ async function runSupervisorDaemon() {
       return;
     }
     if (shutdownStarted) {
+      // #373 review: persist a FORCE escalation before anything else, so if
+      // this successor dies before its predecessor retires, the rollback sees
+      // force:true instead of the earlier drain's force:false.
+      if (force && predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force: true, predecessorPid, clearFleet: fleetCleared });
       // A shutdown is already running. A `stop --force` arriving mid-DRAIN
       // escalates it: hard-stop every worker still finishing its jobs so the
       // operator isn't stuck waiting. Idempotent — only the first force escalates.

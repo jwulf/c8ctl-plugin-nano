@@ -2618,6 +2618,15 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
     const old = new Date(Date.now() - 60_000); ut(lock, old, old);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 7, predecessorPid: 1, clearFleet: true }), true);
     assert.equal(mod.readSupervisorPendingStop(7)?.clearFleet, true);
-    assert.equal(ex(lock), false, 'lock released after write');
+    assert.equal(ex(lock), true, 'the record path is lock-free: it never breaks or removes a lock (#373 review)');
+    // A LIVE (fresh) lock never delays or blocks a record, and two writers'
+    // records both survive — no shared read/modify/write exists to lose one.
+    wf(lock, 'live-owner');
+    const t0 = Date.now();
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, force: false, clearFleet: true }), true);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, signal: 'SIGINT', force: true, clearFleet: false }), true);
+    assert.ok(Date.now() - t0 < 1000, 'record did not wait on the lock');
+    assert.equal((await import('node:fs')).readFileSync(lock, 'utf8'), 'live-owner', 'a live owner lock is never touched');
+    assert.deepEqual(mod.readSupervisorPendingStop(11, { predecessorPid: 3 }), { signal: 'SIGTERM', force: true, clearFleet: true });
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });

@@ -34,6 +34,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir, platform as osPlatform } from 'node:os';
 import { join } from 'node:path';
+import { createConnection } from 'node:net';
+import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 
 const pluginUrl = new URL('./c8ctl-plugin.js', import.meta.url).href;
@@ -137,7 +139,28 @@ async function setup(t) {
   const anchorFile = join(env.C8CTL_NANO_HOME, 'supervisor-service-anchor.json');
   const anchor = () => { try { return JSON.parse(readFileSync(anchorFile, 'utf8')); } catch { return null; } };
   const releaseAck = (on) => { if (on) writeFileSync(join(W, 'release-ack'), '1'); else rmSync(join(W, 'release-ack'), { force: true }); };
-  return { releaseAck, W, env, cli, cliAsync, unit, props, anchor };
+  // Ask the control socket directly: `supervisor status` exits 0 even when it
+  // only prints "not running" or a persisted-state fallback, so it cannot prove
+  // that a live daemon is serving. Resolves the status frame, or null.
+  const socketPath = () => {
+    try { const s = JSON.parse(readFileSync(join(env.C8CTL_NANO_HOME, 'supervisor.json'), 'utf8')); if (s?.socket) return s.socket; } catch { /* fall back */ }
+    return join(tmpdir(), `c8ctl-nano-sup-${createHash('sha1').update(env.C8CTL_NANO_HOME).digest('hex').slice(0, 8)}.sock`);
+  };
+  const status = () => new Promise((resolve) => {
+    let buf = '';
+    const sock = createConnection(socketPath());
+    const done = (v) => { clearTimeout(timer); sock.destroy(); resolve(v); };
+    const timer = setTimeout(() => done(null), 2000);
+    sock.on('error', () => done(null));
+    sock.on('connect', () => sock.write(JSON.stringify({ op: 'status' }) + '\n'));
+    sock.on('data', (d) => {
+      buf += d;
+      for (const line of buf.split('\n').slice(0, -1)) {
+        try { const f = JSON.parse(line); if (f && f.type === 'status') return done(f.ok ? f : null); } catch { /* partial */ }
+      }
+    });
+  });
+  return { releaseAck, W, env, cli, cliAsync, unit, props, anchor, status };
 }
 
 const ok = (r) => assert.equal(r.status, 0, `exit ${r.status}\nstdout:\n${r.stdout}\nstderr:\n${r.stderr}`);
@@ -148,9 +171,27 @@ async function bringUp(h, { install = false } = {}) {
   else spawnSync('systemctl', ['--user', 'start', h.unit]);
   await until('unit active', () => h.props().ActiveState === 'active');
   await until('anchor child', () => h.anchor()?.child);
-  await until('daemon serving', () => h.cli('status').status === 0);
+  // The service-owned daemon (the anchor's child) must be serving on the socket
+  // before `add`, or `add` could spawn a competing detached daemon.
+  await until('anchor child serving', async () => { const st = await h.status(); return st && st.daemon?.pid === h.anchor()?.child; });
   ok(h.cli('add', 'it-worker'));
   return { mainPid: h.props().MainPID, restarts: Number(h.props().NRestarts) };
+}
+
+/**
+ * Require the successor (the anchor's new child) to be SERVING in `adopting`
+ * state with the worker adopted and its ack still gated, so a following stop
+ * provably exercises adoption instead of killing a not-yet-serving successor.
+ */
+async function untilAdopting(h, oldChild) {
+  await until('successor serving in adopting state', async () => {
+    const a = h.anchor();
+    if (!a || a.child === oldChild) return false;
+    const st = await h.status();
+    return !!st && st.daemon?.pid === a.child && st.upgrade?.state === 'adopting'
+      && (st.workers || []).some((w) => w.id === 'it-worker');
+  });
+  assert.ok((h.anchor()?.children || []).length >= 2, 'handover (ack gate) must still be open');
 }
 
 /**
@@ -198,6 +239,7 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
     const upDone = new Promise((r) => up.on('exit', r));
     // The handover is open once the anchor has spawned the successor.
     await until('successor spawned', () => { const a = h.anchor(); return a && a.child !== oldChild && (a.children || []).length >= 2; });
+    await untilAdopting(h, oldChild);
     const stop = h.cliAsync('stop');
     let stopOut = '';
     stop.stdout.on('data', (d) => { stopOut += d; });
@@ -220,6 +262,7 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
     const up = h.cliAsync('upgrade');
     const upDone = new Promise((r) => up.on('exit', r));
     await until('successor spawned', () => { const a = h.anchor(); return a && a.child !== oldChild && (a.children || []).length >= 2; });
+    await untilAdopting(h, oldChild);
     const stop = spawn('systemctl', ['--user', 'stop', h.unit]);
     const stopDone = new Promise((r) => stop.on('exit', r));
     // Release the ack only once systemd has begun the stop, so it provably lands mid-handover.

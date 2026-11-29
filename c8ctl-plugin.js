@@ -19072,11 +19072,17 @@ async function runSupervisorDaemon() {
           // worker disappears from status once it has drained.
           const removeForce = req.force !== false;
           const removed = await serializeOp(async () => {
-            const ids = resolveTargets(req.target);
-            for (const id of ids) await removeWorker(id, { force: removeForce });
-            return ids;
+            // #216: an exact-id request (workforce remove --stop) is validated
+            // INSIDE the serialized op against the expected profile and never
+            // falls back to profile matching, so a stale ownership snapshot
+            // can't hit a re-added different-profile worker or unrelated ones.
+            const r = resolveRemoveTargets(req, workers, resolveTargets);
+            if (r.error) return r;
+            for (const id of r.ids) await removeWorker(id, { force: removeForce });
+            return r;
           });
-          sock.write(encodeFrame({ ok: true, type: 'removed', removed, draining: !removeForce, final: true }));
+          if (removed.error) { sock.write(encodeFrame({ ok: false, error: removed.error, final: true })); break; }
+          sock.write(encodeFrame({ ok: true, type: 'removed', removed: removed.ids, draining: !removeForce, final: true }));
           break;
         }
         case 'restart': {
@@ -19991,8 +19997,29 @@ async function supervisorAddCmd(req, flags, ctx) {
  * The daemon's own default stays force for back-compat with older clients and
  * the reconcile path, so the CLI always sends `force` explicitly.
  */
-export function buildRemoveRequest(target, flags) {
-  return { op: 'remove', target, force: coerceBool(flags?.force, false) };
+export function buildRemoveRequest(target, flags, expect) {
+  const req = { op: 'remove', target, force: coerceBool(flags?.force, false) };
+  if (expect && expect.exact) {
+    req.exact = true;
+    if (expect.profile != null) req.expectProfile = expect.profile;
+  }
+  return req;
+}
+
+/**
+ * #216: daemon-side remove target resolution. `exact` requests must name a
+ * live worker id (no profile fallback) whose profile matches `expectProfile`
+ * when given; otherwise the legacy id-or-profile resolution applies.
+ */
+export function resolveRemoveTargets(req, workers, resolveTargets) {
+  if (!req || !req.exact) return { ids: resolveTargets(req && req.target) };
+  const id = String(req.target || '').trim();
+  const w = id ? workers.get(id) : undefined;
+  if (!w) return { error: `worker "${id}" is no longer running` };
+  if (req.expectProfile != null && w.profile !== req.expectProfile) {
+    return { error: `worker "${id}" now runs profile "${w.profile}", expected "${req.expectProfile}" — refusing to remove` };
+  }
+  return { ids: [id] };
 }
 
 /** #216: parse interactive-console `remove <target> [--force|-f]` tokens. */
@@ -22075,8 +22102,9 @@ async function workforceRemoveCmd(req, flags, manifestName) {
   const force = coerceBool(flags?.force, false);
   let hadError = false;
   const stopped = [];
+  const liveProfile = new Map((live || []).filter((w) => w && typeof w.id === 'string').map((w) => [w.id, w.profile ?? workforceProfileFromWorkerName(manifestName, w.id)]));
   for (const id of ids) {
-    const res = await supervisorRequest(buildRemoveRequest(id, { force }));
+    const res = await supervisorRequest(buildRemoveRequest(id, { force }, { exact: true, profile: liveProfile.get(id) }));
     if (res && res.ok) { stopped.push(id); logger.info(force ? `Removed worker "${id}" (aborted in-flight work).` : `Draining worker "${id}"...`); }
     else { logger.error(`Could not ${force ? 'remove' : 'drain'} "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
   }

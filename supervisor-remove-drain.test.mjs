@@ -50,3 +50,14 @@ test('selectWorkforceLiveWorkers: only the named profile of this manifest', () =
   assert.deepEqual(selectWorkforceLiveWorkers(live, 'default', ['default', 'other'], 'qwen'), ['wf-default-qwen-1', 'wf-default-qwen-2']);
   assert.deepEqual(selectWorkforceLiveWorkers(live, 'default', ['default', 'other'], 'all').length, 3);
 });
+
+test('#216 resolveRemoveTargets: exact id validated, no profile fallback', async () => {
+  const { resolveRemoveTargets } = await import('./c8ctl-plugin.js');
+  const workers = new Map([['wf-a-1', { id: 'wf-a-1', profile: 'a' }], ['x1', { id: 'x1', profile: 'wf-gone' }]]);
+  const legacy = (t) => (workers.has(t) ? [t] : [...workers.values()].filter((w) => w.profile === t).map((w) => w.id));
+  assert.deepEqual(resolveRemoveTargets({ target: 'wf-a-1', exact: true, expectProfile: 'a' }, workers, legacy), { ids: ['wf-a-1'] });
+  assert.ok(resolveRemoveTargets({ target: 'wf-a-1', exact: true, expectProfile: 'b' }, workers, legacy).error);
+  assert.ok(resolveRemoveTargets({ target: 'wf-gone', exact: true, expectProfile: 'a' }, workers, legacy).error);
+  assert.deepEqual(resolveRemoveTargets({ target: 'wf-gone' }, workers, legacy), { ids: ['x1'] });
+  assert.deepEqual(buildRemoveRequest('w', {}, { exact: true, profile: 'p' }), { op: 'remove', target: 'w', force: false, exact: true, expectProfile: 'p' });
+});

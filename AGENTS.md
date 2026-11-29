@@ -410,6 +410,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   held, 1 lost (fence written — only on `isLeaseLostError`), 75 unknown/transient.
   Frozen contract (nwf briefs rely on it) — extend, don't rename. Tests:
   `nano-fence.test.mjs`, `#320` cases in `supervisor/test/dispatch.test.ts`.
+- **Agentic WS auth (issue #365).** Both agentic WebSocket legs — the discovery
+  tunnel probe (`probeAgenticChannel` `headers`) and the real channel connect
+  (`createAuthedWebsocketTransport` in `agentic-endpoint.mjs`, replacing the bare
+  upstream `websocketTransport` (nanobpm/nano-ide#655) via `createRawEmitConnect`
+  `wsAuthHeaders`) — send engine auth from `resolveAgenticWsAuthHeaders`, which
+  reuses `createEngineAuthResolver` (one credential source with REST) behind a
+  same-origin gate (WS origin must match the profile `restAddress` / broker REST
+  base). Headers are re-resolved on every (re)connect (OAuth refresh). A tunnel
+  probe that fails with 401/403 (checked via a plain GET) yields an advisory naming
+  the auth rejection instead of "not discoverable". Tests: `agentic-ws-auth.test.mjs`.
 - **Agent outcomes (`acpOutcomeFrom` / `resultVarsFromAcpOutcome`).** A
   `session/prompt` result may carry `_meta.outcome` `{status:'completed'|'blocked',
   summary}` (rusty-harness's `report_outcome`). `spawnCaptureAcp` surfaces it as

@@ -1,0 +1,168 @@
+// Issue #365: the agentic WebSocket legs (discovery probe + real channel
+// connect) must carry the engine auth (profile Basic / OAuth) from the SAME
+// resolver as the REST path, same-origin gated. A real stub server 401s a WS
+// upgrade without `Authorization` and completes it (101) with the header.
+import './test-support/hermetic-service.mjs';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { createHash } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import {
+  writeConfig,
+  probeAgenticChannel,
+  discoverAgenticHubs,
+  resolveAgenticTarget,
+  resolveAgenticWsAuthHeaders,
+} from './c8ctl-plugin.js';
+import { createAuthedWebsocketTransport } from './agentic-endpoint.mjs';
+
+globalThis.c8ctl ??= { getLogger: () => ({ info() {}, warn() {}, error() {}, debug() {} }) };
+
+const BASIC = `Basic ${Buffer.from('demo:secret').toString('base64')}`;
+const PROJECTS = { Workforce: { appUi: { enabled: true, port: 3999, path: '/', label: 'Workforce' } } };
+
+// Stub "authed engine": REST + WS upgrade both require the Basic header.
+async function startStub() {
+  const seen = [];
+  const sockets = new Set();
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== BASIC) { res.statusCode = 401; res.end(); return; }
+    if (req.url.startsWith('/console/api/projects')) {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(PROJECTS));
+      return;
+    }
+    res.statusCode = 426; res.end();
+  });
+  server.on('upgrade', (req, sock) => {
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
+    seen.push({ url: req.url, authorization: req.headers.authorization });
+    if (req.headers.authorization !== BASIC) {
+      sock.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+      return;
+    }
+    const accept = createHash('sha1')
+      .update(`${req.headers['sec-websocket-key']}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest('base64');
+    sock.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`);
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const port = server.address().port;
+  return {
+    port,
+    origin: `http://127.0.0.1:${port}`,
+    seen,
+    close: () => new Promise((r) => { for (const s of sockets) s.destroy(); server.close(r); }),
+  };
+}
+
+const camundaFor = (origin) => ({
+  getConfig: () => ({ restAddress: `${origin}/v2` }),
+  getAuthHeaders: async () => ({ Authorization: BASIC }),
+});
+
+async function withHome(env, cfg, fn) {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-wsauth-'));
+  const keys = ['C8CTL_NANO_HOME', 'NANO_AGENTIC', 'NANO_AGENTIC_URL', 'NANO_AGENTIC_TOKEN', 'NANO_AGENTIC_SECRET',
+    'NANO_BASE_URL', 'NANO_REST_URL', 'NANO_REST_TOKEN'];
+  const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  for (const k of keys) delete process.env[k];
+  process.env.C8CTL_NANO_HOME = HOME;
+  Object.assign(process.env, env);
+  try {
+    if (cfg) writeConfig(cfg);
+    return await fn();
+  } finally {
+    for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    rmSync(HOME, { recursive: true, force: true });
+  }
+}
+
+test('#365 probeAgenticChannel: 401 without Authorization, opens with the header', async () => {
+  const stub = await startStub();
+  try {
+    const pathPrefix = '/console/app-view/Workforce';
+    assert.equal(await probeAgenticChannel(stub.port, { pathPrefix, timeoutMs: 3000 }), false);
+    assert.equal(await probeAgenticChannel(stub.port, { pathPrefix, timeoutMs: 3000, headers: { Authorization: BASIC } }), true);
+  } finally { await stub.close(); }
+});
+
+test('#365 discovery carries the profile auth on the tunnel probe (same resolver as REST)', async () => {
+  const stub = await startStub();
+  try {
+    await withHome({}, null, async () => {
+      const hubs = await discoverAgenticHubs(stub.origin, { camunda: camundaFor(stub.origin), probeTimeoutMs: 3000 });
+      assert.equal(hubs.length, 1);
+      assert.equal(hubs[0].via, 'tunnel');
+      assert.ok(stub.seen.some((s) => s.authorization === BASIC && s.url.startsWith('/console/app-view/Workforce/agentic')));
+    });
+  } finally { await stub.close(); }
+});
+
+test('#365 a 401 tunnel upgrade is reported as an auth rejection, not "not discoverable"', async () => {
+  const stub = await startStub();
+  try {
+    await withHome({}, { nanoUrl: stub.origin }, async () => {
+      // Projects read succeeds (auth injected), but the WS legs get no creds.
+      const res = await resolveAgenticTarget({
+        authHeaders: { Authorization: BASIC },
+        wsProbe: async () => false,
+        probeTimeoutMs: 3000,
+        fetchImpl: (u, init = {}) => globalThis.fetch(u, u.includes('/agentic') ? { ...init, headers: {} } : init),
+      });
+      assert.equal(res.status, 'advisory');
+      assert.equal(res.authRejected, 401);
+      assert.match(res.message, /HTTP 401/);
+      assert.doesNotMatch(res.message, /not discoverable/);
+    });
+  } finally { await stub.close(); }
+});
+
+test('#365 same-origin gate: no credentials to a foreign WS host', async () => {
+  await withHome({}, null, async () => {
+    const camunda = camundaFor('http://engine.example:8080');
+    assert.deepEqual(await resolveAgenticWsAuthHeaders('ws://engine.example:8080/console/app-view/W/agentic', { camunda }),
+      { Authorization: BASIC });
+    assert.deepEqual(await resolveAgenticWsAuthHeaders('wss://engine.example:8080/x', { camunda }), undefined, 'scheme differs');
+    assert.equal(await resolveAgenticWsAuthHeaders('ws://evil.example:8080/agentic', { camunda }), undefined);
+    assert.equal(await resolveAgenticWsAuthHeaders('ws://engine.example:3000/agentic', { camunda }), undefined, 'other port');
+  });
+});
+
+function connectOnce(factory, url) {
+  return new Promise((resolve) => {
+    let t;
+    const done = (v) => { try { t?.close(); } catch {} resolve(v); };
+    t = factory(url, {
+      onOpen: () => done('open'),
+      onFrame: () => {},
+      onError: () => {},
+      onClose: () => done('closed'),
+    });
+  });
+}
+
+test('#365 channel connect transport sends the auth header, re-resolved on every (re)connect', async () => {
+  const stub = await startStub();
+  try {
+    await withHome({}, null, async () => {
+      const camunda = camundaFor(stub.origin);
+      let calls = 0;
+      const getHeaders = (u) => { calls++; return resolveAgenticWsAuthHeaders(u, { camunda }); };
+      const url = `ws://127.0.0.1:${stub.port}/console/app-view/Workforce/agentic?token=x`;
+      const authed = createAuthedWebsocketTransport(getHeaders);
+      assert.equal(await connectOnce(authed, url), 'open');
+      assert.equal(await connectOnce(authed, url), 'open');
+      assert.equal(calls, 2, 'headers resolved per connect (OAuth refresh)');
+      const bare = createAuthedWebsocketTransport(() => undefined);
+      assert.equal(await connectOnce(bare, url), 'closed');
+      // Foreign host through the gate: no creds are attached.
+      const foreign = await resolveAgenticWsAuthHeaders(`ws://localhost:${stub.port}/agentic`, { camunda });
+      assert.equal(foreign, undefined);
+    });
+  } finally { await stub.close(); }
+});

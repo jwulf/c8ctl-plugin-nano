@@ -2325,3 +2325,45 @@ test('#367 review: awaitPidExit returns immediately for an already-dead pid', as
   assert.equal(await awaitPidExit(1, { isAlive: () => false, sleep: async () => { slept = true; } }), true);
   assert.equal(slept, false);
 });
+
+// #367 escalation: a stop must never be undone by a handover rollback. A stop
+// lands on the successor after it started but before the predecessor retired;
+// the successor records it and dies (e.g. its retire-wait timed out / it was
+// killed). The predecessor's rollback must perform the recorded stop — the
+// fleet ends stopped and is never revived.
+test('#367 escalation: a stop recorded by a successor that dies before the predecessor retires is performed by the rollback, never revived', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 's367-rec');
+  const { mod, oldPid, workerPid } = ctx;
+  const { spawn } = await import('node:child_process');
+  const succ = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  ctx.cleanup.push(() => { try { process.kill(succ.pid, 'SIGKILL'); } catch { /* ignore */ } });
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: succ.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true);
+  // The successor is stopped: it records the stop, stops the fleet, then dies
+  // before the predecessor retired.
+  assert.equal(mod.recordSupervisorPendingStop({ successorPid: succ.pid, signal: 'SIGTERM', predecessorPid: oldPid }), true);
+  process.kill(workerPid, 'SIGKILL');
+  await sleep(200);
+  process.kill(succ.pid, 'SIGKILL');
+  assert.ok(await waitGone(oldPid), 'the predecessor performs the stop and exits');
+  const log = daemonLog(mod);
+  assert.match(log, new RegExp(`successor pid ${succ.pid} recorded a SIGTERM stop — performing it instead of reviving the fleet`));
+  assert.doesNotMatch(log, /was down while quiesced — rescheduling/, 'the fleet is never revived');
+  assert.ok(!pidAlive(workerPid), 'the fleet ends stopped');
+  assert.equal(mod.readSupervisorPendingStop(succ.pid), null, 'the record is consumed');
+});
+
+test('#367 escalation: a pending-stop record is keyed to its successor pid', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s367-recpid-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 4242, signal: 'SIGINT', force: false }), true);
+    assert.deepEqual(mod.readSupervisorPendingStop(4242), { signal: 'SIGINT', force: false });
+    assert.equal(mod.readSupervisorPendingStop(4243), null, 'another successor never inherits it');
+    mod.clearSupervisorPendingStop();
+    assert.equal(mod.readSupervisorPendingStop(4242), null);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});

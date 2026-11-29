@@ -562,7 +562,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   is idempotent), so a repeated stop can't kill a daemon mid-cleanup. A successor
   still in its boot window exits 0 untouched on a stop (`bootStopHandler`); a
   successor stopped mid-handoff SIGUSR1-releases its predecessor after stopping the
-  fleet (so it retires instead of rolling back and respawning). The retirement exit
+  fleet (so it retires instead of rolling back and respawning). A stop is never undone by rollback: the successor first RECORDS it (`supervisor-stop-pending.json`, keyed by its pid — `recordSupervisorPendingStop`), then carries it out; if it dies before the predecessor retires, the predecessor's rollback reads the record (`readSupervisorPendingStop`) and performs the stop instead of reviving the fleet. The retirement exit
   code 86 is used only under the anchor (`handoverExitCode`, via
   `NANO_SUPERVISOR_ANCHOR_PID`) — elsewhere 0, so no unit sees a failure; the
   anchor counts a child killed by the stop signal it forwarded as a clean exit.

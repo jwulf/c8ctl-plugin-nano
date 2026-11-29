@@ -17469,6 +17469,39 @@ function writeSupervisorState(state) {
   catch (err) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } throw err; }
 }
 
+// #367 escalation: a stop that lands on a SUCCESSOR mid-handoff is RECORDED
+// durably before the successor acts on it, keyed by the successor's pid. If the
+// successor then dies before its predecessor retires, the predecessor's rollback
+// reads this record and performs the stop instead of reviving the fleet — so a
+// stop can never be undone by a handover rollback.
+const SUPERVISOR_PENDING_STOP_FILE = 'supervisor-stop-pending.json';
+function getSupervisorPendingStopFile() {
+  return join(getStateHome(), SUPERVISOR_PENDING_STOP_FILE);
+}
+export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null } = {}) {
+  if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
+  const target = getSupervisorPendingStopFile();
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    mkdirSync(dirname(target), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, at: new Date().toISOString() }), { mode: 0o600 });
+    renameSync(tmp, target);
+    return true;
+  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+}
+/** The recorded stop for `successorPid` (null when none / another pid's / unreadable). */
+export function readSupervisorPendingStop(successorPid) {
+  try {
+    const rec = JSON.parse(readFileSync(getSupervisorPendingStopFile(), 'utf8'));
+    if (!rec || rec.successorPid !== successorPid) return null;
+    const signal = ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(rec.signal) ? rec.signal : 'SIGTERM';
+    return { signal, force: rec.force !== false };
+  } catch { return null; }
+}
+export function clearSupervisorPendingStop() {
+  try { rmSync(getSupervisorPendingStopFile(), { force: true }); } catch { /* best effort */ }
+}
+
 function clearSupervisorState() {
   const file = getSupervisorStateFile();
   try { if (existsSync(file)) rmSync(file); } catch { /* best effort */ }
@@ -17889,6 +17922,7 @@ async function runSupervisorDaemon() {
   // would hit the default action and kill it without rollback or cleanup, so
   // it is never forwarded to (the pre-forwarding behaviour is kept).
   const bootStopHandler = (sig) => {
+    if (predecessorPid && predecessorPid !== process.pid) recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, predecessorPid });
     if (predecessorPid && predecessorPid !== process.pid && !predecessorRepeatStopSafe) {
       dlogBoot(`upgrade mode: predecessor pid ${predecessorPid} does not advertise repeat-safe stop handlers — not forwarding ${sig}`);
     } else if (predecessorPid && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
@@ -19015,6 +19049,12 @@ async function runSupervisorDaemon() {
     shuttingDown = true;
     shutdownStarted = true;
     draining = !force;
+    // #367 escalation: a successor stopped while its predecessor is still alive
+    // (handoff not yet retired) RECORDS the stop first, so if this process dies
+    // before the predecessor retires, the predecessor's rollback performs the
+    // stop instead of reviving the fleet.
+    const handoffStopRecorded = predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)
+      && recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force, predecessorPid });
     // Let any in-flight mutation finish before we snapshot the worker set, so
     // an add/restart racing the shutdown can't leave an orphaned child behind.
     try { await opQueue; } catch { /* mutation already logged */ }
@@ -19070,6 +19110,9 @@ async function runSupervisorDaemon() {
       // may have re-persisted supervisor.json during the wait — clear it again.
       clearSupervisorState();
     }
+    // #367 escalation: drop the record only once the predecessor is gone; a
+    // still-live predecessor needs it to perform the stop on rollback.
+    if (handoffStopRecorded && !(predecessorPid != null && isPidAlive(predecessorPid))) clearSupervisorPendingStop();
     process.exit(0);
   };
 
@@ -19238,6 +19281,15 @@ async function runSupervisorDaemon() {
         dlog(`daemon upgrade rollback: worker '${id}' is not in the quiesce snapshot (removed through the successor mid-handoff?) — leaving it removed`);
         workers.delete(id);
       }
+    }
+    // #367 escalation: a stop the dead successor RECORDED (it was stopped and may
+    // have stopped the fleet before dying) is this daemon's stop now — perform
+    // it, never revive the fleet.
+    const recordedStop = readSupervisorPendingStop(deadSuccessorPid);
+    if (recordedStop) {
+      dlog(`daemon upgrade rollback: successor pid ${deadSuccessorPid} recorded a ${recordedStop.signal} stop — performing it instead of reviving the fleet`);
+      if (!pendingUpgradeStop) pendingUpgradeStop = recordedStop;
+      clearSupervisorPendingStop();
     }
     // #367: a stop deferred during the handover is performed below — never
     // respawn a worker just to stop it again (the fleet is stopped exactly once).

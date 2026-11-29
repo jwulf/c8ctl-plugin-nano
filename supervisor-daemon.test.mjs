@@ -2527,3 +2527,46 @@ test('#373: a stop recorded for a successor is performed once the predecessor re
   assert.match(daemonLog(mod), /retired with a recorded SIGTERM stop — performing it/);
   assert.equal(mod.readSupervisorPendingStop(successorPid), null, 'the record is consumed');
 });
+
+// #373 review: the read/merge/write is serialized across processes, so a
+// concurrent keep-fleet writer can never overwrite a clear-fleet record.
+test('#373 review: concurrent pending-stop writers never lose a clear-fleet record', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-conc-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const { spawn: spawnChild } = await import('node:child_process');
+    const run = (clearFleet) => new Promise((res, rej) => {
+      const code = `const m = await import(${JSON.stringify(pluginUrl.toString())});
+        for (let i = 0; i < 40; i++) m.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, force: false, clearFleet: ${clearFleet} });`;
+      const c = spawnChild(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, C8CTL_NANO_HOME: HOME }, stdio: 'ignore' });
+      c.on('exit', (rc) => (rc === 0 ? res() : rej(new Error(`writer exit ${rc}`))));
+    });
+    await Promise.all([run(true), run(false), run(false), run(false)]);
+    const mod = await import(pluginUrl);
+    assert.equal(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 })?.clearFleet, true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#373 review: a held pending-stop lock serializes the writer; a stale lock is broken', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-lock-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const order = [];
+    mod.withPendingStopLock(() => {
+      // Nested acquisition cannot get the lock; it waits out its bound then proceeds best-effort.
+      mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50 });
+      order.push('outer');
+    });
+    assert.deepEqual(order, ['inner', 'outer']);
+    const { writeFileSync: wf, utimesSync: ut, existsSync: ex } = await import('node:fs');
+    const lock = join(HOME, 'supervisor-stop-pending.json.lock');
+    wf(lock, '');
+    const old = new Date(Date.now() - 60_000); ut(lock, old, old);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 7, predecessorPid: 1, clearFleet: true }), true);
+    assert.equal(mod.readSupervisorPendingStop(7)?.clearFleet, true);
+    assert.equal(ex(lock), false, 'lock released after write');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});

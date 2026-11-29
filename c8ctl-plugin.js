@@ -17478,8 +17478,35 @@ const SUPERVISOR_PENDING_STOP_FILE = 'supervisor-stop-pending.json';
 function getSupervisorPendingStopFile() {
   return join(getStateHome(), SUPERVISOR_PENDING_STOP_FILE);
 }
-export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
-  if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
+// #373 review: the predecessor and successor can both record a stop for the
+// same handover concurrently. The read/merge/write is serialized across
+// processes by an O_EXCL lock file so a keep-fleet write can never overwrite a
+// concurrent clear-fleet record (lost update). A lock older than the stale
+// bound (its holder died mid-write) is broken; failing to acquire within the
+// wait bound still writes (best effort) rather than dropping the stop.
+const PENDING_STOP_LOCK_WAIT_MS = 2000;
+const PENDING_STOP_LOCK_STALE_MS = 5000;
+export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS } = {}) {
+  const lock = `${getSupervisorPendingStopFile()}.lock`;
+  try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by the write */ }
+  const deadline = Date.now() + waitMs;
+  let held = false;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try { closeSync(openSync(lock, 'wx', 0o600)); held = true; break; } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      try { if (Date.now() - statSync(lock).mtimeMs > staleMs) { rmSync(lock, { force: true }); continue; } } catch { continue; }
+      if (Date.now() >= deadline) break;
+      Atomics.wait(sleeper, 0, 0, 10);
+    }
+  }
+  try { return fn(); } finally { if (held) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } } }
+}
+export function recordSupervisorPendingStop(opts = {}) {
+  if (!Number.isInteger(opts.successorPid) || opts.successorPid <= 0) return false;
+  return withPendingStopLock(() => recordSupervisorPendingStopLocked(opts));
+}
+function recordSupervisorPendingStopLocked({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
   const target = getSupervisorPendingStopFile();
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   // #373: stop intent is monotonic within one handover. A second record for the
@@ -17519,7 +17546,10 @@ export function readSupervisorPendingStop(successorPid, { predecessorPid } = {})
   } catch { return null; }
 }
 /** Remove the record; with `successorPid`, only when it is that successor's. */
-export function clearSupervisorPendingStop({ successorPid } = {}) {
+export function clearSupervisorPendingStop(opts = {}) {
+  withPendingStopLock(() => clearSupervisorPendingStopLocked(opts));
+}
+function clearSupervisorPendingStopLocked({ successorPid } = {}) {
   try {
     if (successorPid !== undefined) {
       let rec = null;
@@ -20069,12 +20099,13 @@ async function runSupervisorDaemon() {
         predecessorPid = null;
         if (recorded) {
           clearSupervisorPendingStop({ successorPid: process.pid });
-          if (!shutdownStarted) {
-            dlog(`upgrade: predecessor pid ${retiredPid} retired with a recorded ${recorded.signal} stop — performing it`);
-            if (recorded.clearFleet) { fleetCleared = true; clearFleetState(); }
-            shutdown(recorded.signal, { force: recorded.force });
-            return;
-          }
+          // #373 review: apply it even when a shutdown is already running — a
+          // recorded force stop must escalate an in-progress drain (shutdown()'s
+          // escalation branch is idempotent) and a clear-fleet must stick.
+          dlog(`upgrade: predecessor pid ${retiredPid} retired with a recorded ${recorded.signal} stop — performing it`);
+          if (recorded.clearFleet) { fleetCleared = true; clearFleetState(); }
+          shutdown(recorded.signal, { force: recorded.force });
+          return;
         }
         // The roll is complete — drop the validated adoption inventory too, so
         // no stale upgrade state outlives the handoff it belonged to.

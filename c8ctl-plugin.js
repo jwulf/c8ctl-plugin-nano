@@ -12338,7 +12338,9 @@ async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders, authUr
       const ra = camunda && typeof camunda.getConfig === 'function' ? camunda.getConfig()?.restAddress : undefined;
       if (typeof ra === 'string' && ra) engineOrigins.push(ra);
     } catch { /* no SDK config */ }
-    try { engineOrigins.push(resolveBrokerRestConfig(env).baseUrl); } catch { /* none */ }
+    // Profile-aware: explicit overrides win, else the profile restAddress; the
+    // localhost default is trusted only when no engine base is available.
+    try { engineOrigins.push(resolveWorkerEngineBase(camunda, env)); } catch { /* none */ }
     if (!engineOrigins.some((o) => sameOrigin(target, o))) return undefined;
     const restToken = authHeaders ? undefined : (resolveBrokerRestConfig(env, { baseUrl: target }).token || undefined);
     const resolve = createEngineAuthResolver({ camunda, authHeaders, token: restToken, targetUrl: target });

@@ -134,6 +134,15 @@ test('#365 same-origin gate: no credentials to a foreign WS host', async () => {
   });
 });
 
+test('#365 remote profile does not trust the localhost default for credential forwarding', async () => {
+  await withHome({}, null, async () => {
+    const camunda = camundaFor('http://engine.example:8080');
+    const env = { NANO_REST_TOKEN: 'secret' };
+    assert.equal(await resolveAgenticWsAuthHeaders('ws://localhost:8080/agentic', { camunda, env }), undefined);
+    assert.equal(await resolveAgenticWsAuthHeaders('ws://127.0.0.1:8080/agentic', { camunda, env }), undefined);
+  });
+});
+
 function connectOnce(factory, url) {
   return new Promise((resolve) => {
     let t;

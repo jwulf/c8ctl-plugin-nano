@@ -2404,3 +2404,126 @@ test('#367 escalation: a stale pending-stop record never matches a later handove
     assert.equal(mod.readSupervisorPendingStop(4242), null, 'a scoped clear drops its own record');
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+// #373: stop intent is persisted on disk BEFORE any further handover step and
+// is monotonic (a later record never weakens an earlier one).
+test('#373: pending-stop records for one handover merge — clear-fleet and force are sticky', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-merge-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, signal: 'SIGINT', force: false, clearFleet: true });
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, signal: 'SIGTERM', force: true, clearFleet: false });
+    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }), { signal: 'SIGINT', force: true, clearFleet: true });
+    // A record for a DIFFERENT handover replaces, never inherits.
+    mod.recordSupervisorPendingStop({ successorPid: 5555, predecessorPid: 100 });
+    assert.deepEqual(mod.readSupervisorPendingStop(5555, { predecessorPid: 100 }), { signal: 'SIGTERM', force: true, clearFleet: false });
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#373: a stop deferred by the quiesced predecessor is on disk before the handover proceeds; rollback ends stopped', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 's373-disk');
+  const { mod, oldPid, workerPid, HOME } = ctx;
+  const { spawn } = await import('node:child_process');
+  const fake = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  ctx.cleanup.push(() => { try { process.kill(fake.pid, 'SIGKILL'); } catch { /* ignore */ } });
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: fake.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true);
+  process.kill(oldPid, 'SIGTERM');
+  let rec = null;
+  for (let i = 0; i < 60 && !rec; i++) { rec = mod.readSupervisorPendingStop(fake.pid, { predecessorPid: oldPid }); if (!rec) await sleep(50); }
+  assert.deepEqual(rec, { signal: 'SIGTERM', force: true, clearFleet: false }, 'the deferred stop is persisted on disk');
+  assert.ok(pidAlive(oldPid) && pidAlive(workerPid), 'nothing is stopped while the handover is open');
+  process.kill(fake.pid, 'SIGKILL');
+  assert.ok(await waitGone(oldPid), 'rollback performs the persisted stop');
+  assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.doesNotMatch(daemonLog(mod), /was down while quiesced — rescheduling/);
+  assert.equal(mod.readSupervisorPendingStop(fake.pid), null, 'the record is consumed');
+  assert.equal(mod.readSupervisorState(), null, 'no supervisor state is left behind');
+  assert.ok(existsSync(join(HOME, 'fleet.json')), 'a signal stop keeps the desired fleet record (never erased, never invented)');
+});
+
+test('#373: a stop recorded during rollback-phase with clear-fleet never recreates fleet.json even when the predecessor also deferred a signal stop', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 's373-both');
+  const { mod, oldPid, workerPid, HOME } = ctx;
+  const { spawn } = await import('node:child_process');
+  const succ = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  ctx.cleanup.push(() => { try { process.kill(succ.pid, 'SIGKILL'); } catch { /* ignore */ } });
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: succ.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true);
+  // The successor accepted an explicit `stop` (clear-fleet) and recorded it …
+  assert.equal(mod.recordSupervisorPendingStop({ successorPid: succ.pid, predecessorPid: oldPid, clearFleet: true }), true);
+  rmSync(join(HOME, 'fleet.json'), { force: true });
+  // … then the service also SIGTERMs the predecessor (keep-fleet signal stop).
+  process.kill(oldPid, 'SIGTERM');
+  await sleep(300);
+  assert.equal(mod.readSupervisorPendingStop(succ.pid, { predecessorPid: oldPid })?.clearFleet, true, 'the later signal stop did not weaken the clear-fleet intent');
+  process.kill(succ.pid, 'SIGKILL');
+  assert.ok(await waitGone(oldPid), 'the predecessor stops');
+  assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.ok(!existsSync(join(HOME, 'fleet.json')), 'fleet.json is never recreated');
+});
+
+test('#373: a stop recorded for a successor is performed once the predecessor retires (forward lost after successor start)', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-after-'));
+  const prevHome = process.env.C8CTL_NANO_HOME;
+  const prevEntry = process.env.C8CTL_NANO_ENTRY;
+  const prevAck = process.env.NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS;
+  process.env.C8CTL_NANO_HOME = HOME;
+  process.env.NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS = '1500';
+  writeFileSync(join(HOME, 'config.json'), JSON.stringify({
+    hires: { faker: { name: 'faker', rank: 'senior', command: 'true', model: '', capabilities: [] } },
+  }));
+  const shim = join(HOME, 'fake-entry.mjs');
+  writeShim(shim);
+  process.env.C8CTL_NANO_ENTRY = shim;
+  const mod = await import(pluginUrl);
+  const { spawn } = await import('node:child_process');
+  let successorPid = null;
+  let workerPid = null;
+  t.after(async () => {
+    try { await mod.supervisorRequest({ op: 'stop', force: true }, { timeoutMs: 500, responseTimeoutMs: 2000 }); } catch { /* ignore */ }
+    const st = mod.runningSupervisor();
+    if (st) { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } }
+    for (const p of [successorPid, workerPid]) if (p) { try { process.kill(p, 'SIGKILL'); } catch { /* ignore */ } }
+    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+    mod.clearSupervisorState();
+    restoreEnv('C8CTL_NANO_ENTRY', prevEntry);
+    restoreEnv('C8CTL_NANO_HOME', prevHome);
+    restoreEnv('NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS', prevAck);
+    try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+  const state = await mod.startSupervisorDaemon();
+  const oldPid = state.pid;
+  const added = await mod.supervisorRequest({ op: 'add', profile: 'faker' });
+  assert.equal(added.ok, true);
+  for (let i = 0; i < 40 && !workerPid; i++) {
+    const s = await mod.supervisorRequest({ op: 'status' });
+    const w = (s.workers || []).find((x) => x.id === added.worker.id);
+    if (w && w.state === 'running' && w.pid) workerPid = w.pid; else await sleep(50);
+  }
+  assert.ok(workerPid);
+  const successor = spawn(process.execPath, [shim, 'nano', 'supervisor', '__daemon'], {
+    env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' }, detached: true, stdio: ['ignore', 'ignore', 'ignore'],
+  });
+  successor.unref();
+  successorPid = successor.pid;
+  let adopted = false;
+  for (let i = 0; i < 120 && !adopted; i++) {
+    try { const s = await mod.supervisorRequest({ op: 'status' }, { timeoutMs: 400, responseTimeoutMs: 1000 }); adopted = !!(s && s.ok && s.daemon && s.daemon.pid === successorPid); } catch { /* binding */ }
+    if (!adopted) await sleep(50);
+  }
+  assert.ok(adopted, 'the successor adopted the fleet');
+  // The predecessor deferred a stop whose forward was lost: only the on-disk
+  // record carries it.
+  assert.equal(mod.recordSupervisorPendingStop({ successorPid, predecessorPid: oldPid }), true);
+  assert.ok(await waitGone(oldPid, 15000), 'the predecessor retires');
+  assert.ok(await waitGone(successorPid, 15000), 'the successor performs the recorded stop');
+  assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.match(daemonLog(mod), /retired with a recorded SIGTERM stop — performing it/);
+  assert.equal(mod.readSupervisorPendingStop(successorPid), null, 'the record is consumed');
+});

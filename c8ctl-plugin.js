@@ -17482,9 +17482,25 @@ export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', 
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  // #373: stop intent is monotonic within one handover. A second record for the
+  // SAME (successor, predecessor) pair — e.g. the predecessor's deferred signal
+  // stop and the successor's explicit `stop` — MERGES: clear-fleet and force are
+  // sticky, the first signal is kept. A later record can never weaken an earlier
+  // one (a keep-fleet signal stop must not resurrect a cleared fleet).
+  let merged = { signal, force: force !== false, clearFleet: clearFleet === true };
+  try {
+    const prev = JSON.parse(readFileSync(target, 'utf8'));
+    if (prev && prev.successorPid === successorPid && (prev.predecessorPid ?? null) === (predecessorPid ?? null)) {
+      merged = {
+        signal: ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(prev.signal) ? prev.signal : signal,
+        force: merged.force || prev.force !== false,
+        clearFleet: merged.clearFleet || prev.clearFleet === true,
+      };
+    }
+  } catch { /* absent/unreadable — fresh record */ }
   try {
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, ...merged, at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(tmp, target);
     return true;
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
@@ -19041,6 +19057,17 @@ async function runSupervisorDaemon() {
       // not installed its handlers yet, and our `once` signal handler is already
       // consumed — so record it: a rollback performs it, a handover forwards it.
       if (!pendingUpgradeStop && !handedOver) pendingUpgradeStop = { signal: signal || 'SIGTERM', force };
+      // #373: persist the intent ON DISK before any further handover step, keyed
+      // to (successor, this predecessor). A rollback reads it back, and if the
+      // handover completes but the forward is lost, the successor finds it once
+      // this daemon has retired and performs the stop itself.
+      if (!handedOver) {
+        const succPid = upgradeInfo?.successorPid;
+        if (Number.isInteger(succPid) && succPid > 0) {
+          const pend = pendingUpgradeStop || { signal: signal || 'SIGTERM', force };
+          recordSupervisorPendingStop({ successorPid: succPid, signal: pend.signal, force: pend.force, predecessorPid: process.pid, clearFleet: fleetCleared });
+        }
+      }
       dlog(`deferring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the stop is performed after a rollback or forwarded to the successor on handover`);
       return;
     }
@@ -19557,6 +19584,14 @@ async function runSupervisorDaemon() {
           // record so the next start comes up empty — unless the caller asked to
           // keep it (`supervisor stop --keep-fleet`, `supervisor install`). A
           // SIGTERM/SIGINT/SIGHUP never reaches here, so it keeps the record.
+          // #373: during an open handoff (this is the successor and the
+          // predecessor is still alive) persist the stop intent — clear-fleet
+          // included — BEFORE erasing anything, so if this daemon dies in the
+          // window before shutdown() runs, the predecessor's rollback performs
+          // the stop and keeps the fleet erased instead of recreating it.
+          if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
+            recordSupervisorPendingStop({ successorPid: process.pid, signal: 'SIGTERM', force, predecessorPid, clearFleet: req.keepFleet !== true });
+          }
           if (req.keepFleet !== true) { fleetCleared = true; clearFleetState(); dlog('explicit stop — desired fleet cleared'); }
           else dlog('explicit stop (--keep-fleet) — desired fleet kept for the next start');
           attachClients.add(sock);
@@ -20025,7 +20060,22 @@ async function runSupervisorDaemon() {
     const clearTimer = setInterval(() => {
       if (!isPidAlive(predecessorPid)) {
         try { clearInterval(clearTimer); } catch { /* ignore */ }
+        // #373: a stop the predecessor deferred during the handover (or that
+        // reached this daemon mid-handoff) is persisted on disk. If its forward
+        // was lost, perform it now that the handover is final — never keep
+        // serving a fleet the operator stopped.
+        const retiredPid = predecessorPid;
+        const recorded = readSupervisorPendingStop(process.pid, { predecessorPid: retiredPid });
         predecessorPid = null;
+        if (recorded) {
+          clearSupervisorPendingStop({ successorPid: process.pid });
+          if (!shutdownStarted) {
+            dlog(`upgrade: predecessor pid ${retiredPid} retired with a recorded ${recorded.signal} stop — performing it`);
+            if (recorded.clearFleet) { fleetCleared = true; clearFleetState(); }
+            shutdown(recorded.signal, { force: recorded.force });
+            return;
+          }
+        }
         // The roll is complete — drop the validated adoption inventory too, so
         // no stale upgrade state outlives the handoff it belonged to.
         validatedUpgradeSnapshot = null;

@@ -20936,7 +20936,9 @@ function upgradeRefusalMessage({ usesAnchor, platform = osPlatform() }) {
     `Refusing to upgrade: a supervisor service is installed, but ${why}. A detached upgrade would leave the daemon outside launchd/systemd supervision (issue #361).`,
     'To bring the daemon back under an upgrade-capable service (this restarts the workers — do it while they are idle):',
     '  c8ctl nano supervisor install      # rewrites the service and starts the daemon under it',
-    `  # or: c8ctl nano supervisor stop --keep-fleet && ${restart}`,
+    // A legacy unit still runs `__daemon` directly, so restarting it would just
+    // refuse again: only an anchor-based service can be fixed by a restart.
+    ...(usesAnchor ? [`  # or: c8ctl nano supervisor stop --keep-fleet && ${restart}`] : []),
     'Afterwards, `c8ctl nano supervisor upgrade` hands over in place, under the service, with no worker restart.',
   ].join('\n');
 }
@@ -20956,6 +20958,7 @@ async function runSupervisorServiceAnchor(deps = {}) {
   const children = new Map(); // pid -> ChildProcess
   let current = null;          // pid of the newest daemon child
   let lastCode = 0;
+  let pendingFailure = null;   // status of a daemon that failed while another survived
   let stopping = false;
 
   const persist = () => {
@@ -20970,13 +20973,27 @@ async function runSupervisorServiceAnchor(deps = {}) {
       env: { ...process.env, ...extraEnv },
       stdio: 'inherit',
     });
+    // A failed spawn yields a ChildProcess without a PID that later emits
+    // 'error'; listen first so it cannot crash the anchor (and with it the
+    // predecessor that is still serving).
+    child.on('error', (err) => {
+      try { process.stderr.write(`[nano supervisor service] daemon spawn failed: ${err && err.message ? err.message : err}\n`); } catch { /* ignore */ }
+    });
     if (typeof child.pid !== 'number') return null;
+    if (extraEnv.NANO_SUPERVISOR_UPGRADE) pendingFailure = null; // fresh upgrade attempt
     children.set(child.pid, child);
     current = child.pid;
     persist();
     child.on('exit', (code, signal) => {
       children.delete(child.pid);
-      lastCode = typeof code === 'number' ? code : (signal ? 1 : 0);
+      const status = typeof code === 'number' ? code : (signal ? 1 : 0);
+      lastCode = status;
+      // A daemon that fails while another is still alive (e.g. a successor that
+      // crashed mid-handover) must not be masked by the survivor's later clean
+      // exit: unless the operator stopped the service, report the failure so a
+      // crash-only restart policy brings the fleet back.
+      if (status !== 0 && children.size > 0) pendingFailure = status;
+      else if (status === 0 && children.size === 0 && pendingFailure != null && !stopping) lastCode = pendingFailure;
       if (current === child.pid) {
         // The newest daemon went away. If an older one is still alive (a failed
         // successor while the predecessor keeps serving), track it again.

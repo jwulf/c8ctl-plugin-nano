@@ -1471,8 +1471,11 @@ the fleet untouched, so a failed upgrade never strands the workers.
   — a unit installed before this change (it runs `__daemon` directly), or a
   daemon started outside the service (for example by an older detached
   upgrade) — `supervisor upgrade` **refuses** and prints the fix:
-  `c8ctl nano supervisor install` (or `supervisor stop --keep-fleet` followed by
-  `systemctl --user start <unit>` / `launchctl kickstart gui/$UID/<label>`).
+  `c8ctl nano supervisor install`. For a daemon started outside an
+  already anchor-based service, `supervisor stop --keep-fleet` followed by
+  `systemctl --user start <unit>` / `launchctl kickstart gui/$UID/<label>` also
+  works; a pre-change unit must be reinstalled, since restarting it runs
+  `__daemon` directly again.
   That one-off migration restarts the workers, so do it while they are idle;
   every later upgrade hands over in place. With **no** service installed the
   upgrade keeps the detached behaviour: the successor is a detached process in

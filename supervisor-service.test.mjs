@@ -318,7 +318,10 @@ test('chooseUpgradeHandover: installed service refuses when the daemon is not un
 test('upgradeRefusalMessage: explains the problem and the fix', () => {
   const linux = upgradeRefusalMessage({ usesAnchor: false, platform: 'linux' });
   assert.match(linux, /supervisor install/);
-  assert.match(linux, /systemctl --user start/);
+  // A legacy unit restarts as `__daemon` again, so stop/start is not offered.
+  assert.doesNotMatch(linux, /systemctl --user start/);
+  assert.doesNotMatch(upgradeRefusalMessage({ usesAnchor: false, platform: 'darwin' }), /launchctl kickstart/);
+  assert.match(upgradeRefusalMessage({ usesAnchor: true, platform: 'linux' }), /systemctl --user start/);
   const mac = upgradeRefusalMessage({ usesAnchor: true, platform: 'darwin' });
   assert.match(mac, /launchctl kickstart/);
 });
@@ -326,10 +329,11 @@ test('upgradeRefusalMessage: explains the problem and the fix', () => {
 function fakeChildFactory() {
   const spawned = [];
   let next = 100;
+  let failNext = false;
   const spawnFn = (exec, args, opts) => {
     const handlers = {};
     const c = {
-      pid: next++, args, env: opts.env, killed: [],
+      pid: failNext ? undefined : next++, args, env: opts.env, killed: [], handlers,
       on(ev, fn) { handlers[ev] = fn; return c; },
       kill(sig) { c.killed.push(sig); },
       emitExit(code, signal = null) { handlers.exit?.(code, signal); },
@@ -337,7 +341,7 @@ function fakeChildFactory() {
     spawned.push(c);
     return c;
   };
-  return { spawned, spawnFn };
+  return { spawned, spawnFn, failNextSpawn() { failNext = true; } };
 }
 
 function fakeProc() {
@@ -388,4 +392,43 @@ test('runSupervisorServiceAnchor: a failed successor falls back to tracking the 
   spawned[1].emitExit(1);
   assert.deepEqual(exits, []);
   assert.equal(JSON.parse(readFileSync(anchorFile, 'utf8')).child, spawned[0].pid);
+});
+
+async function startAnchor() {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const anchorFile = join(mkdtempSync(join(tmpdir(), 'anchor-')), 'a.json');
+  const f = fakeChildFactory();
+  const proc = fakeProc();
+  const exits = [];
+  await runSupervisorServiceAnchor({ invocation: { exec: 'node', entry: 'e.js' }, spawn: f.spawnFn, anchorFile, exit: (c) => exits.push(c), process: proc });
+  return { ...f, proc, exits, anchorFile };
+}
+
+test('runSupervisorServiceAnchor: a successor that fails to spawn is handled and the predecessor keeps serving', async () => {
+  const { spawned, failNextSpawn, proc, exits, anchorFile } = await startAnchor();
+  failNextSpawn();
+  proc.emit('SIGUSR2');
+  assert.equal(spawned.length, 2);
+  assert.equal(typeof spawned[1].handlers.error, 'function', 'error listener registered before the PID guard');
+  assert.doesNotThrow(() => spawned[1].handlers.error(new Error('ENOENT')));
+  assert.deepEqual(exits, []);
+  assert.equal(JSON.parse(readFileSync(anchorFile, 'utf8')).child, spawned[0].pid);
+});
+
+test('runSupervisorServiceAnchor: a retiring predecessor cannot mask a crashed successor', async () => {
+  const { spawned, proc, exits } = await startAnchor();
+  proc.emit('SIGUSR2');
+  spawned[1].emitExit(2);   // successor crashes mid-handover
+  spawned[0].emitExit(0);   // predecessor retires cleanly
+  assert.deepEqual(exits, [2]);
+});
+
+test('runSupervisorServiceAnchor: an operator stop after a failed successor still exits cleanly', async () => {
+  const { spawned, proc, exits } = await startAnchor();
+  proc.emit('SIGUSR2');
+  spawned[1].emitExit(1);
+  proc.emit('SIGTERM');
+  spawned[0].emitExit(0);
+  assert.deepEqual(exits, [0]);
 });

@@ -1670,6 +1670,112 @@ test('#309 review: a stop accepted before/during quiesce cannot overtake the han
   function isAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 });
 
+async function setupQuiescedPredecessor(t, label) {
+  const HOME = mkdtempSync(join(tmpdir(), `c8ctl-sup-upg-${label}-`));
+  const prevHome = process.env.C8CTL_NANO_HOME;
+  const prevEntry = process.env.C8CTL_NANO_ENTRY;
+  process.env.C8CTL_NANO_HOME = HOME;
+  writeFileSync(join(HOME, 'config.json'), JSON.stringify({
+    hires: { faker: { name: 'faker', rank: 'senior', command: 'true', model: '', capabilities: [] } },
+  }));
+  const shim = join(HOME, 'fake-entry.mjs');
+  writeShim(shim);
+  process.env.C8CTL_NANO_ENTRY = shim;
+  const mod = await import(pluginUrl);
+  const ctx = { mod, HOME, cleanup: [] };
+  t.after(async () => {
+    for (const fn of ctx.cleanup) { try { await fn(); } catch { /* ignore */ } }
+    try { await mod.supervisorRequest({ op: 'stop', force: true }, { timeoutMs: 500, responseTimeoutMs: 2000 }); } catch { /* ignore */ }
+    const st = mod.runningSupervisor();
+    if (st) { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } }
+    if (ctx.workerPid) { try { process.kill(ctx.workerPid, 'SIGKILL'); } catch { /* ignore */ } }
+    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+    mod.clearSupervisorState();
+    restoreEnv('C8CTL_NANO_ENTRY', prevEntry);
+    restoreEnv('C8CTL_NANO_HOME', prevHome);
+    try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+  const state = await mod.startSupervisorDaemon();
+  ctx.oldPid = state.pid;
+  const added = await mod.supervisorRequest({ op: 'add', profile: 'faker' });
+  assert.equal(added.ok, true);
+  for (let i = 0; i < 40 && !ctx.workerPid; i++) {
+    const s = await mod.supervisorRequest({ op: 'status' });
+    const w = (s.workers || []).find((x) => x.id === added.worker.id);
+    if (w && w.state === 'running' && w.pid) ctx.workerPid = w.pid;
+    else await sleep(50);
+  }
+  assert.ok(ctx.workerPid, 'worker running before the upgrade');
+  return ctx;
+}
+
+function pidAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
+async function waitGone(pid, ms = 8000) {
+  for (let i = 0; i < ms / 50; i++) { if (!pidAlive(pid)) return true; await sleep(50); }
+  return false;
+}
+
+test('#361 review: a stop received during the handover is performed after a rollback', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 'stop-rb');
+  const { mod, oldPid, workerPid } = ctx;
+  const { spawn } = await import('node:child_process');
+  const fake = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  ctx.cleanup.push(() => { try { process.kill(fake.pid, 'SIGKILL'); } catch { /* ignore */ } });
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: fake.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true, `the quiesce was accepted: ${JSON.stringify(prep)}`);
+
+  // The service stops mid-handover: the predecessor must defer, not drop, it.
+  process.kill(oldPid, 'SIGTERM');
+  await sleep(300);
+  assert.ok(pidAlive(oldPid), 'the quiesced predecessor defers the stop while the handover is open');
+  assert.ok(pidAlive(workerPid), 'the worker is untouched while the handover is open');
+
+  // The successor dies (e.g. killed by the same stop) → rollback → pending stop runs.
+  process.kill(fake.pid, 'SIGKILL');
+  assert.ok(await waitGone(oldPid), 'the predecessor performs the deferred stop after rolling back');
+  assert.ok(await waitGone(workerPid), 'the deferred stop drains the fleet instead of orphaning it');
+});
+
+test('#361 review: a stop received during the handover is forwarded to the successor on success', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 'stop-fw');
+  const { mod, oldPid } = ctx;
+  const { createServer } = await import('node:net');
+  const socketPath = mod.getSupervisorSocketPath();
+  // This test process plays the successor (alive for the whole test).
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: process.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true, `the quiesce was accepted: ${JSON.stringify(prep)}`);
+
+  // The stop arrives mid-handover and is deferred.
+  process.kill(oldPid, 'SIGTERM');
+  await sleep(300);
+  assert.ok(pidAlive(oldPid), 'the quiesced predecessor defers the stop');
+
+  // The successor binds the control socket, then confirms the handover.
+  const received = [];
+  rmSync(socketPath, { force: true });
+  const server = createServer((sock) => {
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.on('data', (chunk) => {
+      buf += chunk;
+      const { frames, rest } = mod.decodeFrames(buf);
+      buf = rest;
+      for (const f of frames) { received.push(f); sock.write(mod.encodeFrame({ ok: true, type: 'stopping', force: true })); }
+    });
+    sock.on('error', () => {});
+  });
+  await new Promise((r) => server.listen(socketPath, r));
+  ctx.cleanup.push(() => new Promise((r) => server.close(() => r())));
+  process.kill(oldPid, 'SIGUSR1');
+  assert.ok(await waitGone(oldPid), 'the predecessor retires on the handover');
+  const stop = received.find((f) => f && f.op === 'stop');
+  assert.ok(stop, `the deferred stop was forwarded to the successor: ${JSON.stringify(received)}`);
+  assert.equal(stop.keepFleet, true, 'a signal stop keeps the desired fleet');
+  assert.equal(stop.force, true);
+});
+
 test('#309 review: rollback after a failed handoff does not resurrect a worker removed through the successor', async (t) => {
   if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-upg-rb-'));

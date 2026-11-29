@@ -18035,6 +18035,9 @@ async function runSupervisorDaemon() {
   // again. So persist() is suppressed while quiesced UNLESS forced (the quiesce
   // snapshot and the final handed-over snapshot are the two deliberate writes).
   let handedOver = false;
+  // #361 review: a stop (signal) received while quiesced for an upgrade. Kept
+  // until the handoff resolves: rollback runs it, handover forwards it.
+  let pendingUpgradeStop = null;
   // #351 review: suppress desired-fleet writes while the inventory is being
   // reconstructed (restore / upgrade adoption) so a crash mid-loop can't leave a
   // partial fleet.json; an explicit stop sets `fleetCleared` so the final
@@ -18930,7 +18933,12 @@ async function runSupervisorDaemon() {
     // handoff can finish. The socket `stop` op refuses earlier (the `upgrading`
     // check in handleRequest) and never reaches here.
     if (upgrading) {
-      dlog(`ignoring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the successor owns the fleet now`);
+      // #361 review: do not LOSE the stop. A service stop that lands mid-handover
+      // (the anchor SIGTERMs every daemon child) may kill a successor that has
+      // not installed its handlers yet, and our `once` signal handler is already
+      // consumed — so record it: a rollback performs it, a handover forwards it.
+      if (!pendingUpgradeStop && !handedOver) pendingUpgradeStop = { signal: signal || 'SIGTERM', force };
+      dlog(`deferring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the stop is performed after a rollback or forwarded to the successor on handover`);
       return;
     }
     if (shutdownStarted) {
@@ -19163,6 +19171,12 @@ async function runSupervisorDaemon() {
       startWorker(w);
     }
     persist();
+    if (pendingUpgradeStop) {
+      const { signal, force } = pendingUpgradeStop;
+      pendingUpgradeStop = null;
+      dlog(`daemon upgrade rollback: performing the ${signal} stop received during the handover`);
+      shutdown(signal, { force });
+    }
   };
 
   const handleRequest = async (req, sock) => {
@@ -19624,7 +19638,21 @@ async function runSupervisorDaemon() {
     if (monitorTimer) { try { clearInterval(monitorTimer); } catch { /* ignore */ } monitorTimer = null; }
     if (quiesceKeepalive) { try { clearInterval(quiesceKeepalive); } catch { /* ignore */ } quiesceKeepalive = null; }
     if (successorWatchTimer) { try { clearInterval(successorWatchTimer); } catch { /* ignore */ } successorWatchTimer = null; }
-    process.exit(0);
+    // #361: a dedicated status tells the service anchor this exit is a handover
+    // retirement, not an operator stop (see runSupervisorServiceAnchor).
+    // #361 review: a stop that arrived during the handover belongs to the
+    // successor now. Forward it over the control socket (it owns it by now) —
+    // never as a signal: if the stop already reached it, its `once` handler is
+    // consumed and a second SIGTERM would kill it without draining the fleet.
+    // A signal stop keeps the desired fleet, hence keepFleet.
+    if (pendingUpgradeStop) {
+      const { signal, force } = pendingUpgradeStop;
+      pendingUpgradeStop = null;
+      dlog(`daemon upgrade: forwarding the ${signal} stop received during the handover to the successor`);
+      forwardStopToSuccessor(socketPath, { force }).finally(() => process.exit(SUPERVISOR_HANDOVER_EXIT_CODE));
+      return;
+    }
+    process.exit(SUPERVISOR_HANDOVER_EXIT_CODE);
   });
   dlog(`supervisor daemon up (pid ${process.pid}) — control ${socketPath}`);
 
@@ -19940,6 +19968,34 @@ function supervisorConnect(socketPath, { timeoutMs = SUPERVISOR_CONNECT_TIMEOUT_
       clearTimeout(timer);
       reject(err);
     });
+  });
+}
+
+/**
+ * #361 review: hand a stop received mid-handover to the successor over its
+ * control socket. Resolves (never rejects) once the successor answers with its
+ * first frame, the connection fails, or `timeoutMs` passes — the predecessor
+ * only needs the request delivered, not the (streamed) stop to finish.
+ */
+function forwardStopToSuccessor(socketPath, { force = true, timeoutMs = 3000 } = {}) {
+  return new Promise((resolve) => {
+    let done = false;
+    let sock = null;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { sock && sock.destroy(); } catch { /* ignore */ }
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    try {
+      sock = createConnection(socketPath);
+      sock.on('connect', () => { try { sock.write(encodeFrame({ op: 'stop', force, keepFleet: true })); } catch { finish(false); } });
+      sock.on('data', () => finish(true));
+      sock.on('error', () => finish(false));
+      sock.on('close', () => finish(false));
+    } catch { finish(false); }
   });
 }
 
@@ -20360,7 +20416,9 @@ async function supervisorReloadCmd(req, flags) {
  * outage (or, with --force, killed in-flight jobs). This command swaps the
  * parent process instead:
  *
- *   1. spawn a SUCCESSOR daemon (detached, NANO_SUPERVISOR_UPGRADE=1) running
+ *   1. spawn a SUCCESSOR daemon (NANO_SUPERVISOR_UPGRADE=1) running — detached
+ *      when no service is installed; via the service anchor when one is, so
+ *      the successor stays under launchd/systemd (issue #361) —
  *      the on-disk — post-`nano update` — plugin code;
  *   2. the successor asks the old daemon to QUIESCE (`prepare-upgrade`: accept
  *      loop closed, mutations refused), then binds the canonical control
@@ -20396,31 +20454,47 @@ async function supervisorUpgradeCmd() {
   //    deliberately do NOT clear the state file first — the successor reads the
   //    old daemon's worker list from it. Ctrl-C detaches the waiter below; the
   //    successor is detached and completes the swap regardless.
-  const { exec, entry } = c8ctlInvocation();
-  mkdirSync(getSupervisorLogDir(), { recursive: true });
+  // #361: with a service installed, the successor must start UNDER it (the
+  // service anchor spawns it), or the daemon would leave launchd/systemd
+  // supervision. Decide before spawning anything.
+  const plat = osPlatform();
+  const installed = (() => { try { return supervisorServiceInstalled(plat); } catch { return false; } })();
+  const usesAnchor = installed && installedServiceUsesAnchor(plat);
+  const anchor = installed ? readSupervisorServiceAnchor() : null;
+  const handover = chooseUpgradeHandover({ installed, usesAnchor, anchor, runningPid: oldPid });
+  if (handover === 'refuse') {
+    logger.error(upgradeRefusalMessage({ usesAnchor, platform: plat }));
+    process.exit(1);
+  }
   const logFile = supervisorDaemonLogFile();
-  let fd;
-  try { fd = openSync(logFile, 'a'); } catch { fd = 'ignore'; }
-  const child = spawn(exec, [entry, 'nano', 'supervisor', '__daemon'], {
-    env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' },
-    detached: true,
-    stdio: ['ignore', fd, fd],
-  });
-  child.unref();
-  if (typeof fd === 'number') { try { closeSync(fd); } catch { /* ignore */ } }
-  if (typeof child.pid !== 'number') { logger.error('Failed to spawn the successor supervisor daemon.'); process.exit(1); }
-  const successorPid = child.pid;
-  logger.info(`Upgrading the supervisor daemon (pid ${oldPid}${fromVersion ? `, v${fromVersion}` : ''}) → successor pid ${successorPid}${toVersion ? ` (v${toVersion})` : ''}. Workers keep serving; only the parent process is swapped. Press Ctrl-C to detach.`);
-  // #309 review (detached-breaks-supervision): the successor is spawned DETACHED
-  // in this session, not under launchd/systemd. If a service unit is installed,
-  // warn the operator that the new daemon is no longer service-supervised (and
-  // that the old unit's clean exit 0 won't restart it — the generated units use
-  // crash-only policies), and tell them how to re-establish supervision.
-  try {
-    if (supervisorServiceInstalled()) {
-      logger.warn('A supervisor service is installed, but the upgraded daemon runs DETACHED in this session — it is no longer under launchd/systemd supervision (and the old unit\'s clean exit will not auto-restart it). After the upgrade, run `c8ctl nano supervisor install` (or `stop` + `start`) to bring the new-code daemon back under the service.');
+  let successorPid;
+  if (handover === 'service') {
+    try { process.kill(anchor.pid, 'SIGUSR2'); }
+    catch (err) { logger.error(`Could not signal the supervisor service anchor (pid ${anchor.pid}): ${err?.message || err}`); process.exit(1); }
+    const until = Date.now() + SUPERVISOR_ANCHOR_SPAWN_TIMEOUT_MS;
+    while (Date.now() < until) {
+      const a = readSupervisorServiceAnchor();
+      if (a && typeof a.child === 'number' && a.child !== oldPid && isPidAlive(a.child)) { successorPid = a.child; break; }
+      await new Promise((r) => setTimeout(r, 100));
     }
-  } catch { /* best effort — never block the upgrade on a detection hiccup */ }
+    if (!successorPid) { logger.error(`The supervisor service did not start a successor daemon in time — the old daemon (pid ${oldPid}) still owns the fleet. See ${logFile}.`); process.exit(1); }
+    logger.info(`Upgrading the supervisor daemon (pid ${oldPid}${fromVersion ? `, v${fromVersion}` : ''}) → successor pid ${successorPid}${toVersion ? ` (v${toVersion})` : ''}, started under the installed service. Workers keep serving; only the daemon process is swapped. Press Ctrl-C to detach.`);
+  } else {
+    const { exec, entry } = c8ctlInvocation();
+    mkdirSync(getSupervisorLogDir(), { recursive: true });
+    let fd;
+    try { fd = openSync(logFile, 'a'); } catch { fd = 'ignore'; }
+    const child = spawn(exec, [entry, 'nano', 'supervisor', '__daemon'], {
+      env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' },
+      detached: true,
+      stdio: ['ignore', fd, fd],
+    });
+    child.unref();
+    if (typeof fd === 'number') { try { closeSync(fd); } catch { /* ignore */ } }
+    if (typeof child.pid !== 'number') { logger.error('Failed to spawn the successor supervisor daemon.'); process.exit(1); }
+    successorPid = child.pid;
+    logger.info(`Upgrading the supervisor daemon (pid ${oldPid}${fromVersion ? `, v${fromVersion}` : ''}) → successor pid ${successorPid}${toVersion ? ` (v${toVersion})` : ''}. Workers keep serving; only the parent process is swapped. Press Ctrl-C to detach.`);
+  }
 
   // 2. Wait for the swap to land: the successor takes the socket (status names
   //    its pid) and the old daemon exits (released by the successor's SIGUSR1
@@ -20990,13 +21064,14 @@ function supervisorServiceEnv(env = process.env) {
 }
 
 /**
- * Build a per-user LaunchAgent plist that runs `nano supervisor __daemon`.
+ * Build a per-user LaunchAgent plist that runs `nano supervisor __service` (the
+ * service anchor, issue #361 — it runs `__daemon` as its child).
  * `RunAtLoad` starts it at login/reboot; `KeepAlive`={SuccessfulExit:false}
  * restarts it only on a crash — an intentional `supervisor stop` exits 0 and
  * stays down, so the invariant "stop stops the fleet" is preserved.
  */
 function buildLaunchAgentPlist({ label, exec, entry, env = {}, stdoutPath, stderrPath }) {
-  const args = [exec, entry, 'nano', 'supervisor', '__daemon'];
+  const args = [exec, entry, 'nano', 'supervisor', SUPERVISOR_SERVICE_VERB];
   const argXml = args.map((a) => `    <string>${xmlEscape(a)}</string>`).join('\n');
   const envXml = Object.entries(env)
     .filter(([, v]) => v != null && v !== '')
@@ -21068,14 +21143,15 @@ function systemdEnvLine(k, v) {
 }
 
 /**
- * Build a `systemd --user` unit that runs `nano supervisor __daemon`.
+ * Build a `systemd --user` unit that runs `nano supervisor __service` (the
+ * service anchor, issue #361 — it runs `__daemon` as its child).
  * `Restart=on-failure` mirrors the launchd KeepAlive: a crash is restarted, an
  * intentional `supervisor stop` (clean exit) stays down. `exec`/`entry` and env
  * values are quoted/escaped so paths or values with whitespace or quotes don't
  * make systemd misparse the line and fail to start the service.
  */
 function buildSystemdUserUnit({ exec, entry, env = {} }) {
-  const cmd = `${systemdQuoteExecArg(exec)} ${systemdQuoteExecArg(entry)} nano supervisor __daemon`;
+  const cmd = `${systemdQuoteExecArg(exec)} ${systemdQuoteExecArg(entry)} nano supervisor ${SUPERVISOR_SERVICE_VERB}`;
   const envLines = Object.entries(env)
     .filter(([, v]) => v != null && v !== '')
     .map(([k, v]) => systemdEnvLine(k, v))
@@ -21097,6 +21173,180 @@ TimeoutStopSec=${SUPERVISOR_SERVICE_STOP_TIMEOUT_SECS}
 [Install]
 WantedBy=default.target
 `;
+}
+
+// ---------------------------------------------------------------------------
+// Service anchor (issue #361). An installed launchd/systemd service runs
+// `nano supervisor __service` — a tiny, long-lived anchor whose only job is to
+// run the real `__daemon` as its CHILD. Because the anchor (not the daemon) is
+// the service's main process, `supervisor upgrade` can swap the daemon without
+// the service noticing: the anchor spawns the successor (so it lands in the
+// unit's cgroup / the LaunchAgent's process group), the old daemon exits 0 after
+// the handover, and the anchor keeps running with the successor as its child.
+// The anchor exits only when its LAST daemon child exits, with that child's
+// exit status — so a crash still triggers Restart=on-failure / KeepAlive, and a
+// clean `supervisor stop` still stays down.
+// ---------------------------------------------------------------------------
+
+const SUPERVISOR_SERVICE_VERB = '__service';
+const SUPERVISOR_SERVICE_ANCHOR_FILE = 'supervisor-service-anchor.json';
+/** How long `supervisor upgrade` waits for the anchor to report the successor pid. */
+const SUPERVISOR_ANCHOR_SPAWN_TIMEOUT_MS = 10_000;
+
+function getSupervisorServiceAnchorFile() {
+  return join(getStateHome(), SUPERVISOR_SERVICE_ANCHOR_FILE);
+}
+
+function readSupervisorServiceAnchor(file = getSupervisorServiceAnchorFile()) {
+  try {
+    const v = JSON.parse(readFileSync(file, 'utf8'));
+    return v && typeof v === 'object' ? v : null;
+  } catch { return null; }
+}
+
+/** Whether an installed service file uses the anchor (vs. a legacy `__daemon` unit). */
+function installedServiceUsesAnchor(platform = osPlatform()) {
+  let file = null;
+  if (platform === 'darwin') file = launchAgentPlistPath();
+  else if (platform === 'linux') file = systemdUserUnitPath();
+  if (!file) return false;
+  try { return readFileSync(file, 'utf8').includes(SUPERVISOR_SERVICE_VERB); } catch { return false; }
+}
+
+/**
+ * Exit status of a daemon that retires because its upgrade successor took over
+ * (SIGUSR1). Distinct from 0 so the service anchor can tell a handover
+ * retirement from an intentional stop without guessing from timing (#361).
+ */
+const SUPERVISOR_HANDOVER_EXIT_CODE = 86;
+
+/**
+ * Pure policy for `supervisor upgrade` (issue #361): how the successor daemon is
+ * started.
+ *  - 'detached' — no service installed: the CLI spawns a detached successor
+ *    (the original #309 behaviour).
+ *  - 'service'  — a service is installed AND the running daemon is the child of
+ *    a live anchor: ask the anchor to spawn the successor, keeping it under the
+ *    service.
+ *  - 'refuse'   — a service is installed but the running daemon is not under
+ *    its anchor (a legacy `__daemon` unit, or a daemon already detached from the
+ *    service): a detached upgrade would take the daemon out of the service, so
+ *    refuse and explain how to fix it.
+ */
+function chooseUpgradeHandover({ installed, usesAnchor, anchor, runningPid, isAlive = isPidAlive }) {
+  if (!installed) return 'detached';
+  if (!usesAnchor) return 'refuse';
+  if (!anchor || typeof anchor.pid !== 'number' || !isAlive(anchor.pid)) return 'refuse';
+  if (anchor.child !== runningPid) return 'refuse';
+  return 'service';
+}
+
+/** Operator guidance printed when the upgrade refuses a service-managed daemon. */
+function upgradeRefusalMessage({ usesAnchor, platform = osPlatform() }) {
+  const restart = platform === 'darwin'
+    ? `launchctl kickstart gui/$(id -u)/${supervisorServiceLabel()}`
+    : `systemctl --user start ${systemdUnitName()}`;
+  const why = usesAnchor
+    ? 'the running daemon is not under the installed service (it was started outside the service, e.g. by an earlier detached upgrade)'
+    : 'the installed service predates upgrade handover (its unit runs `__daemon` directly, so a successor can only run detached from it)';
+  return [
+    `Refusing to upgrade: a supervisor service is installed, but ${why}. A detached upgrade would leave the daemon outside launchd/systemd supervision (issue #361).`,
+    'To bring the daemon back under an upgrade-capable service (this restarts the workers — do it while they are idle):',
+    '  c8ctl nano supervisor install      # rewrites the service and starts the daemon under it',
+    // A legacy unit still runs `__daemon` directly, so restarting it would just
+    // refuse again: only an anchor-based service can be fixed by a restart.
+    ...(usesAnchor ? [`  # or: c8ctl nano supervisor stop --keep-fleet && ${restart}`] : []),
+    'Afterwards, `c8ctl nano supervisor upgrade` hands over in place, under the service, with no worker restart.',
+  ].join('\n');
+}
+
+/**
+ * Run the service anchor. Spawns `__daemon` as a child (inheriting stdio, so
+ * output still lands in the service log), forwards SIGTERM/SIGINT/SIGHUP to the
+ * live daemon children, spawns an upgrade successor on SIGUSR2, and exits with
+ * the last daemon child's status once none remain. `deps` are injectable.
+ */
+async function runSupervisorServiceAnchor(deps = {}) {
+  const { exec, entry } = deps.invocation || c8ctlInvocation();
+  const spawnFn = deps.spawn || spawn;
+  const file = deps.anchorFile || getSupervisorServiceAnchorFile();
+  const exit = deps.exit || ((c) => process.exit(c));
+  const proc = deps.process || process;
+  const children = new Map(); // pid -> ChildProcess
+  let current = null;          // pid of the newest daemon child
+  let lastCode = 0;
+  let pendingFailure = null;   // status of a daemon that failed while another survived
+  let stopping = false;
+
+  const persist = () => {
+    try {
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, JSON.stringify({ pid: proc.pid, child: current, children: [...children.keys()], updatedAt: new Date().toISOString() }));
+    } catch { /* best effort */ }
+  };
+
+  const launch = (extraEnv = {}) => {
+    const child = spawnFn(exec, [entry, 'nano', 'supervisor', '__daemon'], {
+      env: { ...process.env, ...extraEnv },
+      stdio: 'inherit',
+    });
+    // A failed spawn yields a ChildProcess without a PID that later emits
+    // 'error'; listen first so it cannot crash the anchor (and with it the
+    // predecessor that is still serving).
+    child.on('error', (err) => {
+      try { process.stderr.write(`[nano supervisor service] daemon spawn failed: ${err && err.message ? err.message : err}\n`); } catch { /* ignore */ }
+    });
+    if (typeof child.pid !== 'number') return null;
+    if (extraEnv.NANO_SUPERVISOR_UPGRADE) pendingFailure = null; // fresh upgrade attempt
+    children.set(child.pid, child);
+    current = child.pid;
+    persist();
+    child.on('exit', (code, signal) => {
+      children.delete(child.pid);
+      const raw = typeof code === 'number' ? code : (signal ? 1 : 0);
+      // The daemon tells us explicitly WHY it exited cleanly: a handover
+      // retirement (SIGUSR1 from its successor) exits with
+      // SUPERVISOR_HANDOVER_EXIT_CODE; any other clean exit (an operator stop,
+      // whether via our signal, the control socket, or a direct kill) exits 0.
+      const retired = raw === SUPERVISOR_HANDOVER_EXIT_CODE;
+      const status = retired ? 0 : raw;
+      lastCode = status;
+      // A daemon that fails while another is still alive (e.g. a successor that
+      // crashed mid-handover) must not be masked when the survivor then retires
+      // on that handover: unless the operator stopped the service, report the
+      // failure so a crash-only restart policy brings the fleet back. A plain
+      // clean exit (not a retirement) is intentional and never promoted — e.g.
+      // `supervisor stop` over the socket after a rolled-back upgrade.
+      if (status !== 0 && children.size > 0) pendingFailure = status;
+      else if (retired && children.size === 0 && pendingFailure != null && !stopping) lastCode = pendingFailure;
+      else if (status === 0 && !retired) pendingFailure = null;
+      if (current === child.pid) {
+        // The newest daemon went away. If an older one is still alive (a failed
+        // successor while the predecessor keeps serving), track it again.
+        current = children.size ? [...children.keys()].pop() : null;
+      }
+      persist();
+      if (children.size === 0) {
+        try { rmSync(file, { force: true }); } catch { /* ignore */ }
+        exit(lastCode);
+      }
+    });
+    return child.pid;
+  };
+
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    proc.on(sig, () => {
+      stopping = true;
+      for (const c of children.values()) { try { c.kill(sig); } catch { /* gone */ } }
+    });
+  }
+  proc.on('SIGUSR2', () => {
+    if (stopping) return;
+    launch({ NANO_SUPERVISOR_UPGRADE: '1' });
+  });
+
+  if (launch() == null) exit(1);
+  return { children, persist, launch };
 }
 
 /** Whether a persistent supervisor service is installed for this state home. */
@@ -21478,6 +21728,9 @@ async function supervisorCommand(req, flags, ctx) {
   switch (action) {
     case '__daemon':
       await runSupervisorDaemon();
+      return;
+    case SUPERVISOR_SERVICE_VERB:
+      await runSupervisorServiceAnchor();
       return;
     case '':
     case 'attach': {
@@ -24569,6 +24822,11 @@ export {
   supervisorServiceEnv,
   buildLaunchAgentPlist,
   buildSystemdUserUnit,
+  chooseUpgradeHandover,
+  upgradeRefusalMessage,
+  runSupervisorServiceAnchor,
+  installedServiceUsesAnchor,
+  SUPERVISOR_SERVICE_VERB,
   supervisorServiceInstalled,
   shouldWarnSshTeardown,
   ensureLaunchAgentStarted,

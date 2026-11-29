@@ -72,3 +72,7 @@ jobs:
         env:
           NANO_SYSTEMD_IT: '1'
         run: node --test --test-timeout=300000 supervisor-systemd.integration.test.mjs
+
+      - name: Dump user journal on failure
+        if: failure()
+        run: journalctl --user --no-pager -n 400 || true

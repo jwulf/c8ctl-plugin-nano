@@ -164,6 +164,7 @@ test('systemd: upgrade-then-stop, stop-during-upgrade, systemctl stop mid-upgrad
     const before = await bringUp(h, { install: true });
     const oldChild = h.anchor().child;
     const up = h.cli('upgrade');
+    console.log('[upgrade]', up.status, up.stdout, up.stderr);
     // The stand-in never acks, so the handover either completes after the ack
     // timeout or rolls back — both must keep the unit up under the same anchor.
     assert.ok([0, 1].includes(up.status), `upgrade exit ${up.status}: ${up.stderr}`);

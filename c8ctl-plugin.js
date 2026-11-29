@@ -1228,7 +1228,6 @@ function parseRequest(args, flags) {
 // Process / state helpers
 // ---------------------------------------------------------------------------
 
-/** True if a process with `pid` is currently alive. */
 // #367 review: how long a successor stopped mid-handoff waits for its
 // released predecessor to retire before exiting anyway.
 const SUPERVISOR_HANDOFF_RETIRE_WAIT_MS = 10_000;
@@ -1246,6 +1245,7 @@ export async function awaitPidExit(pid, { timeoutMs = 10_000, pollMs = 50, isAli
   }
 }
 
+/** True if a process with `pid` is currently alive. */
 function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {

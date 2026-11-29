@@ -2209,10 +2209,36 @@ test('#367: a successor stopped mid-handoff releases its predecessor instead of 
   const shutdown = body.slice(body.indexOf('const shutdown = async'), body.indexOf('const quiesceForUpgrade'));
   // After stopping the fleet and cleaning up, the successor SIGUSR1s a live predecessor.
   assert.match(shutdown, /clearSupervisorState\(\);[\s\S]*predecessorPid != null[\s\S]*process\.kill\(predecessorPid, 'SIGUSR1'\)[\s\S]*process\.exit\(0\)/);
-  // The async handoff loop never releases the predecessor once a shutdown began.
+  // The async handoff loop never releases the predecessor once a shutdown began,
+  // but (#367 review) it keeps POLLING during shutdown so a deferred drain is
+  // still delivered — the only early return is after the pending loop drains.
   const handoff = body.slice(body.indexOf('const pending = retargetPending;'), body.indexOf('dlog(`upgrade: handoff complete'));
-  assert.equal((handoff.match(/if \(shutdownStarted\) return;/g) || []).length, 2);
+  assert.equal((handoff.match(/if \(shutdownStarted\) return;/g) || []).length, 1);
+  const loop = handoff.slice(handoff.indexOf('while (pending.size > 0)'), handoff.indexOf('pending.clear();'));
+  assert.doesNotMatch(loop, /shutdownStarted\) return/);
+  assert.match(loop, /drainDeferred && drainSignalReadyFor[\s\S]*deliverDrainOnce/);
   // The real handlers are idempotent (`on`), replacing the boot-window handler.
   assert.match(body, /removeListener\(sig, bootStopHandler\)/);
   assert.doesNotMatch(body, /process\.once\('SIG(TERM|INT|HUP)'/);
+});
+
+test('#367 review: forwardStopToSuccessor reports delivery only for an accepted stop', { skip: osPlatform() === 'win32' }, async () => {
+  const { forwardStopToSuccessor } = await import(pluginUrl);
+  const { createServer } = await import('node:net');
+  const dir = mkdtempSync(join(tmpdir(), 'fwd-stop-'));
+  const run = async (reply) => {
+    const path = join(dir, `s${Math.random().toString(36).slice(2, 8)}.sock`);
+    const srv = createServer((c) => c.once('data', () => reply(c)));
+    await new Promise((r) => srv.listen(path, r));
+    try { return await forwardStopToSuccessor(path, { timeoutMs: 1000 }); } finally { srv.close(); }
+  };
+  try {
+    assert.equal(await run((c) => c.write(JSON.stringify({ ok: true, type: 'stopping', force: true }) + '\n')), true);
+    // Split frame still decodes.
+    assert.equal(await run((c) => { c.write('{"ok":true,"ty'); setTimeout(() => c.write('pe":"draining"}\n'), 20); }), true);
+    // Refusal (quiesced for another upgrade) is a FAILED delivery.
+    assert.equal(await run((c) => c.end(JSON.stringify({ ok: false, error: 'upgrade in progress', final: true }) + '\n')), false);
+    // Garbage bytes then close are not a delivery.
+    assert.equal(await run((c) => c.end('garbage\n')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

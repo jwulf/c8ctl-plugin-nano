@@ -19643,7 +19643,10 @@ async function runSupervisorDaemon() {
       const ackDeadline = Date.now() + SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS;
       let reportedIncomplete = false;
       while (pending.size > 0) {
-        if (shutdownStarted) return; // #367: shutdown() releases the predecessor itself
+        // #367 review: do NOT stop this loop when a graceful shutdown starts —
+        // it is the only path that delivers a drain deferred behind a pending
+        // retarget/readiness, and shutdown() waits for that worker to exit.
+        // Only the final predecessor release below is skipped (shutdown() does it).
         if (!isPidAlive(predecessorPid)) break; // predecessor gone — nothing left to release
         for (const [id, p] of [...pending]) {
           const w = workers.get(id);
@@ -19674,7 +19677,7 @@ async function runSupervisorDaemon() {
           });
         }
         if (pending.size === 0) break;
-        if (!reportedIncomplete && Date.now() >= ackDeadline) {
+        if (!reportedIncomplete && !shutdownStarted && Date.now() >= ackDeadline) {
           reportedIncomplete = true;
           dlog(`upgrade: ${pending.size} worker(s) have not acked the watchdog retarget within ${SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS}ms (${[...pending.keys()].join(', ')}) — NOT releasing the predecessor yet; handoff INCOMPLETE, still monitoring until they ack or exit`);
           upgradeInfo = { state: 'incomplete', fromVersion: upgradeFromVersion, toVersion: daemonVersion, predecessorPid, unacked: [...pending.keys()], sinceEpochMs: upgradeStartedMs };
@@ -19850,7 +19853,21 @@ function forwardStopToSuccessor(socketPath, { force = true, timeoutMs = 3000 } =
     try {
       sock = createConnection(socketPath);
       sock.on('connect', () => { try { sock.write(encodeFrame({ op: 'stop', force, keepFleet: true })); } catch { finish(false); } });
-      sock.on('data', () => finish(true));
+      // #367 review: success only when a decoded frame CONFIRMS the stop was
+      // accepted (ok:true). A refusal (e.g. the successor quiesced for another
+      // upgrade answers ok:false) is a failed delivery, so the caller's SIGTERM
+      // fallback still runs.
+      let buf = '';
+      sock.setEncoding('utf8');
+      sock.on('data', (chunk) => {
+        buf += chunk;
+        let frames;
+        try { ({ frames, rest: buf } = decodeFrames(buf)); } catch { finish(false); return; }
+        for (const f of frames) {
+          if (f && f.ok === true && (f.type === 'stopping' || f.type === 'draining' || f.type === 'stopped')) { finish(true); return; }
+          if (!f || f.ok === false || f.final === true) { finish(false); return; }
+        }
+      });
       sock.on('error', () => finish(false));
       sock.on('close', () => finish(false));
     } catch { finish(false); }
@@ -24596,6 +24613,7 @@ export {
   upgradeRefusalMessage,
   runSupervisorServiceAnchor,
   handoverExitCode,
+  forwardStopToSuccessor,
   SUPERVISOR_HANDOVER_EXIT_CODE,
   SUPERVISOR_ANCHOR_PID_ENV,
   installedServiceUsesAnchor,

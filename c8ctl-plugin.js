@@ -12281,6 +12281,28 @@ function agenticWsHttpOrigin(url) {
 }
 
 /**
+ * Registry of discovered tunnel credential aliases (issue #365), keyed by the
+ * ROUTED origin. `record` only adds/refreshes (a config without `authUrl` is a
+ * no-op, never a clear), so background rediscovery can't strip the alias a
+ * live client's reconnect depends on. `lookup(wsUrl)` returns the alias for
+ * that exact routed origin (or null); the same-origin gate still applies.
+ */
+function createAgenticAuthAliasRegistry() {
+  const byOrigin = new Map();
+  return {
+    record(cfg) {
+      if (!cfg || !cfg.authUrl || !cfg.url) return;
+      const o = agenticWsHttpOrigin(cfg.url);
+      if (o) byOrigin.set(o, { authUrl: cfg.authUrl, routedUrl: cfg.url });
+    },
+    lookup(wsUrl) {
+      const o = agenticWsHttpOrigin(wsUrl);
+      return (o && byOrigin.get(o)) || null;
+    },
+  };
+}
+
+/**
  * Resolve the engine auth headers for an agentic WebSocket upgrade to `wsUrl`
  * (issue #365) from the SAME source as the REST path (`createEngineAuthResolver`:
  * injected `authHeaders` → `NANO_REST_TOKEN`/agentic-token fallback → c8ctl
@@ -14396,11 +14418,14 @@ async function workAgent(req, flags, ctx) {
   // a later transient miss reuse the last known-good hub (#133-C).
   // Trusted engine-hostname URL for the current discovered tunnel (#365); the
   // routed URL may be a resolved IP, which the credential gate would reject.
-  let agenticAuthAlias = null; // { authUrl, routedUrl }
+  // Bound per ROUTED origin and only ever added/refreshed, never cleared by a
+  // later (background) rediscovery: a live client's reconnect must keep its
+  // credentials even if rediscovery misses or moves the hub (#365 follow-up).
+  const agenticAuthAliases = createAgenticAuthAliasRegistry();
   const resolveAgenticConnectConfig = async () => {
     const t = await resolveAgenticTarget({ camunda, logger, cache: agenticDiscoveryCache });
     if (t && t.status === 'connect') {
-      agenticAuthAlias = t.config.authUrl ? { authUrl: t.config.authUrl, routedUrl: t.config.url } : null;
+      agenticAuthAliases.record(t.config);
       return { url: t.config.url, token: t.config.token, credential: t.config.credential };
     }
     return null;
@@ -14417,7 +14442,7 @@ async function workAgent(req, flags, ctx) {
   switch (agenticTarget.status) {
     case 'connect':
       agenticCfg = agenticTarget.config;
-      agenticAuthAlias = agenticCfg.authUrl ? { authUrl: agenticCfg.authUrl, routedUrl: agenticCfg.url } : null;
+      agenticAuthAliases.record(agenticCfg);
       // 'connecting' until the socket actually opens (wired on the channel
       // lifecycle below). Carry the resolved mode/target/discovery so the
       // supervisor can show WHERE presence is being announced (#99).
@@ -14502,7 +14527,7 @@ async function workAgent(req, flags, ctx) {
         // Issue #365: send the engine auth (profile Basic / OAuth) on the channel
         // upgrade, re-resolved on every (re)connect so OAuth tokens refresh;
         // same-origin gated (no creds to a foreign host).
-        wsAuthHeaders: (wsUrl) => resolveAgenticWsAuthHeaders(wsUrl, { camunda, ...(agenticAuthAlias || {}) }),
+        wsAuthHeaders: (wsUrl) => resolveAgenticWsAuthHeaders(wsUrl, { camunda, ...(agenticAuthAliases.lookup(wsUrl) || {}) }),
         // Keep the activity marker's agentic status honest across the single
         // connection's open/drop transitions (#99) — the direct analogue of the
         // retired createWorkChannel onConnect/onDisconnect marker wiring.
@@ -24239,7 +24264,7 @@ export { setConfig, unsetConfig, readConfig, writeConfig, getConfigFile, SETTING
 export { buildNpmInvocation };
 export { resolveAgenticConfig, LOCAL_AGENTIC_TOKEN };
 export { resolveAgenticSetting, PROTOCOLS, PERMISSION_MODES };
-export { resolveAgenticTarget, discoverAgenticHubs, probeAgenticChannel, normalizeProjectApps, isLoopbackHost, resolveAgenticWsAuthHeaders };
+export { resolveAgenticTarget, discoverAgenticHubs, probeAgenticChannel, normalizeProjectApps, isLoopbackHost, resolveAgenticWsAuthHeaders, createAgenticAuthAliasRegistry };
 export {
   orderProbeAddresses,
   resolveProbeCandidates,

@@ -17,6 +17,7 @@ import {
   discoverAgenticHubs,
   resolveAgenticTarget,
   resolveAgenticWsAuthHeaders,
+  createAgenticAuthAliasRegistry,
 } from './c8ctl-plugin.js';
 import { createAuthedWebsocketTransport } from './agentic-endpoint.mjs';
 
@@ -207,6 +208,28 @@ test('#365 hostname engine: tunnel config keeps an authUrl so the IP-routed chan
       // The alias can only relabel the host: a different port is not trusted.
       assert.equal(await resolveAgenticWsAuthHeaders('ws://127.0.0.1:1/agentic', { camunda, authUrl: res.config.authUrl, routedUrl: res.config.url }), undefined);
       assert.equal(await resolveAgenticWsAuthHeaders(`ws://127.0.0.2:${stub.port}/agentic`, { camunda, authUrl: res.config.authUrl, routedUrl: res.config.url }), undefined, 'other host');
+    });
+  } finally { await stub.close(); }
+});
+
+test('#365 background rediscovery cannot strip a live client alias: reconnect still sends Authorization', async () => {
+  const stub = await startStub();
+  try {
+    const host = `localhost:${stub.port}`;
+    await withHome({}, { nanoUrl: `http://${host}` }, async () => {
+      const camunda = camundaFor(`http://${host}`);
+      const res = await resolveAgenticTarget({ camunda, probeTimeoutMs: 3000, lookupImpl: async () => [{ address: '127.0.0.1', family: 4 }] });
+      assert.equal(res.status, 'connect');
+      const aliases = createAgenticAuthAliasRegistry();
+      aliases.record(res.config);
+      const transport = createAuthedWebsocketTransport((u) => resolveAgenticWsAuthHeaders(u, { camunda, ...(aliases.lookup(u) || {}) }));
+      const url = res.config.url.replace(/^http/, 'ws') + '/agentic?token=x';
+      assert.equal(await connectOnce(transport, url), 'open');
+      // Background rediscovery while live: a miss/no-alias config and a moved hub.
+      aliases.record({ url: res.config.url });
+      aliases.record(null);
+      aliases.record({ url: `http://127.0.0.2:${stub.port}/x`, authUrl: `http://${host}/x` });
+      assert.equal(await connectOnce(transport, url), 'open', 'reconnect after rediscovery still authed (no 401 loop)');
     });
   } finally { await stub.close(); }
 });

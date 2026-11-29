@@ -2107,7 +2107,7 @@ test('#367: a stop before adoption — a booting successor exits 0 and leaves th
   });
   const stateFile = mod.getSupervisorStateFile();
   mkdirSync(dirname(stateFile), { recursive: true });
-  const stateBody = JSON.stringify({ pid: pred.pid, socket: mod.getSupervisorSocketPath(), workers: [] });
+  const stateBody = JSON.stringify({ pid: pred.pid, socket: mod.getSupervisorSocketPath(), workers: [], repeatStopSafe: true });
   writeFileSync(stateFile, stateBody);
   const succ = spawn(process.execPath, [shim, 'nano', 'supervisor', '__daemon'], {
     env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' },
@@ -2130,6 +2130,56 @@ test('#367: a stop before adoption — a booting successor exits 0 and leaves th
   // A successor-only signal must not be lost: it is forwarded to the predecessor.
   assert.deepEqual(await predExited, { code: null, signal: 'SIGTERM' }, 'the stop was forwarded to the predecessor');
   assert.match(daemonLog(mod), new RegExp(`forwarded SIGTERM to predecessor pid ${pred.pid}`));
+});
+
+test('#367 review: a legacy predecessor (no repeatStopSafe, process.once handlers) is never sent a duplicate stop', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s367-legacy-'));
+  const prevHome = process.env.C8CTL_NANO_HOME;
+  const prevEntry = process.env.C8CTL_NANO_ENTRY;
+  process.env.C8CTL_NANO_HOME = HOME;
+  const shim = join(HOME, 'fake-entry.mjs');
+  writeShim(shim);
+  process.env.C8CTL_NANO_ENTRY = shim;
+  const mod = await import(pluginUrl);
+  const { spawn } = await import('node:child_process');
+  // A "predecessor" that is alive but never answers prepare-upgrade keeps the
+  // successor in its boot window (no socket, no real handlers yet).
+  const pred = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  const predExited = new Promise((r) => pred.once('exit', (code, signal) => r({ code, signal })));
+  t.after(() => {
+    try { process.kill(pred.pid, 'SIGKILL'); } catch { /* ignore */ }
+    restoreEnv('C8CTL_NANO_ENTRY', prevEntry);
+    restoreEnv('C8CTL_NANO_HOME', prevHome);
+    try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+  const stateFile = mod.getSupervisorStateFile();
+  mkdirSync(dirname(stateFile), { recursive: true });
+  const stateBody = JSON.stringify({ pid: pred.pid, socket: mod.getSupervisorSocketPath(), workers: [] });
+  writeFileSync(stateFile, stateBody);
+  const succ = spawn(process.execPath, [shim, 'nano', 'supervisor', '__daemon'], {
+    env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' },
+    stdio: 'ignore',
+  });
+  t.after(() => { try { succ.kill('SIGKILL'); } catch { /* ignore */ } });
+  const exited = new Promise((r) => succ.once('exit', (code, signal) => r({ code, signal })));
+  let booting = false;
+  for (let i = 0; i < 200 && !booting; i++) {
+    booting = /upgrade mode: waiting for the current daemon to quiesce/.test(daemonLog(mod));
+    if (!booting) await sleep(50);
+  }
+  assert.ok(booting, 'the successor is in its boot window');
+  succ.kill('SIGTERM'); // the service anchor forwards a stop
+  const res = await exited;
+  assert.deepEqual(res, { code: 0, signal: null }, 'exits 0 — the anchor never reads a crash');
+  assert.ok(!existsSync(mod.getSupervisorSocketPath()), 'never bound or removed the control socket');
+  assert.equal(readFileSync(stateFile, 'utf8'), stateBody, 'the predecessor state file is untouched');
+  assert.match(daemonLog(mod), /before adoption — exiting untouched/);
+  // A legacy predecessor registered `process.once`: a forwarded duplicate would
+  // kill it with no rollback, so the successor must NOT forward.
+  await sleep(300);
+  assert.equal(pred.exitCode === null && pred.signalCode === null, true, 'the legacy predecessor was not signalled');
+  assert.match(daemonLog(mod), /does not advertise repeat-safe stop handlers — not forwarding SIGTERM/);
 });
 
 test('#367: a stop during the handover with a worker down — rollback stops the fleet without respawning it', async (t) => {

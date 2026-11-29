@@ -17382,8 +17382,15 @@ function runningSupervisor() {
  * (e.g. `version`, `logFile`) can be added to one builder but silently dropped by
  * another, which is exactly how earlier rounds lost `version` and then `logFile`.
  */
-function supervisorDaemonDescriptor({ pid, startedAt, version, socket, logFile }) {
-  return { pid, startedAt, version, socket, logFile };
+function supervisorDaemonDescriptor({ pid, startedAt, version, socket, logFile, repeatStopSafe }) {
+  // #367 review: `repeatStopSafe` advertises that this daemon's stop handlers
+  // are persistent (`process.on`) and idempotent, so a duplicate stop signal is
+  // harmless. A booting successor forwards a stop to its predecessor ONLY when
+  // the predecessor advertised it: a legacy daemon registered `process.once`,
+  // so a second signal would hit the default action and kill it mid-handover.
+  // Passed through (never defaulted) so a legacy state file synthesized via
+  // `statusFromState` cannot be mis-stamped as repeat-safe.
+  return { pid, startedAt, version, socket, logFile, ...(repeatStopSafe === true ? { repeatStopSafe: true } : {}) };
 }
 
 /** Synthesize a state-file-shaped object from a live `status` response. */
@@ -17394,6 +17401,7 @@ function stateFromStatus(res, socketPath) {
     version: res.daemon?.version,
     socket: res.daemon?.socket || socketPath,
     logFile: res.daemon?.logFile,
+    ...(res.daemon?.repeatStopSafe === true ? { repeatStopSafe: true } : {}),
     // #309 review: carry the daemon's in-flight upgrade block so a stop client
     // can see the handoff (and the successor's pid) even when it connected to
     // the PREDECESSOR just before the socket flipped.
@@ -17667,6 +17675,7 @@ async function runSupervisorDaemon() {
   // (`rolling <from> → <to>`), mirroring the worker-roll visibility.
   const upgradeMode = process.env.NANO_SUPERVISOR_UPGRADE === '1';
   let predecessorPid = null;
+  let predecessorRepeatStopSafe = false;
   let upgradeFromVersion = null;
   let upgradeStartedMs = null;
   // #331 review: the final quiesce snapshot the successor VALIDATED before
@@ -17680,11 +17689,16 @@ async function runSupervisorDaemon() {
   // the successor gone, rolls back and performs the stop it deferred.
   // A signal sent ONLY to this successor (e.g. directly to its pid) would never
   // reach the predecessor, which then rolls back with no deferred stop and keeps
-  // the fleet running — so forward it to the live predecessor first. Its stop
-  // handlers are persistent (`process.on`) and idempotent while quiesced, so a
-  // duplicate from the service anchor is harmless.
+  // the fleet running — so forward it to the live predecessor first, but ONLY
+  // when the predecessor advertised `repeatStopSafe` (persistent, idempotent
+  // `process.on` stop handlers), so a duplicate from the service anchor is
+  // harmless. A legacy predecessor used `process.once`: a forwarded duplicate
+  // would hit the default action and kill it without rollback or cleanup, so
+  // it is never forwarded to (the pre-forwarding behaviour is kept).
   const bootStopHandler = (sig) => {
-    if (predecessorPid && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
+    if (predecessorPid && predecessorPid !== process.pid && !predecessorRepeatStopSafe) {
+      dlogBoot(`upgrade mode: predecessor pid ${predecessorPid} does not advertise repeat-safe stop handlers — not forwarding ${sig}`);
+    } else if (predecessorPid && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
       try {
         process.kill(predecessorPid, sig);
         dlogBoot(`upgrade mode: forwarded ${sig} to predecessor pid ${predecessorPid}`);
@@ -17710,6 +17724,7 @@ async function runSupervisorDaemon() {
         break;
       }
       predecessorPid = st.pid;
+      predecessorRepeatStopSafe = st.repeatStopSafe === true;
       upgradeFromVersion = typeof st.version === 'string' ? st.version : null;
       // Ask the old daemon to stop accepting new control connections. An old
       // daemon that predates #309 answers `unknown op` — refuse to upgrade from
@@ -17908,7 +17923,7 @@ async function runSupervisorDaemon() {
     try {
       writeSupervisorState({
         ...supervisorDaemonDescriptor({
-          pid: process.pid, startedAt, version: daemonVersion, socket: socketPath, logFile: daemonLogFile,
+          pid: process.pid, startedAt, version: daemonVersion, socket: socketPath, logFile: daemonLogFile, repeatStopSafe: true,
         }),
         ...(currentUpgradeBlock() ? { upgrade: currentUpgradeBlock() } : {}),
         workers: [...workers.values()].map((w) => ({
@@ -18748,7 +18763,7 @@ async function runSupervisorDaemon() {
   const statusFrame = (final, pub) => ({
     ok: true,
     type: 'status',
-    daemon: supervisorDaemonDescriptor({ pid: process.pid, startedAt, version: daemonVersion, socket: socketPath, logFile: daemonLogFile }),
+    daemon: supervisorDaemonDescriptor({ pid: process.pid, startedAt, version: daemonVersion, socket: socketPath, logFile: daemonLogFile, repeatStopSafe: true }),
     // The plugin version currently ON DISK (re-read each call), so `status` can
     // flag when a `nano update` has advanced the code past the running daemon —
     // i.e. a `supervisor reload` would adopt new worker code (and a daemon

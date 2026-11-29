@@ -17478,13 +17478,13 @@ const SUPERVISOR_PENDING_STOP_FILE = 'supervisor-stop-pending.json';
 function getSupervisorPendingStopFile() {
   return join(getStateHome(), SUPERVISOR_PENDING_STOP_FILE);
 }
-export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null } = {}) {
+export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   try {
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, at: new Date().toISOString() }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(tmp, target);
     return true;
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
@@ -17499,7 +17499,7 @@ export function readSupervisorPendingStop(successorPid, { predecessorPid } = {})
     if (!rec || rec.successorPid !== successorPid) return null;
     if (predecessorPid !== undefined && rec.predecessorPid !== predecessorPid) return null;
     const signal = ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(rec.signal) ? rec.signal : 'SIGTERM';
-    return { signal, force: rec.force !== false };
+    return { signal, force: rec.force !== false, clearFleet: rec.clearFleet === true };
   } catch { return null; }
 }
 /** Remove the record; with `successorPid`, only when it is that successor's. */
@@ -18180,7 +18180,7 @@ async function runSupervisorDaemon() {
       // path removes workers one by one, and a SIGTERM (host shutdown) must
       // leave the record intact so the next daemon start restores it. An
       // explicit `stop` erases it itself (control-socket `stop` op).
-      if (!shuttingDown && !fleetRestoring) writeDesiredFleet();
+      if (!shuttingDown && !fleetRestoring && !fleetCleared) writeDesiredFleet();
       return true;
     } catch (err) {
       // Best effort for routine writes, but REPORTED: the forced quiesce
@@ -19063,7 +19063,7 @@ async function runSupervisorDaemon() {
     // (handoff not yet retired) RECORDS the stop first, so if this process dies
     // before the predecessor retires, the predecessor's rollback performs the
     // stop instead of reviving the fleet.
-    if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force, predecessorPid });
+    if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force, predecessorPid, clearFleet: fleetCleared });
     // Let any in-flight mutation finish before we snapshot the worker set, so
     // an add/restart racing the shutdown can't leave an orphaned child behind.
     try { await opQueue; } catch { /* mutation already logged */ }
@@ -19300,7 +19300,11 @@ async function runSupervisorDaemon() {
     const recordedStop = readSupervisorPendingStop(deadSuccessorPid, { predecessorPid: process.pid });
     if (recordedStop) {
       dlog(`daemon upgrade rollback: successor pid ${deadSuccessorPid} recorded a ${recordedStop.signal} stop — performing it instead of reviving the fleet`);
-      if (!pendingUpgradeStop) pendingUpgradeStop = recordedStop;
+      if (!pendingUpgradeStop) pendingUpgradeStop = { signal: recordedStop.signal, force: recordedStop.force };
+      // #367 review: an explicit `stop` (no --keep-fleet) on the successor erased
+      // the desired fleet; keep that intent so neither the rollback persist() nor
+      // the shutdown below recreates fleet.json.
+      if (recordedStop.clearFleet) { fleetCleared = true; clearFleetState(); dlog('daemon upgrade rollback: the recorded stop cleared the desired fleet — keeping it cleared'); }
       clearSupervisorPendingStop();
     }
     // #367: a stop deferred during the handover is performed below — never

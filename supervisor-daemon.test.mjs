@@ -2354,6 +2354,27 @@ test('#367 escalation: a stop recorded by a successor that dies before the prede
   assert.equal(mod.readSupervisorPendingStop(succ.pid), null, 'the record is consumed');
 });
 
+// #367 review: an explicit `stop` (no --keep-fleet) on the successor erased
+// fleet.json; a rollback that performs the recorded stop must keep it erased.
+test('#367 review: a recorded clear-fleet stop keeps fleet.json erased through the rollback', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 's367-clr');
+  const { mod, oldPid, workerPid, HOME } = ctx;
+  const { spawn } = await import('node:child_process');
+  const succ = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  ctx.cleanup.push(() => { try { process.kill(succ.pid, 'SIGKILL'); } catch { /* ignore */ } });
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: succ.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true);
+  assert.equal(mod.recordSupervisorPendingStop({ successorPid: succ.pid, signal: 'SIGTERM', predecessorPid: oldPid, clearFleet: true }), true);
+  rmSync(join(HOME, 'fleet.json'), { force: true }); // the successor's explicit stop erased it
+  process.kill(workerPid, 'SIGKILL');
+  await sleep(200);
+  process.kill(succ.pid, 'SIGKILL');
+  assert.ok(await waitGone(oldPid), 'the predecessor performs the stop and exits');
+  assert.match(daemonLog(mod), /the recorded stop cleared the desired fleet/);
+  assert.ok(!existsSync(join(HOME, 'fleet.json')), 'fleet.json is not recreated');
+});
+
 test('#367 escalation: a pending-stop record is keyed to its successor pid', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s367-recpid-'));
   const prev = process.env.C8CTL_NANO_HOME;
@@ -2361,7 +2382,7 @@ test('#367 escalation: a pending-stop record is keyed to its successor pid', asy
   try {
     const mod = await import(pluginUrl);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 4242, signal: 'SIGINT', force: false }), true);
-    assert.deepEqual(mod.readSupervisorPendingStop(4242), { signal: 'SIGINT', force: false });
+    assert.deepEqual(mod.readSupervisorPendingStop(4242), { signal: 'SIGINT', force: false, clearFleet: false });
     assert.equal(mod.readSupervisorPendingStop(4243), null, 'another successor never inherits it');
     mod.clearSupervisorPendingStop();
     assert.equal(mod.readSupervisorPendingStop(4242), null);
@@ -2376,7 +2397,7 @@ test('#367 escalation: a stale pending-stop record never matches a later handove
     const mod = await import(pluginUrl);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100 }), true);
     assert.equal(mod.readSupervisorPendingStop(4242, { predecessorPid: 200 }), null, 'a different predecessor ignores the stale record');
-    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }), { signal: 'SIGTERM', force: true });
+    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }), { signal: 'SIGTERM', force: true, clearFleet: false });
     mod.clearSupervisorPendingStop({ successorPid: 9999 });
     assert.notEqual(mod.readSupervisorPendingStop(4242), null, 'a scoped clear leaves another successor\'s record');
     mod.clearSupervisorPendingStop({ successorPid: 4242 });

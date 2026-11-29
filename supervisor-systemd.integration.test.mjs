@@ -22,9 +22,9 @@
 // the main process exits — a scheduled restart is visible as
 // `activating`/`auto-restart` the moment the unit leaves `active`, so no
 // RestartSec wall-clock wait is needed to observe it. Stop-during-upgrade is
-// pinned by holding the handover open: an idle stand-in worker never acks the
-// watchdog retarget, so the successor waits (bounded by
-// NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS) while the stop is issued.
+// pinned by holding the handover open: the idle stand-in worker withholds its
+// watchdog-retarget ack until the test releases it, so the successor keeps the
+// handoff open while the stop is issued.
 //
 // Opt-in: runs only when NANO_SYSTEMD_IT=1 on Linux with a reachable
 // `systemctl --user` (the CI `systemd-it` job). Everywhere else it is skipped,
@@ -62,11 +62,11 @@ async function until(what, fn, { timeoutMs = 30_000, everyMs = 100 } = {}) {
 
 // The fake "c8ctl entry": the real plugin for every `nano supervisor …` verb
 // (install / __service / __daemon / upgrade / stop / uninstall), and an idle
-// worker stand-in for `nano work` that arms the real parent-death watchdog but
-// deliberately NEVER acks a watchdog retarget — so an upgrade handover stays
-// open until NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, giving the
+// worker stand-in for `nano work` that arms the real parent-death watchdog and
+// withholds its watchdog-retarget ack until released — so an upgrade handover stays
+// open until the test releases it, giving the
 // stop-during-upgrade scenarios a deterministic window.
-function writeEntry(path) {
+function writeEntry(path, releaseAckPath) {
   writeFileSync(path, [
     `const argv = process.argv.slice(2);`,
     `if (argv[0] === 'nano' && argv[1] === 'work') {`,
@@ -77,13 +77,13 @@ function writeEntry(path) {
     // the '<activity>.upgrade' sidecar) or a graceful DRAIN (a stop: idle, so
     // exit at once). A retarget is GATED: the stand-in acks it (re-arms the real
     // watchdog at the successor and stamps 'watchdogPid', as the real worker
-    // does) only once the test creates NANO_IT_RELEASE_ACK — so the handover is
+    // does) only once the test creates the release-ack file — so the handover is
     // held open for exactly as long as the test needs to land a stop inside it.
     `  process.on('SIGUSR2', async () => {`,
     `    const fs = await import('node:fs'); const f = process.env.NANO_SUPERVISOR_ACTIVITY_FILE;`,
     `    let up = 0; try { up = Number.parseInt(fs.readFileSync(f + '.upgrade', 'utf8').trim(), 10); } catch {}`,
     `    if (!(up > 0)) process.exit(0);`,
-    `    while (!fs.existsSync(process.env.NANO_IT_RELEASE_ACK)) await new Promise((r) => setTimeout(r, 50));`,
+    `    while (!fs.existsSync(${JSON.stringify(releaseAckPath)})) await new Promise((r) => setTimeout(r, 50));`,
     `    if (wd && wd.retarget(up)) { try { fs.rmSync(f + '.upgrade', { force: true }); fs.writeFileSync(f, JSON.stringify({ pid: process.pid, readyAt: Date.now(), signalReadyAt: Date.now(), jobs: [], watchdogPid: wd.watchedPid() })); } catch {} }`,
     `  });`,
     `  try { const fs = await import('node:fs'); const p = await import('node:path'); const f = process.env.NANO_SUPERVISOR_ACTIVITY_FILE; if (f) { fs.mkdirSync(p.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify({ pid: process.pid, readyAt: Date.now(), signalReadyAt: Date.now(), jobs: [] })); } } catch {}`,
@@ -100,13 +100,14 @@ function writeEntry(path) {
 async function setup(t) {
   const W = mkdtempSync(join(tmpdir(), 'c8ctl-sysd-it-'));
   const entry = join(W, 'entry.mjs');
-  writeEntry(entry);
+  // Baked into the entry, not passed via env: the installed unit forwards only a
+  // curated env (supervisorServiceEnv), so test-only variables never reach the
+  // daemon or its workers.
+  writeEntry(entry, join(W, 'release-ack'));
   const env = {
     ...process.env,
     C8CTL_NANO_HOME: join(W, 'home'),
     C8CTL_NANO_ENTRY: entry,
-    NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS: '30000',
-    NANO_IT_RELEASE_ACK: join(W, 'release-ack'),
   };
   delete env.C8CTL_NANO_SERVICE_DIR; // the real ~/.config/systemd/user, which systemd reads
   delete env.NANO_TEST_RUNNER_PID;
@@ -135,7 +136,7 @@ async function setup(t) {
   };
   const anchorFile = join(env.C8CTL_NANO_HOME, 'supervisor-service-anchor.json');
   const anchor = () => { try { return JSON.parse(readFileSync(anchorFile, 'utf8')); } catch { return null; } };
-  const releaseAck = (on) => { if (on) writeFileSync(env.NANO_IT_RELEASE_ACK, '1'); else rmSync(env.NANO_IT_RELEASE_ACK, { force: true }); };
+  const releaseAck = (on) => { if (on) writeFileSync(join(W, 'release-ack'), '1'); else rmSync(join(W, 'release-ack'), { force: true }); };
   return { releaseAck, W, env, cli, cliAsync, unit, props, anchor };
 }
 

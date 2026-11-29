@@ -31,6 +31,9 @@ import {
   buildSystemdUserUnit,
   shouldWarnSshTeardown,
   ensureLaunchAgentStarted,
+  chooseUpgradeHandover,
+  upgradeRefusalMessage,
+  runSupervisorServiceAnchor,
 } from './c8ctl-plugin.js';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -134,7 +137,7 @@ test('buildLaunchAgentPlist: runs __daemon, RunAtLoad, crash-only KeepAlive', ()
   });
   assert.match(plist, /<key>Label<\/key>\s*<string>io\.test\.sup<\/string>/);
   // ProgramArguments carries the full argv to `nano supervisor __daemon`.
-  for (const a of ['/usr/local/bin/node', '/opt/c8ctl/index.js', 'nano', 'supervisor', '__daemon']) {
+  for (const a of ['/usr/local/bin/node', '/opt/c8ctl/index.js', 'nano', 'supervisor', '__service']) {
     assert.ok(plist.includes(`<string>${a}</string>`), `expected arg ${a}`);
   }
   assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
@@ -153,7 +156,7 @@ test('buildSystemdUserUnit: __daemon ExecStart, crash-only restart, default.targ
     entry: '/opt/c8ctl/index.js',
     env: { PATH: '/usr/bin', C8CTL_NANO_HOME: '/state' },
   });
-  assert.match(unit, /ExecStart=\/usr\/bin\/node \/opt\/c8ctl\/index\.js nano supervisor __daemon/);
+  assert.match(unit, /ExecStart=\/usr\/bin\/node \/opt\/c8ctl\/index\.js nano supervisor __service/);
   assert.match(unit, /Restart=on-failure/);
   assert.match(unit, /WantedBy=default\.target/);
   // #351: only the daemon gets SIGTERM (it stops its workers in order) and
@@ -171,7 +174,7 @@ test('buildSystemdUserUnit: quotes/escapes paths and env values with whitespace 
     env: { WS: '/home/a b/state', PCT: 'a%b', PATH: '/usr/bin' },
   });
   // ExecStart args with whitespace are double-quoted; the trailing fixed args stay bare.
-  assert.match(unit, /ExecStart="\/opt\/node runtime\/bin\/node" "\/opt\/c8 ctl\/index\.js" nano supervisor __daemon/);
+  assert.match(unit, /ExecStart="\/opt\/node runtime\/bin\/node" "\/opt\/c8 ctl\/index\.js" nano supervisor __service/);
   // A value with whitespace quotes the whole KEY=VALUE assignment.
   assert.match(unit, /Environment="WS=\/home\/a b\/state"/);
   // A literal % is doubled so systemd never treats it as a specifier.
@@ -288,4 +291,101 @@ test('serviceDirOverride resolves a relative override to an absolute path (issue
   const p = serviceDirOverride({ C8CTL_NANO_SERVICE_DIR: './services' });
   assert.ok(p.startsWith('/') || /^[A-Za-z]:\\/.test(p), p);
   assert.equal(serviceDirOverride({}), null);
+});
+
+// ---- issue #361: upgrade handover under an installed service ---------------
+
+test('chooseUpgradeHandover: no service installed keeps the detached upgrade', () => {
+  assert.equal(chooseUpgradeHandover({ installed: false, usesAnchor: false, anchor: null, runningPid: 10 }), 'detached');
+});
+
+test('chooseUpgradeHandover: installed anchor that owns the daemon hands over via the service', () => {
+  const alive = () => true;
+  assert.equal(chooseUpgradeHandover({ installed: true, usesAnchor: true, anchor: { pid: 5, child: 10 }, runningPid: 10, isAlive: alive }), 'service');
+});
+
+test('chooseUpgradeHandover: installed service refuses when the daemon is not under its anchor', () => {
+  const alive = () => true;
+  // Legacy unit (runs __daemon directly).
+  assert.equal(chooseUpgradeHandover({ installed: true, usesAnchor: false, anchor: null, runningPid: 10, isAlive: alive }), 'refuse');
+  // No / dead anchor (daemon was started outside the service).
+  assert.equal(chooseUpgradeHandover({ installed: true, usesAnchor: true, anchor: null, runningPid: 10, isAlive: alive }), 'refuse');
+  assert.equal(chooseUpgradeHandover({ installed: true, usesAnchor: true, anchor: { pid: 5, child: 10 }, runningPid: 10, isAlive: () => false }), 'refuse');
+  // Anchor alive but its child is a different daemon (e.g. an earlier detached upgrade).
+  assert.equal(chooseUpgradeHandover({ installed: true, usesAnchor: true, anchor: { pid: 5, child: 11 }, runningPid: 10, isAlive: alive }), 'refuse');
+});
+
+test('upgradeRefusalMessage: explains the problem and the fix', () => {
+  const linux = upgradeRefusalMessage({ usesAnchor: false, platform: 'linux' });
+  assert.match(linux, /supervisor install/);
+  assert.match(linux, /systemctl --user start/);
+  const mac = upgradeRefusalMessage({ usesAnchor: true, platform: 'darwin' });
+  assert.match(mac, /launchctl kickstart/);
+});
+
+function fakeChildFactory() {
+  const spawned = [];
+  let next = 100;
+  const spawnFn = (exec, args, opts) => {
+    const handlers = {};
+    const c = {
+      pid: next++, args, env: opts.env, killed: [],
+      on(ev, fn) { handlers[ev] = fn; return c; },
+      kill(sig) { c.killed.push(sig); },
+      emitExit(code, signal = null) { handlers.exit?.(code, signal); },
+    };
+    spawned.push(c);
+    return c;
+  };
+  return { spawned, spawnFn };
+}
+
+function fakeProc() {
+  const handlers = {};
+  return { pid: 42, on(sig, fn) { handlers[sig] = fn; }, emit(sig) { handlers[sig]?.(); } };
+}
+
+test('runSupervisorServiceAnchor: upgrade successor keeps the service alive; last child exit code propagates', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const anchorFile = join(mkdtempSync(join(tmpdir(), 'anchor-')), 'a.json');
+  const { spawned, spawnFn } = fakeChildFactory();
+  const proc = fakeProc();
+  const exits = [];
+  await runSupervisorServiceAnchor({ invocation: { exec: 'node', entry: 'e.js' }, spawn: spawnFn, anchorFile, exit: (c) => exits.push(c), process: proc });
+  assert.equal(spawned.length, 1);
+  assert.deepEqual(spawned[0].args.slice(-3), ['nano', 'supervisor', '__daemon']);
+  let a = JSON.parse(readFileSync(anchorFile, 'utf8'));
+  assert.equal(a.pid, 42); assert.equal(a.child, spawned[0].pid);
+
+  // Upgrade: SIGUSR2 spawns a successor in upgrade mode, under the anchor.
+  proc.emit('SIGUSR2');
+  assert.equal(spawned.length, 2);
+  assert.equal(spawned[1].env.NANO_SUPERVISOR_UPGRADE, '1');
+  a = JSON.parse(readFileSync(anchorFile, 'utf8'));
+  assert.equal(a.child, spawned[1].pid);
+
+  // Old daemon hands over and exits 0 — the anchor (service main process) stays up.
+  spawned[0].emitExit(0);
+  assert.deepEqual(exits, []);
+
+  // A stop forwards SIGTERM to the live daemon; a crash code reaches the service.
+  proc.emit('SIGTERM');
+  assert.deepEqual(spawned[1].killed, ['SIGTERM']);
+  spawned[1].emitExit(3);
+  assert.deepEqual(exits, [3]);
+});
+
+test('runSupervisorServiceAnchor: a failed successor falls back to tracking the predecessor', async () => {
+  const { mkdtempSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const anchorFile = join(mkdtempSync(join(tmpdir(), 'anchor-')), 'a.json');
+  const { spawned, spawnFn } = fakeChildFactory();
+  const proc = fakeProc();
+  const exits = [];
+  await runSupervisorServiceAnchor({ invocation: { exec: 'node', entry: 'e.js' }, spawn: spawnFn, anchorFile, exit: (c) => exits.push(c), process: proc });
+  proc.emit('SIGUSR2');
+  spawned[1].emitExit(1);
+  assert.deepEqual(exits, []);
+  assert.equal(JSON.parse(readFileSync(anchorFile, 'utf8')).child, spawned[0].pid);
 });

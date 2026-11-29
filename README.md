@@ -1453,27 +1453,30 @@ the fleet untouched, so a failed upgrade never strands the workers.
 - **Not supported on Windows** (the watchdog retarget relies on `SIGUSR2`,
   which Windows cannot deliver) — use `supervisor stop` + `start` there, as
   before.
-- **Installed services (`supervisor install`).** The upgrade spawns the
-  successor as a **detached process in the invoking session**, not under
-  launchd/systemd. Two consequences follow. First, the successor is no longer
-  service-supervised: on macOS-over-SSH it loses the logout protection the
-  LaunchAgent provided, and under systemd the old unit's clean (exit 0) handover
-  does NOT trigger a service restart (the generated units use crash-only
-  policies — `Restart=on-failure` / `KeepAlive={SuccessfulExit:false}` — so a
-  successful exit correctly stays down). Second, the service's supervision of
-  the fleet is suspended until you re-establish it. **After upgrading a
-  service-managed daemon, re-run `c8ctl nano supervisor install`** (or
-  `stop` + `start`) to bring the new-code daemon back under the service. A
-  fully service-owned handoff (systemd `NOTIFY` / socket activation) is a
-  possible future increment; today the upgrade is a session-level operation.
-  Because the successor starts in the **invoking session**, upgrading over SSH
-  on macOS also hands it your SSH session environment (`SSH_*`, any exported
-  tokens), which it then passes to every worker, agent job and test run it
-  spawns. So **right after upgrading a service-managed daemon, run
-  `c8ctl nano supervisor stop && c8ctl nano supervisor start`** (start
-  kickstarts the installed agent with its curated env), and verify with the
-  `ps eww` check under *Surviving SSH logout* below. (Making `upgrade` hand over
-  to the service itself — kickstarting the agent — is the better long-term fix.)
+- **Installed services (`supervisor install`) — issue #361.** The installed
+  launchd/systemd service runs a small **service anchor**
+  (`nano supervisor __service`) as its main process, and the anchor runs the
+  daemon as its child. With a service installed, `supervisor upgrade` asks the
+  anchor (via `SIGUSR2`) to start the successor, so the successor lands **under
+  the service** (in the systemd unit's cgroup / the LaunchAgent's job, with the
+  service's curated env). The old daemon's clean exit after the handover does
+  not end the service — the anchor keeps running with the successor as its
+  child, so `systemctl --user is-active` stays `active`, workers are adopted
+  (not restarted), and busy jobs keep running. The anchor exits only when its
+  last daemon exits, with that daemon's status, so a crash is still restarted
+  (`Restart=on-failure` / `KeepAlive={SuccessfulExit:false}`) and a clean
+  `supervisor stop` still stays down.
+
+  If a service is installed but the running daemon is **not** under its anchor
+  — a unit installed before this change (it runs `__daemon` directly), or a
+  daemon started outside the service (for example by an older detached
+  upgrade) — `supervisor upgrade` **refuses** and prints the fix:
+  `c8ctl nano supervisor install` (or `supervisor stop --keep-fleet` followed by
+  `systemctl --user start <unit>` / `launchctl kickstart gui/$UID/<label>`).
+  That one-off migration restarts the workers, so do it while they are idle;
+  every later upgrade hands over in place. With **no** service installed the
+  upgrade keeps the detached behaviour: the successor is a detached process in
+  the invoking session.
 - **Worker log piping across the swap.** With log capping on (the default),
   each worker's stdout/stderr is piped through the daemon that spawned it. A
   daemon upgrade adopts a worker by pid but cannot inherit that pipe, so output

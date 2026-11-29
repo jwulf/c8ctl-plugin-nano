@@ -534,11 +534,17 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   descriptor, the persisted state, and the socket-unreachable fallback, and
   `supervisor status` renders it as `upgrade: rolling <from> → <to>` — the same
   visibility as the worker roll. Unix-only (the watchdog retarget relies on
-  SIGUSR2); on Windows use `supervisor stop` + `start`. A daemon running under an
-  installed launchd/systemd service is restarted by that service's KeepAlive after
-  the handoff — the relaunched daemon re-adopts the fleet from the state file, so
-  the upgrade still lands (on the new code, since the service re-executes the
-  on-disk plugin). `status` surfaces a code update the running daemon hasn't
+  SIGUSR2); on Windows use `supervisor stop` + `start`. **Installed services
+  (issue #361):** the launchd/systemd service runs a **service anchor**
+  (`nano supervisor __service`, `runSupervisorServiceAnchor`) as its main process,
+  which runs `__daemon` as its child. With a service installed, the CLI does NOT
+  spawn a detached successor — it SIGUSR2s the anchor (pid/child in
+  `supervisor-service-anchor.json`), which spawns the successor in-service; the
+  old daemon's exit 0 doesn't end the service, and the anchor exits only when its
+  last daemon exits, with that status (crash-restart / clean-stop semantics kept).
+  `chooseUpgradeHandover` picks `detached` (no service) / `service` (anchor owns
+  the running daemon) / `refuse` (legacy `__daemon` unit, or daemon outside the
+  anchor) — refuse prints the `supervisor install` migration. `status` surfaces a code update the running daemon hasn't
   adopted: the frame carries `pluginVersion` (the version on disk, re-read each
   call) alongside the daemon's running `version`, and the render flags "update
   available — run `supervisor reload` … and `supervisor upgrade`" when they

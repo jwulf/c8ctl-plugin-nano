@@ -17579,6 +17579,21 @@ export function recordSupervisorPendingStop(opts = {}) {
   // clear-fleet or force record. Readers merge intents monotonically.
   return writePendingStopIntent(opts);
 }
+/**
+ * #373 review: during an open handoff (this daemon is the successor and its
+ * predecessor is alive) a socket `stop` is only safe to acknowledge once its
+ * intent is durable on disk; otherwise a rollback could recreate the fleet.
+ * Returns `{ ok: true }` when no handoff is open or the intent persisted, and
+ * `{ ok: false, error }` when the write failed — the caller must then refuse
+ * the stop without latching shutdown or erasing the fleet.
+ */
+export function guardHandoffStop({ predecessorPid, selfPid, isAlive, record, force, clearFleet }) {
+  if (predecessorPid == null || predecessorPid === selfPid || !isAlive(predecessorPid)) return { ok: true, persisted: false };
+  let ok = false;
+  try { ok = record({ successorPid: selfPid, signal: 'SIGTERM', force, predecessorPid, clearFleet }) === true; } catch { ok = false; }
+  if (ok) return { ok: true, persisted: true };
+  return { ok: false, error: `could not persist the stop intent during the daemon upgrade handoff (predecessor pid ${predecessorPid} still alive) — stop refused so a rollback cannot recreate the fleet; retry once the handoff completes` };
+}
 /** The recorded stop for `successorPid` (null when none / another pid's / unreadable). */
 // When `predecessorPid` is given the record must also name it: a stale record
 // (left by an earlier handover that never reached its clear) cannot match a
@@ -19675,6 +19690,11 @@ async function runSupervisorDaemon() {
           // `draining` here — a force stop arriving during a graceful drain must
           // leave `draining === true` so shutdown()'s escalation branch fires,
           // and a graceful stop during a force stop must not flip it back.
+          // #373 review: persist the handoff stop intent FIRST and refuse the
+          // stop when that write fails — acknowledging a stop we could not make
+          // durable would let a predecessor rollback recreate the fleet.
+          const handoffGuard = guardHandoffStop({ predecessorPid, selfPid: process.pid, isAlive: isPidAlive, record: recordSupervisorPendingStop, force, clearFleet: req.keepFleet !== true });
+          if (!handoffGuard.ok) { dlog(handoffGuard.error); sock.write(encodeFrame({ ok: false, error: handoffGuard.error, final: true })); break; }
           if (!shutdownStarted && !shuttingDown) {
             shuttingDown = true;
             draining = !force;
@@ -19688,9 +19708,7 @@ async function runSupervisorDaemon() {
           // included — BEFORE erasing anything, so if this daemon dies in the
           // window before shutdown() runs, the predecessor's rollback performs
           // the stop and keeps the fleet erased instead of recreating it.
-          if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
-            recordSupervisorPendingStop({ successorPid: process.pid, signal: 'SIGTERM', force, predecessorPid, clearFleet: req.keepFleet !== true });
-          }
+          // (Persisted above by guardHandoffStop, before anything was latched.)
           if (req.keepFleet !== true) { fleetCleared = true; clearFleetState(); dlog('explicit stop — desired fleet cleared'); }
           else dlog('explicit stop (--keep-fleet) — desired fleet kept for the next start');
           attachClients.add(sock);

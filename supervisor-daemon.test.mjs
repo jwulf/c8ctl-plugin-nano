@@ -2630,3 +2630,31 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
     assert.deepEqual(mod.readSupervisorPendingStop(11, { predecessorPid: 3 }), { signal: 'SIGTERM', force: true, clearFleet: true });
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#373 review: a failed stop-intent write during a handoff refuses the stop (never acknowledged)', async () => {
+  const { mkdtempSync, writeFileSync: wf } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 's373-fail-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  const mod = await import('./c8ctl-plugin.js');
+  try {
+    const alive = () => true;
+    // Injected failing writer (returns false) and a throwing writer are both refusals.
+    let r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: () => false, force: false, clearFleet: true });
+    assert.equal(r.ok, false); assert.match(r.error, /could not persist the stop intent/);
+    r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: () => { throw new Error('EIO'); }, force: true, clearFleet: false });
+    assert.equal(r.ok, false);
+    // The real writer failing on disk (state home is a regular file) is also refused.
+    const blocker = join(dir, 'blocker'); wf(blocker, 'x');
+    process.env.C8CTL_NANO_HOME = join(blocker, 'sub');
+    r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: mod.recordSupervisorPendingStop, force: false, clearFleet: true });
+    assert.equal(r.ok, false, 'a real failing persistence write refuses the stop');
+    // No open handoff → nothing to persist, stop proceeds; successful write → ok.
+    assert.equal(mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => false, record: () => false }).ok, true);
+    assert.equal(mod.guardHandoffStop({ predecessorPid: null, selfPid: 200, isAlive: alive, record: () => false }).ok, true);
+    assert.equal(mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: () => true }).persisted, true);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

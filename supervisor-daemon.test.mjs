@@ -3639,3 +3639,44 @@ test('#386: unreadable aged lock is preserved and unreadable guard is fs-error',
     rmSync(HOME, { recursive: true, force: true });
   }
 });
+
+// #386 adversarial: an aged guard / reclaim mutex / takeover claim whose token
+// read fails (EIO) is NOT ownerless — it must never be reclaimed or replaced.
+test('#386: aged unreadable guard, reclaim mutex and takeover claim are never reclaimed', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-geio-'));
+  let restoreReader = null;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const fail = new Set();
+    restoreReader = mod.setLeakedLockTokenReader((p) => {
+      if (fail.has(p)) throw Object.assign(new Error('io'), { code: 'EIO' });
+      return fs.readFileSync(p, 'utf8');
+    });
+    const old = new Date(0);
+    // Guard.
+    const guard = join(HOME, 'x.lock.break');
+    fs.writeFileSync(guard, 'live-breaker'); fs.utimesSync(guard, old, old);
+    fail.add(guard);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 1, () => false), false);
+    assert.equal(fs.readFileSync(guard, 'utf8'), 'live-breaker', 'unreadable aged guard preserved');
+    // Reclaim mutex held by an unreadable (aged) owner: not taken over.
+    const g2 = join(HOME, 'y.lock.break');
+    fs.writeFileSync(`${g2}.reclaim`, 'live-mutex'); fs.utimesSync(`${g2}.reclaim`, old, old);
+    fail.add(`${g2}.reclaim`);
+    assert.equal(mod.reclaimDeadLockGuard(g2, 1, () => false), false);
+    assert.equal(fs.readFileSync(`${g2}.reclaim`, 'utf8'), 'live-mutex', 'unreadable aged mutex preserved');
+    // Takeover claim.
+    const claim = join(HOME, 'm.claim');
+    fs.writeFileSync(claim, 'live-claim'); fs.utimesSync(claim, old, old);
+    fail.add(claim);
+    assert.equal(mod.acquireTakeoverClaim(claim, 'mine', 1, () => false), false);
+    assert.equal(fs.readFileSync(claim, 'utf8'), 'live-claim', 'unreadable aged claim preserved');
+  } finally {
+    restoreReader?.();
+    clock?.restore();
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});

@@ -17733,7 +17733,7 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover)
   let claim = null;
   try {
     const st = statSync(mutex);
-    const token = readLockToken(mutex);
+    const token = readOwnLockTokenStrict(mutex);
     const owner = pendingStopLockOwnerPid(token);
     const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : true;
     if (!dead || lockClock.now() - st.mtimeMs <= staleMs) return false;
@@ -17743,7 +17743,7 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover)
     claim = { path: c, token: claimToken };
     if (typeof beforeTakeover === 'function') beforeTakeover();
     const now = statSync(mutex);
-    if (now.ino !== st.ino || now.dev !== st.dev || readLockToken(mutex) !== token) return false;
+    if (now.ino !== st.ino || now.dev !== st.dev || readOwnLockTokenStrict(mutex) !== token) return false;
     const mine = guardOwnerToken();
     const tmp = `${mutex}.tmp.${mine}`;
     writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
@@ -17762,7 +17762,7 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
   try { if (publishTokenFile(claimPath, token)) return true; } catch { return false; }
   try {
     const st = statSync(claimPath);
-    const seen = readLockToken(claimPath);
+    const seen = readOwnLockTokenStrict(claimPath);
     const owner = pendingStopLockOwnerPid(seen);
     if (owner != null) {
       if (owner === process.pid || isOwnerAlive(owner)) return false;
@@ -17781,7 +17781,7 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
     if (!acquireTakeoverClaim(rlock, rtoken, staleMs, isOwnerAlive, undefined, depth + 1)) return false;
     try {
       const now = statSync(claimPath);
-      if (now.ino !== st.ino || now.dev !== st.dev || readLockToken(claimPath) !== seen) return false;
+      if (now.ino !== st.ino || now.dev !== st.dev || readOwnLockTokenStrict(claimPath) !== seen) return false;
       if (typeof beforeReplace === 'function') beforeReplace();
       const tmp = `${claimPath}.tmp.${token}`;
       writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
@@ -17793,13 +17793,13 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
 function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
   try {
     const seen = statSync(guard);
-    const token = readLockToken(guard);
+    const token = readOwnLockTokenStrict(guard);
     const owner = pendingStopLockOwnerPid(token);
     if (owner != null) {
       if (owner === process.pid || isOwnerAlive(owner)) return false;
     } else if (lockClock.now() - seen.mtimeMs <= staleMs) return false;
     const now = statSync(guard);
-    if (now.ino !== seen.ino || now.dev !== seen.dev || readLockToken(guard) !== token) return false;
+    if (now.ino !== seen.ino || now.dev !== seen.dev || readOwnLockTokenStrict(guard) !== token) return false;
     if (typeof afterCheck === 'function') afterCheck();
     // Answer on #377: TAKE the dead guard by atomically renaming our own token
     // OVER it (the path never goes vacant, so no contender can O_EXCL-create a

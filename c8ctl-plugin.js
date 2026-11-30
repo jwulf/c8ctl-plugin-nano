@@ -17831,7 +17831,7 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
     let r;
     try {
       r = withLockGuard(lock, staleMs, () => {
-        if (readLockToken(lock) !== token) return false;
+        if (readOwnLockTokenStrict(lock) !== token) return false;
         if (typeof afterCheck === 'function') afterCheck();
         rmSync(lock, { force: true });
         return true;

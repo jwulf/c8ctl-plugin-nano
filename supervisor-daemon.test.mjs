@@ -2958,7 +2958,7 @@ test('#376 review: stale reclaim-mutex takeover is fenced (a live replacement mu
       beforeTakeover: () => { fs.rmSync(mutex); fs.writeFileSync(mutex, live); },
     });
     assert.equal(r, false);
-    assert.equal(fs.readFileSync(mutex, 'utf8'), live, 'live mutex restored in place');
+    assert.equal(fs.readFileSync(mutex, 'utf8'), live, 'live mutex never displaced');
     assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.startsWith('lk.break.reclaim.')), [], 'no aside leftovers');
     // a reclaimer never releases a mutex that is not its own token
     fs.rmSync(mutex);
@@ -2976,4 +2976,44 @@ test('#376 review: a persisted graceful handoff stop is not escalated by a faile
   assert.equal(mod.handoffStopPersistedCovers({ force: false }, false), true);
   assert.equal(mod.handoffStopPersistedCovers({ force: false }, true), false, 'a force upgrade not persisted still aborts');
   assert.equal(mod.handoffStopPersistedCovers({ force: true }, true), true);
+});
+
+test('#376 review: stale reclaim-mutex takeover never vacates the mutex path; empty stale mutex is recovered', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-mtx2-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    const mutex = `${guard}.reclaim`;
+    fs.writeFileSync(guard, '4242.1.dead');
+    const old = new Date(Date.now() - 60_000);
+    fs.writeFileSync(mutex, '4343.1.x'); fs.utimesSync(mutex, old, old);
+    // During the takeover window the path stays occupied: a concurrent
+    // acquirer fails O_EXCL and a concurrent takeover loses the claim.
+    let acquireCode = null; let inner = null;
+    const r = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      beforeTakeover: () => {
+        try { fs.closeSync(fs.openSync(mutex, 'wx')); } catch (e) { acquireCode = e.code; }
+        inner = mod.reclaimDeadLockGuard(guard, 5000, () => false);
+      },
+    });
+    assert.equal(r, false);
+    assert.equal(acquireCode, 'EEXIST', 'mutex never vacant during takeover');
+    assert.equal(inner, false, 'second takeover of the same stale instance loses the claim');
+    assert.equal(fs.existsSync(guard), true, 'dead guard untouched while contended');
+    assert.equal(fs.existsSync(mutex), false, 'stale mutex taken over and released');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+    // Empty (ownerless) stale mutex: recovered on the age bound.
+    fs.writeFileSync(guard, '4242.1.dead');
+    fs.writeFileSync(mutex, ''); fs.utimesSync(mutex, old, old);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+    // A fresh empty mutex is NOT taken over before the age bound.
+    fs.writeFileSync(guard, '4242.1.dead'); fs.writeFileSync(mutex, '');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    assert.equal(fs.existsSync(mutex), true);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.(claim|tmp)\./.test(n)), [], 'no claim/tmp leftovers');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });

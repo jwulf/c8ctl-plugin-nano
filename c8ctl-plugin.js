@@ -17559,36 +17559,56 @@ export function handoffStopPersistedCovers(persisted, force) {
 export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck, beforeTakeover } = {}) {
   const mutex = `${guard}.reclaim`;
   const myToken = guardOwnerToken();
-  try {
-    const fd = openSync(mutex, 'wx', 0o600);
-    try { writeFileSync(fd, myToken); } finally { closeSync(fd); }
-  } catch (err) {
-    if (err?.code === 'EEXIST') takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover);
+  let held = false;
+  try { held = publishTokenFile(mutex, myToken); } catch { return false; }
+  if (!held) {
+    takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover);
     return false;
   }
   try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck); }
   finally { try { if (readLockToken(mutex) === myToken) rmSync(mutex, { force: true }); } catch { /* best effort */ } }
 }
+// #376 review: ownership is published ATOMICALLY — the token is written to a
+// private temp file which is then hard-linked into place (link fails EEXIST
+// when held). So the mutex path never exists without its owner token, and a
+// crash can never leave an empty, ownerless mutex. Returns false on EEXIST.
+function publishTokenFile(path, token) {
+  const tmp = `${path}.tmp.${token}`;
+  writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
+  try { linkSync(tmp, path); return true; }
+  catch (err) { if (err?.code === 'EEXIST') return false; throw err; }
+  finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
+}
+// #376 review: the stale-mutex takeover NEVER vacates the mutex path. A
+// takeover first wins an O_EXCL claim keyed on the exact stale instance
+// (dev/ino/mtime), so at most one takeover acts on it; acquirers keep failing
+// EEXIST because the path stays occupied. The winner re-verifies identity and
+// then atomically renames its own freshly-published token file OVER the stale
+// mutex (rename replaces in place — no vacant window), immediately releasing it
+// (token-fenced) so normal O_EXCL acquisition resumes. A mutex with no readable
+// owner (legacy / pre-atomic-publish crash) is taken over on the age bound.
 function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover) {
+  let claim = null;
   try {
     const st = statSync(mutex);
     const token = readLockToken(mutex);
     const owner = pendingStopLockOwnerPid(token);
-    const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : false;
+    const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : true;
     if (!dead || Date.now() - st.mtimeMs <= staleMs) return false;
+    const c = `${mutex}.claim.${st.dev}-${st.ino}-${Math.trunc(st.mtimeMs)}`;
+    try { closeSync(openSync(c, 'wx', 0o600)); } catch { return false; }
+    claim = c;
     if (typeof beforeTakeover === 'function') beforeTakeover();
-    const aside = `${mutex}.${guardOwnerToken()}`;
-    renameSync(mutex, aside);
-    let ok = false;
-    try {
-      const a = statSync(aside);
-      ok = a.ino === st.ino && a.dev === st.dev && readLockToken(aside) === token;
-    } catch { ok = false; }
-    if (ok) { rmSync(aside, { force: true }); return true; }
-    // Not the file judged dead: put the live mutex back without clobbering.
-    try { linkSync(aside, mutex); rmSync(aside, { force: true }); } catch { /* leave aside; never delete a live mutex */ }
-    return false;
+    const now = statSync(mutex);
+    if (now.ino !== st.ino || now.dev !== st.dev || readLockToken(mutex) !== token) return false;
+    const mine = guardOwnerToken();
+    const tmp = `${mutex}.tmp.${mine}`;
+    writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
+    try { renameSync(tmp, mutex); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    if (readLockToken(mutex) === mine) rmSync(mutex, { force: true });
+    return true;
   } catch { return false; }
+  finally { if (claim) { try { rmSync(claim, { force: true }); } catch { /* best effort */ } } }
 }
 function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
   try {

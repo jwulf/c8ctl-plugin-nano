@@ -17929,9 +17929,57 @@ export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS
 // retried immediately; any other stat/removal error is treated as "not broken"
 // and every retry honours the deadline, so a persistent EACCES or a directory
 // squatting the lock path can never spin past `waitMs`.
-export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive } = {}) {
+export function acquirePendingStopLock(lock, token, opts = {}) {
+  return acquirePendingStopLockDiagnosed(lock, token, opts).held;
+}
+// #386: a failed acquisition is DIAGNOSED, so a filesystem error (EACCES,
+// ENOENT on the lock dir, EIO, a directory squatting the lock path…) is never
+// misreported as contention with a live holder. Returns
+// `{ held, diagnosis, holder?, error? }` where diagnosis is one of:
+//   'acquired'    — we hold the lock;
+//   'live-holder' — a well-formed lock whose holder (pid + start) is alive;
+//   'held'        — the lock exists and was not breakable (ownerless/aged-bound
+//                   or a busy break guard) but its holder is not proven live;
+//   'fs-error'    — a filesystem error prevented acquiring or inspecting the
+//                   lock; `error` carries `{ code, op, message }`.
+// The LAST observation before the deadline wins (a transient error that
+// resolves into plain contention reports contention, and vice versa).
+function lockFsError(err, op, path) {
+  return { code: err?.code ?? 'EUNKNOWN', op, path, message: String(err?.message ?? err) };
+}
+function inspectPendingStopLockHolder(lock, isOwnerAlive) {
+  let st;
+  try { st = statSync(lock); } catch (err) {
+    if (err?.code === 'ENOENT') return null; // vanished: nobody holds it
+    return { diagnosis: 'fs-error', error: lockFsError(err, 'stat', lock) };
+  }
+  if (!st.isFile()) {
+    return { diagnosis: 'fs-error', error: { code: 'EISDIR', op: 'stat', path: lock, message: `lock path is not a regular file: ${lock}` } };
+  }
+  let token;
+  try { token = readFileSync(lock, 'utf8'); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    return { diagnosis: 'fs-error', error: lockFsError(err, 'read', lock) };
+  }
+  const pid = pendingStopLockOwnerPid(token);
+  const start = pendingStopLockOwnerStart(token);
+  const holder = { pid, token };
+  if (pid != null && !isTornPendingStopLockToken(token) && !leakedPendingStopTokens.has(token)) {
+    let alive = false;
+    if (pid === process.pid) {
+      const mine = ownPidStartToken();
+      alive = !(start != null && mine != null && start !== mine);
+    } else {
+      try { alive = isOwnerAlive(pid, start) === true; } catch { alive = false; }
+    }
+    if (alive) return { diagnosis: 'live-holder', holder };
+  }
+  return { diagnosis: 'held', holder };
+}
+export function acquirePendingStopLockDiagnosed(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive } = {}) {
   if (leakedPendingStopTokens.size) retryLeakedPendingStopLocks(staleMs);
   const deadline = lockClock.now() + Math.max(0, waitMs);
+  let last = { diagnosis: 'held' };
   for (;;) {
     let r;
     try {
@@ -17942,31 +17990,60 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
         throw Object.assign(new Error('pending-stop lock held'), { code: 'EEXIST' });
       }, isOwnerAlive);
     } catch (err) {
-      if (err?.code !== 'EEXIST') return false;
+      if (err?.code !== 'EEXIST') {
+        // Publishing the guard or the lock failed for a filesystem reason —
+        // an error, never contention.
+        return { held: false, diagnosis: 'fs-error', error: lockFsError(err, 'publish', lock) };
+      }
       r = { busy: false, value: false };
     }
-    if (r.value === true) return true;
-    if (!r.busy) {
+    if (r.value === true) return { held: true, diagnosis: 'acquired' };
+    if (r.busy) {
+      last = { diagnosis: 'held', holder: null, guardBusy: true };
+    } else {
       let broke = false;
-      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }); } catch (err) { broke = err?.code === 'ENOENT'; }
+      let breakErr = null;
+      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }); } catch (err) {
+        broke = err?.code === 'ENOENT';
+        if (!broke) breakErr = err;
+      }
       if (broke && lockClock.now() < deadline) continue;
+      const seen = inspectPendingStopLockHolder(lock, isOwnerAlive);
+      if (seen) last = seen;
+      else if (breakErr) last = { diagnosis: 'fs-error', error: lockFsError(breakErr, 'break', lock) };
     }
-    if (lockClock.now() >= deadline) return false;
+    if (lockClock.now() >= deadline) return { held: false, ...last };
     lockClock.sleep(10);
   }
 }
+/** Human-readable one-liner for an acquisition diagnosis (#386). */
+export function describePendingStopLockFailure(lock, d) {
+  if (d?.diagnosis === 'fs-error') return `pending-stop lock ${lock}: filesystem error ${d.error?.code} during ${d.error?.op}: ${d.error?.message}`;
+  if (d?.diagnosis === 'live-holder') return `could not acquire the pending-stop lock ${lock}: held by live pid ${d.holder?.pid}`;
+  return `could not acquire the pending-stop lock ${lock}: lock held${d?.guardBusy ? ' (break guard busy)' : ''}`;
+}
 // Runs `fn` ONLY while holding the lock. If the lock cannot be acquired within
 // `waitMs`, `fn` is NOT run (no unowned mutation of the shared record); instead
-// `onTimeout()` runs (default: throw) so callers can preserve their intent
-// without touching the shared file.
-export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout } = {}) {
+// `onTimeout(diagnosis)` runs (default: throw) so callers can preserve their
+// intent without touching the shared file. #386: a FILESYSTEM error is reported
+// as an error, not contention — `onError(diagnosis)` runs when given (else
+// `onTimeout`, so intent preservation still happens), and the default throw
+// carries `code: 'ELOCKFS'` + the underlying `cause` code instead of the
+// contention message.
+export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout, onError } = {}) {
   const lock = `${getSupervisorPendingStopFile()}.lock`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced below */ }
   const token = pendingStopLockToken();
-  const held = acquirePendingStopLock(lock, token, { waitMs, staleMs });
-  if (!held) {
-    if (typeof onTimeout === 'function') return onTimeout();
-    throw new Error('could not acquire the pending-stop lock');
+  const d = acquirePendingStopLockDiagnosed(lock, token, { waitMs, staleMs });
+  if (!d.held) {
+    if (d.diagnosis === 'fs-error') {
+      getLogger().warn?.(describePendingStopLockFailure(lock, d));
+      if (typeof onError === 'function') return onError(d);
+      if (typeof onTimeout === 'function') return onTimeout(d);
+      throw Object.assign(new Error(describePendingStopLockFailure(lock, d)), { code: 'ELOCKFS', diagnosis: d });
+    }
+    if (typeof onTimeout === 'function') return onTimeout(d);
+    throw Object.assign(new Error(describePendingStopLockFailure(lock, d)), { code: 'ELOCKHELD', diagnosis: d });
   }
   try { return fn(); } finally {
     releasePendingStopLock(lock, token, { staleMs });

@@ -3499,3 +3499,85 @@ test('#384: releasePendingStopLock queues cleanup when its own token read fails 
     restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
   }
 });
+
+// #386: lock contention diagnosis must tell a LIVE holder apart from a
+// filesystem error (EACCES/ENOENT/EIO/EISDIR) — an fs error is an error, never
+// reported as contention.
+test('#386: contention is diagnosed as a live holder specifically', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-live-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const lock = `${join(HOME, 'supervisor-stop-pending.json')}.lock`;
+    const start = Buffer.from('lx:777', 'utf8').toString('base64url');
+    const alive = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:777' });
+    fs.writeFileSync(lock, `4242.1.live.${start}`);
+    const d = mod.acquirePendingStopLockDiagnosed(lock, 'X', { waitMs: 50, staleMs: 5000, isOwnerAlive: alive });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'live-holder');
+    assert.equal(d.holder.pid, 4242);
+    assert.equal(d.error, undefined);
+    assert.match(mod.describePendingStopLockFailure(lock, d), /held by live pid 4242/);
+    // A real live holder (this process, fresh token) via withPendingStopLock.
+    const own = mod.pendingStopLockToken();
+    fs.writeFileSync(lock, own);
+    let seen = null;
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 50, onTimeout: (x) => { seen = x; return 'timeout'; }, onError: () => 'error' }), 'timeout');
+    assert.equal(seen.diagnosis, 'live-holder');
+    assert.equal(seen.holder.pid, process.pid);
+    assert.throws(() => mod.withPendingStopLock(() => 'ran', { waitMs: 50 }), (e) => e.code === 'ELOCKHELD' && /live pid/.test(e.message));
+  } finally {
+    clock?.restore();
+    restoreEnv('C8CTL_NANO_HOME', prev);
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+test('#386: injected filesystem errors are reported as errors, not contention', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-fs-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    // ENOENT: the lock directory does not exist (publish fails, not EEXIST).
+    const missing = join(HOME, 'no-such-dir', 'x.lock');
+    let d = mod.acquirePendingStopLockDiagnosed(missing, 'T', { waitMs: 50, staleMs: 5000 });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'ENOENT');
+    assert.notEqual(d.diagnosis, 'live-holder');
+    // EISDIR: a directory squatting the lock path.
+    const lock = `${join(HOME, 'supervisor-stop-pending.json')}.lock`;
+    fs.mkdirSync(lock);
+    d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 5000, isOwnerAlive: () => true });
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EISDIR');
+    assert.match(mod.describePendingStopLockFailure(lock, d), /filesystem error EISDIR/);
+    let errSeen = null;
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 50, onTimeout: () => 'timeout', onError: (x) => { errSeen = x; return 'error'; } }), 'error');
+    assert.equal(errSeen.diagnosis, 'fs-error');
+    assert.throws(() => mod.withPendingStopLock(() => 'ran', { waitMs: 50 }), (e) => e.code === 'ELOCKFS' && !/live pid/.test(e.message));
+    fs.rmdirSync(lock);
+    // EACCES: an unwritable lock directory (skip when running as root).
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const ro = join(HOME, 'ro');
+      fs.mkdirSync(ro); fs.chmodSync(ro, 0o500);
+      try {
+        d = mod.acquirePendingStopLockDiagnosed(join(ro, 'x.lock'), 'T', { waitMs: 50, staleMs: 5000 });
+        assert.equal(d.diagnosis, 'fs-error');
+        assert.equal(d.error.code, 'EACCES');
+      } finally { fs.chmodSync(ro, 0o700); }
+    }
+  } finally {
+    clock?.restore();
+    restoreEnv('C8CTL_NANO_HOME', prev);
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});

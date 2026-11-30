@@ -2602,7 +2602,9 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
       assert.throws(() => mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50 }), /could not acquire/);
       assert.equal(mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50, onTimeout: () => 'timed-out' }), 'timed-out');
       // A stop recorded while the lock is held elsewhere is preserved as an independent intent, not dropped.
-      assert.equal(mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: true }), true);
+      // #376: the lock is HELD (by us) so the legacy mirror cannot be written:
+      // the record reports not-persisted, but the lossless intent still lands.
+      assert.equal(mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: true }), false);
       order.push('outer');
     });
     assert.deepEqual(order, ['outer']);
@@ -2618,14 +2620,16 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
     const old = new Date(Date.now() - 60_000); ut(lock, old, old);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 7, predecessorPid: 1, clearFleet: true }), true);
     assert.equal(mod.readSupervisorPendingStop(7)?.clearFleet, true);
-    assert.equal(ex(lock), true, 'the record path is lock-free: it never breaks or removes a lock (#373 review)');
+    assert.equal(ex(lock), false, '#376: a STALE mirror lock is broken so the legacy record is written');
     // A LIVE (fresh) lock never delays or blocks a record, and two writers'
     // records both survive — no shared read/modify/write exists to lose one.
     wf(lock, 'live-owner');
     const t0 = Date.now();
-    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, force: false, clearFleet: true }), true);
-    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, signal: 'SIGINT', force: true, clearFleet: false }), true);
-    assert.ok(Date.now() - t0 < 1000, 'record did not wait on the lock');
+    // #376: a HELD live lock blocks the legacy mirror → not persisted (false);
+    // the wait on it is short and bounded, and the intents still survive.
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, force: false, clearFleet: true }), false);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, signal: 'SIGINT', force: true, clearFleet: false }), false);
+    assert.ok(Date.now() - t0 < 1500, 'record waits on a held lock only for a short bound');
     assert.equal((await import('node:fs')).readFileSync(lock, 'utf8'), 'live-owner', 'a live owner lock is never touched');
     assert.deepEqual(mod.readSupervisorPendingStop(11, { predecessorPid: 3 }), { signal: 'SIGTERM', force: true, clearFleet: true });
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
@@ -2657,6 +2661,58 @@ test('#373 review: a failed stop-intent write during a handoff refuses the stop 
     if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('#376: mixed-version rollback — a STALE mirror lock (dead owner or aged) is broken and the legacy stop persists', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-stale-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+  const legacyRead = (succ, pred) => {
+    try { const r = JSON.parse(readFileSync(legacyFile, 'utf8')); return r.successorPid === succ && r.predecessorPid === pred ? r : null; } catch { return null; }
+  };
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = `${legacyFile}.lock`;
+    // FRESH lock whose owner pid is gone (crashed writer) → broken immediately.
+    fs.writeFileSync(lock, '999999.1.x');
+    const t0 = Date.now();
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 31, predecessorPid: 5, clearFleet: true }, { isOwnerAlive: () => false }), true);
+    assert.ok(Date.now() - t0 < 200, 'dead-owner lock broken without waiting');
+    assert.equal(legacyRead(31, 5)?.clearFleet, true, 'legacy predecessor sees the stop');
+    assert.equal(fs.existsSync(lock), false);
+    // AGED lock with a live owner → broken past the bound.
+    fs.writeFileSync(lock, `${process.ppid}.1.y`);
+    const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 32, predecessorPid: 6, force: false }), true);
+    assert.ok(legacyRead(32, 6));
+    assert.equal(mod.pendingStopLockOwnerPid('123.4.z'), 123);
+    assert.equal(mod.pendingStopLockOwnerPid('garbage'), null);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376: mixed-version rollback — a HELD mirror lock means the stop is never acknowledged across handover', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-held-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+    fs.writeFileSync(`${legacyFile}.lock`, `${process.ppid}.${Date.now()}.held`);
+    // Socket stop: guardHandoffStop refuses (fails the request).
+    const r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => true, record: mod.recordSupervisorPendingStop, force: false, clearFleet: true });
+    assert.equal(r.ok, false, 'stop refused — never acknowledged while the legacy record is unwritten');
+    assert.equal(fs.existsSync(legacyFile), false, 'nothing a legacy predecessor could misread');
+    assert.equal(fs.readFileSync(`${legacyFile}.lock`, 'utf8').endsWith('.held'), true, 'a live held lock is never broken');
+    // Signal path: the handover is aborted by delivering the stop to the predecessor.
+    const sent = [];
+    assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, signal: 'SIGTERM', kill: (p, s) => sent.push([p, s]) }), true);
+    assert.deepEqual(sent, [[100, 'SIGTERM']]);
+    assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, kill: () => { throw new Error('ESRCH'); } }), false);
+    assert.equal(mod.abortHandoverWithStop({ predecessorPid: process.pid, kill: () => sent.push('x') }), false);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
 test('#367 review: later stop requests merge into the record without weakening force/clearFleet', async () => {
@@ -2700,4 +2756,383 @@ test('#373 review: a stop is mirrored into the legacy record a pre-#373 predeces
     mod.clearSupervisorPendingStop({ successorPid: 21 });
     assert.equal(legacyRead(21, 4), null, 'clear drops the legacy copy too');
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: lock acquisition/break/publish are guard-serialized and every retry is bounded', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-guard-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const target = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${target}.lock`;
+    // acquisition honours the break guard: no fresh lock is created while a breaker holds it
+    fs.writeFileSync(`${lock}.break`, '');
+    assert.equal(mod.acquirePendingStopLock(lock, 'tok', { waitMs: 50, staleMs: 5000 }), false);
+    assert.equal(fs.existsSync(lock), false, 'no lock created under a held guard');
+    fs.rmSync(`${lock}.break`);
+    // a directory squatting the lock path (persistent non-ENOENT break error) honours the deadline
+    fs.mkdirSync(lock); const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
+    let t0 = Date.now();
+    assert.equal(mod.acquirePendingStopLock(lock, 'tok', { waitMs: 100, staleMs: 5000 }), false);
+    assert.ok(Date.now() - t0 < 2000, 'bounded');
+    t0 = Date.now();
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 100, onTimeout: () => 'timeout' }), 'timeout');
+    assert.ok(Date.now() - t0 < 2000, 'cleanup loop bounded');
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 7, predecessorPid: 5 }, { waitMs: 100 }), false);
+    fs.rmdirSync(lock);
+    // a displaced writer (its aged lock was broken and re-taken by another) never publishes
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 5, clearFleet: true }));
+    const r = mod.mirrorLegacyPendingStop({ successorPid: 9, predecessorPid: 6 }, { waitMs: 100, beforePublish: () => fs.writeFileSync(lock, 'other.owner') });
+    assert.equal(r, false, 'displaced writer refuses');
+    assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).clearFleet, true, 'newer record untouched');
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other.owner', 'new owner lock untouched');
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+test('#376 review: lock RELEASE is guard-serialized — a break+reacquire cannot slip between check and rm', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-rel-'));
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'x.lock');
+    // a breaker/acquirer injected between token check and rm is locked out by the guard
+    fs.writeFileSync(lock, 'mine');
+    let broke = null, acquired = null;
+    const ok = mod.releasePendingStopLock(lock, 'mine', { staleMs: 0, afterCheck: () => {
+      broke = mod.breakStalePendingStopLock(lock, 0, { isOwnerAlive: () => false });
+      acquired = mod.acquirePendingStopLock(lock, 'fresh', { waitMs: 0, staleMs: 60_000 });
+    } });
+    assert.equal(ok, true);
+    assert.equal(broke, false, 'breaker refused while release holds the guard');
+    assert.equal(acquired, false, 'no fresh lock created mid-release');
+    assert.equal(fs.existsSync(lock), false);
+    // a fresh lock owned by someone else is never deleted
+    fs.writeFileSync(lock, 'fresh');
+    assert.equal(mod.releasePendingStopLock(lock, 'mine'), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'fresh');
+    // guard busy -> bounded, lock left for stale-break
+    fs.writeFileSync(lock, 'mine'); fs.writeFileSync(`${lock}.break`, '');
+    const t0 = Date.now();
+    assert.equal(mod.releasePendingStopLock(lock, 'mine', { waitMs: 50, staleMs: 60_000 }), false);
+    assert.ok(Date.now() - t0 < 2000);
+    assert.equal(fs.existsSync(lock), true);
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: a refused socket stop retracts its own intent but keeps earlier accepted ones', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-retract-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    // an earlier accepted keep-fleet stop
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 200, predecessorPid: 100, clearFleet: false, force: false }), true);
+    // hold the legacy lock with a live owner so the mirror times out
+    fs.writeFileSync(join(HOME, 'supervisor-stop-pending.json.lock'), `${process.pid}.x.y`);
+    const r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => true, record: mod.recordSupervisorPendingStop, force: true, clearFleet: true });
+    assert.equal(r.ok, false);
+    const rec = mod.readSupervisorPendingStop(200, { predecessorPid: 100 });
+    assert.equal(rec?.clearFleet, false, 'refused clear-fleet stop is not actionable');
+    assert.ok(rec, 'earlier accepted stop preserved');
+    // signal-path (no retract) keeps its recovery intent
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 200, predecessorPid: 100, clearFleet: true }), false);
+    assert.equal(mod.readSupervisorPendingStop(200, { predecessorPid: 100 })?.clearFleet, true);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+test('#376 review: a live owner\'s .break guard is never reclaimed on age alone', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-guard-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    const old = new Date(Date.now() - 60_000);
+    // suspended LIVE owner, aged past the bound: kept
+    fs.writeFileSync(guard, '4242.1.x'); fs.utimesSync(guard, old, old);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => true), false);
+    assert.equal(fs.existsSync(guard), true);
+    // acquire/break both refuse while that guard is held
+    const lock = join(HOME, 'lk');
+    assert.equal(mod.acquirePendingStopLock(lock, 'T', { waitMs: 30, staleMs: 5000, isOwnerAlive: () => true }), false);
+    assert.equal(fs.existsSync(guard), true, 'acquire never reclaims a live owner\'s guard');
+    // dead owner (even fresh): reclaimed
+    fs.writeFileSync(guard, '4242.1.x');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+    // ownerless guard: only past the age bound
+    fs.writeFileSync(guard, '');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    fs.utimesSync(guard, old, old);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: a failed intent write never publishes the legacy mirror', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-intent-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  // state home is a FILE: the intent write fails
+  const homeFile = join(HOME, 'not-a-dir');
+  const fs = await import('node:fs');
+  fs.writeFileSync(homeFile, 'x');
+  process.env.C8CTL_NANO_HOME = homeFile;
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 31, predecessorPid: 5 }), false);
+    assert.equal(fs.readFileSync(homeFile, 'utf8'), 'x');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: abortHandoverWithStop notifies the owning service anchor first', async () => {
+  const mod = await import(pluginUrl);
+  const sent = [];
+  const env = { NANO_SUPERVISOR_ANCHOR_PID: '77' };
+  assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, signal: 'SIGTERM', env, ppid: 77, kill: (p, s) => sent.push([p, s]) }), true);
+  assert.deepEqual(sent, [[77, 'SIGTERM']], 'anchor latches stopping and forwards — predecessor not killed behind its back');
+  sent.length = 0;
+  // anchor env but not our parent: direct predecessor signal
+  assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, env, ppid: 1, kill: (p, s) => sent.push([p, s]) }), true);
+  assert.deepEqual(sent, [[100, 'SIGTERM']]);
+  sent.length = 0;
+  // anchor gone: falls back to the predecessor
+  assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, env, ppid: 77, kill: (p, s) => { if (p === 77) throw new Error('ESRCH'); sent.push([p, s]); } }), true);
+  assert.deepEqual(sent, [[100, 'SIGTERM']]);
+});
+
+test('#376 review: concurrent dead-guard reclaimers are serialized (a live replacement is never deleted)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-reclaim-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    fs.writeFileSync(guard, '4242.1.dead');
+    let inner = null;
+    // While reclaimer A holds the reclaim mutex (after its final identity
+    // check), reclaimer B must refuse, so it cannot remove the dead guard and
+    // let a live replacement appear under A.
+    const r = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      afterCheck: () => { inner = mod.reclaimDeadLockGuard(guard, 5000, () => false); },
+    });
+    assert.equal(r, true);
+    assert.equal(inner, false, 'second reclaimer refuses while the reclaim mutex is held');
+    assert.equal(fs.existsSync(`${guard}.reclaim`), false, 'mutex released');
+    // a stale mutex left by a DEAD reclaimer is cleared, a live one kept
+    const old = new Date(Date.now() - 60_000);
+    fs.writeFileSync(`${guard}.reclaim`, '4343.1.x'); fs.utimesSync(`${guard}.reclaim`, old, old);
+    fs.writeFileSync(guard, '4242.1.dead');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, (p) => p !== 4242 && p !== 4343 ? true : p === 4343), false);
+    assert.equal(fs.existsSync(`${guard}.reclaim`), true, 'live reclaimer mutex kept');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    assert.equal(fs.existsSync(`${guard}.reclaim`), false, 'dead stale mutex cleared');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: stale reclaim-mutex takeover is fenced (a live replacement mutex is never moved aside)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-mtx-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    const mutex = `${guard}.reclaim`;
+    fs.writeFileSync(guard, '4242.1.dead');
+    const old = new Date(Date.now() - 60_000);
+    fs.writeFileSync(mutex, '4343.1.x'); fs.utimesSync(mutex, old, old);
+    const live = `${process.pid}.9.live`;
+    // Between A's dead-check and its rename, B takes the stale mutex over and
+    // C creates a fresh live one: A must not displace C's mutex.
+    const r = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      beforeTakeover: () => { fs.rmSync(mutex); fs.writeFileSync(mutex, live); },
+    });
+    assert.equal(r, false);
+    assert.equal(fs.readFileSync(mutex, 'utf8'), live, 'live mutex never displaced');
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.startsWith('lk.break.reclaim.')), [], 'no aside leftovers');
+    // a reclaimer never releases a mutex that is not its own token
+    fs.rmSync(mutex);
+    const r2 = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      afterCheck: () => { fs.writeFileSync(mutex, live); },
+    });
+    assert.equal(r2, true);
+    assert.equal(fs.readFileSync(mutex, 'utf8'), live, 'foreign mutex not released');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: a persisted graceful handoff stop is not escalated by a failed redundant write', async () => {
+  const mod = await import(pluginUrl);
+  assert.equal(mod.handoffStopPersistedCovers(null, false), false);
+  assert.equal(mod.handoffStopPersistedCovers({ force: false }, false), true);
+  assert.equal(mod.handoffStopPersistedCovers({ force: false }, true), false, 'a force upgrade not persisted still aborts');
+  assert.equal(mod.handoffStopPersistedCovers({ force: true }, true), true);
+});
+
+test('#376 review: stale reclaim-mutex takeover never vacates the mutex path; empty stale mutex is recovered', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-mtx2-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    const mutex = `${guard}.reclaim`;
+    fs.writeFileSync(guard, '4242.1.dead');
+    const old = new Date(Date.now() - 60_000);
+    fs.writeFileSync(mutex, '4343.1.x'); fs.utimesSync(mutex, old, old);
+    // During the takeover window the path stays occupied: a concurrent
+    // acquirer fails O_EXCL and a concurrent takeover loses the claim.
+    let acquireCode = null; let inner = null;
+    const r = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      beforeTakeover: () => {
+        try { fs.closeSync(fs.openSync(mutex, 'wx')); } catch (e) { acquireCode = e.code; }
+        inner = mod.reclaimDeadLockGuard(guard, 5000, () => false);
+      },
+    });
+    assert.equal(r, false);
+    assert.equal(acquireCode, 'EEXIST', 'mutex never vacant during takeover');
+    assert.equal(inner, false, 'second takeover of the same stale instance loses the claim');
+    assert.equal(fs.existsSync(guard), true, 'dead guard untouched while contended');
+    assert.equal(fs.existsSync(mutex), false, 'stale mutex taken over and released');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+    // Empty (ownerless) stale mutex: recovered on the age bound.
+    fs.writeFileSync(guard, '4242.1.dead');
+    fs.writeFileSync(mutex, ''); fs.utimesSync(mutex, old, old);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+    // A fresh empty mutex is NOT taken over before the age bound.
+    fs.writeFileSync(guard, '4242.1.dead'); fs.writeFileSync(mutex, '');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    assert.equal(fs.existsSync(mutex), true);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.(claim|tmp)\./.test(n)), [], 'no claim/tmp leftovers');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: a takeover claim abandoned by a crashed takeover is recovered; a live one is not', async () => {
+  const fs = await import('node:fs');
+  const mod = await import('./c8ctl-plugin.js');
+  const HOME = mkdtempSync(join(tmpdir(), 'nano-claim-'));
+  try {
+    const claim = join(HOME, 'm.claim.1-2-3');
+    // Crash before mutex replacement: claim left behind by a dead pid.
+    fs.writeFileSync(claim, '4444.1.dead');
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.2.me`, 5000, () => false), true);
+    assert.equal(fs.readFileSync(claim, 'utf8'), `${process.pid}.2.me`);
+    // Live owner: never touched.
+    fs.writeFileSync(claim, '4545.1.live');
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.3.me`, 5000, () => true), false);
+    assert.equal(fs.readFileSync(claim, 'utf8'), '4545.1.live');
+    // Ownerless claim: only after the age bound.
+    fs.writeFileSync(claim, '');
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.4.me`, 5000, () => false), false);
+    const old = new Date(Date.now() - 60_000); fs.utimesSync(claim, old, old);
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.5.me`, 5000, () => false), true);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.tmp\./.test(n)), []);
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: recovery never vacates the claim path — a third acquirer can never co-own', async () => {
+  const fs = await import('node:fs');
+  const mod = await import('./c8ctl-plugin.js');
+  const HOME = mkdtempSync(join(tmpdir(), 'nano-claim-third-'));
+  try {
+    const claim = join(HOME, 'm.claim.1-2-3');
+    fs.writeFileSync(claim, '4444.1.dead');
+    let bWon = null; let cWon = null; let cMid = null;
+    const aWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.A`, 5000, () => false, () => {
+      bWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.B`, 5000, () => false, undefined, 0, () => {
+        // Third acquirer while B is mid-recovery: path must stay occupied.
+        cMid = mod.acquireTakeoverClaim(claim, `${process.pid}.1.C`, 5000, () => false);
+      });
+      // Third acquirer after B wins (B's claim is live).
+      cWon = mod.acquireTakeoverClaim(claim, `${process.pid}.2.C`, 5000, (pid) => pid === process.pid);
+    });
+    assert.equal(bWon, true);
+    assert.equal(cMid, false);
+    assert.equal(cWon, false);
+    assert.equal(aWon, false);
+    assert.equal(fs.readFileSync(claim, 'utf8'), `${process.pid}.1.B`);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n !== 'm.claim.1-2-3'), [], 'no leftovers');
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 adversarial: two recoverers racing on one dead claim — exactly one wins', async () => {
+  const fs = await import('node:fs');
+  const mod = await import('./c8ctl-plugin.js');
+  const HOME = mkdtempSync(join(tmpdir(), 'nano-claim-race-'));
+  try {
+    for (const dead of ['4444.1.dead', '']) {
+      const claim = join(HOME, 'm.claim.1-2-3');
+      fs.rmSync(claim, { force: true });
+      fs.writeFileSync(claim, dead);
+      if (dead === '') { const old = new Date(Date.now() - 60_000); fs.utimesSync(claim, old, old); }
+      let bWon = null;
+      // A has observed the dead owner; B recovers in between A's check and A's move.
+      const aWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.A`, 5000, () => false, () => {
+        bWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.B`, 5000, () => false);
+      });
+      assert.equal(bWon, true);
+      assert.equal(aWon, false, 'A must not also win');
+      assert.equal(fs.readFileSync(claim, 'utf8'), `${process.pid}.1.B`);
+      assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.(tmp|dead|recover)\./.test(n)), []);
+    }
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#377 answer: an accepted (persisted) graceful drain stays covered across a failed redundant re-write', async () => {
+  const mod = await import(pluginUrl);
+  // socket stop path persisted a graceful stop before acknowledging it
+  let st = mod.noteHandoffStopPersisted(null, false);
+  assert.equal(mod.handoffStopPersistedCovers(st, false), true, 'shutdown must not abort the accepted drain');
+  // a later force persisted is sticky; a graceful note never weakens it
+  st = mod.noteHandoffStopPersisted(st, true);
+  st = mod.noteHandoffStopPersisted(st, false);
+  assert.equal(mod.handoffStopPersistedCovers(st, true), true);
+});
+
+test('#377 answer: two contenders on the .break guard — ownership is token check-and-take', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s377-guard-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'lk');
+    const guard = `${lock}.break`;
+    // contender A holds the guard (live); contender B cannot acquire or release under it
+    fs.writeFileSync(guard, '4242.1.a');
+    assert.equal(mod.acquirePendingStopLock(lock, 'B', { waitMs: 30, staleMs: 5000, isOwnerAlive: () => true }), false);
+    assert.equal(fs.readFileSync(guard, 'utf8'), '4242.1.a', 'B never takes or removes A\'s guard');
+    // A dies: B reclaims by token-compare take, then acquires
+    assert.equal(mod.acquirePendingStopLock(lock, 'B', { waitMs: 200, staleMs: 5000, isOwnerAlive: () => false }), true);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'B');
+    assert.equal(fs.existsSync(guard), false, 'B released its own guard');
+    assert.equal(mod.releasePendingStopLock(lock, 'B', { waitMs: 50 }), true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#377 review: handoff fallback is latched per force level (no signal loop)', async () => {
+  const mod = await import('./c8ctl-plugin.js');
+  let calls = 0; const ok = () => { calls++; return true; };
+  let l = mod.deliverHandoffFallbackOnce(null, false, ok);
+  l = mod.deliverHandoffFallbackOnce(l, false, ok);
+  l = mod.deliverHandoffFallbackOnce(l, false, ok);
+  assert.equal(calls, 1, 'echoed SIGTERMs must not re-broadcast');
+  l = mod.deliverHandoffFallbackOnce(l, true, ok);
+  l = mod.deliverHandoffFallbackOnce(l, true, ok);
+  assert.equal(calls, 2, 'force escalation delivers once more');
+  let f = mod.deliverHandoffFallbackOnce(null, false, () => { calls++; return false; });
+  assert.equal(f, null);
+  mod.deliverHandoffFallbackOnce(f, false, ok);
+  assert.equal(calls, 4, 'failed delivery is retried');
 });

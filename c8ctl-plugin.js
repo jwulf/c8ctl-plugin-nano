@@ -17516,11 +17516,10 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
   try { closeSync(openSync(guard, 'wx', 0o600)); } catch (err) {
     // A guard whose breaker died mid-break (it holds it for microseconds) is
     // reclaimed once past the stale bound; this attempt still does not break.
-    if (err?.code === 'EEXIST') {
-      try { if (Date.now() - statSync(guard).mtimeMs > staleMs) rmSync(guard, { force: true }); } catch { /* raced */ }
-    }
+    if (err?.code === 'EEXIST') reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
     return false;
   }
+  try { writeFileSync(guard, guardOwnerToken()); } catch { /* owner token best effort */ }
   try {
     let now;
     try { now = statSync(lock); } catch { return false; }
@@ -17537,11 +17536,34 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
 // acquirer can create one while the guard is held), and a writer whose lock was
 // broken (displaced aged owner) re-verifies ownership under the guard before
 // publishing and refuses instead of overwriting a newer writer's record.
-function withLockGuard(lock, staleMs, fn) {
+function guardOwnerToken() { return `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`; }
+// #376 review: a `.break` guard is reclaimed ONLY when its recorded owner pid
+// is dead — never on age alone (a live owner paused after its token check must
+// keep mutual exclusion). A guard with no readable owner (its creator died
+// between O_EXCL create and the token write) falls back to the age bound. The
+// removal is fenced on the same dev/ino + token we observed.
+export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive) {
+  try {
+    const seen = statSync(guard);
+    const token = readLockToken(guard);
+    const owner = pendingStopLockOwnerPid(token);
+    if (owner != null) {
+      if (owner === process.pid || isOwnerAlive(owner)) return false;
+    } else if (Date.now() - seen.mtimeMs <= staleMs) return false;
+    const now = statSync(guard);
+    if (now.ino !== seen.ino || now.dev !== seen.dev || readLockToken(guard) !== token) return false;
+    rmSync(guard, { force: true });
+    return true;
+  } catch { return false; }
+}
+function withLockGuard(lock, staleMs, fn, isOwnerAlive = isPidAlive) {
   const guard = `${lock}.break`;
-  try { closeSync(openSync(guard, 'wx', 0o600)); } catch (err) {
+  try {
+    const fd = openSync(guard, 'wx', 0o600);
+    try { writeFileSync(fd, guardOwnerToken()); } finally { closeSync(fd); }
+  } catch (err) {
     if (err?.code === 'EEXIST') {
-      try { if (Date.now() - statSync(guard).mtimeMs > staleMs) rmSync(guard, { force: true }); } catch { /* raced */ }
+      reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
       return { busy: true };
     }
     throw err;
@@ -17585,7 +17607,7 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
         const fd = openSync(lock, 'wx', 0o600);
         try { writeFileSync(fd, token); } finally { closeSync(fd); }
         return true;
-      });
+      }, isOwnerAlive);
     } catch (err) {
       if (err?.code !== 'EEXIST') return false;
       r = { busy: false, value: false };
@@ -17645,6 +17667,10 @@ export function recordSupervisorPendingStop(opts = {}) {
   // clear-fleet or force record. Readers merge intents monotonically.
   const intent = writePendingStopIntent(opts);
   const ok = !!intent;
+  // #376 review: never publish an actionable legacy mirror for a stop whose
+  // intent could not be written — the caller reports it NOT persisted (a
+  // socket stop is refused), so the mirror must not act on it either.
+  if (!ok) return false;
   // #373 review (mixed-version handover): a predecessor still running the
   // pre-#373 code reads ONLY the legacy `supervisor-stop-pending.json`, never
   // the intent files. Mirror the stop into that legacy record too (merged
@@ -17712,8 +17738,22 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
  * unconsumed `once` handler or takes the default action and exits — either way
  * it cannot roll back and recreate the fleet. Returns true when delivered.
  */
-export function abortHandoverWithStop({ predecessorPid, signal = 'SIGTERM', log = () => {}, kill = (pid, sig) => process.kill(pid, sig) } = {}) {
+// #376 review: under a service anchor the stop goes to the ANCHOR, not the
+// predecessor directly: the anchor latches `stopping`, forwards the signal to
+// every daemon child and treats a child killed by it as stopped (not crashed),
+// so the service's crash-restart policy cannot bring the fleet back.
+export function abortHandoverWithStop({ predecessorPid, signal = 'SIGTERM', log = () => {}, kill = (pid, sig) => process.kill(pid, sig), env = process.env, ppid = process.ppid } = {}) {
   if (!Number.isInteger(predecessorPid) || predecessorPid <= 0 || predecessorPid === process.pid) return false;
+  const anchorPid = Number(env?.[SUPERVISOR_ANCHOR_PID_ENV]);
+  if (Number.isInteger(anchorPid) && anchorPid > 0 && anchorPid === ppid && anchorPid !== process.pid) {
+    try {
+      kill(anchorPid, signal);
+      log(`upgrade handoff: could not persist the stop intent — aborting the handover, sent ${signal} to service anchor pid ${anchorPid} (forwards to predecessor pid ${predecessorPid})`);
+      return true;
+    } catch (err) {
+      log(`upgrade handoff: could not signal service anchor pid ${anchorPid}: ${err?.message || err} — signalling predecessor directly`);
+    }
+  }
   try {
     kill(predecessorPid, signal);
     log(`upgrade handoff: could not persist the stop intent — aborting the handover, sent ${signal} to predecessor pid ${predecessorPid}`);

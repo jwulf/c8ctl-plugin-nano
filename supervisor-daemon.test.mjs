@@ -2848,3 +2848,62 @@ test('#376 review: a refused socket stop retracts its own intent but keeps earli
     rmSync(HOME, { recursive: true, force: true });
   }
 });
+
+test('#376 review: a live owner\'s .break guard is never reclaimed on age alone', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-guard-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    const old = new Date(Date.now() - 60_000);
+    // suspended LIVE owner, aged past the bound: kept
+    fs.writeFileSync(guard, '4242.1.x'); fs.utimesSync(guard, old, old);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => true), false);
+    assert.equal(fs.existsSync(guard), true);
+    // acquire/break both refuse while that guard is held
+    const lock = join(HOME, 'lk');
+    assert.equal(mod.acquirePendingStopLock(lock, 'T', { waitMs: 30, staleMs: 5000, isOwnerAlive: () => true }), false);
+    assert.equal(fs.existsSync(guard), true, 'acquire never reclaims a live owner\'s guard');
+    // dead owner (even fresh): reclaimed
+    fs.writeFileSync(guard, '4242.1.x');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+    // ownerless guard: only past the age bound
+    fs.writeFileSync(guard, '');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    fs.utimesSync(guard, old, old);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: a failed intent write never publishes the legacy mirror', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-intent-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  // state home is a FILE: the intent write fails
+  const homeFile = join(HOME, 'not-a-dir');
+  const fs = await import('node:fs');
+  fs.writeFileSync(homeFile, 'x');
+  process.env.C8CTL_NANO_HOME = homeFile;
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 31, predecessorPid: 5 }), false);
+    assert.equal(fs.readFileSync(homeFile, 'utf8'), 'x');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: abortHandoverWithStop notifies the owning service anchor first', async () => {
+  const mod = await import(pluginUrl);
+  const sent = [];
+  const env = { NANO_SUPERVISOR_ANCHOR_PID: '77' };
+  assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, signal: 'SIGTERM', env, ppid: 77, kill: (p, s) => sent.push([p, s]) }), true);
+  assert.deepEqual(sent, [[77, 'SIGTERM']], 'anchor latches stopping and forwards — predecessor not killed behind its back');
+  sent.length = 0;
+  // anchor env but not our parent: direct predecessor signal
+  assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, env, ppid: 1, kill: (p, s) => sent.push([p, s]) }), true);
+  assert.deepEqual(sent, [[100, 'SIGTERM']]);
+  sent.length = 0;
+  // anchor gone: falls back to the predecessor
+  assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, env, ppid: 77, kill: (p, s) => { if (p === 77) throw new Error('ESRCH'); sent.push([p, s]); } }), true);
+  assert.deepEqual(sent, [[100, 'SIGTERM']]);
+});

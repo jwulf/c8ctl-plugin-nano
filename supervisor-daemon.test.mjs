@@ -3593,3 +3593,20 @@ test('#380 review: a filesystem acquisition failure is reported as an error, nev
     rmSync(ROOT, { recursive: true, force: true });
   }
 });
+
+test('#380 adversarial: a stale-break filesystem failure (directory at the lock path) is an error, not contention', async () => {
+  const ROOT = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s380-dirlock-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = ROOT;
+  try {
+    const mod = await import(pluginUrl);
+    const lock = join(ROOT, 'squat.lock');
+    mkdirSync(lock); // a directory squatting the lock path: breaking it can never succeed
+    const reasons = [];
+    assert.equal(mod.acquirePendingStopLock(lock, 'tok', { waitMs: 50, staleMs: 1, isOwnerAlive: () => false, onFail: (r) => reasons.push(r) }), false);
+    assert.deepEqual(reasons, ['error']);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(ROOT, { recursive: true, force: true });
+  }
+});

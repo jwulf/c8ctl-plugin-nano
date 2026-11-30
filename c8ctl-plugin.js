@@ -17936,6 +17936,10 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
   const fail = (reason, err) => { if (typeof onFail === 'function') { try { onFail(reason, err); } catch { /* best effort */ } } return false; };
   if (leakedPendingStopTokens.size) retryLeakedPendingStopLocks(staleMs);
   const deadline = lockClock.now() + Math.max(0, waitMs);
+  // A non-ENOENT stale-break failure (EACCES/EPERM, a directory squatting the
+  // lock path) is a filesystem error, not contention: remembered until a live
+  // holder or a successful break proves otherwise, reported as 'error'.
+  let breakErr = null;
   for (;;) {
     let r;
     try {
@@ -17956,11 +17960,16 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
       // retry, but never report it as a crashed-holder recovery.
       let broke = false;
       let vanished = false;
-      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }) === true; } catch (err) { vanished = err?.code === 'ENOENT'; }
+      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }) === true; } catch (err) {
+        vanished = err?.code === 'ENOENT';
+        if (!vanished) breakErr = err;
+      }
+      if (broke || vanished) breakErr = null;
       if (broke && typeof onBroke === 'function') { try { onBroke(); } catch { /* best effort */ } }
       if ((broke || vanished) && lockClock.now() < deadline) continue;
     }
-    if (lockClock.now() >= deadline) return fail('contended');
+    else breakErr = null;
+    if (lockClock.now() >= deadline) return breakErr ? fail('error', breakErr) : fail('contended');
     lockClock.sleep(10);
   }
 }

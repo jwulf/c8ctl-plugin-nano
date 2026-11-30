@@ -17569,8 +17569,29 @@ export function isLockHolderAlive(pid, startToken, { isAlive = isPidAlive, start
 // Age-based takeover is reserved for ownerless tokens. Tokens whose release we gave up on (guard contention) are tracked in
 // `leakedPendingStopTokens` and are stale by construction (critical section done).
 export const leakedPendingStopTokens = new Map(); // token -> lock path
+// #382 escalation: a PARTIAL write (writer crashed / ENOSPC mid-write, or a
+// pre-atomic-publish writer) must never leave a lock a live pid "holds" that
+// nobody can recover. New locks are published atomically (temp + link), so a
+// well-formed token is always complete; an EMPTY file, or a token that parses
+// an owner pid but is not a complete `<pid>.<ms>.<rand>[.<b64url start>]`
+// (with a recognised start scheme), is a torn write and stale regardless of
+// the pid's liveness.
+const PENDING_STOP_TOKEN_RE = /^[1-9]\d*\.\d+\.[a-z0-9]+(?:\.[A-Za-z0-9_-]+)?$/;
+export function isTornPendingStopLockToken(token) {
+  if (token == null) return false; // unreadable ≠ torn (handled by the caller)
+  const t = String(token);
+  if (t.trim() === '') return true;
+  if (pendingStopLockOwnerPid(t) == null) return false; // foreign/ownerless: age bound
+  if (!PENDING_STOP_TOKEN_RE.test(t)) return true;
+  if (t.split('.').length === 4) {
+    const start = pendingStopLockOwnerStart(t);
+    if (!start || !/^(?:lx:\d+|psu?:\S.*)$/.test(start)) return true;
+  }
+  return false;
+}
 function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
   if (leakedPendingStopTokens.has(token)) return true;
+  if (isTornPendingStopLockToken(token)) return true;
   const owner = pendingStopLockOwnerPid(token);
   if (owner != null) {
     const start = pendingStopLockOwnerStart(token);
@@ -17871,9 +17892,10 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
     let r;
     try {
       r = withLockGuard(lock, staleMs, () => {
-        const fd = openSync(lock, 'wx', 0o600);
-        try { writeFileSync(fd, token); } finally { closeSync(fd); }
-        return true;
+        // #382: publish atomically (temp + link) so the lock is never observed
+        // empty or torn — a failed write leaves only our temp file, removed.
+        if (publishTokenFile(lock, token)) return true;
+        throw Object.assign(new Error('pending-stop lock held'), { code: 'EEXIST' });
       }, isOwnerAlive);
     } catch (err) {
       if (err?.code !== 'EEXIST') return false;

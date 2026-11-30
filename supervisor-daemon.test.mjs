@@ -2899,7 +2899,7 @@ test('#376 review: a refused socket stop retracts its own intent but keeps earli
     // an earlier accepted keep-fleet stop
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 200, predecessorPid: 100, clearFleet: false, force: false }), true);
     // hold the legacy lock with a live owner so the mirror times out
-    fs.writeFileSync(join(HOME, 'supervisor-stop-pending.json.lock'), `${process.pid}.x.y`);
+    fs.writeFileSync(join(HOME, 'supervisor-stop-pending.json.lock'), `${process.pid}.1.y`);
     const r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => true, record: mod.recordSupervisorPendingStop, force: true, clearFleet: true });
     assert.equal(r.ok, false);
     const rec = mod.readSupervisorPendingStop(200, { predecessorPid: 100 });
@@ -3343,6 +3343,48 @@ test('#382: incomparable start tokens never prove reuse; throwing release queues
     assert.equal(mod.retryLeakedPendingStopLocks(), true);
     assert.equal(existsSync(lock), false);
   } finally {
+    restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+// #382 escalation: a PARTIAL lock write must never strand a lock that a live
+// pid "holds" — the next mirror takes it at once (no wait-bound timeout), and
+// acquisition itself publishes atomically (never an empty/torn lock file).
+test('#382: a torn/partial lock write is stale whatever the holder liveness', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s382p-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${legacyFile}.lock`;
+    const alive = () => true; // the (partial) holder pid is LIVE
+    const full = mod.pendingStopLockToken();
+    const torn = ['', `${process.pid + 1}`, `${process.pid + 1}.`, `${process.pid + 1}.17`, `${process.pid + 1}.17.`,
+      `${process.pid + 1}.17.abc.${Buffer.from('l', 'utf8').toString('base64url')}`];
+    for (const [i, t] of torn.entries()) {
+      assert.equal(mod.isTornPendingStopLockToken(t), true, `torn: ${JSON.stringify(t)}`);
+      fs.writeFileSync(lock, t); // fresh mtime: the age bound would NOT break it
+      const t0 = clock.now();
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 60 + i, predecessorPid: 7 }, { waitMs: 250, isOwnerAlive: alive }), true, `mirror takes torn lock ${JSON.stringify(t)}`);
+      assert.ok(clock.now() - t0 < 250, 'taken without waiting out the bound');
+      assert.equal(existsSync(lock), false);
+    }
+    // Well-formed tokens (and foreign/ownerless ones) are not torn.
+    assert.equal(mod.isTornPendingStopLockToken(full), false);
+    assert.equal(mod.isTornPendingStopLockToken('4242.1.live'), false);
+    assert.equal(mod.isTornPendingStopLockToken(`4242.1.z.${Buffer.from('psu:Mon', 'utf8').toString('base64url')}`), false);
+    assert.equal(mod.isTornPendingStopLockToken('other.owner'), false);
+    // Acquisition publishes the complete token atomically, leaving no temp file.
+    assert.equal(mod.acquirePendingStopLock(lock, full, { waitMs: 0, staleMs: 5000 }), true);
+    assert.equal(fs.readFileSync(lock, 'utf8'), full);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.includes('.tmp')), []);
+    assert.equal(mod.releasePendingStopLock(lock, full), true);
+  } finally {
+    clock?.restore?.();
     restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
   }
 });

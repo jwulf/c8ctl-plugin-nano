@@ -554,7 +554,18 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   last daemon exits, with that status (crash-restart / clean-stop semantics kept).
   `chooseUpgradeHandover` picks `detached` (no service) / `service` (anchor owns
   the running daemon) / `refuse` (legacy `__daemon` unit, or daemon outside the
-  anchor) — refuse prints the `supervisor install` migration.
+  anchor) — refuse prints the `supervisor install` migration. **Stops across a
+  handover (issue #367)** — never lost, fleet stopped exactly once: a quiesced
+  predecessor DEFERS a signal stop (`pendingUpgradeStop`); a rollback performs it
+  WITHOUT respawning down workers, a handover forwards it over the socket (falling
+  back to SIGTERM on the successor pid). Daemon signal handlers are `on` (shutdown
+  is idempotent), so a repeated stop can't kill a daemon mid-cleanup. A successor
+  still in its boot window exits 0 untouched on a stop (`bootStopHandler`); a
+  successor stopped mid-handoff SIGUSR1-releases its predecessor after stopping the
+  fleet (so it retires instead of rolling back and respawning). A stop is never undone by rollback: the successor first RECORDS it (`supervisor-stop-pending.json`, keyed by its pid — `recordSupervisorPendingStop`), then carries it out; if it dies before the predecessor retires, the predecessor's rollback reads the record (`readSupervisorPendingStop`) and performs the stop instead of reviving the fleet. The retirement exit
+  code 86 is used only under the anchor (`handoverExitCode`, via
+  `NANO_SUPERVISOR_ANCHOR_PID`) — elsewhere 0, so no unit sees a failure; the
+  anchor counts a child killed by the stop signal it forwarded as a clean exit.
   **Real-systemd coverage (issue #371):** `supervisor-systemd.integration.test.mjs`
   installs the real `systemd --user` unit and asserts upgrade-then-stop and
   stop-during-upgrade (via `supervisor stop` and `systemctl --user stop`) leave

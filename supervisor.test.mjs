@@ -650,6 +650,9 @@ test('supervisorDaemonDescriptor carries every persisted daemon field (single so
     socket: '/tmp/z.sock',
     logFile: '/tmp/z-daemon.log',
   });
+  // #367 review: the repeat-safe capability is passed through, never defaulted.
+  assert.equal(supervisorDaemonDescriptor({ pid: 1, repeatStopSafe: true }).repeatStopSafe, true);
+  assert.equal('repeatStopSafe' in supervisorDaemonDescriptor({ pid: 1 }), false);
 });
 
 // --- printSupervisorStatus (output-channel regression guard) ----------------

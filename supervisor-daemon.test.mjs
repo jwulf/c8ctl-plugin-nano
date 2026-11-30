@@ -3564,6 +3564,404 @@ test('#384: releasePendingStopLock queues cleanup when its own token read fails 
   }
 });
 
+// #386: lock contention diagnosis must tell a LIVE holder apart from a
+// filesystem error (EACCES/ENOENT/EIO/EISDIR) — an fs error is an error, never
+// reported as contention.
+test('#386: contention is diagnosed as a live holder specifically', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-live-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const lock = `${join(HOME, 'supervisor-stop-pending.json')}.lock`;
+    const start = Buffer.from('lx:777', 'utf8').toString('base64url');
+    const alive = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:777' });
+    fs.writeFileSync(lock, `4242.1.live.${start}`);
+    const d = mod.acquirePendingStopLockDiagnosed(lock, 'X', { waitMs: 50, staleMs: 5000, isOwnerAlive: alive });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'live-holder');
+    assert.equal(d.holder.pid, 4242);
+    assert.equal(d.error, undefined);
+    assert.match(mod.describePendingStopLockFailure(lock, d), /held by live pid 4242/);
+    // A real live holder (this process, fresh token) via withPendingStopLock.
+    const own = mod.pendingStopLockToken();
+    fs.writeFileSync(lock, own);
+    let seen = null;
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 50, onTimeout: (x) => { seen = x; return 'timeout'; }, onError: () => 'error' }), 'timeout');
+    assert.equal(seen.diagnosis, 'live-holder');
+    assert.equal(seen.holder.pid, process.pid);
+    assert.throws(() => mod.withPendingStopLock(() => 'ran', { waitMs: 50 }), (e) => e.code === 'ELOCKHELD' && /live pid/.test(e.message));
+  } finally {
+    clock?.restore();
+    restoreEnv('C8CTL_NANO_HOME', prev);
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+test('#386: injected filesystem errors are reported as errors, not contention', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-fs-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    // ENOENT: the lock directory does not exist (publish fails, not EEXIST).
+    const missing = join(HOME, 'no-such-dir', 'x.lock');
+    let d = mod.acquirePendingStopLockDiagnosed(missing, 'T', { waitMs: 50, staleMs: 5000 });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'ENOENT');
+    assert.notEqual(d.diagnosis, 'live-holder');
+    // EISDIR: a directory squatting the lock path.
+    const lock = `${join(HOME, 'supervisor-stop-pending.json')}.lock`;
+    fs.mkdirSync(lock);
+    d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 5000, isOwnerAlive: () => true });
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EISDIR');
+    assert.match(mod.describePendingStopLockFailure(lock, d), /filesystem error EISDIR/);
+    let errSeen = null;
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 50, onTimeout: () => 'timeout', onError: (x) => { errSeen = x; return 'error'; } }), 'error');
+    assert.equal(errSeen.diagnosis, 'fs-error');
+    assert.throws(() => mod.withPendingStopLock(() => 'ran', { waitMs: 50 }), (e) => e.code === 'ELOCKFS' && !/live pid/.test(e.message));
+    fs.rmdirSync(lock);
+    // A directory squatting the break-guard path is a filesystem error, not contention.
+    fs.mkdirSync(`${lock}.break`);
+    d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 5000 });
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EISDIR');
+    assert.equal(d.error.path, `${lock}.break`);
+    // The boolean wrapper (production callers) still warns on a diagnosed fs error.
+    const warned = [];
+    const prevC8 = globalThis.c8ctl;
+    globalThis.c8ctl = { ...(prevC8 ?? {}), getLogger: () => ({ warn: (m) => warned.push(m), info() {}, error() {}, debug() {} }) };
+    try {
+      assert.equal(mod.acquirePendingStopLock(lock, 'T', { waitMs: 50, staleMs: 5000 }), false);
+    } finally { globalThis.c8ctl = prevC8; }
+    assert.ok(warned.some((m) => /filesystem error EISDIR/.test(m)), String(warned));
+    fs.rmdirSync(`${lock}.break`);
+    // EACCES: an unwritable lock directory (skip when running as root).
+    if (process.platform !== 'win32' && process.getuid?.() !== 0) {
+      const ro = join(HOME, 'ro');
+      fs.mkdirSync(ro); fs.chmodSync(ro, 0o500);
+      try {
+        d = mod.acquirePendingStopLockDiagnosed(join(ro, 'x.lock'), 'T', { waitMs: 50, staleMs: 5000 });
+        assert.equal(d.diagnosis, 'fs-error');
+        assert.equal(d.error.code, 'EACCES');
+      } finally { fs.chmodSync(ro, 0o700); }
+    }
+  } finally {
+    clock?.restore();
+    restoreEnv('C8CTL_NANO_HOME', prev);
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+// #386 review: unreadable token/guard reads are filesystem errors — an aged
+// unreadable lock is never broken, and an unreadable guard is not contention.
+test('#386: unreadable aged lock is preserved and unreadable guard is fs-error', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-eio-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  let restoreReader = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const lock = `${join(HOME, 'supervisor-stop-pending.json')}.lock`;
+    let failPath = lock;
+    restoreReader = mod.setLeakedLockTokenReader((p) => {
+      if (p === failPath) throw Object.assign(new Error('io'), { code: 'EIO' });
+      return fs.readFileSync(p, 'utf8');
+    });
+    // Aged, ownerless-looking lock whose token read fails with EIO.
+    fs.writeFileSync(lock, 'foreign');
+    const old = new Date(0); fs.utimesSync(lock, old, old);
+    assert.throws(() => mod.breakStalePendingStopLock(lock, 1), (e) => e.code === 'EIO');
+    let d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 1 });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EIO');
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'foreign', 'unreadable aged lock preserved');
+    fs.rmSync(lock);
+    // Fresh regular guard whose read fails with EIO ⇒ fs-error, not held.
+    failPath = `${lock}.break`;
+    fs.writeFileSync(failPath, `${process.pid}.1.g`);
+    d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 5000 });
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EIO');
+    assert.equal(d.error.path, failPath);
+  } finally {
+    restoreReader?.();
+    clock?.restore();
+    restoreEnv('C8CTL_NANO_HOME', prev);
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+// #386 adversarial: an aged guard / reclaim mutex / takeover claim whose token
+// read fails (EIO) is NOT ownerless — it must never be reclaimed or replaced.
+test('#386: aged unreadable guard, reclaim mutex and takeover claim are never reclaimed', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-geio-'));
+  let restoreReader = null;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const fail = new Set();
+    restoreReader = mod.setLeakedLockTokenReader((p) => {
+      if (fail.has(p)) throw Object.assign(new Error('io'), { code: 'EIO' });
+      return fs.readFileSync(p, 'utf8');
+    });
+    const old = new Date(0);
+    // Guard.
+    const guard = join(HOME, 'x.lock.break');
+    fs.writeFileSync(guard, 'live-breaker'); fs.utimesSync(guard, old, old);
+    fail.add(guard);
+    assert.equal(mod.reclaimDeadLockGuard(guard, 1, () => false), false);
+    assert.equal(fs.readFileSync(guard, 'utf8'), 'live-breaker', 'unreadable aged guard preserved');
+    // Reclaim mutex held by an unreadable (aged) owner: not taken over.
+    const g2 = join(HOME, 'y.lock.break');
+    fs.writeFileSync(`${g2}.reclaim`, 'live-mutex'); fs.utimesSync(`${g2}.reclaim`, old, old);
+    fail.add(`${g2}.reclaim`);
+    assert.equal(mod.reclaimDeadLockGuard(g2, 1, () => false), false);
+    assert.equal(fs.readFileSync(`${g2}.reclaim`, 'utf8'), 'live-mutex', 'unreadable aged mutex preserved');
+    // #386 review: the reclaim error reaches the caller and the acquisition diagnosis.
+    const errs = [];
+    mod.reclaimDeadLockGuard(g2, 1, () => false, { onFsError: (e, p) => errs.push([e.code, p]) });
+    assert.deepEqual(errs, [['EIO', `${g2}.reclaim`]]);
+    const lock3 = join(HOME, 'z.lock');
+    fs.writeFileSync(`${lock3}.break`, 'pid=999999 dead-breaker');
+    fs.writeFileSync(`${lock3}.break.reclaim`, 'live-mutex3'); fs.utimesSync(`${lock3}.break.reclaim`, old, old);
+    fail.add(`${lock3}.break.reclaim`);
+    const d = mod.acquirePendingStopLockDiagnosed(lock3, 'X', { waitMs: 30, staleMs: 1, isOwnerAlive: () => false });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EIO');
+    assert.equal(d.error.op, 'reclaim');
+    // Takeover claim.
+    const claim = join(HOME, 'm.claim');
+    fs.writeFileSync(claim, 'live-claim'); fs.utimesSync(claim, old, old);
+    fail.add(claim);
+    assert.equal(mod.acquireTakeoverClaim(claim, 'mine', 1, () => false), false);
+    assert.equal(fs.readFileSync(claim, 'utf8'), 'live-claim', 'unreadable aged claim preserved');
+    // #386 adversarial: an fs error on the TAKEOVER CLAIM of a dead mutex is reported, not contention.
+    const claimErrs = [];
+    assert.equal(mod.acquireTakeoverClaim(claim, 'mine', 1, () => false, undefined, 0, undefined, (e, p) => claimErrs.push([e.code, p])), false);
+    assert.deepEqual(claimErrs, [['EIO', claim]]);
+    const g4 = join(HOME, 'w.lock.break');
+    const m4 = `${g4}.reclaim`;
+    fs.writeFileSync(m4, 'pid=999999 dead-mutex'); fs.utimesSync(m4, old, old);
+    const st4 = fs.statSync(m4);
+    const c4 = `${m4}.claim.${st4.dev}-${st4.ino}-${Math.trunc(st4.mtimeMs)}`;
+    fs.writeFileSync(c4, 'live-claim4'); fs.utimesSync(c4, old, old);
+    fail.add(c4);
+    const errs4 = [];
+    assert.equal(mod.reclaimDeadLockGuard(g4, 1, () => false, { onFsError: (e, p) => errs4.push([e.code, p]) }), false);
+    assert.deepEqual(errs4, [['EIO', c4]]);
+    assert.equal(fs.readFileSync(m4, 'utf8'), 'pid=999999 dead-mutex', 'mutex untouched');
+  } finally {
+    restoreReader?.();
+    clock?.restore();
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+// #386 review: a failed rename of our token OVER a dead `.break` guard is an
+// fs error reported to the diagnosis, never silently treated as contention.
+test('#386: guard replacement rename failure is reported via onFsError', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-ren-'));
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'r.lock.break');
+    fs.writeFileSync(guard, 'pid=999999 dead-guard');
+    const old = new Date(0); fs.utimesSync(guard, old, old);
+    const errs = [];
+    const ok = mod.reclaimDeadLockGuard(guard, 1, () => false, {
+      // Swap the guard for a non-empty directory so renameSync(tmp, guard) fails.
+      afterCheck: () => { fs.rmSync(guard); fs.mkdirSync(guard); fs.writeFileSync(join(guard, 'x'), 'x'); },
+      onFsError: (e, p) => errs.push([e.code, p]),
+    });
+    assert.equal(ok, false);
+    assert.equal(errs.length, 1);
+    assert.equal(errs[0][1], guard);
+    assert.ok(errs[0][0] && errs[0][0] !== 'ENOENT');
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.includes('.tmp.')), [], 'tmp cleaned up');
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});
+
+// #386 escalation: every OWNED guard (break guard, reclaim mutex, takeover
+// claim) is released on every path, including filesystem errors, and those
+// errors are reported as errors — the next acquire then succeeds.
+for (const code of ['EACCES', 'EIO', 'ENOENT']) {
+  test(`#386: owned guard released + next acquire succeeds after injected ${code}`, async () => {
+    const HOME = mkdtempSync(join(tmpdir(), `c8ctl-sup-s386-rel-${code}-`));
+    let restoreReader;
+    try {
+      const mod = await import(pluginUrl);
+      const fs = await import('node:fs');
+      const old = new Date(0);
+      const inject = (target) => {
+        let armed = true;
+        restoreReader = mod.setLeakedLockTokenReader((p) => {
+          if (armed && p === target && fs.existsSync(p) && /^(?:pid=)?(\d+)[. ]/.exec(fs.readFileSync(p, 'utf8'))?.[1] === String(process.pid)) {
+            armed = false;
+            throw Object.assign(new Error(`injected ${code}`), { code });
+          }
+          return fs.readFileSync(p, 'utf8');
+        });
+      };
+      // (1) The verify read of the guard WE just renamed over a dead one fails.
+      const guard = join(HOME, 'a.lock.break');
+      fs.writeFileSync(guard, 'pid=999999 dead-guard'); fs.utimesSync(guard, old, old);
+      inject(guard);
+      const errs = [];
+      const ok = mod.reclaimDeadLockGuard(guard, 1, () => false, { onFsError: (e, p) => errs.push([e.code, p]) });
+      restoreReader(); restoreReader = undefined;
+      assert.equal(fs.existsSync(guard), false, 'owned guard released');
+      assert.equal(fs.existsSync(`${guard}.reclaim`), false, 'reclaim mutex released');
+      if (code === 'ENOENT') assert.deepEqual(errs, []);
+      else { assert.equal(ok, false); assert.deepEqual(errs[0], [code, guard]); }
+      const lock = join(HOME, 'a.lock');
+      const d = mod.acquirePendingStopLockDiagnosed(lock, 'T1', { waitMs: 50, staleMs: 1, isOwnerAlive: () => false });
+      assert.equal(d.held, true, 'next acquire succeeds');
+      assert.equal(mod.releasePendingStopLock(lock, 'T1'), true);
+
+      // (2) The release of our own reclaim mutex fails to read its token.
+      const g2 = join(HOME, 'b.lock.break');
+      fs.writeFileSync(g2, 'pid=999999 dead-guard'); fs.utimesSync(g2, old, old);
+      inject(`${g2}.reclaim`);
+      const errs2 = [];
+      mod.reclaimDeadLockGuard(g2, 1, () => false, { onFsError: (e, p) => errs2.push([e.code, p]) });
+      restoreReader(); restoreReader = undefined;
+      assert.equal(fs.existsSync(`${g2}.reclaim`), false, 'reclaim mutex released despite read error');
+      assert.equal(fs.existsSync(g2), false);
+      if (code !== 'ENOENT') assert.ok(errs2.some(([c]) => c === code));
+      const d2 = mod.acquirePendingStopLockDiagnosed(join(HOME, 'b.lock'), 'T2', { waitMs: 50, staleMs: 1, isOwnerAlive: () => false });
+      assert.equal(d2.held, true);
+
+      // (3) The takeover claim's verify read fails after we renamed over it.
+      const claim = join(HOME, 'c.claim');
+      fs.writeFileSync(claim, 'pid=999999 dead-claim'); fs.utimesSync(claim, old, old);
+      inject(claim);
+      const errs3 = [];
+      const mine = `pid=${process.pid} claim-x`;
+      const got = mod.acquireTakeoverClaim(claim, mine, 1, () => false, undefined, 0, undefined, (e, p) => errs3.push([e.code, p]));
+      restoreReader(); restoreReader = undefined;
+      if (code === 'ENOENT') assert.deepEqual(errs3, []);
+      else {
+        assert.equal(got, false);
+        assert.deepEqual(errs3[0], [code, claim]);
+        assert.equal(fs.existsSync(claim), false, 'owned claim released');
+      }
+      assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.includes('.recover.') || n.includes('.tmp.')), [], 'no leaked recover locks / tmp files');
+      if (fs.existsSync(claim)) fs.rmSync(claim);
+      assert.equal(mod.acquireTakeoverClaim(claim, mine, 1, () => false), true, 'next claim acquire succeeds');
+    } finally {
+      restoreReader?.();
+      rmSync(HOME, { recursive: true, force: true });
+    }
+  });
+}
+
+// #386 escalation: a break-guard publish failure while breaking a stale lock is
+// reported as a filesystem error, not as contention / lock state.
+test('#386: break-guard publish fs error surfaces as fs-error, not held', {
+  // chmod-based EACCES injection: root bypasses it and Windows ignores POSIX modes.
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-pub-'));
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'p.lock');
+    fs.writeFileSync(lock, 'pid=999999 dead');
+    const old = new Date(0); fs.utimesSync(lock, old, old);
+    assert.throws(() => mod.breakStalePendingStopLock(lock, 1, {
+      isOwnerAlive: () => false,
+      afterStat: () => { fs.mkdirSync(`${lock}.break.tmp.x`, { recursive: true }); fs.chmodSync(HOME, 0o500); },
+    }), (e) => e.code && e.code !== 'EEXIST');
+  } finally {
+    try { (await import('node:fs')).chmodSync(HOME, 0o700); } catch {}
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+// #386 review: release stays token-fenced when the read PERSISTENTLY fails —
+// an unreadable path may be a replacement owner's guard, so it is not deleted.
+test('#386: persistent read failure on release never deletes the path', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-fence-'));
+  let restore;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const old = new Date(0);
+    const g = join(HOME, 'x.lock.break');
+    fs.writeFileSync(g, 'pid=999999 dead-guard'); fs.utimesSync(g, old, old);
+    const target = `${g}.reclaim`;
+    restore = mod.setLeakedLockTokenReader((p) => {
+      const txt = fs.readFileSync(p, 'utf8');
+      if (p === target && /^(?:pid=)?(\d+)[. ]/.exec(txt)?.[1] === String(process.pid)) throw Object.assign(new Error('io'), { code: 'EIO' });
+      return txt;
+    });
+    const errs = [];
+    mod.reclaimDeadLockGuard(g, 1, () => false, { onFsError: (e, p) => errs.push([e.code, p]) });
+    restore(); restore = undefined;
+    assert.equal(fs.existsSync(target), true, 'unreadable path preserved (fenced)');
+    assert.ok(errs.filter(([c, p]) => c === 'EIO' && p === target).length >= 2, 'both reads reported');
+  } finally { restore?.(); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#386 review: a temp-file EEXIST during token publish is an fs error, not contention', async () => {
+  const { acquireTakeoverClaim } = await import(pluginUrl);
+  const dir = mkdtempSync(join(tmpdir(), 'nano-tmpexist-'));
+  try {
+    const claim = join(dir, 'claim');
+    const token = `${process.pid}:tmpexist`;
+    writeFileSync(`${claim}.tmp.${token}`, 'leftover');
+    const reported = [];
+    const ok = acquireTakeoverClaim(claim, token, 60_000, () => true, undefined, 0, undefined, (e) => reported.push(e?.code));
+    assert.equal(ok, false);
+    assert.deepEqual(reported, ['ETMPEXIST']);
+    assert.equal(existsSync(claim), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#386 review: ENOENT during token publication is reported, not dropped as a vanished entry', async () => {
+  const { reclaimDeadLockGuard } = await import(pluginUrl);
+  const dir = mkdtempSync(join(tmpdir(), 'nano-pubnoent-'));
+  try {
+    const guard = join(dir, 'missing-dir', 'x.lock.break');
+    const errs = [];
+    const ok = reclaimDeadLockGuard(guard, 1, () => false, { onFsError: (e, p) => errs.push([e?.code, p]) });
+    assert.equal(ok, false);
+    assert.deepEqual(errs, [['ENOENT', `${guard}.reclaim`]]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#386 review: a dangling symlink at the lock or guard path is an fs error, not contention', { skip: process.platform === 'win32' }, async () => {
+  const { acquirePendingStopLockDiagnosed } = await import(pluginUrl);
+  const fs = await import('node:fs');
+  for (const which of ['lock', 'guard']) {
+    const dir = mkdtempSync(join(tmpdir(), `nano-dangle-${which}-`));
+    try {
+      const lock = join(dir, 'x.lock');
+      fs.symlinkSync(join(dir, 'nowhere'), which === 'lock' ? lock : `${lock}.break`);
+      if (which === 'guard') fs.writeFileSync(lock, 'pid=999999 dead');
+      const d = acquirePendingStopLockDiagnosed(lock, `${process.pid}:dangle`, { waitMs: 50, staleMs: 1, isOwnerAlive: () => false });
+      assert.equal(d.held, false, which);
+      assert.equal(d.diagnosis, 'fs-error', which);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test('#380 review: a filesystem acquisition failure is reported as an error, never as contention', async () => {
   const ROOT = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s380-fserr-'));
   const HOME = join(ROOT, 'not-a-dir');
@@ -3591,6 +3989,41 @@ test('#380 review: a filesystem acquisition failure is reported as an error, nev
   } finally {
     if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
     rmSync(ROOT, { recursive: true, force: true });
+  }
+});
+
+test('#386: a lock-held PUBLICATION failure (write/rename) warns as a filesystem error, never contention', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-pub-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  const prevC8 = globalThis.c8ctl;
+  const warns = [];
+  globalThis.c8ctl = { ...(prevC8 ?? {}), getLogger: () => ({ info() {}, debug() {}, error() {}, warn: (m) => warns.push(String(m)) }) };
+  try {
+    const mod = await import(pluginUrl);
+    mkdirSync(HOME, { recursive: true });
+    const target = join(HOME, 'supervisor-stop-pending.json');
+    const contended = []; const errored = [];
+    mod.setLegacyPendingStopMirrorContendedHook((pid) => contended.push(pid));
+    mod.setLegacyPendingStopMirrorErrorHook((pid, err) => errored.push([pid, err?.code]));
+    const c0 = mod.legacyPendingStopMirrorContentions(); const e0 = mod.legacyPendingStopMirrorErrors();
+    try {
+      // Inject a rename failure: a non-empty directory squats the record path.
+      mkdirSync(join(target, 'squat'), { recursive: true });
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 41, predecessorPid: 7 }, { waitMs: 50 }), false);
+    } finally {
+      mod.setLegacyPendingStopMirrorContendedHook(null); mod.setLegacyPendingStopMirrorErrorHook(null);
+    }
+    assert.equal(mod.legacyPendingStopMirrorContentions(), c0, 'publication failure is not contention');
+    assert.deepEqual(contended, []);
+    assert.equal(mod.legacyPendingStopMirrorErrors(), e0 + 1);
+    assert.equal(errored.length, 1); assert.equal(errored[0][0], 41); assert.ok(errored[0][1], 'error code preserved');
+    assert.ok(warns.some((w) => /filesystem error/.test(w) && /publish/.test(w)), `warning emitted: ${warns.join(' | ')}`);
+    assert.ok(!warns.some((w) => /held by live pid|lock held/.test(w)), 'no contention reported');
+  } finally {
+    globalThis.c8ctl = prevC8;
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
   }
 });
 

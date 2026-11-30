@@ -17605,35 +17605,68 @@ function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
 }
 export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAlive = isLockHolderAlive } = {}) {
   const seen = statSync(lock);
-  const seenToken = readLockToken(lock);
+  // #386 review: an unreadable token (EIO/EACCES…) is NOT an ownerless lock —
+  // propagate it (fs-error) instead of letting the age bound remove a live
+  // owner's lock. Only ENOENT reads as null.
+  const seenToken = readOwnLockTokenStrict(lock);
   if (!pendingStopLockIsStale(seen, seenToken, staleMs, isOwnerAlive)) return false;
   if (typeof afterStat === 'function') afterStat();
   const guard = `${lock}.break`;
   const gtoken = guardOwnerToken();
   let gheld = false;
-  try { gheld = publishTokenFile(guard, gtoken); } catch { return false; }
+  // #386: a guard publish failure (EACCES/EIO…) is a filesystem error — throw
+  // it so the acquisition diagnosis reports 'fs-error', never contention.
+  gheld = publishTokenFile(guard, gtoken);
   if (!gheld) {
     // A guard whose breaker died mid-break (it holds it for microseconds) is
     // reclaimed once its owner is dead; this attempt still does not break.
-    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
+    let fsErr = null;
+    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive, { onFsError: (err) => { fsErr ??= err; } });
+    if (fsErr) throw fsErr;
     return false;
   }
   try {
     let now;
-    try { now = statSync(lock); } catch { return false; }
+    try { now = statSync(lock); } catch (err) { if (err?.code === 'ENOENT') return false; throw err; }
     if (now.ino !== seen.ino || now.dev !== seen.dev) return false;
-    const nowToken = readLockToken(lock);
+    const nowToken = readOwnLockTokenStrict(lock);
     if (nowToken !== seenToken || !pendingStopLockIsStale(now, nowToken, staleMs, isOwnerAlive)) return false;
     rmSync(lock, { force: true });
     return true;
-  } finally { releaseGuardToken(guard, gtoken); }
+  } finally {
+    // #386: always released; a release fs error is logged as an error (not
+    // thrown, so it can't mask the break outcome).
+    releaseGuardToken(guard, gtoken);
+  }
 }
 // Answer on #377: guard ownership is check-and-take by OWNER TOKEN. A guard is
 // published atomically with its token (publishTokenFile) and released only
 // while it still carries that token, so a holder whose guard was reclaimed can
 // never delete a newer contender's guard.
-function releaseGuardToken(guard, token) {
-  try { if (readLockToken(guard) === token) rmSync(guard, { force: true }); } catch { /* best effort */ }
+function releaseGuardToken(guard, token, report) {
+  releaseOwnedToken(guard, token, report ?? ((err, path) => getLogger().warn?.(`lock guard ${path}: filesystem error ${err?.code} during release: ${err?.message ?? err}`)));
+}
+// #386 escalation: release a lock file WE published (guard / reclaim mutex /
+// takeover claim / recover lock) on EVERY path, including filesystem errors.
+// Our token carries our (live) pid, so no other contender can take it over
+// while we run. Cleanup stays TOKEN-FENCED even on read errors (#386 review):
+// an older reclaimer may have replaced our guard after treating an unreadable
+// token as ownerless, so an unreadable path is NOT assumed ours — the read is
+// retried once (transient EIO), and if it still fails the file is left in
+// place (reclaimable once our pid is dead) rather than deleting a possible
+// replacement owner's guard. ENOENT = already gone. A failure is REPORTED
+// (never reduced to contention) and never thrown.
+function releaseOwnedToken(path, token, report = () => {}) {
+  let cur;
+  try { cur = readOwnLockTokenStrict(path); } catch (err) {
+    report(err, path);
+    try { cur = readOwnLockTokenStrict(path); } catch (err2) { report(err2, path); return; }
+  }
+  // A spurious ENOENT (e.g. a flaky network fs) is confirmed by one re-read
+  // before we conclude the file is gone; a recreated foreign file is kept.
+  if (cur === null) { try { cur = readOwnLockTokenStrict(path); } catch (err) { report(err, path); return; } }
+  if (cur !== token) return;
+  try { rmSync(path, { force: true }); } catch (err) { if (err?.code !== 'ENOENT') report(err, path); }
 }
 // #376 review: lock ACQUISITION, stale-lock BREAKING and a writer's PUBLISH
 // all serialize on the same O_EXCL `<lock>.break` guard. So a breaker holding
@@ -17695,27 +17728,45 @@ export function deliverHandoffFallbackOnce(latch, force, deliver) {
 // re-verified; if it is not the file judged dead (a concurrent takeover + fresh
 // acquire replaced it), it is linked back (no-clobber) and we refuse. The
 // owner's release is token-fenced too, so it never removes another's mutex.
-export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck, beforeTakeover } = {}) {
+export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck, beforeTakeover, onFsError } = {}) {
   const mutex = `${guard}.reclaim`;
   const myToken = guardOwnerToken();
+  // #386 review: a filesystem error (anything but ENOENT) anywhere on the
+  // reclaim/takeover path is reported via `onFsError(err, path)` so the
+  // acquisition diagnosis can surface it instead of reporting contention.
+  const report = (err, path) => { if ((err?.code !== 'ENOENT' || err?.publishFault) && typeof onFsError === 'function') onFsError(err, path); };
   let held = false;
-  try { held = publishTokenFile(mutex, myToken); } catch { return false; }
+  try { held = publishTokenFile(mutex, myToken); } catch (err) { report(err, mutex); return false; }
   if (!held) {
-    takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover);
+    takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover, report);
     return false;
   }
-  try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck); }
-  finally { try { if (readLockToken(mutex) === myToken) rmSync(mutex, { force: true }); } catch { /* best effort */ } }
+  try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, report); }
+  finally { releaseOwnedToken(mutex, myToken, report); }
 }
 // #376 review: ownership is published ATOMICALLY — the token is written to a
 // private temp file which is then hard-linked into place (link fails EEXIST
 // when held). So the mutex path never exists without its owner token, and a
 // crash can never leave an empty, ownerless mutex. Returns false on EEXIST.
+// #386 review: ENOENT during PUBLICATION (temp source vanished, lock dir
+// missing) is a filesystem fault, not "entry disappeared during inspection";
+// rewrap it so the ENOENT-tolerant reporters surface it instead of dropping it.
+function publishFault(err, tmp) {
+  if (err?.code === 'ENOENT' && err && typeof err === 'object') err.publishFault = tmp;
+  return err;
+}
 function publishTokenFile(path, token) {
   const tmp = `${path}.tmp.${token}`;
-  writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
+  // #386 review: an EEXIST from the PRIVATE temp file is a filesystem fault
+  // (token collision / leftover), never lock contention — rewrap it so no
+  // caller can misread it as "held" and keep a stale live-holder diagnosis.
+  try { writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' }); }
+  catch (err) {
+    if (err?.code === 'EEXIST') throw Object.assign(new Error(`lock temp file already exists: ${tmp}`), { code: 'ETMPEXIST', cause: err });
+    throw publishFault(err, tmp);
+  }
   try { linkSync(tmp, path); return true; }
-  catch (err) { if (err?.code === 'EEXIST') return false; throw err; }
+  catch (err) { if (err?.code === 'EEXIST') return false; throw publishFault(err, tmp); }
   finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
 }
 // #376 review: the stale-mutex takeover NEVER vacates the mutex path. A
@@ -17726,40 +17777,42 @@ function publishTokenFile(path, token) {
 // mutex (rename replaces in place — no vacant window), immediately releasing it
 // (token-fenced) so normal O_EXCL acquisition resumes. A mutex with no readable
 // owner (legacy / pre-atomic-publish crash) is taken over on the age bound.
-function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover) {
+function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover, report = () => {}) {
   let claim = null;
   try {
     const st = statSync(mutex);
-    const token = readLockToken(mutex);
+    const token = readOwnLockTokenStrict(mutex);
     const owner = pendingStopLockOwnerPid(token);
     const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : true;
     if (!dead || lockClock.now() - st.mtimeMs <= staleMs) return false;
     const c = `${mutex}.claim.${st.dev}-${st.ino}-${Math.trunc(st.mtimeMs)}`;
     const claimToken = guardOwnerToken();
-    if (!acquireTakeoverClaim(c, claimToken, staleMs, isOwnerAlive)) return false;
+    if (!acquireTakeoverClaim(c, claimToken, staleMs, isOwnerAlive, undefined, 0, undefined, report)) return false;
     claim = { path: c, token: claimToken };
     if (typeof beforeTakeover === 'function') beforeTakeover();
     const now = statSync(mutex);
-    if (now.ino !== st.ino || now.dev !== st.dev || readLockToken(mutex) !== token) return false;
+    if (now.ino !== st.ino || now.dev !== st.dev || readOwnLockTokenStrict(mutex) !== token) return false;
     const mine = guardOwnerToken();
     const tmp = `${mutex}.tmp.${mine}`;
-    writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
-    try { renameSync(tmp, mutex); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-    if (readLockToken(mutex) === mine) rmSync(mutex, { force: true });
+    try { writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' }); } catch (err) { throw publishFault(err, tmp); }
+    try { renameSync(tmp, mutex); } catch (err) { report(publishFault(err, tmp), mutex); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    releaseOwnedToken(mutex, mine, report);
     return true;
-  } catch { return false; }
-  finally { if (claim) { try { if (readLockToken(claim.path) === claim.token) rmSync(claim.path, { force: true }); } catch { /* best effort */ } } }
+  } catch (err) { report(err, mutex); return false; }
+  finally { if (claim) releaseOwnedToken(claim.path, claim.token, report); }
 }
 // #376 review: the takeover claim carries its owner token (atomic publish), so
 // a claim abandoned by a takeover that died before replacing the mutex is
 // recoverable: when its owner pid is dead (or it has no readable owner and is
 // past the age bound) a fresh token file is renamed OVER it (never a vacant
 // window) and ownership is re-verified; a live takeover's claim is never touched.
-export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = isPidAlive, beforeRecover, depth = 0, beforeReplace) {
-  try { if (publishTokenFile(claimPath, token)) return true; } catch { return false; }
+export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = isPidAlive, beforeRecover, depth = 0, beforeReplace, report = () => {}) {
+  // #386: fs errors on the claim/recover-lock path are reported (non-ENOENT is
+  // filtered by the caller's report) so they surface as 'fs-error', not contention.
+  try { if (publishTokenFile(claimPath, token)) return true; } catch (err) { report(err, claimPath); return false; }
   try {
     const st = statSync(claimPath);
-    const seen = readLockToken(claimPath);
+    const seen = readOwnLockTokenStrict(claimPath);
     const owner = pendingStopLockOwnerPid(seen);
     if (owner != null) {
       if (owner === process.pid || isOwnerAlive(owner)) return false;
@@ -17775,28 +17828,34 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
     if (depth >= 4) return false;
     const rlock = `${claimPath}.recover.${st.dev}-${st.ino}-${Math.trunc(st.mtimeMs)}`;
     const rtoken = guardOwnerToken();
-    if (!acquireTakeoverClaim(rlock, rtoken, staleMs, isOwnerAlive, undefined, depth + 1)) return false;
+    if (!acquireTakeoverClaim(rlock, rtoken, staleMs, isOwnerAlive, undefined, depth + 1, undefined, report)) return false;
     try {
       const now = statSync(claimPath);
-      if (now.ino !== st.ino || now.dev !== st.dev || readLockToken(claimPath) !== seen) return false;
+      if (now.ino !== st.ino || now.dev !== st.dev || readOwnLockTokenStrict(claimPath) !== seen) return false;
       if (typeof beforeReplace === 'function') beforeReplace();
       const tmp = `${claimPath}.tmp.${token}`;
-      writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
-      try { renameSync(tmp, claimPath); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-      return readLockToken(claimPath) === token;
-    } finally { try { if (readLockToken(rlock) === rtoken) rmSync(rlock, { force: true }); } catch { /* best effort */ } }
-  } catch { return false; }
+      try { writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' }); } catch (err) { throw publishFault(err, tmp); }
+      try { renameSync(tmp, claimPath); } catch (err) { report(publishFault(err, tmp), claimPath); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+      // #386: the claim is ours after the rename; an unreadable verify must
+      // not leak it — release it and report the error.
+      let cur;
+      try { cur = readOwnLockTokenStrict(claimPath); } catch (err) { report(err, claimPath); releaseOwnedToken(claimPath, token, report); return false; }
+      if (cur === token) return true;
+      releaseOwnedToken(claimPath, token, report);
+      return false;
+    } finally { releaseOwnedToken(rlock, rtoken, report); }
+  } catch (err) { report(err, claimPath); return false; }
 }
-function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
+function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, report = () => {}) {
   try {
     const seen = statSync(guard);
-    const token = readLockToken(guard);
+    const token = readOwnLockTokenStrict(guard);
     const owner = pendingStopLockOwnerPid(token);
     if (owner != null) {
       if (owner === process.pid || isOwnerAlive(owner)) return false;
     } else if (lockClock.now() - seen.mtimeMs <= staleMs) return false;
     const now = statSync(guard);
-    if (now.ino !== seen.ino || now.dev !== seen.dev || readLockToken(guard) !== token) return false;
+    if (now.ino !== seen.ino || now.dev !== seen.dev || readOwnLockTokenStrict(guard) !== token) return false;
     if (typeof afterCheck === 'function') afterCheck();
     // Answer on #377: TAKE the dead guard by atomically renaming our own token
     // OVER it (the path never goes vacant, so no contender can O_EXCL-create a
@@ -17805,19 +17864,26 @@ function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
     // the reclaim mutex, so the re-verified dead instance is the one replaced.
     const mine = guardOwnerToken();
     const tmp = `${guard}.tmp.${mine}`;
-    writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
-    try { renameSync(tmp, guard); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-    if (readLockToken(guard) !== mine) return false;
-    releaseGuardToken(guard, mine);
+    try { writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' }); } catch (err) { throw publishFault(err, tmp); }
+    try { renameSync(tmp, guard); } catch (err) { report(publishFault(err, tmp), guard); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    // #386: after the rename the guard is OURS — release it on every path,
+    // including an unreadable verify (reported, never leaked).
+    let cur;
+    try { cur = readOwnLockTokenStrict(guard); } catch (err) { report(err, guard); releaseOwnedToken(guard, mine, report); return false; }
+    // A verify miss (incl. ENOENT) still re-checks + releases by token, so a
+    // guard that is in fact ours is never left behind.
+    if (cur !== mine) { releaseOwnedToken(guard, mine, report); return false; }
+    releaseOwnedToken(guard, mine, report);
     return true;
-  } catch { return false; }
+  } catch (err) { report(err, guard); return false; }
 }
 function withLockGuard(lock, staleMs, fn, isOwnerAlive = isPidAlive) {
   const guard = `${lock}.break`;
   const gtoken = guardOwnerToken();
   if (!publishTokenFile(guard, gtoken)) {
-    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
-    return { busy: true };
+    let fsError = null;
+    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive, { onFsError: (err, path) => { fsError ??= { err, path }; } });
+    return fsError ? { busy: true, fsError } : { busy: true };
   }
   try { return { busy: false, value: fn() }; } finally { releaseGuardToken(guard, gtoken); }
 }
@@ -17929,17 +17995,82 @@ export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS
 // retried immediately; any other stat/removal error is treated as "not broken"
 // and every retry honours the deadline, so a persistent EACCES or a directory
 // squatting the lock path can never spin past `waitMs`.
-// `onFail(reason)` (optional) reports WHY it returned false: 'contended' (a
-// holder kept the lock past the deadline) or 'error' (a filesystem failure such
-// as ENOSPC/EACCES while acquiring), so callers never misreport one as the other.
-export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive, onBroke, onFail } = {}) {
-  const fail = (reason, err) => { if (typeof onFail === 'function') { try { onFail(reason, err); } catch { /* best effort */ } } return false; };
+// `onFail(reason, err)` (optional) reports WHY it returned false: 'contended'
+// (a holder kept the lock past the deadline) or 'error' (a filesystem failure),
+// so callers never misreport one as the other. `onBroke()` fires when this
+// caller actually removed a stale lock (not when it vanished on its own).
+export function acquirePendingStopLock(lock, token, opts = {}) {
+  const { onFail, ...rest } = opts;
+  const d = acquirePendingStopLockDiagnosed(lock, token, rest);
+  if (!d.held && typeof onFail === 'function') {
+    try { onFail(d.diagnosis === 'fs-error' ? 'error' : 'contended', d.diagnosis === 'fs-error' ? d.error : undefined); } catch { /* best effort */ }
+  }
+  // #386 review: the production callers use this boolean API — never let a
+  // diagnosed filesystem error be silently reduced to `false`.
+  if (!d.held && d.diagnosis === 'fs-error') getLogger().warn?.(describePendingStopLockFailure(lock, d));
+  return d.held;
+}
+// #386: a failed acquisition is DIAGNOSED, so a filesystem error (EACCES,
+// ENOENT on the lock dir, EIO, a directory squatting the lock path…) is never
+// misreported as contention with a live holder. Returns
+// `{ held, diagnosis, holder?, error? }` where diagnosis is one of:
+//   'acquired'    — we hold the lock;
+//   'live-holder' — a well-formed lock whose holder (pid + start) is alive;
+//   'held'        — the lock exists and was not breakable (ownerless/aged-bound
+//                   or a busy break guard) but its holder is not proven live;
+//   'fs-error'    — a filesystem error prevented acquiring or inspecting the
+//                   lock; `error` carries `{ code, op, message }`.
+// The LAST observation before the deadline wins (a transient error that
+// resolves into plain contention reports contention, and vice versa).
+function lockFsError(err, op, path) {
+  return { code: err?.code ?? 'EUNKNOWN', op, path, message: String(err?.message ?? err) };
+}
+// #386 review: a busy break guard is contention only when the guard is a
+// regular file; a directory (or an unstattable guard) is a filesystem error.
+function inspectLockGuardPath(guard) {
+  let st;
+  try { st = lstatSync(guard); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    return { diagnosis: 'fs-error', error: lockFsError(err, 'stat', guard) };
+  }
+  if (!st.isFile()) return { diagnosis: 'fs-error', error: { code: 'EISDIR', op: 'stat', path: guard, message: `lock guard path is not a regular file: ${guard}` } };
+  // #386 review: an unreadable regular guard is a filesystem error, not contention.
+  try { readOwnLockTokenStrict(guard); } catch (err) { return { diagnosis: 'fs-error', error: lockFsError(err, 'read', guard) }; }
+  return null;
+}
+function inspectPendingStopLockHolder(lock, isOwnerAlive) {
+  let st;
+  try { st = lstatSync(lock); } catch (err) {
+    if (err?.code === 'ENOENT') return null; // vanished: nobody holds it
+    return { diagnosis: 'fs-error', error: lockFsError(err, 'stat', lock) };
+  }
+  if (!st.isFile()) {
+    return { diagnosis: 'fs-error', error: { code: 'EISDIR', op: 'stat', path: lock, message: `lock path is not a regular file: ${lock}` } };
+  }
+  let token;
+  try { token = readFileSync(lock, 'utf8'); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    return { diagnosis: 'fs-error', error: lockFsError(err, 'read', lock) };
+  }
+  const pid = pendingStopLockOwnerPid(token);
+  const start = pendingStopLockOwnerStart(token);
+  const holder = { pid, token };
+  if (pid != null && !isTornPendingStopLockToken(token) && !leakedPendingStopTokens.has(token)) {
+    let alive = false;
+    if (pid === process.pid) {
+      const mine = ownPidStartToken();
+      alive = !(start != null && mine != null && start !== mine);
+    } else {
+      try { alive = isOwnerAlive(pid, start) === true; } catch { alive = false; }
+    }
+    if (alive) return { diagnosis: 'live-holder', holder };
+  }
+  return { diagnosis: 'held', holder };
+}
+export function acquirePendingStopLockDiagnosed(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive, onBroke } = {}) {
   if (leakedPendingStopTokens.size) retryLeakedPendingStopLocks(staleMs);
   const deadline = lockClock.now() + Math.max(0, waitMs);
-  // A non-ENOENT stale-break failure (EACCES/EPERM, a directory squatting the
-  // lock path) is a filesystem error, not contention: remembered until a live
-  // holder or a successful break proves otherwise, reported as 'error'.
-  let breakErr = null;
+  let last = { diagnosis: 'held' };
   for (;;) {
     let r;
     try {
@@ -17950,41 +18081,71 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
         throw Object.assign(new Error('pending-stop lock held'), { code: 'EEXIST' });
       }, isOwnerAlive);
     } catch (err) {
-      if (err?.code !== 'EEXIST') return fail('error', err);
+      if (err?.code !== 'EEXIST') {
+        // Publishing the guard or the lock failed for a filesystem reason —
+        // an error, never contention.
+        return { held: false, diagnosis: 'fs-error', error: lockFsError(err, 'publish', lock) };
+      }
       r = { busy: false, value: false };
     }
-    if (r.value === true) return true;
-    if (!r.busy) {
-      // `broke` = this caller actually removed a stale lock (fires onBroke);
-      // `vanished` = the lock disappeared on its own (owner released it) —
-      // retry, but never report it as a crashed-holder recovery.
+    if (r.value === true) return { held: true, diagnosis: 'acquired' };
+    if (r.busy) {
+      // #386 review: a filesystem error on the reclaim/takeover path is an
+      // error, never contention.
+      last = r.fsError
+        ? { diagnosis: 'fs-error', error: lockFsError(r.fsError.err, 'reclaim', r.fsError.path) }
+        : inspectLockGuardPath(`${lock}.break`) ?? { diagnosis: 'held', holder: null, guardBusy: true };
+    } else {
       let broke = false;
       let vanished = false;
+      let breakErr = null;
       try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }) === true; } catch (err) {
         vanished = err?.code === 'ENOENT';
         if (!vanished) breakErr = err;
       }
-      if (broke || vanished) breakErr = null;
       if (broke && typeof onBroke === 'function') { try { onBroke(); } catch { /* best effort */ } }
-      if ((broke || vanished) && lockClock.now() < deadline) continue;
+      broke = broke || vanished;
+      if (broke && lockClock.now() < deadline) continue;
+      // #386 review: a stale-lock removal error takes precedence over holder
+      // inspection for this attempt (a later acquisition can still supersede it).
+      if (breakErr) last = { diagnosis: 'fs-error', error: lockFsError(breakErr, 'break', lock) };
+      else {
+        const seen = inspectPendingStopLockHolder(lock, isOwnerAlive);
+        if (seen) last = seen;
+      }
     }
-    else breakErr = null;
-    if (lockClock.now() >= deadline) return breakErr ? fail('error', breakErr) : fail('contended');
+    if (lockClock.now() >= deadline) return { held: false, ...last };
     lockClock.sleep(10);
   }
 }
+/** Human-readable one-liner for an acquisition diagnosis (#386). */
+export function describePendingStopLockFailure(lock, d) {
+  if (d?.diagnosis === 'fs-error') return `pending-stop lock ${lock}: filesystem error ${d.error?.code} during ${d.error?.op}: ${d.error?.message}`;
+  if (d?.diagnosis === 'live-holder') return `could not acquire the pending-stop lock ${lock}: held by live pid ${d.holder?.pid}`;
+  return `could not acquire the pending-stop lock ${lock}: lock held${d?.guardBusy ? ' (break guard busy)' : ''}`;
+}
 // Runs `fn` ONLY while holding the lock. If the lock cannot be acquired within
 // `waitMs`, `fn` is NOT run (no unowned mutation of the shared record); instead
-// `onTimeout()` runs (default: throw) so callers can preserve their intent
-// without touching the shared file.
-export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout } = {}) {
+// `onTimeout(diagnosis)` runs (default: throw) so callers can preserve their
+// intent without touching the shared file. #386: a FILESYSTEM error is reported
+// as an error, not contention — `onError(diagnosis)` runs when given (else
+// `onTimeout`, so intent preservation still happens), and the default throw
+// carries `code: 'ELOCKFS'` + the underlying `cause` code instead of the
+// contention message.
+export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout, onError } = {}) {
   const lock = `${getSupervisorPendingStopFile()}.lock`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced below */ }
   const token = pendingStopLockToken();
-  const held = acquirePendingStopLock(lock, token, { waitMs, staleMs });
-  if (!held) {
-    if (typeof onTimeout === 'function') return onTimeout();
-    throw new Error('could not acquire the pending-stop lock');
+  const d = acquirePendingStopLockDiagnosed(lock, token, { waitMs, staleMs });
+  if (!d.held) {
+    if (d.diagnosis === 'fs-error') {
+      getLogger().warn?.(describePendingStopLockFailure(lock, d));
+      if (typeof onError === 'function') return onError(d);
+      if (typeof onTimeout === 'function') return onTimeout(d);
+      throw Object.assign(new Error(describePendingStopLockFailure(lock, d)), { code: 'ELOCKFS', diagnosis: d });
+    }
+    if (typeof onTimeout === 'function') return onTimeout(d);
+    throw Object.assign(new Error(describePendingStopLockFailure(lock, d)), { code: 'ELOCKHELD', diagnosis: d });
   }
   try { return fn(); } finally {
     releasePendingStopLock(lock, token, { staleMs });
@@ -18008,7 +18169,12 @@ function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true
     writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(tmp, target);
     return target;
-  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return null; }
+  } catch (err) {
+    // #386: an intent publication failure is a filesystem error — warn, never silent.
+    try { getLogger().warn?.(`pending-stop intent ${target}: filesystem error ${err?.code ?? 'EUNKNOWN'} during publish: ${err?.message ?? err}`); } catch { /* best effort */ }
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    return null;
+  }
 }
 export function recordSupervisorPendingStop(opts = {}) {
   if (!Number.isInteger(opts.successorPid) || opts.successorPid <= 0) return false;
@@ -18109,7 +18275,16 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
       if (lockClock.now() >= pubDeadline) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
       lockClock.sleep(5);
     }
-  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
+  } catch (err) {
+    // #386: a failure to PUBLISH the record (write/rename of the temp file, or
+    // the guard publish) while we hold the lock is a filesystem error — warn
+    // and count it as an error, never as contention.
+    legacyMirrorErrorCount++;
+    try { getLogger().warn?.(`pending-stop legacy mirror ${target}: filesystem error ${err?.code ?? 'EUNKNOWN'} during publish: ${err?.message ?? err}`); } catch { /* best effort */ }
+    try { legacyMirrorErrorHook?.(successorPid, err); } catch { /* best effort */ }
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    return false;
+  } finally {
     releasePendingStopLock(lock, token, { staleMs });
   }
 }

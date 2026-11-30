@@ -2939,6 +2939,37 @@ test('#376 review: concurrent dead-guard reclaimers are serialized (a live repla
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
+test('#376 review: stale reclaim-mutex takeover is fenced (a live replacement mutex is never moved aside)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-mtx-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    const mutex = `${guard}.reclaim`;
+    fs.writeFileSync(guard, '4242.1.dead');
+    const old = new Date(Date.now() - 60_000);
+    fs.writeFileSync(mutex, '4343.1.x'); fs.utimesSync(mutex, old, old);
+    const live = `${process.pid}.9.live`;
+    // Between A's dead-check and its rename, B takes the stale mutex over and
+    // C creates a fresh live one: A must not displace C's mutex.
+    const r = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      beforeTakeover: () => { fs.rmSync(mutex); fs.writeFileSync(mutex, live); },
+    });
+    assert.equal(r, false);
+    assert.equal(fs.readFileSync(mutex, 'utf8'), live, 'live mutex restored in place');
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.startsWith('lk.break.reclaim.')), [], 'no aside leftovers');
+    // a reclaimer never releases a mutex that is not its own token
+    fs.rmSync(mutex);
+    const r2 = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      afterCheck: () => { fs.writeFileSync(mutex, live); },
+    });
+    assert.equal(r2, true);
+    assert.equal(fs.readFileSync(mutex, 'utf8'), live, 'foreign mutex not released');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
 test('#376 review: a persisted graceful handoff stop is not escalated by a failed redundant write', async () => {
   const mod = await import(pluginUrl);
   assert.equal(mod.handoffStopPersistedCovers(null, false), false);

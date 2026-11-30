@@ -17551,28 +17551,44 @@ export function handoffStopPersistedCovers(persisted, force) {
 // between our identity check and rm. A reclaim mutex left by a dead reclaimer
 // (held for microseconds) is renamed aside atomically once stale, never rm'd
 // in place.
-export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck } = {}) {
+// The stale-mutex takeover is FENCED like the guard: the dev/ino + token judged
+// dead are captured, and after the atomic rename-aside the aside file is
+// re-verified; if it is not the file judged dead (a concurrent takeover + fresh
+// acquire replaced it), it is linked back (no-clobber) and we refuse. The
+// owner's release is token-fenced too, so it never removes another's mutex.
+export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck, beforeTakeover } = {}) {
   const mutex = `${guard}.reclaim`;
+  const myToken = guardOwnerToken();
   try {
     const fd = openSync(mutex, 'wx', 0o600);
-    try { writeFileSync(fd, guardOwnerToken()); } finally { closeSync(fd); }
+    try { writeFileSync(fd, myToken); } finally { closeSync(fd); }
   } catch (err) {
-    if (err?.code === 'EEXIST') {
-      try {
-        const st = statSync(mutex);
-        const owner = pendingStopLockOwnerPid(readLockToken(mutex));
-        const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : false;
-        if (dead && Date.now() - st.mtimeMs > staleMs) {
-          const aside = `${mutex}.${guardOwnerToken()}`;
-          renameSync(mutex, aside);
-          rmSync(aside, { force: true });
-        }
-      } catch { /* best effort */ }
-    }
+    if (err?.code === 'EEXIST') takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover);
     return false;
   }
   try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck); }
-  finally { try { rmSync(mutex, { force: true }); } catch { /* best effort */ } }
+  finally { try { if (readLockToken(mutex) === myToken) rmSync(mutex, { force: true }); } catch { /* best effort */ } }
+}
+function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover) {
+  try {
+    const st = statSync(mutex);
+    const token = readLockToken(mutex);
+    const owner = pendingStopLockOwnerPid(token);
+    const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : false;
+    if (!dead || Date.now() - st.mtimeMs <= staleMs) return false;
+    if (typeof beforeTakeover === 'function') beforeTakeover();
+    const aside = `${mutex}.${guardOwnerToken()}`;
+    renameSync(mutex, aside);
+    let ok = false;
+    try {
+      const a = statSync(aside);
+      ok = a.ino === st.ino && a.dev === st.dev && readLockToken(aside) === token;
+    } catch { ok = false; }
+    if (ok) { rmSync(aside, { force: true }); return true; }
+    // Not the file judged dead: put the live mutex back without clobbering.
+    try { linkSync(aside, mutex); rmSync(aside, { force: true }); } catch { /* leave aside; never delete a live mutex */ }
+    return false;
+  } catch { return false; }
 }
 function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
   try {

@@ -2526,15 +2526,13 @@ test('#373: a stop recorded for a successor is performed once the predecessor re
   // retire before the successor adopts, so the record is always in place for the
   // successor's one-shot retirement read — no scheduling race.
   assert.equal(mod.recordSupervisorPendingStop({ successorPid, predecessorPid: oldPid }), true);
-  let adopted = false;
-  for (let i = 0; i < 120 && !adopted; i++) {
-    try { const s = await mod.supervisorRequest({ op: 'status' }, { timeoutMs: 400, responseTimeoutMs: 1000 }); adopted = !!(s && s.ok && s.daemon && s.daemon.pid === successorPid); } catch { /* binding */ }
-    if (!adopted) await sleep(50);
-  }
-  assert.ok(adopted, 'the successor adopted the fleet');
+  // Adoption is asserted from the durable daemon log after exit, not a live
+  // status probe (review on #379): with the record pre-written the successor may
+  // adopt, retire the predecessor and exit before any status response lands.
   assert.ok(await waitGone(oldPid, 15000), 'the predecessor retires');
   assert.ok(await waitGone(successorPid, 15000), 'the successor performs the recorded stop');
   assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.match(daemonLog(mod), new RegExp(`upgrade: adopted \\d+ worker\\(s\\) from predecessor pid ${oldPid}`), 'the successor adopted the fleet');
   assert.match(daemonLog(mod), /retired with a recorded SIGTERM stop — performing it/);
   assert.equal(mod.readSupervisorPendingStop(successorPid), null, 'the record is consumed');
 });

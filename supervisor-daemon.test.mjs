@@ -3313,3 +3313,36 @@ test('#382: dead holder → lock broken; live but stalled holder → kept (both 
   } finally {
     clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+// #382 review: start fingerprints of different schemes (legacy zone-dependent
+// `ps:` vs normalized `psu:`) are incomparable, never "reuse"; and a release whose
+// guarded section THROWS still queues token-fenced cleanup.
+test('#382: incomparable start tokens never prove reuse; throwing release queues cleanup', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s382b-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.compareStartTokens('lx:1', 'lx:1'), 'same');
+    assert.equal(mod.compareStartTokens('lx:1', 'lx:2'), 'different');
+    assert.equal(mod.compareStartTokens('psu:Mon', 'psu:Tue'), 'different');
+    assert.equal(mod.compareStartTokens('ps:Mon 10:00', 'psu:Mon 09:00'), 'unknown');
+    assert.equal(mod.compareStartTokens('ps:Mon 10:00', 'ps:Mon 09:00'), 'unknown');
+    assert.equal(mod.compareStartTokens('lx:1', 'psu:x'), 'unknown');
+    assert.equal(mod.compareStartTokens(null, 'lx:1'), 'unknown');
+    const alive = () => true;
+    assert.equal(mod.isLockHolderAlive(1, 'ps:Mon 10:00', { isAlive: alive, startOf: () => 'psu:Mon 09:00' }), true);
+    assert.equal(mod.isLockHolderAlive(1, 'psu:a', { isAlive: alive, startOf: () => 'psu:b' }), false);
+
+    const lock = join(HOME, 'supervisor-stop-pending.json.lock');
+    const tok = mod.pendingStopLockToken();
+    writeFileSync(lock, tok);
+    const ok = mod.releasePendingStopLock(lock, tok, { afterCheck: () => { throw Object.assign(new Error('nospc'), { code: 'ENOSPC' }); } });
+    assert.equal(ok, false);
+    assert.equal(mod.leakedPendingStopTokens.get(tok), lock);
+    assert.equal(mod.retryLeakedPendingStopLocks(), true);
+    assert.equal(existsSync(lock), false);
+  } finally {
+    restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
+  }
+});

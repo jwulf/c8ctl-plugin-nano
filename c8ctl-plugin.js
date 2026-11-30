@@ -9868,10 +9868,26 @@ function pidStartToken(pid = process.pid) {
     }
   } catch { /* not Linux / no procfs */ }
   try {
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf-8', timeout: 5_000 }).trim();
-    if (out) return `ps:${out}`;
+    // #382 review: `lstart` is rendered in the caller's timezone/locale, so pin
+    // both (UTC, C locale) and tag the normalized format `psu:` so it is never
+    // compared against a legacy, zone-dependent `ps:` token.
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf-8', timeout: 5_000, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
+    }).trim();
+    if (out) return `psu:${out}`;
   } catch { /* best effort */ }
   return null;
+}
+
+// Compare a recorded start token with a fresh one: 'same' | 'different' |
+// 'unknown'. Tokens of different schemes (e.g. a legacy zone-dependent `ps:`
+// vs normalized `psu:`, or `lx:` vs `ps*`) are INCOMPARABLE ⇒ 'unknown', so a
+// format change can never masquerade as PID reuse.
+export function compareStartTokens(recorded, current) {
+  if (recorded == null || current == null) return 'unknown';
+  const scheme = (t) => { const i = String(t).indexOf(':'); return i === -1 ? '' : String(t).slice(0, i); };
+  if (scheme(recorded) !== scheme(current) || scheme(recorded) === 'ps') return 'unknown';
+  return recorded === current ? 'same' : 'different';
 }
 
 // A fresh, unique-per-process incarnation id. NOT the reusable configured worker
@@ -9935,7 +9951,8 @@ function incarnationLiveness(owner, { isAlive = isPidAlive, startToken = pidStar
   let current;
   try { current = startToken(owner.pid); } catch { current = null; }
   if (current == null) return 'unknown'; // can't re-fingerprint ⇒ conservative
-  return current === owner.pidStart ? 'alive' : 'dead';
+  const cmp = compareStartTokens(owner.pidStart, current);
+  return cmp === 'same' ? 'alive' : cmp === 'different' ? 'dead' : 'unknown';
 }
 
 function jobMarkerPath(nsDir, jobKey) {
@@ -17545,7 +17562,7 @@ export function isLockHolderAlive(pid, startToken, { isAlive = isPidAlive, start
   if (!startToken) return true;
   const current = startOf(pid);
   // Unknown current start ⇒ cannot prove reuse ⇒ treat as alive (never break).
-  return current == null || current === startToken;
+  return compareStartTokens(startToken, current) !== 'different';
 }
 // #382: a LIVE owner's lock is never broken on age alone — an unknown start
 // fingerprint (pre-#382 writer, or no procfs/ps) does not prove PID reuse.
@@ -17798,7 +17815,12 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
         rmSync(lock, { force: true });
         return true;
       });
-    } catch { return false; }
+    } catch {
+      // #382 review: guard publication/rm threw (e.g. ENOSPC) — we still own the
+      // lock, so queue token-fenced cleanup instead of stranding it.
+      noteLeakedPendingStopLock(lock, token, staleMs);
+      return false;
+    }
     if (!r.busy) { leakedPendingStopTokens.delete(token); return r.value === true; }
     if (lockClock.now() >= deadline) { noteLeakedPendingStopLock(lock, token, staleMs); return false; }
     lockClock.sleep(5);

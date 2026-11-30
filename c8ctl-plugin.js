@@ -17930,7 +17930,11 @@ export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS
 // and every retry honours the deadline, so a persistent EACCES or a directory
 // squatting the lock path can never spin past `waitMs`.
 export function acquirePendingStopLock(lock, token, opts = {}) {
-  return acquirePendingStopLockDiagnosed(lock, token, opts).held;
+  const d = acquirePendingStopLockDiagnosed(lock, token, opts);
+  // #386 review: the production callers use this boolean API — never let a
+  // diagnosed filesystem error be silently reduced to `false`.
+  if (!d.held && d.diagnosis === 'fs-error') getLogger().warn?.(describePendingStopLockFailure(lock, d));
+  return d.held;
 }
 // #386: a failed acquisition is DIAGNOSED, so a filesystem error (EACCES,
 // ENOENT on the lock dir, EIO, a directory squatting the lock path…) is never
@@ -17946,6 +17950,17 @@ export function acquirePendingStopLock(lock, token, opts = {}) {
 // resolves into plain contention reports contention, and vice versa).
 function lockFsError(err, op, path) {
   return { code: err?.code ?? 'EUNKNOWN', op, path, message: String(err?.message ?? err) };
+}
+// #386 review: a busy break guard is contention only when the guard is a
+// regular file; a directory (or an unstattable guard) is a filesystem error.
+function inspectLockGuardPath(guard) {
+  let st;
+  try { st = statSync(guard); } catch (err) {
+    if (err?.code === 'ENOENT') return null;
+    return { diagnosis: 'fs-error', error: lockFsError(err, 'stat', guard) };
+  }
+  if (!st.isFile()) return { diagnosis: 'fs-error', error: { code: 'EISDIR', op: 'stat', path: guard, message: `lock guard path is not a regular file: ${guard}` } };
+  return null;
 }
 function inspectPendingStopLockHolder(lock, isOwnerAlive) {
   let st;
@@ -17999,7 +18014,7 @@ export function acquirePendingStopLockDiagnosed(lock, token, { waitMs, staleMs, 
     }
     if (r.value === true) return { held: true, diagnosis: 'acquired' };
     if (r.busy) {
-      last = { diagnosis: 'held', holder: null, guardBusy: true };
+      last = inspectLockGuardPath(`${lock}.break`) ?? { diagnosis: 'held', holder: null, guardBusy: true };
     } else {
       let broke = false;
       let breakErr = null;
@@ -18008,9 +18023,13 @@ export function acquirePendingStopLockDiagnosed(lock, token, { waitMs, staleMs, 
         if (!broke) breakErr = err;
       }
       if (broke && lockClock.now() < deadline) continue;
-      const seen = inspectPendingStopLockHolder(lock, isOwnerAlive);
-      if (seen) last = seen;
-      else if (breakErr) last = { diagnosis: 'fs-error', error: lockFsError(breakErr, 'break', lock) };
+      // #386 review: a stale-lock removal error takes precedence over holder
+      // inspection for this attempt (a later acquisition can still supersede it).
+      if (breakErr) last = { diagnosis: 'fs-error', error: lockFsError(breakErr, 'break', lock) };
+      else {
+        const seen = inspectPendingStopLockHolder(lock, isOwnerAlive);
+        if (seen) last = seen;
+      }
     }
     if (lockClock.now() >= deadline) return { held: false, ...last };
     lockClock.sleep(10);

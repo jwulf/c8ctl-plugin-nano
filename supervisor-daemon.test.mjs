@@ -3565,6 +3565,21 @@ test('#386: injected filesystem errors are reported as errors, not contention', 
     assert.equal(errSeen.diagnosis, 'fs-error');
     assert.throws(() => mod.withPendingStopLock(() => 'ran', { waitMs: 50 }), (e) => e.code === 'ELOCKFS' && !/live pid/.test(e.message));
     fs.rmdirSync(lock);
+    // A directory squatting the break-guard path is a filesystem error, not contention.
+    fs.mkdirSync(`${lock}.break`);
+    d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 5000 });
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EISDIR');
+    assert.equal(d.error.path, `${lock}.break`);
+    // The boolean wrapper (production callers) still warns on a diagnosed fs error.
+    const warned = [];
+    const prevC8 = globalThis.c8ctl;
+    globalThis.c8ctl = { ...(prevC8 ?? {}), getLogger: () => ({ warn: (m) => warned.push(m), info() {}, error() {}, debug() {} }) };
+    try {
+      assert.equal(mod.acquirePendingStopLock(lock, 'T', { waitMs: 50, staleMs: 5000 }), false);
+    } finally { globalThis.c8ctl = prevC8; }
+    assert.ok(warned.some((m) => /filesystem error EISDIR/.test(m)), String(warned));
+    fs.rmdirSync(`${lock}.break`);
     // EACCES: an unwritable lock directory (skip when running as root).
     if (process.platform !== 'win32' && process.getuid?.() !== 0) {
       const ro = join(HOME, 'ro');

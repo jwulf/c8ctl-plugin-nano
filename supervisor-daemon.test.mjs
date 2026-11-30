@@ -3809,7 +3809,10 @@ for (const code of ['EACCES', 'EIO', 'ENOENT']) {
 
 // #386 escalation: a break-guard publish failure while breaking a stale lock is
 // reported as a filesystem error, not as contention / lock state.
-test('#386: break-guard publish fs error surfaces as fs-error, not held', async () => {
+test('#386: break-guard publish fs error surfaces as fs-error, not held', {
+  // chmod-based EACCES injection: root bypasses it and Windows ignores POSIX modes.
+  skip: process.platform === 'win32' || process.getuid?.() === 0,
+}, async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-pub-'));
   try {
     const mod = await import(pluginUrl);

@@ -17542,7 +17542,39 @@ function guardOwnerToken() { return `${process.pid}.${Date.now()}.${Math.random(
 // keep mutual exclusion). A guard with no readable owner (its creator died
 // between O_EXCL create and the token write) falls back to the age bound. The
 // removal is fenced on the same dev/ino + token we observed.
-export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive) {
+export function handoffStopPersistedCovers(persisted, force) {
+  return persisted != null && (!force || persisted.force === true);
+}
+// #376 review: reclaimers are SERIALIZED on a second O_EXCL `<guard>.reclaim`
+// mutex. Only reclaimers remove another process's guard, so with one reclaimer
+// at a time nobody can remove the dead guard and let a live replacement appear
+// between our identity check and rm. A reclaim mutex left by a dead reclaimer
+// (held for microseconds) is renamed aside atomically once stale, never rm'd
+// in place.
+export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck } = {}) {
+  const mutex = `${guard}.reclaim`;
+  try {
+    const fd = openSync(mutex, 'wx', 0o600);
+    try { writeFileSync(fd, guardOwnerToken()); } finally { closeSync(fd); }
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      try {
+        const st = statSync(mutex);
+        const owner = pendingStopLockOwnerPid(readLockToken(mutex));
+        const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : false;
+        if (dead && Date.now() - st.mtimeMs > staleMs) {
+          const aside = `${mutex}.${guardOwnerToken()}`;
+          renameSync(mutex, aside);
+          rmSync(aside, { force: true });
+        }
+      } catch { /* best effort */ }
+    }
+    return false;
+  }
+  try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck); }
+  finally { try { rmSync(mutex, { force: true }); } catch { /* best effort */ } }
+}
+function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
   try {
     const seen = statSync(guard);
     const token = readLockToken(guard);
@@ -17552,6 +17584,7 @@ export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive) 
     } else if (Date.now() - seen.mtimeMs <= staleMs) return false;
     const now = statSync(guard);
     if (now.ino !== seen.ino || now.dev !== seen.dev || readLockToken(guard) !== token) return false;
+    if (typeof afterCheck === 'function') afterCheck();
     rmSync(guard, { force: true });
     return true;
   } catch { return false; }
@@ -19342,6 +19375,7 @@ async function runSupervisorDaemon() {
     ...(final ? { final: true } : {}),
   });
 
+  let handoffStopPersisted = null;
   const shutdown = async (signal, { force = true } = {}) => {
     // #309 review: a quiesced (mid-upgrade) daemon must NEVER run the shutdown
     // path — it would SIGTERM/SIGKILL the very workers the successor has
@@ -19379,7 +19413,13 @@ async function runSupervisorDaemon() {
         // #376: never count on a rollback honoring a stop we could not persist —
         // stop locally (this shutdown) AND abort the handover by delivering the
         // stop to the predecessor itself.
-        if (!recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, force, predecessorPid, clearFleet: fleetCleared })) abortHandoverWithStop({ predecessorPid, signal: sig, log: dlog });
+        // #376 review: a redundant re-write that fails must not escalate a stop
+        // already persisted at the same-or-stronger force (the anchor fallback
+        // would SIGTERM us back and abort in-flight drains). Only a genuinely
+        // unpersisted stop (or a force upgrade we could not record) aborts.
+        if (recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, force, predecessorPid, clearFleet: fleetCleared })) {
+          handoffStopPersisted = { force: Boolean(force) || Boolean(handoffStopPersisted?.force) };
+        } else if (!handoffStopPersistedCovers(handoffStopPersisted, force)) abortHandoverWithStop({ predecessorPid, signal: sig, log: dlog });
       }
     };
     if (shutdownStarted) {

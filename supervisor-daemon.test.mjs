@@ -2907,3 +2907,42 @@ test('#376 review: abortHandoverWithStop notifies the owning service anchor firs
   assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, env, ppid: 77, kill: (p, s) => { if (p === 77) throw new Error('ESRCH'); sent.push([p, s]); } }), true);
   assert.deepEqual(sent, [[100, 'SIGTERM']]);
 });
+
+test('#376 review: concurrent dead-guard reclaimers are serialized (a live replacement is never deleted)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-reclaim-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'lk.break');
+    fs.writeFileSync(guard, '4242.1.dead');
+    let inner = null;
+    // While reclaimer A holds the reclaim mutex (after its final identity
+    // check), reclaimer B must refuse, so it cannot remove the dead guard and
+    // let a live replacement appear under A.
+    const r = mod.reclaimDeadLockGuard(guard, 5000, () => false, {
+      afterCheck: () => { inner = mod.reclaimDeadLockGuard(guard, 5000, () => false); },
+    });
+    assert.equal(r, true);
+    assert.equal(inner, false, 'second reclaimer refuses while the reclaim mutex is held');
+    assert.equal(fs.existsSync(`${guard}.reclaim`), false, 'mutex released');
+    // a stale mutex left by a DEAD reclaimer is cleared, a live one kept
+    const old = new Date(Date.now() - 60_000);
+    fs.writeFileSync(`${guard}.reclaim`, '4343.1.x'); fs.utimesSync(`${guard}.reclaim`, old, old);
+    fs.writeFileSync(guard, '4242.1.dead');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, (p) => p !== 4242 && p !== 4343 ? true : p === 4343), false);
+    assert.equal(fs.existsSync(`${guard}.reclaim`), true, 'live reclaimer mutex kept');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), false);
+    assert.equal(fs.existsSync(`${guard}.reclaim`), false, 'dead stale mutex cleared');
+    assert.equal(mod.reclaimDeadLockGuard(guard, 5000, () => false), true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376 review: a persisted graceful handoff stop is not escalated by a failed redundant write', async () => {
+  const mod = await import(pluginUrl);
+  assert.equal(mod.handoffStopPersistedCovers(null, false), false);
+  assert.equal(mod.handoffStopPersistedCovers({ force: false }, false), true);
+  assert.equal(mod.handoffStopPersistedCovers({ force: false }, true), false, 'a force upgrade not persisted still aborts');
+  assert.equal(mod.handoffStopPersistedCovers({ force: true }, true), true);
+});

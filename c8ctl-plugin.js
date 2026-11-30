@@ -17616,18 +17616,33 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover)
 // recoverable: when its owner pid is dead (or it has no readable owner and is
 // past the age bound) a fresh token file is renamed OVER it (never a vacant
 // window) and ownership is re-verified; a live takeover's claim is never touched.
-export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = isPidAlive) {
+export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = isPidAlive, beforeRecover) {
   try { if (publishTokenFile(claimPath, token)) return true; } catch { return false; }
   try {
     const st = statSync(claimPath);
-    const owner = pendingStopLockOwnerPid(readLockToken(claimPath));
+    const seen = readLockToken(claimPath);
+    const owner = pendingStopLockOwnerPid(seen);
     if (owner != null) {
       if (owner === process.pid || isOwnerAlive(owner)) return false;
     } else if (Date.now() - st.mtimeMs <= staleMs) return false;
-    const tmp = `${claimPath}.tmp.${token}`;
-    writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
-    try { renameSync(tmp, claimPath); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-    return readLockToken(claimPath) === token;
+    if (typeof beforeRecover === 'function') beforeRecover();
+    // #376 adversarial: recovery is EXCLUSIVE. Move the dead claim to a
+    // per-recoverer graveyard name — only one rename can win because the source
+    // disappears. Then re-verify we moved the SAME dead claim (not one a racing
+    // recoverer just published), and re-acquire through O_EXCL publish so a
+    // concurrent acquirer racing into the vacated path makes us lose (EEXIST).
+    const grave = `${claimPath}.dead.${token}`;
+    try { renameSync(claimPath, grave); } catch { return false; }
+    let moved = null;
+    try { moved = readLockToken(grave); } catch { /* treat as mismatch */ }
+    if (moved !== seen) {
+      // We moved a live claim published after our check: put it back.
+      try { linkSync(grave, claimPath); } catch { /* best effort */ }
+      try { rmSync(grave, { force: true }); } catch { /* best effort */ }
+      return false;
+    }
+    try { rmSync(grave, { force: true }); } catch { /* best effort */ }
+    return publishTokenFile(claimPath, token);
   } catch { return false; }
 }
 function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {

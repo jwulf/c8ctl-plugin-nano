@@ -3040,3 +3040,26 @@ test('#376 review: a takeover claim abandoned by a crashed takeover is recovered
     assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.tmp\./.test(n)), []);
   } finally { rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#376 adversarial: two recoverers racing on one dead claim — exactly one wins', async () => {
+  const fs = await import('node:fs');
+  const mod = await import('./c8ctl-plugin.js');
+  const HOME = mkdtempSync(join(tmpdir(), 'nano-claim-race-'));
+  try {
+    for (const dead of ['4444.1.dead', '']) {
+      const claim = join(HOME, 'm.claim.1-2-3');
+      fs.rmSync(claim, { force: true });
+      fs.writeFileSync(claim, dead);
+      if (dead === '') { const old = new Date(Date.now() - 60_000); fs.utimesSync(claim, old, old); }
+      let bWon = null;
+      // A has observed the dead owner; B recovers in between A's check and A's move.
+      const aWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.A`, 5000, () => false, () => {
+        bWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.B`, 5000, () => false);
+      });
+      assert.equal(bWon, true);
+      assert.equal(aWon, false, 'A must not also win');
+      assert.equal(fs.readFileSync(claim, 'utf8'), `${process.pid}.1.B`);
+      assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.(tmp|dead)\./.test(n)), []);
+    }
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});

@@ -71,6 +71,14 @@ async function readChildArgv(dir, pid, expectedId = null) {
 
 // Restore an env var to its prior value (or unset it if it was unset), so a
 // test never clobbers a variable the runner/developer set before it ran.
+// #378: deterministic lock timing — a virtual clock whose sleep() advances
+// time instantly, so contention/deadline tests never depend on the scheduler.
+function installVirtualLockClock(mod) {
+  let t = Date.now();
+  const clock = { now: () => t, sleep: (ms) => { t += Math.max(1, ms); }, restore: null };
+  clock.restore = mod.setPendingStopLockClock(clock);
+  return clock;
+}
 function restoreEnv(key, prev) {
   if (prev === undefined) delete process.env[key];
   else process.env[key] = prev;
@@ -2512,18 +2520,19 @@ test('#373: a stop recorded for a successor is performed once the predecessor re
   });
   successor.unref();
   successorPid = successor.pid;
-  let adopted = false;
-  for (let i = 0; i < 120 && !adopted; i++) {
-    try { const s = await mod.supervisorRequest({ op: 'status' }, { timeoutMs: 400, responseTimeoutMs: 1000 }); adopted = !!(s && s.ok && s.daemon && s.daemon.pid === successorPid); } catch { /* binding */ }
-    if (!adopted) await sleep(50);
-  }
-  assert.ok(adopted, 'the successor adopted the fleet');
   // The predecessor deferred a stop whose forward was lost: only the on-disk
-  // record carries it.
+  // record carries it. Written BEFORE adoption (review on #379): the successor
+  // reads it only once the predecessor has exited, and the predecessor cannot
+  // retire before the successor adopts, so the record is always in place for the
+  // successor's one-shot retirement read — no scheduling race.
   assert.equal(mod.recordSupervisorPendingStop({ successorPid, predecessorPid: oldPid }), true);
+  // Adoption is asserted from the durable daemon log after exit, not a live
+  // status probe (review on #379): with the record pre-written the successor may
+  // adopt, retire the predecessor and exit before any status response lands.
   assert.ok(await waitGone(oldPid, 15000), 'the predecessor retires');
   assert.ok(await waitGone(successorPid, 15000), 'the successor performs the recorded stop');
   assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.match(daemonLog(mod), new RegExp(`upgrade: adopted \\d+ worker\\(s\\) from predecessor pid ${oldPid}`), 'the successor adopted the fleet');
   assert.match(daemonLog(mod), /retired with a recorded SIGTERM stop — performing it/);
   assert.equal(mod.readSupervisorPendingStop(successorPid), null, 'the record is consumed');
 });
@@ -2594,8 +2603,10 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-lock-'));
   const prev = process.env.C8CTL_NANO_HOME;
   process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
   try {
     const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
     const order = [];
     mod.withPendingStopLock(() => {
       // #373 review: nested acquisition cannot get the lock; fn must NOT run unowned.
@@ -2624,15 +2635,16 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
     // A LIVE (fresh) lock never delays or blocks a record, and two writers'
     // records both survive — no shared read/modify/write exists to lose one.
     wf(lock, 'live-owner');
-    const t0 = Date.now();
+    const t0 = clock.now();
     // #376: a HELD live lock blocks the legacy mirror → not persisted (false);
     // the wait on it is short and bounded, and the intents still survive.
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, force: false, clearFleet: true }), false);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, signal: 'SIGINT', force: true, clearFleet: false }), false);
-    assert.ok(Date.now() - t0 < 1500, 'record waits on a held lock only for a short bound');
+    assert.ok(clock.now() - t0 <= 2 * 300, 'record waits on a held lock only for a short bound');
     assert.equal((await import('node:fs')).readFileSync(lock, 'utf8'), 'live-owner', 'a live owner lock is never touched');
     assert.deepEqual(mod.readSupervisorPendingStop(11, { predecessorPid: 3 }), { signal: 'SIGTERM', force: true, clearFleet: true });
-  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+  } finally {
+    clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
 test('#373 review: a failed stop-intent write during a handoff refuses the stop (never acknowledged)', async () => {
@@ -2671,15 +2683,17 @@ test('#376: mixed-version rollback — a STALE mirror lock (dead owner or aged) 
   const legacyRead = (succ, pred) => {
     try { const r = JSON.parse(readFileSync(legacyFile, 'utf8')); return r.successorPid === succ && r.predecessorPid === pred ? r : null; } catch { return null; }
   };
+  let clock = null;
   try {
     const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
     const fs = await import('node:fs');
     const lock = `${legacyFile}.lock`;
     // FRESH lock whose owner pid is gone (crashed writer) → broken immediately.
     fs.writeFileSync(lock, '999999.1.x');
-    const t0 = Date.now();
+    const t0 = clock.now();
     assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 31, predecessorPid: 5, clearFleet: true }, { isOwnerAlive: () => false }), true);
-    assert.ok(Date.now() - t0 < 200, 'dead-owner lock broken without waiting');
+    assert.equal(clock.now() - t0, 0, 'dead-owner lock broken without waiting');
     assert.equal(legacyRead(31, 5)?.clearFleet, true, 'legacy predecessor sees the stop');
     assert.equal(fs.existsSync(lock), false);
     // AGED lock with a live owner → broken past the bound.
@@ -2689,15 +2703,18 @@ test('#376: mixed-version rollback — a STALE mirror lock (dead owner or aged) 
     assert.ok(legacyRead(32, 6));
     assert.equal(mod.pendingStopLockOwnerPid('123.4.z'), 123);
     assert.equal(mod.pendingStopLockOwnerPid('garbage'), null);
-  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+  } finally {
+    clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
 test('#376: mixed-version rollback — a HELD mirror lock means the stop is never acknowledged across handover', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-held-'));
   const prev = process.env.C8CTL_NANO_HOME;
   process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
   try {
     const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
     const fs = await import('node:fs');
     const legacyFile = join(HOME, 'supervisor-stop-pending.json');
     fs.writeFileSync(`${legacyFile}.lock`, `${process.ppid}.${Date.now()}.held`);
@@ -2712,7 +2729,8 @@ test('#376: mixed-version rollback — a HELD mirror lock means the stop is neve
     assert.deepEqual(sent, [[100, 'SIGTERM']]);
     assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, kill: () => { throw new Error('ESRCH'); } }), false);
     assert.equal(mod.abortHandoverWithStop({ predecessorPid: process.pid, kill: () => sent.push('x') }), false);
-  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+  } finally {
+    clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
 test('#367 review: later stop requests merge into the record without weakening force/clearFleet', async () => {
@@ -2762,8 +2780,10 @@ test('#376 review: lock acquisition/break/publish are guard-serialized and every
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-guard-'));
   const prev = process.env.C8CTL_NANO_HOME;
   process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
   try {
     const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
     const fs = await import('node:fs');
     const target = join(HOME, 'supervisor-stop-pending.json');
     const lock = `${target}.lock`;
@@ -2774,12 +2794,12 @@ test('#376 review: lock acquisition/break/publish are guard-serialized and every
     fs.rmSync(`${lock}.break`);
     // a directory squatting the lock path (persistent non-ENOENT break error) honours the deadline
     fs.mkdirSync(lock); const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
-    let t0 = Date.now();
+    let t0 = clock.now();
     assert.equal(mod.acquirePendingStopLock(lock, 'tok', { waitMs: 100, staleMs: 5000 }), false);
-    assert.ok(Date.now() - t0 < 2000, 'bounded');
-    t0 = Date.now();
+    assert.ok(clock.now() - t0 <= 100 + 10, 'bounded');
+    t0 = clock.now();
     assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 100, onTimeout: () => 'timeout' }), 'timeout');
-    assert.ok(Date.now() - t0 < 2000, 'cleanup loop bounded');
+    assert.ok(clock.now() - t0 <= 100 + 10, 'cleanup loop bounded');
     assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 7, predecessorPid: 5 }, { waitMs: 100 }), false);
     fs.rmdirSync(lock);
     // a displaced writer (its aged lock was broken and re-taken by another) never publishes
@@ -2789,6 +2809,46 @@ test('#376 review: lock acquisition/break/publish are guard-serialized and every
     assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).clearFleet, true, 'newer record untouched');
     assert.equal(fs.readFileSync(lock, 'utf8'), 'other.owner', 'new owner lock untouched');
   } finally {
+    clock?.restore();
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+test('#379 review: legacy record CLEAR is fenced — ownership check + rm run under the guard', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s379-clr-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const target = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${target}.lock`;
+    // owned clear removes the matching record
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 5 }));
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }), true);
+    assert.equal(fs.existsSync(target), false);
+    // another successor's record is kept
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 8, predecessorPid: 5 }));
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }), false);
+    assert.equal(fs.existsSync(target), true);
+    // a breaker between the successor check and the rm is locked out by the guard
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 5 }));
+    let broke = null;
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }, { staleMs: 0, afterCheck: () => {
+      const aged = new Date(clock.now() - 60_000); fs.utimesSync(lock, aged, aged); // stale vs virtual now, so only the guard can refuse
+      broke = mod.breakStalePendingStopLock(lock, 0, { isOwnerAlive: () => false });
+    } }), true);
+    assert.equal(broke, false, 'breaker cannot act while the clear holds the guard');
+    // a displaced clearer (lock replaced by a newer writer) never deletes the newer record
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 6, clearFleet: true }));
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }, { afterCheck: () => fs.writeFileSync(lock, 'other.owner') }), false);
+    assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).clearFleet, true, 'newer record untouched');
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other.owner', 'new owner lock untouched');
+  } finally {
+    clock?.restore();
     if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
     rmSync(HOME, { recursive: true, force: true });
   }
@@ -2796,14 +2856,17 @@ test('#376 review: lock acquisition/break/publish are guard-serialized and every
 
 test('#376 review: lock RELEASE is guard-serialized — a break+reacquire cannot slip between check and rm', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-rel-'));
+  let clock = null;
   try {
     const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
     const fs = await import('node:fs');
     const lock = join(HOME, 'x.lock');
     // a breaker/acquirer injected between token check and rm is locked out by the guard
     fs.writeFileSync(lock, 'mine');
     let broke = null, acquired = null;
     const ok = mod.releasePendingStopLock(lock, 'mine', { staleMs: 0, afterCheck: () => {
+      const aged = new Date(clock.now() - 60_000); fs.utimesSync(lock, aged, aged); // stale vs virtual now, so only the guard can refuse
       broke = mod.breakStalePendingStopLock(lock, 0, { isOwnerAlive: () => false });
       acquired = mod.acquirePendingStopLock(lock, 'fresh', { waitMs: 0, staleMs: 60_000 });
     } });
@@ -2817,11 +2880,12 @@ test('#376 review: lock RELEASE is guard-serialized — a break+reacquire cannot
     assert.equal(fs.readFileSync(lock, 'utf8'), 'fresh');
     // guard busy -> bounded, lock left for stale-break
     fs.writeFileSync(lock, 'mine'); fs.writeFileSync(`${lock}.break`, '');
-    const t0 = Date.now();
+    const t0 = clock.now();
     assert.equal(mod.releasePendingStopLock(lock, 'mine', { waitMs: 50, staleMs: 60_000 }), false);
-    assert.ok(Date.now() - t0 < 2000);
+    assert.ok(clock.now() - t0 <= 50 + 5);
     assert.equal(fs.existsSync(lock), true);
-  } finally { rmSync(HOME, { recursive: true, force: true }); }
+  } finally {
+    clock?.restore(); rmSync(HOME, { recursive: true, force: true }); }
 });
 
 test('#376 review: a refused socket stop retracts its own intent but keeps earlier accepted ones', async () => {
@@ -3104,8 +3168,10 @@ test('#377 answer: two contenders on the .break guard — ownership is token che
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s377-guard-'));
   const prev = process.env.C8CTL_NANO_HOME;
   process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
   try {
     const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
     const fs = await import('node:fs');
     const lock = join(HOME, 'lk');
     const guard = `${lock}.break`;
@@ -3118,21 +3184,47 @@ test('#377 answer: two contenders on the .break guard — ownership is token che
     assert.equal(fs.readFileSync(lock, 'utf8'), 'B');
     assert.equal(fs.existsSync(guard), false, 'B released its own guard');
     assert.equal(mod.releasePendingStopLock(lock, 'B', { waitMs: 50 }), true);
-  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+  } finally {
+    clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
-test('#377 review: handoff fallback is latched per force level (no signal loop)', async () => {
-  const mod = await import('./c8ctl-plugin.js');
-  let calls = 0; const ok = () => { calls++; return true; };
-  let l = mod.deliverHandoffFallbackOnce(null, false, ok);
-  l = mod.deliverHandoffFallbackOnce(l, false, ok);
-  l = mod.deliverHandoffFallbackOnce(l, false, ok);
-  assert.equal(calls, 1, 'echoed SIGTERMs must not re-broadcast');
-  l = mod.deliverHandoffFallbackOnce(l, true, ok);
-  l = mod.deliverHandoffFallbackOnce(l, true, ok);
-  assert.equal(calls, 2, 'force escalation delivers once more');
-  let f = mod.deliverHandoffFallbackOnce(null, false, () => { calls++; return false; });
-  assert.equal(f, null);
-  mod.deliverHandoffFallbackOnce(f, false, ok);
-  assert.equal(calls, 4, 'failed delivery is retried');
+test('#378: shutdown signalling is idempotent under a contended mirror lock (no anchor feedback loop)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s378-loop-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+    // a LIVE owner holds the mirror lock for the whole test (contended)
+    writeFileSync(`${legacyFile}.lock`, `${process.ppid}.${clock.now()}.held`);
+    const sent = [];
+    // the service anchor forwards whatever it receives back to every daemon child
+    // (this successor included), which re-enters shutdown → recordHandoffStop.
+    const env = { NANO_SUPERVISOR_ANCHOR_PID: '' };
+    let state = { persisted: null, abortSent: false };
+    const step = (force) => {
+      state = mod.applyHandoffStopRecord(state, {
+        force,
+        record: () => mod.recordSupervisorPendingStop({ successorPid: 200, signal: 'SIGTERM', force, predecessorPid: 100 }),
+        abort: () => mod.abortHandoverWithStop({ predecessorPid: 100, signal: 'SIGTERM', env, kill: (p, s) => sent.push([p, s]) }),
+      });
+    };
+    step(false); // the original stop: lock contended → abort once
+    for (let i = 0; i < 5; i++) step(i % 2 === 0); // redelivered signals, including a force escalation
+    assert.deepEqual(sent, [[100, 'SIGTERM']], 'the abort is signalled exactly once');
+    assert.equal(state.abortSent, true);
+    assert.equal(state.persisted, null, 'nothing persisted while the lock is held');
+    assert.equal(readFileSync(`${legacyFile}.lock`, 'utf8').endsWith('.held'), true, 'live lock untouched');
+    // once the stop does persist, it is recorded (no further abort either)
+    rmSync(`${legacyFile}.lock`);
+    step(true);
+    assert.deepEqual(state.persisted, { force: true });
+    assert.equal(sent.length, 1);
+    // a stop already persisted at same-or-stronger force never aborts
+    const covered = mod.applyHandoffStopRecord({ persisted: { force: true }, abortSent: false }, { force: true, record: () => false, abort: () => sent.push('x') });
+    assert.equal(covered.abortSent, false);
+    assert.equal(sent.length, 1);
+  } finally { clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });

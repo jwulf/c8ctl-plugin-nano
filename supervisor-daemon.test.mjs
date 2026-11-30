@@ -3041,6 +3041,31 @@ test('#376 review: a takeover claim abandoned by a crashed takeover is recovered
   } finally { rmSync(HOME, { recursive: true, force: true }); }
 });
 
+test('#376 review: recovery never vacates the claim path — a third acquirer can never co-own', async () => {
+  const fs = await import('node:fs');
+  const mod = await import('./c8ctl-plugin.js');
+  const HOME = mkdtempSync(join(tmpdir(), 'nano-claim-third-'));
+  try {
+    const claim = join(HOME, 'm.claim.1-2-3');
+    fs.writeFileSync(claim, '4444.1.dead');
+    let bWon = null; let cWon = null; let cMid = null;
+    const aWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.A`, 5000, () => false, () => {
+      bWon = mod.acquireTakeoverClaim(claim, `${process.pid}.1.B`, 5000, () => false, undefined, 0, () => {
+        // Third acquirer while B is mid-recovery: path must stay occupied.
+        cMid = mod.acquireTakeoverClaim(claim, `${process.pid}.1.C`, 5000, () => false);
+      });
+      // Third acquirer after B wins (B's claim is live).
+      cWon = mod.acquireTakeoverClaim(claim, `${process.pid}.2.C`, 5000, (pid) => pid === process.pid);
+    });
+    assert.equal(bWon, true);
+    assert.equal(cMid, false);
+    assert.equal(cWon, false);
+    assert.equal(aWon, false);
+    assert.equal(fs.readFileSync(claim, 'utf8'), `${process.pid}.1.B`);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n !== 'm.claim.1-2-3'), [], 'no leftovers');
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});
+
 test('#376 adversarial: two recoverers racing on one dead claim — exactly one wins', async () => {
   const fs = await import('node:fs');
   const mod = await import('./c8ctl-plugin.js');
@@ -3059,7 +3084,7 @@ test('#376 adversarial: two recoverers racing on one dead claim — exactly one 
       assert.equal(bWon, true);
       assert.equal(aWon, false, 'A must not also win');
       assert.equal(fs.readFileSync(claim, 'utf8'), `${process.pid}.1.B`);
-      assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.(tmp|dead)\./.test(n)), []);
+      assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.(tmp|dead|recover)\./.test(n)), []);
     }
   } finally { rmSync(HOME, { recursive: true, force: true }); }
 });

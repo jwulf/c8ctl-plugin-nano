@@ -3596,3 +3596,46 @@ test('#386: injected filesystem errors are reported as errors, not contention', 
     rmSync(HOME, { recursive: true, force: true });
   }
 });
+
+// #386 review: unreadable token/guard reads are filesystem errors — an aged
+// unreadable lock is never broken, and an unreadable guard is not contention.
+test('#386: unreadable aged lock is preserved and unreadable guard is fs-error', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-eio-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  let restoreReader = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const lock = `${join(HOME, 'supervisor-stop-pending.json')}.lock`;
+    let failPath = lock;
+    restoreReader = mod.setLeakedLockTokenReader((p) => {
+      if (p === failPath) throw Object.assign(new Error('io'), { code: 'EIO' });
+      return fs.readFileSync(p, 'utf8');
+    });
+    // Aged, ownerless-looking lock whose token read fails with EIO.
+    fs.writeFileSync(lock, 'foreign');
+    const old = new Date(0); fs.utimesSync(lock, old, old);
+    assert.throws(() => mod.breakStalePendingStopLock(lock, 1), (e) => e.code === 'EIO');
+    let d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 1 });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EIO');
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'foreign', 'unreadable aged lock preserved');
+    fs.rmSync(lock);
+    // Fresh regular guard whose read fails with EIO ⇒ fs-error, not held.
+    failPath = `${lock}.break`;
+    fs.writeFileSync(failPath, `${process.pid}.1.g`);
+    d = mod.acquirePendingStopLockDiagnosed(lock, 'T', { waitMs: 50, staleMs: 5000 });
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EIO');
+    assert.equal(d.error.path, failPath);
+  } finally {
+    restoreReader?.();
+    clock?.restore();
+    restoreEnv('C8CTL_NANO_HOME', prev);
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});

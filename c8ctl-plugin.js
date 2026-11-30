@@ -17605,7 +17605,10 @@ function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
 }
 export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAlive = isLockHolderAlive } = {}) {
   const seen = statSync(lock);
-  const seenToken = readLockToken(lock);
+  // #386 review: an unreadable token (EIO/EACCES…) is NOT an ownerless lock —
+  // propagate it (fs-error) instead of letting the age bound remove a live
+  // owner's lock. Only ENOENT reads as null.
+  const seenToken = readOwnLockTokenStrict(lock);
   if (!pendingStopLockIsStale(seen, seenToken, staleMs, isOwnerAlive)) return false;
   if (typeof afterStat === 'function') afterStat();
   const guard = `${lock}.break`;
@@ -17622,7 +17625,7 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
     let now;
     try { now = statSync(lock); } catch { return false; }
     if (now.ino !== seen.ino || now.dev !== seen.dev) return false;
-    const nowToken = readLockToken(lock);
+    const nowToken = readOwnLockTokenStrict(lock);
     if (nowToken !== seenToken || !pendingStopLockIsStale(now, nowToken, staleMs, isOwnerAlive)) return false;
     rmSync(lock, { force: true });
     return true;
@@ -17960,6 +17963,8 @@ function inspectLockGuardPath(guard) {
     return { diagnosis: 'fs-error', error: lockFsError(err, 'stat', guard) };
   }
   if (!st.isFile()) return { diagnosis: 'fs-error', error: { code: 'EISDIR', op: 'stat', path: guard, message: `lock guard path is not a regular file: ${guard}` } };
+  // #386 review: an unreadable regular guard is a filesystem error, not contention.
+  try { readOwnLockTokenStrict(guard); } catch (err) { return { diagnosis: 'fs-error', error: lockFsError(err, 'read', guard) }; }
   return null;
 }
 function inspectPendingStopLockHolder(lock, isOwnerAlive) {

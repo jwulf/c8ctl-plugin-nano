@@ -2815,6 +2815,44 @@ test('#376 review: lock acquisition/break/publish are guard-serialized and every
   }
 });
 
+test('#379 review: legacy record CLEAR is fenced — ownership check + rm run under the guard', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s379-clr-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const target = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${target}.lock`;
+    // owned clear removes the matching record
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 5 }));
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }), true);
+    assert.equal(fs.existsSync(target), false);
+    // another successor's record is kept
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 8, predecessorPid: 5 }));
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }), false);
+    assert.equal(fs.existsSync(target), true);
+    // a breaker between the successor check and the rm is locked out by the guard
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 5 }));
+    let broke = null;
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }, { staleMs: 0, afterCheck: () => {
+      broke = mod.breakStalePendingStopLock(lock, 0, { isOwnerAlive: () => false });
+    } }), true);
+    assert.equal(broke, false, 'breaker cannot act while the clear holds the guard');
+    // a displaced clearer (lock replaced by a newer writer) never deletes the newer record
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 6, clearFleet: true }));
+    assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }, { afterCheck: () => fs.writeFileSync(lock, 'other.owner') }), false);
+    assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).clearFleet, true, 'newer record untouched');
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other.owner', 'new owner lock untouched');
+  } finally {
+    clock?.restore();
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
 test('#376 review: lock RELEASE is guard-serialized — a break+reacquire cannot slip between check and rm', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-rel-'));
   let clock = null;

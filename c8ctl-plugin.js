@@ -17958,7 +17958,44 @@ export function clearSupervisorPendingStop(opts = {}) {
   // Intent files are uniquely named (no shared RMW), so they are safe to clear
   // without the lock; the shared main record is only removed while owned.
   clearPendingStopIntents(opts);
-  withPendingStopLock(() => clearSupervisorPendingStopLocked(opts), { onTimeout: () => undefined });
+  return clearLegacyPendingStopFenced(opts);
+}
+// #379 review: the shared-record clear is FENCED exactly like the mirror
+// publish — the ownership check and the rm run together under the `.break`
+// guard (bounded retry while busy), so a clearer whose lock aged past stale
+// and was replaced can never delete a NEWER writer's legacy stop record.
+// `afterCheck` is a test seam (runs between the successor check and the rm).
+export function clearLegacyPendingStopFenced({ successorPid } = {}, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isPidAlive, afterCheck } = {}) {
+  const target = getSupervisorPendingStopFile();
+  const lock = `${target}.lock`;
+  try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
+  const token = `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`;
+  if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive })) return false;
+  try {
+    const deadline = lockClock.now() + Math.max(0, waitMs);
+    for (;;) {
+      let r;
+      try {
+        r = withLockGuard(lock, staleMs, () => {
+          if (readLockToken(lock) !== token) return false;
+          if (successorPid !== undefined) {
+            let rec = null;
+            try { rec = JSON.parse(readFileSync(target, 'utf8')); } catch { /* unreadable/absent */ }
+            if (rec && rec.successorPid !== successorPid) return false;
+          }
+          if (typeof afterCheck === 'function') afterCheck();
+          if (readLockToken(lock) !== token) return false;
+          rmSync(target, { force: true });
+          return true;
+        }, isOwnerAlive);
+      } catch { return false; }
+      if (!r.busy) return r.value === true;
+      if (lockClock.now() >= deadline) return false;
+      lockClock.sleep(5);
+    }
+  } finally {
+    releasePendingStopLock(lock, token, { staleMs });
+  }
 }
 function clearPendingStopIntents({ successorPid } = {}) {
   for (const file of listPendingStopIntents()) {
@@ -17970,15 +18007,6 @@ function clearPendingStopIntents({ successorPid } = {}) {
     try { rmSync(file, { force: true }); } catch { /* best effort */ }
   }
 }
-function clearSupervisorPendingStopLocked({ successorPid } = {}) {
-  try {
-    if (successorPid !== undefined) {
-      let rec = null;
-      try { rec = JSON.parse(readFileSync(getSupervisorPendingStopFile(), 'utf8')); } catch { /* unreadable/absent */ }
-      if (rec && rec.successorPid !== successorPid) return;
-    } rmSync(getSupervisorPendingStopFile(), { force: true }); } catch { /* best effort */ }
-}
-
 function clearSupervisorState() {
   const file = getSupervisorStateFile();
   try { if (existsSync(file)) rmSync(file); } catch { /* best effort */ }

@@ -17484,7 +17484,21 @@ export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', 
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   try {
     mkdirSync(dirname(target), { recursive: true });
-    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
+    // #367 review: MERGE with an existing record for the same handoff so a
+    // later request never weakens an earlier one (force / clearFleet are
+    // sticky; the first recorded signal is kept).
+    let prev = null;
+    try { prev = JSON.parse(readFileSync(target, 'utf8')); } catch { /* absent/unreadable */ }
+    const same = !!prev && prev.successorPid === successorPid && prev.predecessorPid === predecessorPid;
+    const rec = {
+      successorPid,
+      predecessorPid,
+      signal: same && typeof prev.signal === 'string' ? prev.signal : signal,
+      force: force !== false || (same && prev.force !== false),
+      clearFleet: clearFleet === true || (same && prev.clearFleet === true),
+      at: new Date().toISOString(),
+    };
+    writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
     renameSync(tmp, target);
     return true;
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
@@ -19044,7 +19058,14 @@ async function runSupervisorDaemon() {
       dlog(`deferring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the stop is performed after a rollback or forwarded to the successor on handover`);
       return;
     }
+    // #367 review: persist (merge) the stop intent for EVERY request while a
+    // handoff predecessor is alive — including a repeat/escalation that lands
+    // after the shutdown already started — so the record never goes stale.
+    const recordHandoffStop = () => {
+      if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal === 'stop' || !signal ? 'SIGTERM' : signal, force, predecessorPid, clearFleet: fleetCleared });
+    };
     if (shutdownStarted) {
+      recordHandoffStop();
       // A shutdown is already running. A `stop --force` arriving mid-DRAIN
       // escalates it: hard-stop every worker still finishing its jobs so the
       // operator isn't stuck waiting. Idempotent — only the first force escalates.
@@ -19063,7 +19084,7 @@ async function runSupervisorDaemon() {
     // (handoff not yet retired) RECORDS the stop first, so if this process dies
     // before the predecessor retires, the predecessor's rollback performs the
     // stop instead of reviving the fleet.
-    if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force, predecessorPid, clearFleet: fleetCleared });
+    recordHandoffStop();
     // Let any in-flight mutation finish before we snapshot the worker set, so
     // an add/restart racing the shutdown can't leave an orphaned child behind.
     try { await opQueue; } catch { /* mutation already logged */ }
@@ -19559,6 +19580,10 @@ async function runSupervisorDaemon() {
           // SIGTERM/SIGINT/SIGHUP never reaches here, so it keeps the record.
           if (req.keepFleet !== true) { fleetCleared = true; clearFleetState(); dlog('explicit stop — desired fleet cleared'); }
           else dlog('explicit stop (--keep-fleet) — desired fleet kept for the next start');
+          // #367 review: persist the stop intent BEFORE acknowledging it, so a
+          // successor that dies inside the 250ms defer (handoff still open)
+          // cannot let the predecessor's rollback revive the fleet.
+          if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: 'SIGTERM', force, predecessorPid, clearFleet: fleetCleared });
           attachClients.add(sock);
           stopClients.add(sock);
           sock.write(encodeFrame(force

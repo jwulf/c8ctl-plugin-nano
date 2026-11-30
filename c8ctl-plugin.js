@@ -18169,7 +18169,12 @@ function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true
     writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(tmp, target);
     return target;
-  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return null; }
+  } catch (err) {
+    // #386: an intent publication failure is a filesystem error — warn, never silent.
+    try { getLogger().warn?.(`pending-stop intent ${target}: filesystem error ${err?.code ?? 'EUNKNOWN'} during publish: ${err?.message ?? err}`); } catch { /* best effort */ }
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    return null;
+  }
 }
 export function recordSupervisorPendingStop(opts = {}) {
   if (!Number.isInteger(opts.successorPid) || opts.successorPid <= 0) return false;
@@ -18270,7 +18275,16 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
       if (lockClock.now() >= pubDeadline) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
       lockClock.sleep(5);
     }
-  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
+  } catch (err) {
+    // #386: a failure to PUBLISH the record (write/rename of the temp file, or
+    // the guard publish) while we hold the lock is a filesystem error — warn
+    // and count it as an error, never as contention.
+    legacyMirrorErrorCount++;
+    try { getLogger().warn?.(`pending-stop legacy mirror ${target}: filesystem error ${err?.code ?? 'EUNKNOWN'} during publish: ${err?.message ?? err}`); } catch { /* best effort */ }
+    try { legacyMirrorErrorHook?.(successorPid, err); } catch { /* best effort */ }
+    try { rmSync(tmp, { force: true }); } catch { /* best effort */ }
+    return false;
+  } finally {
     releasePendingStopLock(lock, token, { staleMs });
   }
 }

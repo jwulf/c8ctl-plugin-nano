@@ -17614,29 +17614,52 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
   const guard = `${lock}.break`;
   const gtoken = guardOwnerToken();
   let gheld = false;
-  try { gheld = publishTokenFile(guard, gtoken); } catch { return false; }
+  // #386: a guard publish failure (EACCES/EIO…) is a filesystem error — throw
+  // it so the acquisition diagnosis reports 'fs-error', never contention.
+  gheld = publishTokenFile(guard, gtoken);
   if (!gheld) {
     // A guard whose breaker died mid-break (it holds it for microseconds) is
     // reclaimed once its owner is dead; this attempt still does not break.
-    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
+    let fsErr = null;
+    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive, { onFsError: (err) => { fsErr ??= err; } });
+    if (fsErr) throw fsErr;
     return false;
   }
   try {
     let now;
-    try { now = statSync(lock); } catch { return false; }
+    try { now = statSync(lock); } catch (err) { if (err?.code === 'ENOENT') return false; throw err; }
     if (now.ino !== seen.ino || now.dev !== seen.dev) return false;
     const nowToken = readOwnLockTokenStrict(lock);
     if (nowToken !== seenToken || !pendingStopLockIsStale(now, nowToken, staleMs, isOwnerAlive)) return false;
     rmSync(lock, { force: true });
     return true;
-  } finally { releaseGuardToken(guard, gtoken); }
+  } finally {
+    // #386: always released; a release fs error is logged as an error (not
+    // thrown, so it can't mask the break outcome).
+    releaseGuardToken(guard, gtoken);
+  }
 }
 // Answer on #377: guard ownership is check-and-take by OWNER TOKEN. A guard is
 // published atomically with its token (publishTokenFile) and released only
 // while it still carries that token, so a holder whose guard was reclaimed can
 // never delete a newer contender's guard.
-function releaseGuardToken(guard, token) {
-  try { if (readLockToken(guard) === token) rmSync(guard, { force: true }); } catch { /* best effort */ }
+function releaseGuardToken(guard, token, report) {
+  releaseOwnedToken(guard, token, report ?? ((err, path) => getLogger().warn?.(`lock guard ${path}: filesystem error ${err?.code} during release: ${err?.message ?? err}`)));
+}
+// #386 escalation: release a lock file WE published (guard / reclaim mutex /
+// takeover claim / recover lock) on EVERY path, including filesystem errors.
+// Our token carries our (live) pid, so no other contender can take it over
+// while we run — an unreadable token (EIO/EACCES) therefore still means "ours"
+// and is removed rather than leaked. ENOENT = already gone. A failure is
+// REPORTED (never reduced to contention) and never thrown.
+function releaseOwnedToken(path, token, report = () => {}) {
+  let cur;
+  try { cur = readOwnLockTokenStrict(path); } catch (err) { report(err, path); cur = token; }
+  // A spurious ENOENT (e.g. a flaky network fs) is confirmed by one re-read
+  // before we conclude the file is gone; a recreated foreign file is kept.
+  if (cur === null) { try { cur = readOwnLockTokenStrict(path); } catch (err) { report(err, path); return; } }
+  if (cur !== token) return;
+  try { rmSync(path, { force: true }); } catch (err) { if (err?.code !== 'ENOENT') report(err, path); }
 }
 // #376 review: lock ACQUISITION, stale-lock BREAKING and a writer's PUBLISH
 // all serialize on the same O_EXCL `<lock>.break` guard. So a breaker holding
@@ -17712,7 +17735,7 @@ export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, 
     return false;
   }
   try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, report); }
-  finally { try { if (readLockToken(mutex) === myToken) rmSync(mutex, { force: true }); } catch { /* best effort */ } }
+  finally { releaseOwnedToken(mutex, myToken, report); }
 }
 // #376 review: ownership is published ATOMICALLY — the token is written to a
 // private temp file which is then hard-linked into place (link fails EEXIST
@@ -17752,10 +17775,10 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover,
     const tmp = `${mutex}.tmp.${mine}`;
     writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
     try { renameSync(tmp, mutex); } catch (err) { report(err, mutex); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-    if (readLockToken(mutex) === mine) rmSync(mutex, { force: true });
+    releaseOwnedToken(mutex, mine, report);
     return true;
   } catch (err) { report(err, mutex); return false; }
-  finally { if (claim) { try { if (readLockToken(claim.path) === claim.token) rmSync(claim.path, { force: true }); } catch { /* best effort */ } } }
+  finally { if (claim) releaseOwnedToken(claim.path, claim.token, report); }
 }
 // #376 review: the takeover claim carries its owner token (atomic publish), so
 // a claim abandoned by a takeover that died before replacing the mutex is
@@ -17792,8 +17815,14 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
       const tmp = `${claimPath}.tmp.${token}`;
       writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
       try { renameSync(tmp, claimPath); } catch (err) { report(err, claimPath); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-      return readLockToken(claimPath) === token;
-    } finally { try { if (readLockToken(rlock) === rtoken) rmSync(rlock, { force: true }); } catch { /* best effort */ } }
+      // #386: the claim is ours after the rename; an unreadable verify must
+      // not leak it — release it and report the error.
+      let cur;
+      try { cur = readOwnLockTokenStrict(claimPath); } catch (err) { report(err, claimPath); releaseOwnedToken(claimPath, token, report); return false; }
+      if (cur === token) return true;
+      releaseOwnedToken(claimPath, token, report);
+      return false;
+    } finally { releaseOwnedToken(rlock, rtoken, report); }
   } catch (err) { report(err, claimPath); return false; }
 }
 function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, report = () => {}) {
@@ -17816,8 +17845,14 @@ function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, repo
     const tmp = `${guard}.tmp.${mine}`;
     writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
     try { renameSync(tmp, guard); } catch (err) { report(err, guard); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-    if (readLockToken(guard) !== mine) return false;
-    releaseGuardToken(guard, mine);
+    // #386: after the rename the guard is OURS — release it on every path,
+    // including an unreadable verify (reported, never leaked).
+    let cur;
+    try { cur = readOwnLockTokenStrict(guard); } catch (err) { report(err, guard); releaseOwnedToken(guard, mine, report); return false; }
+    // A verify miss (incl. ENOENT) still re-checks + releases by token, so a
+    // guard that is in fact ours is never left behind.
+    if (cur !== mine) { releaseOwnedToken(guard, mine, report); return false; }
+    releaseOwnedToken(guard, mine, report);
     return true;
   } catch (err) { report(err, guard); return false; }
 }

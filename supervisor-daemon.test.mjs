@@ -3732,3 +3732,97 @@ test('#386: guard replacement rename failure is reported via onFsError', async (
     assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.includes('.tmp.')), [], 'tmp cleaned up');
   } finally { rmSync(HOME, { recursive: true, force: true }); }
 });
+
+// #386 escalation: every OWNED guard (break guard, reclaim mutex, takeover
+// claim) is released on every path, including filesystem errors, and those
+// errors are reported as errors — the next acquire then succeeds.
+for (const code of ['EACCES', 'EIO', 'ENOENT']) {
+  test(`#386: owned guard released + next acquire succeeds after injected ${code}`, async () => {
+    const HOME = mkdtempSync(join(tmpdir(), `c8ctl-sup-s386-rel-${code}-`));
+    let restoreReader;
+    try {
+      const mod = await import(pluginUrl);
+      const fs = await import('node:fs');
+      const old = new Date(0);
+      const inject = (target) => {
+        let armed = true;
+        restoreReader = mod.setLeakedLockTokenReader((p) => {
+          if (armed && p === target && fs.existsSync(p) && /^(pid=)?\d+[. ]/.test(fs.readFileSync(p, 'utf8')) && fs.readFileSync(p, 'utf8').includes(String(process.pid))) {
+            armed = false;
+            throw Object.assign(new Error(`injected ${code}`), { code });
+          }
+          return fs.readFileSync(p, 'utf8');
+        });
+      };
+      // (1) The verify read of the guard WE just renamed over a dead one fails.
+      const guard = join(HOME, 'a.lock.break');
+      fs.writeFileSync(guard, 'pid=999999 dead-guard'); fs.utimesSync(guard, old, old);
+      inject(guard);
+      const errs = [];
+      const ok = mod.reclaimDeadLockGuard(guard, 1, () => false, { onFsError: (e, p) => errs.push([e.code, p]) });
+      restoreReader(); restoreReader = undefined;
+      assert.equal(fs.existsSync(guard), false, 'owned guard released');
+      assert.equal(fs.existsSync(`${guard}.reclaim`), false, 'reclaim mutex released');
+      if (code === 'ENOENT') assert.deepEqual(errs, []);
+      else { assert.equal(ok, false); assert.deepEqual(errs[0], [code, guard]); }
+      const lock = join(HOME, 'a.lock');
+      const d = mod.acquirePendingStopLockDiagnosed(lock, 'T1', { waitMs: 50, staleMs: 1, isOwnerAlive: () => false });
+      assert.equal(d.held, true, 'next acquire succeeds');
+      assert.equal(mod.releasePendingStopLock(lock, 'T1'), true);
+
+      // (2) The release of our own reclaim mutex fails to read its token.
+      const g2 = join(HOME, 'b.lock.break');
+      fs.writeFileSync(g2, 'pid=999999 dead-guard'); fs.utimesSync(g2, old, old);
+      inject(`${g2}.reclaim`);
+      const errs2 = [];
+      mod.reclaimDeadLockGuard(g2, 1, () => false, { onFsError: (e, p) => errs2.push([e.code, p]) });
+      restoreReader(); restoreReader = undefined;
+      assert.equal(fs.existsSync(`${g2}.reclaim`), false, 'reclaim mutex released despite read error');
+      assert.equal(fs.existsSync(g2), false);
+      if (code !== 'ENOENT') assert.ok(errs2.some(([c]) => c === code));
+      const d2 = mod.acquirePendingStopLockDiagnosed(join(HOME, 'b.lock'), 'T2', { waitMs: 50, staleMs: 1, isOwnerAlive: () => false });
+      assert.equal(d2.held, true);
+
+      // (3) The takeover claim's verify read fails after we renamed over it.
+      const claim = join(HOME, 'c.claim');
+      fs.writeFileSync(claim, 'pid=999999 dead-claim'); fs.utimesSync(claim, old, old);
+      inject(claim);
+      const errs3 = [];
+      const mine = `pid=${process.pid} claim-x`;
+      const got = mod.acquireTakeoverClaim(claim, mine, 1, () => false, undefined, 0, undefined, (e, p) => errs3.push([e.code, p]));
+      restoreReader(); restoreReader = undefined;
+      if (code === 'ENOENT') assert.deepEqual(errs3, []);
+      else {
+        assert.equal(got, false);
+        assert.deepEqual(errs3[0], [code, claim]);
+        assert.equal(fs.existsSync(claim), false, 'owned claim released');
+      }
+      assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.includes('.recover.') || n.includes('.tmp.')), [], 'no leaked recover locks / tmp files');
+      if (fs.existsSync(claim)) fs.rmSync(claim);
+      assert.equal(mod.acquireTakeoverClaim(claim, mine, 1, () => false), true, 'next claim acquire succeeds');
+    } finally {
+      restoreReader?.();
+      rmSync(HOME, { recursive: true, force: true });
+    }
+  });
+}
+
+// #386 escalation: a break-guard publish failure while breaking a stale lock is
+// reported as a filesystem error, not as contention / lock state.
+test('#386: break-guard publish fs error surfaces as fs-error, not held', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-pub-'));
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'p.lock');
+    fs.writeFileSync(lock, 'pid=999999 dead');
+    const old = new Date(0); fs.utimesSync(lock, old, old);
+    assert.throws(() => mod.breakStalePendingStopLock(lock, 1, {
+      isOwnerAlive: () => false,
+      afterStat: () => { fs.mkdirSync(`${lock}.break.tmp.x`, { recursive: true }); fs.chmodSync(HOME, 0o500); },
+    }), (e) => e.code && e.code !== 'EEXIST');
+  } finally {
+    try { (await import('node:fs')).chmodSync(HOME, 0o700); } catch {}
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});

@@ -17548,6 +17548,28 @@ function withLockGuard(lock, staleMs, fn) {
   }
   try { return { busy: false, value: fn() }; } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
 }
+// #376 review: RELEASE also runs under the `.break` guard, so a breaker +
+// re-acquirer can never slip between our token check and the rm (which would
+// delete a FRESH lock). Bounded retry while the guard is busy; on timeout the
+// lock is left for the stale-break path. `afterCheck` is a test seam.
+export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOCK_STALE_MS, waitMs = 250, afterCheck } = {}) {
+  const deadline = Date.now() + Math.max(0, waitMs);
+  const sl = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    let r;
+    try {
+      r = withLockGuard(lock, staleMs, () => {
+        if (readLockToken(lock) !== token) return false;
+        if (typeof afterCheck === 'function') afterCheck();
+        rmSync(lock, { force: true });
+        return true;
+      });
+    } catch { return false; }
+    if (!r.busy) return r.value === true;
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(sl, 0, 0, 5);
+  }
+}
 // One bounded acquisition loop for every pending-stop lock user. Returns true
 // when held. Only ENOENT (the lock vanished between EEXIST and our stat) is
 // retried immediately; any other stat/removal error is treated as "not broken"
@@ -17592,7 +17614,7 @@ export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, st
     throw new Error('could not acquire the pending-stop lock');
   }
   try { return fn(); } finally {
-    if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
+    releasePendingStopLock(lock, token, { staleMs });
   }
 }
 // Independent intent records: when the lock cannot be acquired, a stop is
@@ -17679,7 +17701,7 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
       Atomics.wait(sl, 0, 0, 5);
     }
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
-    if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
+    releasePendingStopLock(lock, token, { staleMs });
   }
 }
 /**

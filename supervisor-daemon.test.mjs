@@ -2794,6 +2794,36 @@ test('#376 review: lock acquisition/break/publish are guard-serialized and every
   }
 });
 
+test('#376 review: lock RELEASE is guard-serialized — a break+reacquire cannot slip between check and rm', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-rel-'));
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'x.lock');
+    // a breaker/acquirer injected between token check and rm is locked out by the guard
+    fs.writeFileSync(lock, 'mine');
+    let broke = null, acquired = null;
+    const ok = mod.releasePendingStopLock(lock, 'mine', { staleMs: 0, afterCheck: () => {
+      broke = mod.breakStalePendingStopLock(lock, 0, { isOwnerAlive: () => false });
+      acquired = mod.acquirePendingStopLock(lock, 'fresh', { waitMs: 0, staleMs: 60_000 });
+    } });
+    assert.equal(ok, true);
+    assert.equal(broke, false, 'breaker refused while release holds the guard');
+    assert.equal(acquired, false, 'no fresh lock created mid-release');
+    assert.equal(fs.existsSync(lock), false);
+    // a fresh lock owned by someone else is never deleted
+    fs.writeFileSync(lock, 'fresh');
+    assert.equal(mod.releasePendingStopLock(lock, 'mine'), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'fresh');
+    // guard busy -> bounded, lock left for stale-break
+    fs.writeFileSync(lock, 'mine'); fs.writeFileSync(`${lock}.break`, '');
+    const t0 = Date.now();
+    assert.equal(mod.releasePendingStopLock(lock, 'mine', { waitMs: 50, staleMs: 60_000 }), false);
+    assert.ok(Date.now() - t0 < 2000);
+    assert.equal(fs.existsSync(lock), true);
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});
+
 test('#376 review: a refused socket stop retracts its own intent but keeps earlier accepted ones', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-retract-'));
   const prev = process.env.C8CTL_NANO_HOME;

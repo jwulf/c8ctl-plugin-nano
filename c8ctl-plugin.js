@@ -17478,15 +17478,128 @@ const SUPERVISOR_PENDING_STOP_FILE = 'supervisor-stop-pending.json';
 function getSupervisorPendingStopFile() {
   return join(getStateHome(), SUPERVISOR_PENDING_STOP_FILE);
 }
-export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
+// #373 review: the predecessor and successor can both record a stop for the
+// same handover concurrently. The read/merge/write is serialized across
+// processes by an O_EXCL lock file so a keep-fleet write can never overwrite a
+// concurrent clear-fleet record (lost update). A lock older than the stale
+// bound (its holder died mid-write) is broken; failing to acquire within the
+// wait bound still writes (best effort) rather than dropping the stop.
+const PENDING_STOP_LOCK_WAIT_MS = 2000;
+const PENDING_STOP_LOCK_STALE_MS = 5000;
+// #373 adversarial/review: breaking a stale lock must never displace a LIVE
+// owner's lock. Every breaker first takes a tiny O_EXCL guard (`<lock>.break`);
+// under the guard it re-reads the lock and removes it only if it is still the
+// very file it observed as stale (same dev/ino AND same owner token, still past
+// the stale bound). Only breakers remove another process's lock, and they are
+// serialized by the guard, so a fresh lock created after our stat is never
+// touched — no rename-aside / restore window exists in which a second writer
+// could acquire. Owners release only a lock still carrying their own token.
+function readLockToken(path) { try { return readFileSync(path, 'utf8'); } catch { return null; } }
+export function breakStalePendingStopLock(lock, staleMs, { afterStat } = {}) {
+  const seen = statSync(lock);
+  if (Date.now() - seen.mtimeMs <= staleMs) return false;
+  const seenToken = readLockToken(lock);
+  if (typeof afterStat === 'function') afterStat();
+  const guard = `${lock}.break`;
+  try { closeSync(openSync(guard, 'wx', 0o600)); } catch (err) {
+    // A guard whose breaker died mid-break (it holds it for microseconds) is
+    // reclaimed once past the stale bound; this attempt still does not break.
+    if (err?.code === 'EEXIST') {
+      try { if (Date.now() - statSync(guard).mtimeMs > staleMs) rmSync(guard, { force: true }); } catch { /* raced */ }
+    }
+    return false;
+  }
+  try {
+    let now;
+    try { now = statSync(lock); } catch { return false; }
+    if (now.ino !== seen.ino || now.dev !== seen.dev || Date.now() - now.mtimeMs <= staleMs) return false;
+    if (readLockToken(lock) !== seenToken) return false;
+    rmSync(lock, { force: true });
+    return true;
+  } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
+}
+// Runs `fn` ONLY while holding the lock. If the lock cannot be acquired within
+// `waitMs`, `fn` is NOT run (no unowned mutation of the shared record); instead
+// `onTimeout()` runs (default: throw) so callers can preserve their intent
+// without touching the shared file.
+export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout } = {}) {
+  const lock = `${getSupervisorPendingStopFile()}.lock`;
+  try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced below */ }
+  const deadline = Date.now() + waitMs;
+  const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  let held = false;
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      try { writeFileSync(fd, token); } finally { closeSync(fd); }
+      held = true; break;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') break;
+      let broke = false;
+      try { broke = breakStalePendingStopLock(lock, staleMs); } catch { broke = true; /* vanished: retry acquire */ }
+      if (broke) continue;
+      if (Date.now() >= deadline) break;
+      Atomics.wait(sleeper, 0, 0, 10);
+    }
+  }
+  if (!held) {
+    if (typeof onTimeout === 'function') return onTimeout();
+    throw new Error('could not acquire the pending-stop lock');
+  }
+  try { return fn(); } finally {
+    if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
+  }
+}
+// Independent intent records: when the lock cannot be acquired, a stop is
+// preserved in its own uniquely-named file (never a shared read/modify/write).
+// Readers merge them monotonically with the main record, so no stop is lost.
+const PENDING_STOP_INTENT_PREFIX = `${SUPERVISOR_PENDING_STOP_FILE}.intent.`;
+function listPendingStopIntents() {
+  // Sorted by name: names lead with a zero-padded timestamp, so the EARLIEST
+  // recorded signal is merged first (first signal wins, as with the old record).
+  try { return readdirSync(getStateHome()).filter((f) => f.startsWith(PENDING_STOP_INTENT_PREFIX) && f.endsWith('.json')).sort().map((f) => join(getStateHome(), f)); } catch { return []; }
+}
+let pendingStopIntentSeq = 0;
+function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
+  const target = join(getStateHome(), `${PENDING_STOP_INTENT_PREFIX}${String(Date.now()).padStart(15, '0')}.${String(++pendingStopIntentSeq).padStart(6, '0')}.${process.pid}.${Math.random().toString(36).slice(2)}.json`);
+  const tmp = `${target}.tmp`;
+  try {
+    mkdirSync(getStateHome(), { recursive: true });
+    writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
+    renameSync(tmp, target);
+    return true;
+  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+}
+export function recordSupervisorPendingStop(opts = {}) {
+  if (!Number.isInteger(opts.successorPid) || opts.successorPid <= 0) return false;
+  // #373 review: EVERY writer records its stop as an independent, uniquely
+  // named intent file — there is no shared read/modify/write at all, so no
+  // lock race (stale-lock break, release, re-acquire) can ever lose a
+  // clear-fleet or force record. Readers merge intents monotonically.
+  const ok = writePendingStopIntent(opts);
+  // #373 review (mixed-version handover): a predecessor still running the
+  // pre-#373 code reads ONLY the legacy `supervisor-stop-pending.json`, never
+  // the intent files. Mirror the stop into that legacy record too (merged
+  // monotonically, same shape the old reader parses) so its rollback still
+  // sees a stop this successor accepted. Best effort and NON-blocking: a
+  // single O_EXCL try — a busy/stale lock is never waited on or broken here;
+  // the intent file above stays the authoritative, lossless copy.
+  mirrorLegacyPendingStop(opts);
+  return ok;
+}
+export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
+  const lock = `${target}.lock`;
+  const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  try {
+    mkdirSync(dirname(lock), { recursive: true });
+    const fd = openSync(lock, 'wx', 0o600);
+    try { writeFileSync(fd, token); } finally { closeSync(fd); }
+  } catch { return false; }
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   try {
-    mkdirSync(dirname(target), { recursive: true });
-    // #367 review: MERGE with an existing record for the same handoff so a
-    // later request never weakens an earlier one (force / clearFleet are
-    // sticky; the first recorded signal is kept).
     let prev = null;
     try { prev = JSON.parse(readFileSync(target, 'utf8')); } catch { /* absent/unreadable */ }
     const same = !!prev && prev.successorPid === successorPid && prev.predecessorPid === predecessorPid;
@@ -17501,23 +17614,61 @@ export function recordSupervisorPendingStop({ successorPid, signal = 'SIGTERM', 
     writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
     renameSync(tmp, target);
     return true;
-  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
+    if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
+  }
+}
+/**
+ * #373 review: during an open handoff (this daemon is the successor and its
+ * predecessor is alive) a socket `stop` is only safe to acknowledge once its
+ * intent is durable on disk; otherwise a rollback could recreate the fleet.
+ * Returns `{ ok: true }` when no handoff is open or the intent persisted, and
+ * `{ ok: false, error }` when the write failed — the caller must then refuse
+ * the stop without latching shutdown or erasing the fleet.
+ */
+export function guardHandoffStop({ predecessorPid, selfPid, isAlive, record, force, clearFleet }) {
+  if (predecessorPid == null || predecessorPid === selfPid || !isAlive(predecessorPid)) return { ok: true, persisted: false };
+  let ok = false;
+  try { ok = record({ successorPid: selfPid, signal: 'SIGTERM', force, predecessorPid, clearFleet }) === true; } catch { ok = false; }
+  if (ok) return { ok: true, persisted: true };
+  return { ok: false, error: `could not persist the stop intent during the daemon upgrade handoff (predecessor pid ${predecessorPid} still alive) — stop refused so a rollback cannot recreate the fleet; retry once the handoff completes` };
 }
 /** The recorded stop for `successorPid` (null when none / another pid's / unreadable). */
 // When `predecessorPid` is given the record must also name it: a stale record
 // (left by an earlier handover that never reached its clear) cannot match a
 // later handover just because the OS reused the successor's pid.
 export function readSupervisorPendingStop(successorPid, { predecessorPid } = {}) {
-  try {
-    const rec = JSON.parse(readFileSync(getSupervisorPendingStopFile(), 'utf8'));
-    if (!rec || rec.successorPid !== successorPid) return null;
-    if (predecessorPid !== undefined && rec.predecessorPid !== predecessorPid) return null;
-    const signal = ['SIGTERM', 'SIGINT', 'SIGHUP'].includes(rec.signal) ? rec.signal : 'SIGTERM';
-    return { signal, force: rec.force !== false, clearFleet: rec.clearFleet === true };
-  } catch { return null; }
+  const SIGS = ['SIGTERM', 'SIGINT', 'SIGHUP'];
+  let out = null;
+  for (const file of [getSupervisorPendingStopFile(), ...listPendingStopIntents()]) {
+    let rec;
+    try { rec = JSON.parse(readFileSync(file, 'utf8')); } catch { continue; }
+    if (!rec || rec.successorPid !== successorPid) continue;
+    if (predecessorPid !== undefined && rec.predecessorPid !== predecessorPid) continue;
+    const r = { signal: SIGS.includes(rec.signal) ? rec.signal : 'SIGTERM', force: rec.force !== false, clearFleet: rec.clearFleet === true };
+    // Monotonic merge: main record's signal first, force/clearFleet sticky.
+    out = out ? { signal: out.signal, force: out.force || r.force, clearFleet: out.clearFleet || r.clearFleet } : r;
+  }
+  return out;
 }
 /** Remove the record; with `successorPid`, only when it is that successor's. */
-export function clearSupervisorPendingStop({ successorPid } = {}) {
+export function clearSupervisorPendingStop(opts = {}) {
+  // Intent files are uniquely named (no shared RMW), so they are safe to clear
+  // without the lock; the shared main record is only removed while owned.
+  clearPendingStopIntents(opts);
+  withPendingStopLock(() => clearSupervisorPendingStopLocked(opts), { onTimeout: () => undefined });
+}
+function clearPendingStopIntents({ successorPid } = {}) {
+  for (const file of listPendingStopIntents()) {
+    if (successorPid !== undefined) {
+      let rec = null;
+      try { rec = JSON.parse(readFileSync(file, 'utf8')); } catch { /* unreadable */ }
+      if (rec && rec.successorPid !== successorPid) continue;
+    }
+    try { rmSync(file, { force: true }); } catch { /* best effort */ }
+  }
+}
+function clearSupervisorPendingStopLocked({ successorPid } = {}) {
   try {
     if (successorPid !== undefined) {
       let rec = null;
@@ -19055,6 +19206,17 @@ async function runSupervisorDaemon() {
       // not installed its handlers yet, and our `once` signal handler is already
       // consumed — so record it: a rollback performs it, a handover forwards it.
       if (!pendingUpgradeStop && !handedOver) pendingUpgradeStop = { signal: signal || 'SIGTERM', force };
+      // #373: persist the intent ON DISK before any further handover step, keyed
+      // to (successor, this predecessor). A rollback reads it back, and if the
+      // handover completes but the forward is lost, the successor finds it once
+      // this daemon has retired and performs the stop itself.
+      if (!handedOver) {
+        const succPid = upgradeInfo?.successorPid;
+        if (Number.isInteger(succPid) && succPid > 0) {
+          const pend = pendingUpgradeStop || { signal: signal || 'SIGTERM', force };
+          recordSupervisorPendingStop({ successorPid: succPid, signal: pend.signal, force: pend.force, predecessorPid: process.pid, clearFleet: fleetCleared });
+        }
+      }
       dlog(`deferring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the stop is performed after a rollback or forwarded to the successor on handover`);
       return;
     }
@@ -19570,6 +19732,11 @@ async function runSupervisorDaemon() {
           // `draining` here — a force stop arriving during a graceful drain must
           // leave `draining === true` so shutdown()'s escalation branch fires,
           // and a graceful stop during a force stop must not flip it back.
+          // #373 review: persist the handoff stop intent FIRST and refuse the
+          // stop when that write fails — acknowledging a stop we could not make
+          // durable would let a predecessor rollback recreate the fleet.
+          const handoffGuard = guardHandoffStop({ predecessorPid, selfPid: process.pid, isAlive: isPidAlive, record: recordSupervisorPendingStop, force, clearFleet: req.keepFleet !== true });
+          if (!handoffGuard.ok) { dlog(handoffGuard.error); sock.write(encodeFrame({ ok: false, error: handoffGuard.error, final: true })); break; }
           if (!shutdownStarted && !shuttingDown) {
             shuttingDown = true;
             draining = !force;
@@ -19578,6 +19745,12 @@ async function runSupervisorDaemon() {
           // record so the next start comes up empty — unless the caller asked to
           // keep it (`supervisor stop --keep-fleet`, `supervisor install`). A
           // SIGTERM/SIGINT/SIGHUP never reaches here, so it keeps the record.
+          // #373: during an open handoff (this is the successor and the
+          // predecessor is still alive) persist the stop intent — clear-fleet
+          // included — BEFORE erasing anything, so if this daemon dies in the
+          // window before shutdown() runs, the predecessor's rollback performs
+          // the stop and keeps the fleet erased instead of recreating it.
+          // (Persisted above by guardHandoffStop, before anything was latched.)
           if (req.keepFleet !== true) { fleetCleared = true; clearFleetState(); dlog('explicit stop — desired fleet cleared'); }
           else dlog('explicit stop (--keep-fleet) — desired fleet kept for the next start');
           // #367 review: persist the stop intent BEFORE acknowledging it, so a
@@ -20050,7 +20223,23 @@ async function runSupervisorDaemon() {
     const clearTimer = setInterval(() => {
       if (!isPidAlive(predecessorPid)) {
         try { clearInterval(clearTimer); } catch { /* ignore */ }
+        // #373: a stop the predecessor deferred during the handover (or that
+        // reached this daemon mid-handoff) is persisted on disk. If its forward
+        // was lost, perform it now that the handover is final — never keep
+        // serving a fleet the operator stopped.
+        const retiredPid = predecessorPid;
+        const recorded = readSupervisorPendingStop(process.pid, { predecessorPid: retiredPid });
         predecessorPid = null;
+        if (recorded) {
+          clearSupervisorPendingStop({ successorPid: process.pid });
+          // #373 review: apply it even when a shutdown is already running — a
+          // recorded force stop must escalate an in-progress drain (shutdown()'s
+          // escalation branch is idempotent) and a clear-fleet must stick.
+          dlog(`upgrade: predecessor pid ${retiredPid} retired with a recorded ${recorded.signal} stop — performing it`);
+          if (recorded.clearFleet) { fleetCleared = true; clearFleetState(); }
+          shutdown(recorded.signal, { force: recorded.force });
+          return;
+        }
         // The roll is complete — drop the validated adoption inventory too, so
         // no stale upgrade state outlives the handoff it belonged to.
         validatedUpgradeSnapshot = null;

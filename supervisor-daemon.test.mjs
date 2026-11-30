@@ -2405,6 +2405,260 @@ test('#367 escalation: a stale pending-stop record never matches a later handove
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
+// #373: stop intent is persisted on disk BEFORE any further handover step and
+// is monotonic (a later record never weakens an earlier one).
+test('#373: pending-stop records for one handover merge — clear-fleet and force are sticky', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-merge-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, signal: 'SIGINT', force: false, clearFleet: true });
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, signal: 'SIGTERM', force: true, clearFleet: false });
+    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }), { signal: 'SIGINT', force: true, clearFleet: true });
+    // A record for a DIFFERENT handover replaces, never inherits.
+    mod.recordSupervisorPendingStop({ successorPid: 5555, predecessorPid: 100 });
+    assert.deepEqual(mod.readSupervisorPendingStop(5555, { predecessorPid: 100 }), { signal: 'SIGTERM', force: true, clearFleet: false });
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#373: a stop deferred by the quiesced predecessor is on disk before the handover proceeds; rollback ends stopped', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 's373-disk');
+  const { mod, oldPid, workerPid, HOME } = ctx;
+  const { spawn } = await import('node:child_process');
+  const fake = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  ctx.cleanup.push(() => { try { process.kill(fake.pid, 'SIGKILL'); } catch { /* ignore */ } });
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: fake.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true);
+  process.kill(oldPid, 'SIGTERM');
+  let rec = null;
+  for (let i = 0; i < 60 && !rec; i++) { rec = mod.readSupervisorPendingStop(fake.pid, { predecessorPid: oldPid }); if (!rec) await sleep(50); }
+  assert.deepEqual(rec, { signal: 'SIGTERM', force: true, clearFleet: false }, 'the deferred stop is persisted on disk');
+  assert.ok(pidAlive(oldPid) && pidAlive(workerPid), 'nothing is stopped while the handover is open');
+  process.kill(fake.pid, 'SIGKILL');
+  assert.ok(await waitGone(oldPid), 'rollback performs the persisted stop');
+  assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.doesNotMatch(daemonLog(mod), /was down while quiesced — rescheduling/);
+  assert.equal(mod.readSupervisorPendingStop(fake.pid), null, 'the record is consumed');
+  assert.equal(mod.readSupervisorState(), null, 'no supervisor state is left behind');
+  assert.ok(existsSync(join(HOME, 'fleet.json')), 'a signal stop keeps the desired fleet record (never erased, never invented)');
+});
+
+test('#373: a stop recorded during rollback-phase with clear-fleet never recreates fleet.json even when the predecessor also deferred a signal stop', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const ctx = await setupQuiescedPredecessor(t, 's373-both');
+  const { mod, oldPid, workerPid, HOME } = ctx;
+  const { spawn } = await import('node:child_process');
+  const succ = spawn(process.execPath, ['-e', 'setInterval(()=>{},1<<30)'], { stdio: 'ignore' });
+  ctx.cleanup.push(() => { try { process.kill(succ.pid, 'SIGKILL'); } catch { /* ignore */ } });
+  const prep = await mod.supervisorRequest({ op: 'prepare-upgrade', pid: succ.pid, version: '9.9.9' }, { timeoutMs: 500, responseTimeoutMs: 5000 });
+  assert.equal(prep.ok, true);
+  // The successor accepted an explicit `stop` (clear-fleet) and recorded it …
+  assert.equal(mod.recordSupervisorPendingStop({ successorPid: succ.pid, predecessorPid: oldPid, clearFleet: true }), true);
+  rmSync(join(HOME, 'fleet.json'), { force: true });
+  // … then the service also SIGTERMs the predecessor (keep-fleet signal stop).
+  process.kill(oldPid, 'SIGTERM');
+  await sleep(300);
+  assert.equal(mod.readSupervisorPendingStop(succ.pid, { predecessorPid: oldPid })?.clearFleet, true, 'the later signal stop did not weaken the clear-fleet intent');
+  process.kill(succ.pid, 'SIGKILL');
+  assert.ok(await waitGone(oldPid), 'the predecessor stops');
+  assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.ok(!existsSync(join(HOME, 'fleet.json')), 'fleet.json is never recreated');
+});
+
+test('#373: a stop recorded for a successor is performed once the predecessor retires (forward lost after successor start)', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only'); return; }
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-after-'));
+  const prevHome = process.env.C8CTL_NANO_HOME;
+  const prevEntry = process.env.C8CTL_NANO_ENTRY;
+  const prevAck = process.env.NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS;
+  process.env.C8CTL_NANO_HOME = HOME;
+  process.env.NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS = '1500';
+  writeFileSync(join(HOME, 'config.json'), JSON.stringify({
+    hires: { faker: { name: 'faker', rank: 'senior', command: 'true', model: '', capabilities: [] } },
+  }));
+  const shim = join(HOME, 'fake-entry.mjs');
+  writeShim(shim);
+  process.env.C8CTL_NANO_ENTRY = shim;
+  const mod = await import(pluginUrl);
+  const { spawn } = await import('node:child_process');
+  let successorPid = null;
+  let workerPid = null;
+  t.after(async () => {
+    try { await mod.supervisorRequest({ op: 'stop', force: true }, { timeoutMs: 500, responseTimeoutMs: 2000 }); } catch { /* ignore */ }
+    const st = mod.runningSupervisor();
+    if (st) { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } }
+    for (const p of [successorPid, workerPid]) if (p) { try { process.kill(p, 'SIGKILL'); } catch { /* ignore */ } }
+    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+    mod.clearSupervisorState();
+    restoreEnv('C8CTL_NANO_ENTRY', prevEntry);
+    restoreEnv('C8CTL_NANO_HOME', prevHome);
+    restoreEnv('NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS', prevAck);
+    try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+  const state = await mod.startSupervisorDaemon();
+  const oldPid = state.pid;
+  const added = await mod.supervisorRequest({ op: 'add', profile: 'faker' });
+  assert.equal(added.ok, true);
+  for (let i = 0; i < 40 && !workerPid; i++) {
+    const s = await mod.supervisorRequest({ op: 'status' });
+    const w = (s.workers || []).find((x) => x.id === added.worker.id);
+    if (w && w.state === 'running' && w.pid) workerPid = w.pid; else await sleep(50);
+  }
+  assert.ok(workerPid);
+  const successor = spawn(process.execPath, [shim, 'nano', 'supervisor', '__daemon'], {
+    env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' }, detached: true, stdio: ['ignore', 'ignore', 'ignore'],
+  });
+  successor.unref();
+  successorPid = successor.pid;
+  let adopted = false;
+  for (let i = 0; i < 120 && !adopted; i++) {
+    try { const s = await mod.supervisorRequest({ op: 'status' }, { timeoutMs: 400, responseTimeoutMs: 1000 }); adopted = !!(s && s.ok && s.daemon && s.daemon.pid === successorPid); } catch { /* binding */ }
+    if (!adopted) await sleep(50);
+  }
+  assert.ok(adopted, 'the successor adopted the fleet');
+  // The predecessor deferred a stop whose forward was lost: only the on-disk
+  // record carries it.
+  assert.equal(mod.recordSupervisorPendingStop({ successorPid, predecessorPid: oldPid }), true);
+  assert.ok(await waitGone(oldPid, 15000), 'the predecessor retires');
+  assert.ok(await waitGone(successorPid, 15000), 'the successor performs the recorded stop');
+  assert.ok(await waitGone(workerPid), 'the fleet ends stopped');
+  assert.match(daemonLog(mod), /retired with a recorded SIGTERM stop — performing it/);
+  assert.equal(mod.readSupervisorPendingStop(successorPid), null, 'the record is consumed');
+});
+
+// #373 review: the read/merge/write is serialized across processes, so a
+// concurrent keep-fleet writer can never overwrite a clear-fleet record.
+test('#373 review: concurrent pending-stop writers never lose a clear-fleet record', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-conc-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const { spawn: spawnChild } = await import('node:child_process');
+    const run = (clearFleet) => new Promise((res, rej) => {
+      const code = `const m = await import(${JSON.stringify(pluginUrl.toString())});
+        for (let i = 0; i < 40; i++) m.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, force: false, clearFleet: ${clearFleet} });`;
+      const c = spawnChild(process.execPath, ['--input-type=module', '-e', code], { env: { ...process.env, C8CTL_NANO_HOME: HOME }, stdio: 'ignore' });
+      c.on('exit', (rc) => (rc === 0 ? res() : rej(new Error(`writer exit ${rc}`))));
+    });
+    await Promise.all([run(true), run(false), run(false), run(false)]);
+    const mod = await import(pluginUrl);
+    assert.equal(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 })?.clearFleet, true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#373 adversarial: stale-lock break is atomic and never deletes a fresh lock', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-break-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'lk');
+    // fresh lock: not broken
+    fs.writeFileSync(lock, 'A');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), false);
+    assert.equal(fs.existsSync(lock), true);
+    // stale lock: broken exactly once
+    const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), true);
+    assert.equal(fs.existsSync(lock), false);
+    // second breaker (its stat raced) finds nothing to break
+    assert.throws(() => mod.breakStalePendingStopLock(lock, 5000));
+    // a waiter whose stat saw a stale lock but a fresh one was swapped in keeps it
+    fs.writeFileSync(lock, 'fresh');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'fresh');
+    // #373 review: a live owner's lock swapped in between our stat and the break is never displaced
+    fs.rmSync(lock); fs.writeFileSync(lock, 'dead'); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { afterStat: () => { fs.rmSync(lock); fs.writeFileSync(lock, 'live'); } }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'live', 'live owner lock left in place');
+    assert.throws(() => fs.openSync(lock, 'wx'), /EEXIST/, 'no second writer can acquire');
+    // even a swapped-in lock that is itself old (same token-less timing) is only broken if it is the observed file
+    fs.rmSync(lock); fs.writeFileSync(lock, 'dead2'); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { afterStat: () => { fs.rmSync(lock); fs.writeFileSync(lock, 'other'); fs.utimesSync(lock, old, old); } }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other');
+    // a concurrent breaker holding the guard blocks this break
+    fs.writeFileSync(`${lock}.break`, '');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000), false);
+    assert.equal(fs.existsSync(lock), true);
+    fs.rmSync(`${lock}.break`);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+test('#373 review: a held pending-stop lock serializes the writer; a stale lock is broken', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-lock-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const order = [];
+    mod.withPendingStopLock(() => {
+      // #373 review: nested acquisition cannot get the lock; fn must NOT run unowned.
+      assert.throws(() => mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50 }), /could not acquire/);
+      assert.equal(mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50, onTimeout: () => 'timed-out' }), 'timed-out');
+      // A stop recorded while the lock is held elsewhere is preserved as an independent intent, not dropped.
+      assert.equal(mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: true }), true);
+      order.push('outer');
+    });
+    assert.deepEqual(order, ['outer']);
+    assert.deepEqual(mod.readSupervisorPendingStop(9, { predecessorPid: 2 }), { signal: 'SIGTERM', force: true, clearFleet: true });
+    // keep-fleet main record + clear-fleet intent merge monotonically
+    mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: false });
+    assert.equal(mod.readSupervisorPendingStop(9, { predecessorPid: 2 }).clearFleet, true);
+    mod.clearSupervisorPendingStop({ successorPid: 9 });
+    assert.equal(mod.readSupervisorPendingStop(9), null);
+    const { writeFileSync: wf, utimesSync: ut, existsSync: ex } = await import('node:fs');
+    const lock = join(HOME, 'supervisor-stop-pending.json.lock');
+    wf(lock, '');
+    const old = new Date(Date.now() - 60_000); ut(lock, old, old);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 7, predecessorPid: 1, clearFleet: true }), true);
+    assert.equal(mod.readSupervisorPendingStop(7)?.clearFleet, true);
+    assert.equal(ex(lock), true, 'the record path is lock-free: it never breaks or removes a lock (#373 review)');
+    // A LIVE (fresh) lock never delays or blocks a record, and two writers'
+    // records both survive — no shared read/modify/write exists to lose one.
+    wf(lock, 'live-owner');
+    const t0 = Date.now();
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, force: false, clearFleet: true }), true);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, signal: 'SIGINT', force: true, clearFleet: false }), true);
+    assert.ok(Date.now() - t0 < 1000, 'record did not wait on the lock');
+    assert.equal((await import('node:fs')).readFileSync(lock, 'utf8'), 'live-owner', 'a live owner lock is never touched');
+    assert.deepEqual(mod.readSupervisorPendingStop(11, { predecessorPid: 3 }), { signal: 'SIGTERM', force: true, clearFleet: true });
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#373 review: a failed stop-intent write during a handoff refuses the stop (never acknowledged)', async () => {
+  const { mkdtempSync, writeFileSync: wf } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 's373-fail-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  const mod = await import('./c8ctl-plugin.js');
+  try {
+    const alive = () => true;
+    // Injected failing writer (returns false) and a throwing writer are both refusals.
+    let r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: () => false, force: false, clearFleet: true });
+    assert.equal(r.ok, false); assert.match(r.error, /could not persist the stop intent/);
+    r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: () => { throw new Error('EIO'); }, force: true, clearFleet: false });
+    assert.equal(r.ok, false);
+    // The real writer failing on disk (state home is a regular file) is also refused.
+    const blocker = join(dir, 'blocker'); wf(blocker, 'x');
+    process.env.C8CTL_NANO_HOME = join(blocker, 'sub');
+    r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: mod.recordSupervisorPendingStop, force: false, clearFleet: true });
+    assert.equal(r.ok, false, 'a real failing persistence write refuses the stop');
+    // No open handoff → nothing to persist, stop proceeds; successful write → ok.
+    assert.equal(mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => false, record: () => false }).ok, true);
+    assert.equal(mod.guardHandoffStop({ predecessorPid: null, selfPid: 200, isAlive: alive, record: () => false }).ok, true);
+    assert.equal(mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: alive, record: () => true }).persisted, true);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('#367 review: later stop requests merge into the record without weakening force/clearFleet', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s367-merge-'));
   const prev = process.env.C8CTL_NANO_HOME;
@@ -2420,5 +2674,30 @@ test('#367 review: later stop requests merge into the record without weakening f
     assert.equal(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }).force, true, 'a later graceful stop never weakens force');
     mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 200, force: false });
     assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 200 }), { signal: 'SIGTERM', force: false, clearFleet: false }, 'a different handoff does not inherit');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#373 review: a stop is mirrored into the legacy record a pre-#373 predecessor reads (mixed-version handover)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-legacy-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  // The pre-#373 reader: ONLY supervisor-stop-pending.json, keyed by both pids.
+  const legacyRead = (succ, pred) => {
+    try {
+      const rec = JSON.parse(readFileSync(join(HOME, 'supervisor-stop-pending.json'), 'utf8'));
+      if (!rec || rec.successorPid !== succ || rec.predecessorPid !== pred) return null;
+      return { signal: rec.signal, force: rec.force !== false, clearFleet: rec.clearFleet === true };
+    } catch { return null; }
+  };
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 21, predecessorPid: 4, clearFleet: true }), true);
+    assert.deepEqual(legacyRead(21, 4), { signal: 'SIGTERM', force: true, clearFleet: true }, 'an old predecessor sees the accepted clear-fleet stop');
+    // a later keep-fleet record never weakens the legacy copy either
+    mod.recordSupervisorPendingStop({ successorPid: 21, predecessorPid: 4, signal: 'SIGINT', force: false, clearFleet: false });
+    assert.equal(legacyRead(21, 4).clearFleet, true);
+    assert.ok(!existsSync(join(HOME, 'supervisor-stop-pending.json.lock')), 'the mirror releases its lock');
+    mod.clearSupervisorPendingStop({ successorPid: 21 });
+    assert.equal(legacyRead(21, 4), null, 'clear drops the legacy copy too');
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });

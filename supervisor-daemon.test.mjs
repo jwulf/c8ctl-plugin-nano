@@ -3284,6 +3284,12 @@ test('#382: dead holder → lock broken; live but stalled holder → kept (both 
     fs.writeFileSync(lock, `${process.pid}.1.legacy`); fs.utimesSync(lock, old, old);
     assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false);
 
+    // Only ENOENT means the lock dir is gone; other stat errors retain the token.
+    const errOf = (code) => () => { throw Object.assign(new Error(code), { code }); };
+    assert.equal(mod.lockDirMissing('/x', errOf('ENOENT')), true);
+    assert.equal(mod.lockDirMissing('/x', errOf('EACCES')), false);
+    assert.equal(mod.lockDirMissing('/x', errOf('EIO')), false);
+    assert.equal(mod.lockDirMissing('/x', () => ({})), false);
     // Release timing out on guard contention must not wedge our own lock:
     // the leaked token is retried (token-fenced) once the guard clears.
     mod.retryLeakedPendingStopLocks(); mod.leakedPendingStopTokens.clear();

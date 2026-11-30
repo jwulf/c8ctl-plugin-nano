@@ -17900,6 +17900,10 @@ function noteLeakedPendingStopLock(lock, token, staleMs) {
   };
   leakedRetryTimer = scheduleLeakedRetry(tick, leakedRetryDelayMs(0));
 }
+/** True only when stat reports ENOENT; EACCES/EIO etc. ⇒ false (retain). Exported for tests. */
+export function lockDirMissing(dir, stat = statSync) {
+  try { stat(dir); return false; } catch (e) { return e?.code === 'ENOENT'; }
+}
 /** Retry every leaked own release (token-fenced, under the guard). Exported for tests. */
 export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS) {
   for (const [token, lock] of [...leakedPendingStopTokens]) {
@@ -17911,8 +17915,9 @@ export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS
         return true;
       });
     } catch {
-      // Lock dir gone (home torn down) ⇒ nothing left to release.
-      if (!existsSync(dirname(lock))) leakedPendingStopTokens.delete(token);
+      // Lock dir gone (home torn down) ⇒ nothing left to release. Only an
+      // explicit ENOENT drops the token; any other stat error keeps it queued.
+      if (lockDirMissing(dirname(lock))) leakedPendingStopTokens.delete(token);
       continue;
     }
     if (!r.busy) leakedPendingStopTokens.delete(token);

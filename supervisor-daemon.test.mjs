@@ -2838,6 +2838,7 @@ test('#379 review: legacy record CLEAR is fenced — ownership check + rm run un
     fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 5 }));
     let broke = null;
     assert.equal(mod.clearLegacyPendingStopFenced({ successorPid: 9 }, { staleMs: 0, afterCheck: () => {
+      const aged = new Date(clock.now() - 60_000); fs.utimesSync(lock, aged, aged); // stale vs virtual now, so only the guard can refuse
       broke = mod.breakStalePendingStopLock(lock, 0, { isOwnerAlive: () => false });
     } }), true);
     assert.equal(broke, false, 'breaker cannot act while the clear holds the guard');
@@ -2865,6 +2866,7 @@ test('#376 review: lock RELEASE is guard-serialized — a break+reacquire cannot
     fs.writeFileSync(lock, 'mine');
     let broke = null, acquired = null;
     const ok = mod.releasePendingStopLock(lock, 'mine', { staleMs: 0, afterCheck: () => {
+      const aged = new Date(clock.now() - 60_000); fs.utimesSync(lock, aged, aged); // stale vs virtual now, so only the guard can refuse
       broke = mod.breakStalePendingStopLock(lock, 0, { isOwnerAlive: () => false });
       acquired = mod.acquirePendingStopLock(lock, 'fresh', { waitMs: 0, staleMs: 60_000 });
     } });

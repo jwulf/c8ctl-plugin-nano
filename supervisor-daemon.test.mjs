@@ -3017,3 +3017,26 @@ test('#376 review: stale reclaim-mutex takeover never vacates the mutex path; em
     assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.(claim|tmp)\./.test(n)), [], 'no claim/tmp leftovers');
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#376 review: a takeover claim abandoned by a crashed takeover is recovered; a live one is not', async () => {
+  const fs = await import('node:fs');
+  const mod = await import('./c8ctl-plugin.js');
+  const HOME = mkdtempSync(join(tmpdir(), 'nano-claim-'));
+  try {
+    const claim = join(HOME, 'm.claim.1-2-3');
+    // Crash before mutex replacement: claim left behind by a dead pid.
+    fs.writeFileSync(claim, '4444.1.dead');
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.2.me`, 5000, () => false), true);
+    assert.equal(fs.readFileSync(claim, 'utf8'), `${process.pid}.2.me`);
+    // Live owner: never touched.
+    fs.writeFileSync(claim, '4545.1.live');
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.3.me`, 5000, () => true), false);
+    assert.equal(fs.readFileSync(claim, 'utf8'), '4545.1.live');
+    // Ownerless claim: only after the age bound.
+    fs.writeFileSync(claim, '');
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.4.me`, 5000, () => false), false);
+    const old = new Date(Date.now() - 60_000); fs.utimesSync(claim, old, old);
+    assert.equal(mod.acquireTakeoverClaim(claim, `${process.pid}.5.me`, 5000, () => false), true);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => /\.tmp\./.test(n)), []);
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});

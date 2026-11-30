@@ -17596,8 +17596,9 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover)
     const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : true;
     if (!dead || Date.now() - st.mtimeMs <= staleMs) return false;
     const c = `${mutex}.claim.${st.dev}-${st.ino}-${Math.trunc(st.mtimeMs)}`;
-    try { closeSync(openSync(c, 'wx', 0o600)); } catch { return false; }
-    claim = c;
+    const claimToken = guardOwnerToken();
+    if (!acquireTakeoverClaim(c, claimToken, staleMs, isOwnerAlive)) return false;
+    claim = { path: c, token: claimToken };
     if (typeof beforeTakeover === 'function') beforeTakeover();
     const now = statSync(mutex);
     if (now.ino !== st.ino || now.dev !== st.dev || readLockToken(mutex) !== token) return false;
@@ -17608,7 +17609,26 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover)
     if (readLockToken(mutex) === mine) rmSync(mutex, { force: true });
     return true;
   } catch { return false; }
-  finally { if (claim) { try { rmSync(claim, { force: true }); } catch { /* best effort */ } } }
+  finally { if (claim) { try { if (readLockToken(claim.path) === claim.token) rmSync(claim.path, { force: true }); } catch { /* best effort */ } } }
+}
+// #376 review: the takeover claim carries its owner token (atomic publish), so
+// a claim abandoned by a takeover that died before replacing the mutex is
+// recoverable: when its owner pid is dead (or it has no readable owner and is
+// past the age bound) a fresh token file is renamed OVER it (never a vacant
+// window) and ownership is re-verified; a live takeover's claim is never touched.
+export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = isPidAlive) {
+  try { if (publishTokenFile(claimPath, token)) return true; } catch { return false; }
+  try {
+    const st = statSync(claimPath);
+    const owner = pendingStopLockOwnerPid(readLockToken(claimPath));
+    if (owner != null) {
+      if (owner === process.pid || isOwnerAlive(owner)) return false;
+    } else if (Date.now() - st.mtimeMs <= staleMs) return false;
+    const tmp = `${claimPath}.tmp.${token}`;
+    writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
+    try { renameSync(tmp, claimPath); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    return readLockToken(claimPath) === token;
+  } catch { return false; }
 }
 function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
   try {

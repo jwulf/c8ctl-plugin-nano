@@ -17502,8 +17502,22 @@ export function pendingStopLockOwnerPid(token) {
   const pid = Number.parseInt(String(token ?? '').split('.')[0], 10);
   return Number.isInteger(pid) && pid > 0 ? pid : null;
 }
+// #378: every pending-stop lock deadline, staleness check and retry pause goes
+// through this clock, so tests inject a virtual clock (sleep advances `now`)
+// and exercise contention/timeouts deterministically, with no real sleeps.
+const realLockClock = Object.freeze({
+  now: () => Date.now(),
+  sleep: (ms) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); },
+});
+let lockClock = realLockClock;
+/** Test seam: install a `{ now(), sleep(ms) }` clock; returns a restore function. */
+export function setPendingStopLockClock(clock) {
+  const prev = lockClock;
+  lockClock = clock ? { now: clock.now, sleep: clock.sleep } : realLockClock;
+  return () => { lockClock = prev; };
+}
 function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
-  if (Date.now() - st.mtimeMs > staleMs) return true;
+  if (lockClock.now() - st.mtimeMs > staleMs) return true;
   const owner = pendingStopLockOwnerPid(token);
   return owner != null && owner !== process.pid && !isOwnerAlive(owner);
 }
@@ -17545,12 +17559,30 @@ function releaseGuardToken(guard, token) {
 // acquirer can create one while the guard is held), and a writer whose lock was
 // broken (displaced aged owner) re-verifies ownership under the guard before
 // publishing and refuses instead of overwriting a newer writer's record.
-function guardOwnerToken() { return `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`; }
+function guardOwnerToken() { return `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`; }
 // #376 review: a `.break` guard is reclaimed ONLY when its recorded owner pid
 // is dead — never on age alone (a live owner paused after its token check must
 // keep mutual exclusion). A guard with no readable owner (its creator died
 // between O_EXCL create and the token write) falls back to the age bound. The
 // removal is fenced on the same dev/ino + token we observed.
+// #378: one handoff-stop persistence step, idempotent under lock contention.
+// Persist the stop; when that fails and no earlier persisted stop covers this
+// force, abort the handover — but at most ONCE (`abortSent` latches). The abort
+// is redelivered to this daemon by the service anchor, and a repeat that still
+// finds the mirror lock contended must not signal back (shutdown-signal loop).
+export function applyHandoffStopRecord(state, { force, record, abort, log = () => {} }) {
+  const prev = state || { persisted: null, abortSent: false };
+  let ok = false;
+  try { ok = record() === true; } catch { ok = false; }
+  if (ok) return { ...prev, persisted: noteHandoffStopPersisted(prev.persisted, force) };
+  if (handoffStopPersistedCovers(prev.persisted, force)) return prev;
+  if (prev.abortSent) {
+    log('upgrade handoff: stop intent still not persisted — handover abort already signalled, not signalling again');
+    return prev;
+  }
+  abort();
+  return { ...prev, abortSent: true };
+}
 export function handoffStopPersistedCovers(persisted, force) {
   return persisted != null && (!force || persisted.force === true);
 }
@@ -17610,7 +17642,7 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover)
     const token = readLockToken(mutex);
     const owner = pendingStopLockOwnerPid(token);
     const dead = owner != null ? owner !== process.pid && !isOwnerAlive(owner) : true;
-    if (!dead || Date.now() - st.mtimeMs <= staleMs) return false;
+    if (!dead || lockClock.now() - st.mtimeMs <= staleMs) return false;
     const c = `${mutex}.claim.${st.dev}-${st.ino}-${Math.trunc(st.mtimeMs)}`;
     const claimToken = guardOwnerToken();
     if (!acquireTakeoverClaim(c, claimToken, staleMs, isOwnerAlive)) return false;
@@ -17640,7 +17672,7 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
     const owner = pendingStopLockOwnerPid(seen);
     if (owner != null) {
       if (owner === process.pid || isOwnerAlive(owner)) return false;
-    } else if (Date.now() - st.mtimeMs <= staleMs) return false;
+    } else if (lockClock.now() - st.mtimeMs <= staleMs) return false;
     if (typeof beforeRecover === 'function') beforeRecover();
     // #376 review: recovery NEVER vacates the claim path (a vacated path lets a
     // third acquirer O_EXCL-publish and co-own). Recoverers of one dead claim
@@ -17671,7 +17703,7 @@ function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
     const owner = pendingStopLockOwnerPid(token);
     if (owner != null) {
       if (owner === process.pid || isOwnerAlive(owner)) return false;
-    } else if (Date.now() - seen.mtimeMs <= staleMs) return false;
+    } else if (lockClock.now() - seen.mtimeMs <= staleMs) return false;
     const now = statSync(guard);
     if (now.ino !== seen.ino || now.dev !== seen.dev || readLockToken(guard) !== token) return false;
     if (typeof afterCheck === 'function') afterCheck();
@@ -17703,8 +17735,7 @@ function withLockGuard(lock, staleMs, fn, isOwnerAlive = isPidAlive) {
 // delete a FRESH lock). Bounded retry while the guard is busy; on timeout the
 // lock is left for the stale-break path. `afterCheck` is a test seam.
 export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOCK_STALE_MS, waitMs = 250, afterCheck } = {}) {
-  const deadline = Date.now() + Math.max(0, waitMs);
-  const sl = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = lockClock.now() + Math.max(0, waitMs);
   for (;;) {
     let r;
     try {
@@ -17716,8 +17747,8 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
       });
     } catch { return false; }
     if (!r.busy) return r.value === true;
-    if (Date.now() >= deadline) return false;
-    Atomics.wait(sl, 0, 0, 5);
+    if (lockClock.now() >= deadline) return false;
+    lockClock.sleep(5);
   }
 }
 // One bounded acquisition loop for every pending-stop lock user. Returns true
@@ -17726,8 +17757,7 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
 // and every retry honours the deadline, so a persistent EACCES or a directory
 // squatting the lock path can never spin past `waitMs`.
 export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isPidAlive } = {}) {
-  const deadline = Date.now() + Math.max(0, waitMs);
-  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = lockClock.now() + Math.max(0, waitMs);
   for (;;) {
     let r;
     try {
@@ -17744,10 +17774,10 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
     if (!r.busy) {
       let broke = false;
       try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }); } catch (err) { broke = err?.code === 'ENOENT'; }
-      if (broke && Date.now() < deadline) continue;
+      if (broke && lockClock.now() < deadline) continue;
     }
-    if (Date.now() >= deadline) return false;
-    Atomics.wait(sleeper, 0, 0, 10);
+    if (lockClock.now() >= deadline) return false;
+    lockClock.sleep(10);
   }
 }
 // Runs `fn` ONLY while holding the lock. If the lock cannot be acquired within
@@ -17757,7 +17787,7 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
 export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout } = {}) {
   const lock = `${getSupervisorPendingStopFile()}.lock`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced below */ }
-  const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  const token = `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`;
   const held = acquirePendingStopLock(lock, token, { waitMs, staleMs });
   if (!held) {
     if (typeof onTimeout === 'function') return onTimeout();
@@ -17778,7 +17808,7 @@ function listPendingStopIntents() {
 }
 let pendingStopIntentSeq = 0;
 function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
-  const target = join(getStateHome(), `${PENDING_STOP_INTENT_PREFIX}${String(Date.now()).padStart(15, '0')}.${String(++pendingStopIntentSeq).padStart(6, '0')}.${process.pid}.${Math.random().toString(36).slice(2)}.json`);
+  const target = join(getStateHome(), `${PENDING_STOP_INTENT_PREFIX}${String(lockClock.now()).padStart(15, '0')}.${String(++pendingStopIntentSeq).padStart(6, '0')}.${process.pid}.${Math.random().toString(36).slice(2)}.json`);
   const tmp = `${target}.tmp`;
   try {
     mkdirSync(getStateHome(), { recursive: true });
@@ -17822,10 +17852,10 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
   const lock = `${target}.lock`;
-  const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  const token = `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
   if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive })) return false;
-  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  const tmp = `${target}.${process.pid}.${lockClock.now()}.tmp`;
   try {
     let prev = null;
     try { prev = JSON.parse(readFileSync(target, 'utf8')); } catch { /* absent/unreadable */ }
@@ -17842,8 +17872,7 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
     if (typeof beforePublish === 'function') beforePublish();
     // Fenced publish: only while our lock is still ours (checked under the
     // guard that breakers/acquirers also take). A displaced writer refuses.
-    const pubDeadline = Date.now() + Math.max(0, waitMs);
-    const sl = new Int32Array(new SharedArrayBuffer(4));
+    const pubDeadline = lockClock.now() + Math.max(0, waitMs);
     for (;;) {
       const r = withLockGuard(lock, staleMs, () => {
         if (readLockToken(lock) !== token) return false;
@@ -17851,8 +17880,8 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
         return true;
       });
       if (!r.busy) { if (r.value !== true) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } } return r.value === true; }
-      if (Date.now() >= pubDeadline) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
-      Atomics.wait(sl, 0, 0, 5);
+      if (lockClock.now() >= pubDeadline) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+      lockClock.sleep(5);
     }
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
     releasePendingStopLock(lock, token, { staleMs });
@@ -19470,7 +19499,7 @@ async function runSupervisorDaemon() {
     ...(final ? { final: true } : {}),
   });
 
-  let handoffStopPersisted = null;
+  let handoffStopState = { persisted: null, abortSent: false };
   const shutdown = async (signal, { force = true } = {}) => {
     // #309 review: a quiesced (mid-upgrade) daemon must NEVER run the shutdown
     // path — it would SIGTERM/SIGKILL the very workers the successor has
@@ -19512,9 +19541,16 @@ async function runSupervisorDaemon() {
         // already persisted at the same-or-stronger force (the anchor fallback
         // would SIGTERM us back and abort in-flight drains). Only a genuinely
         // unpersisted stop (or a force upgrade we could not record) aborts.
-        if (recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, force, predecessorPid, clearFleet: fleetCleared })) {
-          handoffStopPersisted = noteHandoffStopPersisted(handoffStopPersisted, force);
-        } else if (!handoffStopPersistedCovers(handoffStopPersisted, force)) abortHandoverWithStop({ predecessorPid, signal: sig, log: dlog });
+        // #378: idempotent — the abort is signalled at most ONCE per daemon. Under
+        // a service anchor the abort goes to the anchor, which forwards the
+        // signal back to every child (us included); with the mirror lock still
+        // contended the re-entered shutdown would otherwise signal again: a loop.
+        handoffStopState = applyHandoffStopRecord(handoffStopState, {
+          force,
+          record: () => recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, force, predecessorPid, clearFleet: fleetCleared }),
+          abort: () => abortHandoverWithStop({ predecessorPid, signal: sig, log: dlog }),
+          log: dlog,
+        });
       }
     };
     if (shutdownStarted) {
@@ -20030,7 +20066,7 @@ async function runSupervisorDaemon() {
           if (!handoffGuard.ok) { dlog(handoffGuard.error); sock.write(encodeFrame({ ok: false, error: handoffGuard.error, final: true })); break; }
           // Answer on #377: record the accepted (persisted) stop BEFORE it is
           // acknowledged, so shutdown()'s redundant re-write cannot force-abort it.
-          if (handoffGuard.persisted) handoffStopPersisted = noteHandoffStopPersisted(handoffStopPersisted, force);
+          if (handoffGuard.persisted) handoffStopState = { ...handoffStopState, persisted: noteHandoffStopPersisted(handoffStopState.persisted, force) };
           if (!shutdownStarted && !shuttingDown) {
             shuttingDown = true;
             draining = !force;

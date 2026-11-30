@@ -279,7 +279,10 @@ function assertNoSignalLoop(h, before) {
   const text = h.logsSince(before.logMark);
   const count = (re) => (text.match(re) || []).length;
   const received = count(/received (SIGTERM|SIGINT|SIGHUP|stop) —/g);
-  const forwarded = count(/forwarded SIG\w+ to predecessor|forwarding the SIG\w+ stop received during the handover/g);
+  // Includes the abort path's `sent SIG… to service anchor/predecessor` sends:
+  // repeated shutdown calls bypass the initial `received …` line, so a
+  // successor ⇄ anchor feedback loop would otherwise escape every bound.
+  const forwarded = count(/forwarded SIG\w+ to predecessor|forwarding the SIG\w+ stop received during the handover|sent SIG\w+ to (service anchor|predecessor) pid/g);
   const deferred = count(/deferring SIG\w+/g);
   assert.ok(received <= 4, `stop received ${received}x — signal loop?\n${text}`);
   assert.ok(forwarded <= 2, `stop forwarded ${forwarded}x — signal loop?\n${text}`);
@@ -380,11 +383,13 @@ test(`systemd: legacy ${LEGACY_VERSION} → this checkout handover — lock reco
     const before = await bringUpLegacy(h);
     // A LIVE process holds the pending-stop lock (parked until released), so
     // the successor's mirror write contends with it while the stop signal is
-    // being forwarded.
+    // being forwarded. The holder never refreshes the lock, so it pushes the
+    // lock's mtime past the test's deadline: the age-based stale check must not
+    // let the mirror break a LIVE holder's lock and skip the contended path.
     const lockRelease = join(h.W, 'lock-release');
     const lockHeld = join(h.W, 'lock-held');
     const holder = spawn(process.execPath, ['--input-type=module', '-e',
-      `import { existsSync, writeFileSync } from 'node:fs'; const m = await import(${JSON.stringify(pathToFileURL(newPluginPath).href)}); const s = new Int32Array(new SharedArrayBuffer(4)); m.withPendingStopLock(() => { writeFileSync(${JSON.stringify(lockHeld)}, String(process.pid)); while (!existsSync(${JSON.stringify(lockRelease)})) Atomics.wait(s, 0, 0, 50); });`],
+      `import { existsSync, writeFileSync, utimesSync } from 'node:fs'; const m = await import(${JSON.stringify(pathToFileURL(newPluginPath).href)}); const s = new Int32Array(new SharedArrayBuffer(4)); m.withPendingStopLock(() => { const fut = Date.now() / 1000 + 3600; utimesSync(${JSON.stringify(join(h.home, 'supervisor-stop-pending.json.lock'))}, fut, fut); writeFileSync(${JSON.stringify(lockHeld)}, String(process.pid)); while (!existsSync(${JSON.stringify(lockRelease)})) Atomics.wait(s, 0, 0, 50); });`],
     { env: h.env, stdio: 'ignore' });
     const holderExit = new Promise((r) => holder.on('exit', r));
     t.after(() => { try { writeFileSync(lockRelease, '1'); } catch { /* reaped */ } try { holder.kill('SIGKILL'); } catch { /* gone */ } });

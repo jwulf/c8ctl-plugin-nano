@@ -17649,12 +17649,19 @@ function releaseGuardToken(guard, token, report) {
 // #386 escalation: release a lock file WE published (guard / reclaim mutex /
 // takeover claim / recover lock) on EVERY path, including filesystem errors.
 // Our token carries our (live) pid, so no other contender can take it over
-// while we run — an unreadable token (EIO/EACCES) therefore still means "ours"
-// and is removed rather than leaked. ENOENT = already gone. A failure is
-// REPORTED (never reduced to contention) and never thrown.
+// while we run. Cleanup stays TOKEN-FENCED even on read errors (#386 review):
+// an older reclaimer may have replaced our guard after treating an unreadable
+// token as ownerless, so an unreadable path is NOT assumed ours — the read is
+// retried once (transient EIO), and if it still fails the file is left in
+// place (reclaimable once our pid is dead) rather than deleting a possible
+// replacement owner's guard. ENOENT = already gone. A failure is REPORTED
+// (never reduced to contention) and never thrown.
 function releaseOwnedToken(path, token, report = () => {}) {
   let cur;
-  try { cur = readOwnLockTokenStrict(path); } catch (err) { report(err, path); cur = token; }
+  try { cur = readOwnLockTokenStrict(path); } catch (err) {
+    report(err, path);
+    try { cur = readOwnLockTokenStrict(path); } catch (err2) { report(err2, path); return; }
+  }
   // A spurious ENOENT (e.g. a flaky network fs) is confirmed by one re-read
   // before we conclude the file is gone; a recreated foreign file is kept.
   if (cur === null) { try { cur = readOwnLockTokenStrict(path); } catch (err) { report(err, path); return; } }

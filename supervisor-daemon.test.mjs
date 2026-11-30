@@ -3747,7 +3747,7 @@ for (const code of ['EACCES', 'EIO', 'ENOENT']) {
       const inject = (target) => {
         let armed = true;
         restoreReader = mod.setLeakedLockTokenReader((p) => {
-          if (armed && p === target && fs.existsSync(p) && /^(pid=)?\d+[. ]/.test(fs.readFileSync(p, 'utf8')) && fs.readFileSync(p, 'utf8').includes(String(process.pid))) {
+          if (armed && p === target && fs.existsSync(p) && /^(?:pid=)?(\d+)[. ]/.exec(fs.readFileSync(p, 'utf8'))?.[1] === String(process.pid)) {
             armed = false;
             throw Object.assign(new Error(`injected ${code}`), { code });
           }
@@ -3825,4 +3825,29 @@ test('#386: break-guard publish fs error surfaces as fs-error, not held', async 
     try { (await import('node:fs')).chmodSync(HOME, 0o700); } catch {}
     rmSync(HOME, { recursive: true, force: true });
   }
+});
+
+// #386 review: release stays token-fenced when the read PERSISTENTLY fails —
+// an unreadable path may be a replacement owner's guard, so it is not deleted.
+test('#386: persistent read failure on release never deletes the path', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-fence-'));
+  let restore;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const old = new Date(0);
+    const g = join(HOME, 'x.lock.break');
+    fs.writeFileSync(g, 'pid=999999 dead-guard'); fs.utimesSync(g, old, old);
+    const target = `${g}.reclaim`;
+    restore = mod.setLeakedLockTokenReader((p) => {
+      const txt = fs.readFileSync(p, 'utf8');
+      if (p === target && /^(?:pid=)?(\d+)[. ]/.exec(txt)?.[1] === String(process.pid)) throw Object.assign(new Error('io'), { code: 'EIO' });
+      return txt;
+    });
+    const errs = [];
+    mod.reclaimDeadLockGuard(g, 1, () => false, { onFsError: (e, p) => errs.push([e.code, p]) });
+    restore(); restore = undefined;
+    assert.equal(fs.existsSync(target), true, 'unreadable path preserved (fenced)');
+    assert.ok(errs.filter(([c, p]) => c === 'EIO' && p === target).length >= 2, 'both reads reported');
+  } finally { restore?.(); rmSync(HOME, { recursive: true, force: true }); }
 });

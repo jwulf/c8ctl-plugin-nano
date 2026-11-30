@@ -77,7 +77,13 @@ as a holder that died after acquiring it would leave it:
 node -e "const fs=require('fs');const p=process.env.C8CTL_NANO_HOME+'/supervisor-stop-pending.json.lock';fs.mkdirSync(require('path').dirname(p),{recursive:true});fs.writeFileSync(p,'999999.0.dead',{flag:'wx',mode:0o600});const t=new Date(Date.now()+3600e3);fs.utimesSync(p,t,t)"
 ```
 
-Then run step 2 with the candidate. Expected: `supervisor stop` exits 0, the service
+Then run the gated handover of step 3 with the candidate (the mirror only runs
+while the legacy predecessor is still adopting, so a plain step 2 — which retires
+the predecessor before the stop — would not exercise it): freeze the worker, start
+`supervisor upgrade &`, wait for two anchor children, and send `supervisor stop &`
+DURING adoption. Verify `supervisor-stop-pending.json` matches this handover
+(predecessorPid = old daemon, successorPid = new daemon), then release the gate with
+`kill -CONT "$WPID"` WITHOUT killing the successor, and `wait $UP`. Expected: `supervisor stop` exits 0, the service
 stops without a respawn, `supervisor-stop-pending.json.lock` is gone, and the daemon log contains
 `legacy pending-stop mirror recovered a crashed holder's lock` (emitted only by
 that recovery path).

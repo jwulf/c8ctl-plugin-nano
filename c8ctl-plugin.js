@@ -17947,10 +17947,14 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
     }
     if (r.value === true) return true;
     if (!r.busy) {
+      // `broke` = this caller actually removed a stale lock (fires onBroke);
+      // `vanished` = the lock disappeared on its own (owner released it) —
+      // retry, but never report it as a crashed-holder recovery.
       let broke = false;
-      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }); } catch (err) { broke = err?.code === 'ENOENT'; }
-      if (broke === true && typeof onBroke === 'function') { try { onBroke(); } catch { /* best effort */ } }
-      if (broke && lockClock.now() < deadline) continue;
+      let vanished = false;
+      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }) === true; } catch (err) { vanished = err?.code === 'ENOENT'; }
+      if (broke && typeof onBroke === 'function') { try { onBroke(); } catch { /* best effort */ } }
+      if ((broke || vanished) && lockClock.now() < deadline) continue;
     }
     if (lockClock.now() >= deadline) return false;
     lockClock.sleep(10);

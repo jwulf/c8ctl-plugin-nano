@@ -17513,13 +17513,15 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
   if (!pendingStopLockIsStale(seen, seenToken, staleMs, isOwnerAlive)) return false;
   if (typeof afterStat === 'function') afterStat();
   const guard = `${lock}.break`;
-  try { closeSync(openSync(guard, 'wx', 0o600)); } catch (err) {
+  const gtoken = guardOwnerToken();
+  let gheld = false;
+  try { gheld = publishTokenFile(guard, gtoken); } catch { return false; }
+  if (!gheld) {
     // A guard whose breaker died mid-break (it holds it for microseconds) is
-    // reclaimed once past the stale bound; this attempt still does not break.
-    if (err?.code === 'EEXIST') reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
+    // reclaimed once its owner is dead; this attempt still does not break.
+    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
     return false;
   }
-  try { writeFileSync(guard, guardOwnerToken()); } catch { /* owner token best effort */ }
   try {
     let now;
     try { now = statSync(lock); } catch { return false; }
@@ -17528,7 +17530,14 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
     if (nowToken !== seenToken || !pendingStopLockIsStale(now, nowToken, staleMs, isOwnerAlive)) return false;
     rmSync(lock, { force: true });
     return true;
-  } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
+  } finally { releaseGuardToken(guard, gtoken); }
+}
+// Answer on #377: guard ownership is check-and-take by OWNER TOKEN. A guard is
+// published atomically with its token (publishTokenFile) and released only
+// while it still carries that token, so a holder whose guard was reclaimed can
+// never delete a newer contender's guard.
+function releaseGuardToken(guard, token) {
+  try { if (readLockToken(guard) === token) rmSync(guard, { force: true }); } catch { /* best effort */ }
 }
 // #376 review: lock ACQUISITION, stale-lock BREAKING and a writer's PUBLISH
 // all serialize on the same O_EXCL `<lock>.break` guard. So a breaker holding
@@ -17544,6 +17553,13 @@ function guardOwnerToken() { return `${process.pid}.${Date.now()}.${Math.random(
 // removal is fenced on the same dev/ino + token we observed.
 export function handoffStopPersistedCovers(persisted, force) {
   return persisted != null && (!force || persisted.force === true);
+}
+// Answer on #377: the persisted-stop state is updated monotonically (force is
+// sticky) by EVERY party that persists a handoff stop — including the socket
+// stop path, BEFORE it acknowledges an accepted drain — so a later failed
+// redundant re-write in shutdown() cannot escalate that drain into a force abort.
+export function noteHandoffStopPersisted(prev, force) {
+  return { force: Boolean(force) || prev?.force === true };
 }
 // #376 review: reclaimers are SERIALIZED on a second O_EXCL `<guard>.reclaim`
 // mutex. Only reclaimers remove another process's guard, so with one reclaimer
@@ -17659,23 +17675,28 @@ function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
     const now = statSync(guard);
     if (now.ino !== seen.ino || now.dev !== seen.dev || readLockToken(guard) !== token) return false;
     if (typeof afterCheck === 'function') afterCheck();
-    rmSync(guard, { force: true });
+    // Answer on #377: TAKE the dead guard by atomically renaming our own token
+    // OVER it (the path never goes vacant, so no contender can O_EXCL-create a
+    // guard in between), confirm by token compare that we own it, then release
+    // token-fenced. Only reclaimers replace a guard and they are serialized on
+    // the reclaim mutex, so the re-verified dead instance is the one replaced.
+    const mine = guardOwnerToken();
+    const tmp = `${guard}.tmp.${mine}`;
+    writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
+    try { renameSync(tmp, guard); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    if (readLockToken(guard) !== mine) return false;
+    releaseGuardToken(guard, mine);
     return true;
   } catch { return false; }
 }
 function withLockGuard(lock, staleMs, fn, isOwnerAlive = isPidAlive) {
   const guard = `${lock}.break`;
-  try {
-    const fd = openSync(guard, 'wx', 0o600);
-    try { writeFileSync(fd, guardOwnerToken()); } finally { closeSync(fd); }
-  } catch (err) {
-    if (err?.code === 'EEXIST') {
-      reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
-      return { busy: true };
-    }
-    throw err;
+  const gtoken = guardOwnerToken();
+  if (!publishTokenFile(guard, gtoken)) {
+    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
+    return { busy: true };
   }
-  try { return { busy: false, value: fn() }; } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
+  try { return { busy: false, value: fn() }; } finally { releaseGuardToken(guard, gtoken); }
 }
 // #376 review: RELEASE also runs under the `.break` guard, so a breaker +
 // re-acquirer can never slip between our token check and the rm (which would
@@ -19492,7 +19513,7 @@ async function runSupervisorDaemon() {
         // would SIGTERM us back and abort in-flight drains). Only a genuinely
         // unpersisted stop (or a force upgrade we could not record) aborts.
         if (recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, force, predecessorPid, clearFleet: fleetCleared })) {
-          handoffStopPersisted = { force: Boolean(force) || Boolean(handoffStopPersisted?.force) };
+          handoffStopPersisted = noteHandoffStopPersisted(handoffStopPersisted, force);
         } else if (!handoffStopPersistedCovers(handoffStopPersisted, force)) abortHandoverWithStop({ predecessorPid, signal: sig, log: dlog });
       }
     };
@@ -20007,6 +20028,9 @@ async function runSupervisorDaemon() {
           // durable would let a predecessor rollback recreate the fleet.
           const handoffGuard = guardHandoffStop({ predecessorPid, selfPid: process.pid, isAlive: isPidAlive, record: recordSupervisorPendingStop, force, clearFleet: req.keepFleet !== true });
           if (!handoffGuard.ok) { dlog(handoffGuard.error); sock.write(encodeFrame({ ok: false, error: handoffGuard.error, final: true })); break; }
+          // Answer on #377: record the accepted (persisted) stop BEFORE it is
+          // acknowledged, so shutdown()'s redundant re-write cannot force-abort it.
+          if (handoffGuard.persisted) handoffStopPersisted = noteHandoffStopPersisted(handoffStopPersisted, force);
           if (!shutdownStarted && !shuttingDown) {
             shuttingDown = true;
             draining = !force;

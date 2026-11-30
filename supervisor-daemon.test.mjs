@@ -3088,3 +3088,35 @@ test('#376 adversarial: two recoverers racing on one dead claim — exactly one 
     }
   } finally { rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#377 answer: an accepted (persisted) graceful drain stays covered across a failed redundant re-write', async () => {
+  const mod = await import(pluginUrl);
+  // socket stop path persisted a graceful stop before acknowledging it
+  let st = mod.noteHandoffStopPersisted(null, false);
+  assert.equal(mod.handoffStopPersistedCovers(st, false), true, 'shutdown must not abort the accepted drain');
+  // a later force persisted is sticky; a graceful note never weakens it
+  st = mod.noteHandoffStopPersisted(st, true);
+  st = mod.noteHandoffStopPersisted(st, false);
+  assert.equal(mod.handoffStopPersistedCovers(st, true), true);
+});
+
+test('#377 answer: two contenders on the .break guard — ownership is token check-and-take', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s377-guard-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = join(HOME, 'lk');
+    const guard = `${lock}.break`;
+    // contender A holds the guard (live); contender B cannot acquire or release under it
+    fs.writeFileSync(guard, '4242.1.a');
+    assert.equal(mod.acquirePendingStopLock(lock, 'B', { waitMs: 30, staleMs: 5000, isOwnerAlive: () => true }), false);
+    assert.equal(fs.readFileSync(guard, 'utf8'), '4242.1.a', 'B never takes or removes A\'s guard');
+    // A dies: B reclaims by token-compare take, then acquires
+    assert.equal(mod.acquirePendingStopLock(lock, 'B', { waitMs: 200, staleMs: 5000, isOwnerAlive: () => false }), true);
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'B');
+    assert.equal(fs.existsSync(guard), false, 'B released its own guard');
+    assert.equal(mod.releasePendingStopLock(lock, 'B', { waitMs: 50 }), true);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});

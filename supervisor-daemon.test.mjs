@@ -3284,6 +3284,12 @@ test('#382: dead holder → lock broken; live but stalled holder → kept (both 
     fs.writeFileSync(lock, `${process.pid}.1.legacy`); fs.utimesSync(lock, old, old);
     assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false);
 
+    // Only ENOENT means the lock dir is gone; other stat errors retain the token.
+    const errOf = (code) => () => { throw Object.assign(new Error(code), { code }); };
+    assert.equal(mod.lockDirMissing('/x', errOf('ENOENT')), true);
+    assert.equal(mod.lockDirMissing('/x', errOf('EACCES')), false);
+    assert.equal(mod.lockDirMissing('/x', errOf('EIO')), false);
+    assert.equal(mod.lockDirMissing('/x', () => ({})), false);
     // Release timing out on guard contention must not wedge our own lock:
     // the leaked token is retried (token-fenced) once the guard clears.
     mod.retryLeakedPendingStopLocks(); mod.leakedPendingStopTokens.clear();
@@ -3385,6 +3391,111 @@ test('#382: a torn/partial lock write is stale whatever the holder liveness', as
     assert.equal(mod.releasePendingStopLock(lock, full), true);
   } finally {
     clock?.restore?.();
+    restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+// #384: a transient failure to read the lock token during leaked-release
+// cleanup must keep the token queued and retry with bounded backoff — never
+// drop the cleanup for the rest of the daemon's life. Fake clock + scheduler.
+test('#384: leaked pending-stop cleanup survives a transient lock-token read failure', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s384-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  const mod = await import(pluginUrl);
+  let t = 1_000_000;
+  const timers = [];
+  const clock = {
+    now: () => t,
+    sleep: (ms) => { t += Math.max(1, ms); },
+    schedule: (fn, ms) => { const h = { at: t + ms, ms, fn }; timers.push(h); return h; },
+  };
+  const restoreClock = mod.setPendingStopLockClock(clock);
+  let failures = 0;
+  const restoreReader = mod.setLeakedLockTokenReader((p) => {
+    if (failures > 0) { failures--; throw Object.assign(new Error('transient'), { code: 'EIO' }); }
+    return readFileSync(p, 'utf8');
+  });
+  const runNext = () => { timers.sort((a, b) => a.at - b.at); const h = timers.shift(); t = Math.max(t, h.at); h.fn(); return h; };
+  try {
+    mod.leakedPendingStopTokens.clear();
+    mod.cancelLeakedRetryTimer();
+    assert.equal(mod.leakedRetryDelayMs(0), mod.LEAKED_RETRY_BASE_MS);
+    assert.equal(mod.leakedRetryDelayMs(1), mod.LEAKED_RETRY_BASE_MS * 2);
+    assert.equal(mod.leakedRetryDelayMs(1000), mod.LEAKED_RETRY_MAX_MS, 'backoff is bounded');
+
+    const lock = join(HOME, 'supervisor-stop-pending.json.lock');
+    const tok = mod.pendingStopLockToken();
+    writeFileSync(lock, tok);
+    // Release fails (guarded section throws) ⇒ token queued, retry timer armed.
+    assert.equal(mod.releasePendingStopLock(lock, tok, { afterCheck: () => { throw Object.assign(new Error('nospc'), { code: 'ENOSPC' }); } }), false);
+    assert.equal(mod.leakedPendingStopTokens.get(tok), lock);
+    assert.equal(timers.length, 1);
+    failures = 1;
+
+    // Pass 1: the token read fails transiently ⇒ still queued, re-armed with a LONGER delay.
+    const first = runNext();
+    assert.equal(first.ms, mod.leakedRetryDelayMs(0));
+    assert.equal(mod.leakedPendingStopTokens.get(tok), lock, 'cleanup not dropped after a transient read failure');
+    assert.equal(existsSync(lock), true);
+    assert.equal(timers.length, 1, 'retry re-queued');
+    assert.equal(timers[0].ms, mod.leakedRetryDelayMs(1), 'with backoff');
+
+    // Pass 2: read succeeds ⇒ cleanup completes and no further timer is armed.
+    runNext();
+    assert.equal(existsSync(lock), false, 'cleanup completes on a later pass');
+    assert.equal(mod.leakedPendingStopTokens.size, 0);
+    assert.equal(timers.length, 0);
+  } finally {
+    restoreReader(); mod.cancelLeakedRetryTimer(); restoreClock(); mod.leakedPendingStopTokens.clear();
+    restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+
+test('#384: releasePendingStopLock queues cleanup when its own token read fails transiently', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s384-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  const mod = await import(pluginUrl);
+  let t = 1_000_000;
+  const timers = [];
+  const clock = {
+    now: () => t,
+    sleep: (ms) => { t += Math.max(1, ms); },
+    schedule: (fn, ms) => { const h = { at: t + ms, ms, fn }; timers.push(h); return h; },
+  };
+  const restoreClock = mod.setPendingStopLockClock(clock);
+  let failures = 0;
+  const restoreReader = mod.setLeakedLockTokenReader((p) => {
+    if (failures > 0) { failures--; throw Object.assign(new Error('transient'), { code: 'EIO' }); }
+    return readFileSync(p, 'utf8');
+  });
+  const runNext = () => { timers.sort((a, b) => a.at - b.at); const h = timers.shift(); t = Math.max(t, h.at); h.fn(); return h; };
+  try {
+    mod.leakedPendingStopTokens.clear();
+    mod.cancelLeakedRetryTimer();
+    assert.equal(mod.leakedRetryDelayMs(0), mod.LEAKED_RETRY_BASE_MS);
+    assert.equal(mod.leakedRetryDelayMs(1), mod.LEAKED_RETRY_BASE_MS * 2);
+    assert.equal(mod.leakedRetryDelayMs(1000), mod.LEAKED_RETRY_MAX_MS, 'backoff is bounded');
+
+    const lock = join(HOME, 'supervisor-stop-pending.json.lock');
+    const tok = mod.pendingStopLockToken();
+    writeFileSync(lock, tok);
+    failures = 1;
+    // Main release path: EIO on the token read must NOT read as 'not ours'.
+    assert.equal(mod.releasePendingStopLock(lock, tok), false);
+    assert.equal(existsSync(lock), true);
+    assert.equal(mod.leakedPendingStopTokens.get(tok), lock);
+    assert.equal(timers.length, 1);
+
+    // Retry pass: read succeeds ⇒ cleanup completes and no further timer is armed.
+    runNext();
+    assert.equal(existsSync(lock), false, 'cleanup completes on a later pass');
+    assert.equal(mod.leakedPendingStopTokens.size, 0);
+    assert.equal(timers.length, 0);
+  } finally {
+    restoreReader(); mod.cancelLeakedRetryTimer(); restoreClock(); mod.leakedPendingStopTokens.clear();
     restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
   }
 });

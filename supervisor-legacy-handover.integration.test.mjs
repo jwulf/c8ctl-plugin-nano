@@ -353,9 +353,11 @@ test(`systemd: legacy ${LEGACY_VERSION} → this checkout handover — lock reco
     assert.equal(crash.signal, 'SIGKILL', `lock holder must crash: ${crash.stderr}`);
     const lock = join(h.home, 'supervisor-stop-pending.json.lock');
     assert.ok(existsSync(lock), 'the crashed holder leaves its lock behind');
-    // Explicit staleness instead of a wall-clock wait past the stale bound.
-    const old = new Date(Date.now() - 10 * 60_000);
-    utimesSync(lock, old, old);
+    // Keep the lock FRESH (mtime in the future): it must not be broken by the
+    // age bound, only by the mirror's dead-owner recovery, which the daemon
+    // logs on that path alone (asserted below).
+    const fut = new Date(Date.now() + 3600_000);
+    utimesSync(lock, fut, fut);
     const { oldChild, done } = await startMixedUpgrade(h, { hold: true });
     await untilAdopting(h, oldChild);
     const stop = h.cliAsync('stop');
@@ -366,14 +368,15 @@ test(`systemd: legacy ${LEGACY_VERSION} → this checkout handover — lock reco
     await until('stop accepted by the successor', () => /No jobs in flight — stopping|Draining —/.test(stopOut));
     // The stale lock must not prevent publishing the LEGACY record: a legacy
     // rollback can only recover the accepted stop from it.
-    const rec = await until('legacy stop record despite the stale lock', () => { try { const r = JSON.parse(readFileSync(join(h.home, 'supervisor-stop-pending.json'), 'utf8')); return r && r.successorPid === h.anchor()?.child ? r : null; } catch { return null; } });
+    const rec = await until('legacy stop record despite the crashed holder lock', () => { try { const r = JSON.parse(readFileSync(join(h.home, 'supervisor-stop-pending.json'), 'utf8')); return r && r.successorPid === h.anchor()?.child ? r : null; } catch { return null; } });
     assert.equal(rec.predecessorPid, oldChild);
     assert.equal(rec.clearFleet, true, 'an explicit stop clears the fleet');
     h.releaseAck(true);
     assert.equal(await stopDone, 0, `supervisor stop exits 0:\n${stopOut}`);
     const p = await assertStoppedNoRestart(h, before);
     assert.equal(p.Result, 'success', JSON.stringify(p));
-    await until('stale lock recovered', () => !existsSync(lock), { timeoutMs: 10_000 });
+    assert.match(h.logsSince(before.logMark), /legacy pending-stop mirror recovered a crashed holder's lock/, 'the legacy-mirror lock recovery path must have run');
+    assert.ok(!existsSync(lock), 'the crashed holder\'s lock was recovered');
     assert.deepEqual(fleetWorkers(h), [], 'the stop cleared the fleet');
     assertNoSignalLoop(h, before);
     await done;

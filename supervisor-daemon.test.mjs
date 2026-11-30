@@ -2628,6 +2628,20 @@ test('#380 review: legacy mirror recovers a stale lock but never waits on a live
     assert.equal(fs.existsSync(lock), false);
     assert.equal(mod.legacyPendingStopMirrorContentions(), c0 + 1, 'stale-lock recovery is not contention');
     assert.deepEqual(seen, [4242]);
+    // FRESH lock whose owner pid is dead: recovered by the mirror itself (not
+    // by age), and only this path fires the recovery hook/counter.
+    const rec0 = mod.legacyPendingStopMirrorRecoveries();
+    const recSeen = [];
+    mod.setLegacyPendingStopMirrorRecoveredHook((pid) => recSeen.push(pid));
+    fs.writeFileSync(lock, '999999.0.dead');
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4243, predecessorPid: 7 }, { isOwnerAlive: () => false }), true);
+    assert.equal(mod.legacyPendingStopMirrorRecoveries(), rec0 + 1, 'dead-holder recovery counted');
+    assert.deepEqual(recSeen, [4243]);
+    assert.equal(fs.existsSync(lock), false);
+    // an uncontended write does not count as recovery
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4243, predecessorPid: 7 }), true);
+    assert.equal(mod.legacyPendingStopMirrorRecoveries(), rec0 + 1);
+    mod.setLegacyPendingStopMirrorRecoveredHook(null);
     mod.setLegacyPendingStopMirrorContendedHook(null);
   } finally {
     if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;

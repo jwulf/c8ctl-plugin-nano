@@ -68,16 +68,19 @@ ends not running, launchd does not respawn it ("runs" unchanged), and
 
 ## 4. Lock recovery after a crash
 
-Leave a crashed holder's lock and make it stale. `$LEGACY` has no
+Leave a crashed holder's lock with a FRESH (future) mtime, so the age bound cannot
+clean it up and only the legacy-mirror dead-owner recovery can. `$LEGACY` has no
 `withPendingStopLock`, so create the lock with plain filesystem calls, exactly
 as a holder that died after acquiring it would leave it:
 
 ```sh
-node -e "const fs=require('fs');const p=process.env.C8CTL_NANO_HOME+'/supervisor-stop-pending.json.lock';fs.mkdirSync(require('path').dirname(p),{recursive:true});fs.writeFileSync(p,'999999.0.dead',{flag:'wx',mode:0o600});const t=new Date(946684800000);fs.utimesSync(p,t,t)"
+node -e "const fs=require('fs');const p=process.env.C8CTL_NANO_HOME+'/supervisor-stop-pending.json.lock';fs.mkdirSync(require('path').dirname(p),{recursive:true});fs.writeFileSync(p,'999999.0.dead',{flag:'wx',mode:0o600});const t=new Date(Date.now()+3600e3);fs.utimesSync(p,t,t)"
 ```
 
 Then run step 2 with the candidate. Expected: `supervisor stop` exits 0, the service
-stops without a respawn, and `supervisor-stop-pending.json.lock` is gone.
+stops without a respawn, `supervisor-stop-pending.json.lock` is gone, and the daemon log contains
+`legacy pending-stop mirror recovered a crashed holder's lock` (emitted only by
+that recovery path).
 
 ## 5. No shutdown-signal loop
 

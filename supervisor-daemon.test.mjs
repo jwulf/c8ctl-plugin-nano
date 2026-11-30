@@ -2696,8 +2696,9 @@ test('#376: mixed-version rollback — a STALE mirror lock (dead owner or aged) 
     assert.equal(clock.now() - t0, 0, 'dead-owner lock broken without waiting');
     assert.equal(legacyRead(31, 5)?.clearFleet, true, 'legacy predecessor sees the stop');
     assert.equal(fs.existsSync(lock), false);
-    // AGED lock with a live owner → broken past the bound.
-    fs.writeFileSync(lock, `${process.ppid}.1.y`);
+    // AGED lock with no parseable owner (legacy/foreign) → broken past the bound.
+    // (#382: an aged lock with a LIVE owner is never broken — see the #382 tests.)
+    fs.writeFileSync(lock, 'legacy-no-owner');
     const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 32, predecessorPid: 6, force: false }), true);
     assert.ok(legacyRead(32, 6));
@@ -3227,4 +3228,53 @@ test('#378: shutdown signalling is idempotent under a contended mirror lock (no 
     assert.equal(covered.abortSent, false);
     assert.equal(sent.length, 1);
   } finally { clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+// #382: stale-lock breaking checks holder LIVENESS (pid + start time) before age.
+test('#382: dead holder → lock broken; live but stalled holder → kept (both lock helpers)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s382-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${legacyFile}.lock`;
+    const old = new Date(Date.now() - 10 * 60_000);
+    const start = Buffer.from('lx:777', 'utf8').toString('base64url');
+    // Token carries pid AND start time.
+    const tok = mod.pendingStopLockToken();
+    assert.equal(mod.pendingStopLockOwnerPid(tok), process.pid);
+    assert.equal(mod.pendingStopLockOwnerStart(`4242.1.z.${start}`), 'lx:777');
+
+    // LIVE holder stalled far past the age bound: never broken, by either helper.
+    const alive = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:777' });
+    fs.writeFileSync(lock, `4242.1.live.${start}`); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: alive }), false);
+    assert.equal(mod.acquirePendingStopLock(lock, 'X', { waitMs: 50, staleMs: 5000, isOwnerAlive: alive }), false);
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 41, predecessorPid: 7 }, { waitMs: 50, isOwnerAlive: alive }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), `4242.1.live.${start}`, 'a live holder\'s lock is kept');
+
+    // Same pid alive but a DIFFERENT start time (PID reuse) → holder is dead → broken.
+    const reused = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:999' });
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: reused }), true);
+    assert.equal(fs.existsSync(lock), false);
+
+    // DEAD holder, fresh lock → broken at once, by either helper.
+    const dead = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => false });
+    fs.writeFileSync(lock, `4242.1.dead.${start}`);
+    assert.equal(mod.acquirePendingStopLock(lock, 'Y', { waitMs: 50, staleMs: 5000, isOwnerAlive: dead }), true);
+    assert.equal(mod.releasePendingStopLock(lock, 'Y'), true);
+    fs.writeFileSync(lock, `4242.1.dead.${start}`);
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 42, predecessorPid: 8 }, { waitMs: 50, isOwnerAlive: dead }), true);
+    assert.equal(fs.existsSync(lock), false);
+
+    // withPendingStopLock (default probe): our own live process's aged lock is kept.
+    fs.writeFileSync(lock, mod.pendingStopLockToken()); fs.utimesSync(lock, old, old);
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 50, onTimeout: () => 'timeout' }), 'timeout');
+    rmSync(lock, { force: true });
+  } finally {
+    clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });

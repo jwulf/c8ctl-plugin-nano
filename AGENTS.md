@@ -566,7 +566,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   code 86 is used only under the anchor (`handoverExitCode`, via
   `NANO_SUPERVISOR_ANCHOR_PID`) — elsewhere 0, so no unit sees a failure; the
   anchor counts a child killed by the stop signal it forwarded as a clean exit.
-  `status` surfaces a code update the running daemon hasn't
+  **Real-systemd coverage (issue #371):** `supervisor-systemd.integration.test.mjs`
+  installs the real `systemd --user` unit and asserts upgrade-then-stop and
+  stop-during-upgrade (via `supervisor stop` and `systemctl --user stop`) leave
+  the unit `inactive`/`success` with `NRestarts` unchanged. Opt-in
+  (`NANO_SYSTEMD_IT=1`, Linux); run by the CI `systemd-it` job, skipped by `npm test`. `status` surfaces a code update the running daemon hasn't
   adopted: the frame carries `pluginVersion` (the version on disk, re-read each
   call) alongside the daemon's running `version`, and the render flags "update
   available — run `supervisor reload` … and `supervisor upgrade`" when they

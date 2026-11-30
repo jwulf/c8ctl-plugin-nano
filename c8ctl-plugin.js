@@ -17547,17 +17547,26 @@ export function isLockHolderAlive(pid, startToken, { isAlive = isPidAlive, start
   // Unknown current start ⇒ cannot prove reuse ⇒ treat as alive (never break).
   return current == null || current === startToken;
 }
+// A token with a parseable pid but NO start fingerprint (a pre-#382 writer in a
+// mixed-version handover, or a host where pidStartToken is unavailable) cannot
+// prove its live pid is the original holder — the pid may have been reused. It
+// keeps a liveness-first check, but falls back to a GENEROUS age bound so a
+// crashed legacy holder's lock is never wedged forever by PID reuse.
+export const STARTLESS_LOCK_AGE_FACTOR = 20;
 function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
   const owner = pendingStopLockOwnerPid(token);
+  const aged = (ms) => lockClock.now() - st.mtimeMs > ms;
   if (owner != null) {
+    const start = pendingStopLockOwnerStart(token);
     if (owner === process.pid) {
-      const start = pendingStopLockOwnerStart(token);
       const mine = ownPidStartToken();
-      return start != null && mine != null && start !== mine;
+      if (start != null && mine != null) return start !== mine;
+      return start == null ? aged(staleMs * STARTLESS_LOCK_AGE_FACTOR) : false;
     }
-    return !isOwnerAlive(owner, pendingStopLockOwnerStart(token));
+    if (!isOwnerAlive(owner, start)) return true;
+    return start == null && aged(staleMs * STARTLESS_LOCK_AGE_FACTOR);
   }
-  return lockClock.now() - st.mtimeMs > staleMs;
+  return aged(staleMs);
 }
 export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAlive = isLockHolderAlive } = {}) {
   const seen = statSync(lock);

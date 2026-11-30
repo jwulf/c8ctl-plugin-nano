@@ -3271,6 +3271,18 @@ test('#382: dead holder → lock broken; live but stalled holder → kept (both 
     assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 42, predecessorPid: 8 }, { waitMs: 50, isOwnerAlive: dead }), true);
     assert.equal(fs.existsSync(lock), false);
 
+    // STARTLESS token (pre-#382 writer) with a live (possibly reused) pid: kept
+    // while young, but broken past the generous age bound — never wedged forever.
+    const liveNoStart = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:1' });
+    fs.writeFileSync(lock, '4242.1.legacy');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false, 'young startless live lock kept');
+    fs.utimesSync(lock, old, old);
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 43, predecessorPid: 9 }, { waitMs: 50, isOwnerAlive: liveNoStart }), true);
+    assert.equal(fs.existsSync(lock), false, 'aged startless lock broken despite a live pid');
+    // Same for a startless token naming our own pid.
+    fs.writeFileSync(lock, `${process.pid}.1.legacy`); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), true);
+
     // withPendingStopLock (default probe): our own live process's aged lock is kept.
     fs.writeFileSync(lock, mod.pendingStopLockToken()); fs.utimesSync(lock, old, old);
     assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 50, onTimeout: () => 'timeout' }), 'timeout');

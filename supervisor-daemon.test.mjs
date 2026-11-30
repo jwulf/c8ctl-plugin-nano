@@ -2676,3 +2676,28 @@ test('#367 review: later stop requests merge into the record without weakening f
     assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 200 }), { signal: 'SIGTERM', force: false, clearFleet: false }, 'a different handoff does not inherit');
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#373 review: a stop is mirrored into the legacy record a pre-#373 predecessor reads (mixed-version handover)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-legacy-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  // The pre-#373 reader: ONLY supervisor-stop-pending.json, keyed by both pids.
+  const legacyRead = (succ, pred) => {
+    try {
+      const rec = JSON.parse(readFileSync(join(HOME, 'supervisor-stop-pending.json'), 'utf8'));
+      if (!rec || rec.successorPid !== succ || rec.predecessorPid !== pred) return null;
+      return { signal: rec.signal, force: rec.force !== false, clearFleet: rec.clearFleet === true };
+    } catch { return null; }
+  };
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 21, predecessorPid: 4, clearFleet: true }), true);
+    assert.deepEqual(legacyRead(21, 4), { signal: 'SIGTERM', force: true, clearFleet: true }, 'an old predecessor sees the accepted clear-fleet stop');
+    // a later keep-fleet record never weakens the legacy copy either
+    mod.recordSupervisorPendingStop({ successorPid: 21, predecessorPid: 4, signal: 'SIGINT', force: false, clearFleet: false });
+    assert.equal(legacyRead(21, 4).clearFleet, true);
+    assert.ok(!existsSync(join(HOME, 'supervisor-stop-pending.json.lock')), 'the mirror releases its lock');
+    mod.clearSupervisorPendingStop({ successorPid: 21 });
+    assert.equal(legacyRead(21, 4), null, 'clear drops the legacy copy too');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});

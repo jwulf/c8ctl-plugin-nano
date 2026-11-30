@@ -17577,7 +17577,46 @@ export function recordSupervisorPendingStop(opts = {}) {
   // named intent file — there is no shared read/modify/write at all, so no
   // lock race (stale-lock break, release, re-acquire) can ever lose a
   // clear-fleet or force record. Readers merge intents monotonically.
-  return writePendingStopIntent(opts);
+  const ok = writePendingStopIntent(opts);
+  // #373 review (mixed-version handover): a predecessor still running the
+  // pre-#373 code reads ONLY the legacy `supervisor-stop-pending.json`, never
+  // the intent files. Mirror the stop into that legacy record too (merged
+  // monotonically, same shape the old reader parses) so its rollback still
+  // sees a stop this successor accepted. Best effort and NON-blocking: a
+  // single O_EXCL try — a busy/stale lock is never waited on or broken here;
+  // the intent file above stays the authoritative, lossless copy.
+  mirrorLegacyPendingStop(opts);
+  return ok;
+}
+export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
+  if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
+  const target = getSupervisorPendingStopFile();
+  const lock = `${target}.lock`;
+  const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
+  try {
+    mkdirSync(dirname(lock), { recursive: true });
+    const fd = openSync(lock, 'wx', 0o600);
+    try { writeFileSync(fd, token); } finally { closeSync(fd); }
+  } catch { return false; }
+  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
+  try {
+    let prev = null;
+    try { prev = JSON.parse(readFileSync(target, 'utf8')); } catch { /* absent/unreadable */ }
+    const same = !!prev && prev.successorPid === successorPid && prev.predecessorPid === predecessorPid;
+    const rec = {
+      successorPid,
+      predecessorPid,
+      signal: same && typeof prev.signal === 'string' ? prev.signal : signal,
+      force: force !== false || (same && prev.force !== false),
+      clearFleet: clearFleet === true || (same && prev.clearFleet === true),
+      at: new Date().toISOString(),
+    };
+    writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
+    renameSync(tmp, target);
+    return true;
+  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
+    if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
+  }
 }
 /**
  * #373 review: during an open handoff (this daemon is the successor and its

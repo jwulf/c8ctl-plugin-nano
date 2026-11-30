@@ -3271,17 +3271,40 @@ test('#382: dead holder → lock broken; live but stalled holder → kept (both 
     assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 42, predecessorPid: 8 }, { waitMs: 50, isOwnerAlive: dead }), true);
     assert.equal(fs.existsSync(lock), false);
 
-    // STARTLESS token (pre-#382 writer) with a live (possibly reused) pid: kept
-    // while young, but broken past the generous age bound — never wedged forever.
+    // STARTLESS token (pre-#382 writer / no start probe) with a LIVE pid: an
+    // unknown fingerprint does not prove reuse, so it is kept regardless of age.
     const liveNoStart = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:1' });
     fs.writeFileSync(lock, '4242.1.legacy');
     assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false, 'young startless live lock kept');
     fs.utimesSync(lock, old, old);
-    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 43, predecessorPid: 9 }, { waitMs: 50, isOwnerAlive: liveNoStart }), true);
-    assert.equal(fs.existsSync(lock), false, 'aged startless lock broken despite a live pid');
-    // Same for a startless token naming our own pid.
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false, 'aged startless live lock kept');
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 43, predecessorPid: 9 }, { waitMs: 50, isOwnerAlive: liveNoStart }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), '4242.1.legacy');
+    // Same for a startless token naming our own (live) pid: kept.
     fs.writeFileSync(lock, `${process.pid}.1.legacy`); fs.utimesSync(lock, old, old);
-    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), true);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false);
+
+    // Release timing out on guard contention must not wedge our own lock:
+    // the leaked token is retried (token-fenced) once the guard clears.
+    mod.retryLeakedPendingStopLocks(); mod.leakedPendingStopTokens.clear();
+    const ltok = mod.pendingStopLockToken();
+    rmSync(lock, { force: true });
+    assert.equal(mod.acquirePendingStopLock(lock, ltok, { waitMs: 50, staleMs: 5000 }), true);
+    fs.writeFileSync(`${lock}.break`, `${process.pid}.1.g`);
+    assert.equal(mod.releasePendingStopLock(lock, ltok, { waitMs: 20 }), false);
+    assert.equal(fs.existsSync(lock), true);
+    rmSync(`${lock}.break`, { force: true });
+    assert.equal(mod.retryLeakedPendingStopLocks(), true);
+    assert.equal(fs.existsSync(lock), false, 'leaked release cleaned up after contention');
+    // ...and a fresh acquirer also reclaims a leaked token directly.
+    assert.equal(mod.acquirePendingStopLock(lock, ltok, { waitMs: 50, staleMs: 5000 }), true);
+    fs.writeFileSync(`${lock}.break`, `${process.pid}.1.g`);
+    assert.equal(mod.releasePendingStopLock(lock, ltok, { waitMs: 20 }), false);
+    rmSync(`${lock}.break`, { force: true });
+    const tok2 = mod.pendingStopLockToken();
+    assert.equal(mod.acquirePendingStopLock(lock, tok2, { waitMs: 50, staleMs: 5000 }), true);
+    assert.equal(mod.releasePendingStopLock(lock, tok2), true);
+    assert.equal(mod.leakedPendingStopTokens.size, 0);
 
     // withPendingStopLock (default probe): our own live process's aged lock is kept.
     fs.writeFileSync(lock, mod.pendingStopLockToken()); fs.utimesSync(lock, old, old);

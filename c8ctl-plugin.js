@@ -17547,26 +17547,23 @@ export function isLockHolderAlive(pid, startToken, { isAlive = isPidAlive, start
   // Unknown current start ⇒ cannot prove reuse ⇒ treat as alive (never break).
   return current == null || current === startToken;
 }
-// A token with a parseable pid but NO start fingerprint (a pre-#382 writer in a
-// mixed-version handover, or a host where pidStartToken is unavailable) cannot
-// prove its live pid is the original holder — the pid may have been reused. It
-// keeps a liveness-first check, but falls back to a GENEROUS age bound so a
-// crashed legacy holder's lock is never wedged forever by PID reuse.
-export const STARTLESS_LOCK_AGE_FACTOR = 20;
+// #382: a LIVE owner's lock is never broken on age alone — an unknown start
+// fingerprint (pre-#382 writer, or no procfs/ps) does not prove PID reuse.
+// Age-based takeover is reserved for ownerless tokens. Tokens whose release we gave up on (guard contention) are tracked in
+// `leakedPendingStopTokens` and are stale by construction (critical section done).
+export const leakedPendingStopTokens = new Map(); // token -> lock path
 function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
+  if (leakedPendingStopTokens.has(token)) return true;
   const owner = pendingStopLockOwnerPid(token);
-  const aged = (ms) => lockClock.now() - st.mtimeMs > ms;
   if (owner != null) {
     const start = pendingStopLockOwnerStart(token);
     if (owner === process.pid) {
       const mine = ownPidStartToken();
-      if (start != null && mine != null) return start !== mine;
-      return start == null ? aged(staleMs * STARTLESS_LOCK_AGE_FACTOR) : false;
+      return start != null && mine != null && start !== mine;
     }
-    if (!isOwnerAlive(owner, start)) return true;
-    return start == null && aged(staleMs * STARTLESS_LOCK_AGE_FACTOR);
+    return !isOwnerAlive(owner, start);
   }
-  return aged(staleMs);
+  return lockClock.now() - st.mtimeMs > staleMs;
 }
 export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAlive = isLockHolderAlive } = {}) {
   const seen = statSync(lock);
@@ -17802,10 +17799,43 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
         return true;
       });
     } catch { return false; }
-    if (!r.busy) return r.value === true;
-    if (lockClock.now() >= deadline) return false;
+    if (!r.busy) { leakedPendingStopTokens.delete(token); return r.value === true; }
+    if (lockClock.now() >= deadline) { noteLeakedPendingStopLock(lock, token, staleMs); return false; }
     lockClock.sleep(5);
   }
+}
+// #382 review: a release that timed out on guard contention must not leave a
+// live owner's lock wedged. Remember it (making it stale to our own acquirers)
+// and keep retrying the token-fenced cleanup off the critical path until done.
+let leakedRetryTimer = null;
+function noteLeakedPendingStopLock(lock, token, staleMs) {
+  leakedPendingStopTokens.set(token, lock);
+  if (leakedRetryTimer) return;
+  const tick = () => {
+    leakedRetryTimer = null;
+    retryLeakedPendingStopLocks(staleMs);
+    if (leakedPendingStopTokens.size) { leakedRetryTimer = setTimeout(tick, 50); leakedRetryTimer.unref?.(); }
+  };
+  leakedRetryTimer = setTimeout(tick, 50);
+  leakedRetryTimer.unref?.();
+}
+/** Retry every leaked own release (token-fenced, under the guard). Exported for tests. */
+export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS) {
+  for (const [token, lock] of [...leakedPendingStopTokens]) {
+    let r;
+    try {
+      r = withLockGuard(lock, staleMs, () => {
+        if (readLockToken(lock) === token) rmSync(lock, { force: true });
+        return true;
+      });
+    } catch {
+      // Lock dir gone (home torn down) ⇒ nothing left to release.
+      if (!existsSync(dirname(lock))) leakedPendingStopTokens.delete(token);
+      continue;
+    }
+    if (!r.busy) leakedPendingStopTokens.delete(token);
+  }
+  return leakedPendingStopTokens.size === 0;
 }
 // One bounded acquisition loop for every pending-stop lock user. Returns true
 // when held. Only ENOENT (the lock vanished between EEXIST and our stat) is
@@ -17813,6 +17843,7 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
 // and every retry honours the deadline, so a persistent EACCES or a directory
 // squatting the lock path can never spin past `waitMs`.
 export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive } = {}) {
+  if (leakedPendingStopTokens.size) retryLeakedPendingStopLocks(staleMs);
   const deadline = lockClock.now() + Math.max(0, waitMs);
   for (;;) {
     let r;

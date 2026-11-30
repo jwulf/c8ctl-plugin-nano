@@ -3934,6 +3934,34 @@ test('#386 review: a temp-file EEXIST during token publish is an fs error, not c
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('#386 review: ENOENT during token publication is reported, not dropped as a vanished entry', async () => {
+  const { reclaimDeadLockGuard } = await import(pluginUrl);
+  const dir = mkdtempSync(join(tmpdir(), 'nano-pubnoent-'));
+  try {
+    const guard = join(dir, 'missing-dir', 'x.lock.break');
+    const errs = [];
+    const ok = reclaimDeadLockGuard(guard, 1, () => false, { onFsError: (e, p) => errs.push([e?.code, p]) });
+    assert.equal(ok, false);
+    assert.deepEqual(errs, [['ENOENT', `${guard}.reclaim`]]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#386 review: a dangling symlink at the lock or guard path is an fs error, not contention', { skip: process.platform === 'win32' }, async () => {
+  const { acquirePendingStopLockDiagnosed } = await import(pluginUrl);
+  const fs = await import('node:fs');
+  for (const which of ['lock', 'guard']) {
+    const dir = mkdtempSync(join(tmpdir(), `nano-dangle-${which}-`));
+    try {
+      const lock = join(dir, 'x.lock');
+      fs.symlinkSync(join(dir, 'nowhere'), which === 'lock' ? lock : `${lock}.break`);
+      if (which === 'guard') fs.writeFileSync(lock, 'pid=999999 dead');
+      const d = acquirePendingStopLockDiagnosed(lock, `${process.pid}:dangle`, { waitMs: 50, staleMs: 1, isOwnerAlive: () => false });
+      assert.equal(d.held, false, which);
+      assert.equal(d.diagnosis, 'fs-error', which);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  }
+});
+
 test('#380 review: a filesystem acquisition failure is reported as an error, never as contention', async () => {
   const ROOT = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s380-fserr-'));
   const HOME = join(ROOT, 'not-a-dir');

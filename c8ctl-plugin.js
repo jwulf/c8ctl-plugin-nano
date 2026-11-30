@@ -17734,7 +17734,7 @@ export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, 
   // #386 review: a filesystem error (anything but ENOENT) anywhere on the
   // reclaim/takeover path is reported via `onFsError(err, path)` so the
   // acquisition diagnosis can surface it instead of reporting contention.
-  const report = (err, path) => { if (err?.code !== 'ENOENT' && typeof onFsError === 'function') onFsError(err, path); };
+  const report = (err, path) => { if ((err?.code !== 'ENOENT' || err?.publishFault) && typeof onFsError === 'function') onFsError(err, path); };
   let held = false;
   try { held = publishTokenFile(mutex, myToken); } catch (err) { report(err, mutex); return false; }
   if (!held) {
@@ -17748,6 +17748,13 @@ export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, 
 // private temp file which is then hard-linked into place (link fails EEXIST
 // when held). So the mutex path never exists without its owner token, and a
 // crash can never leave an empty, ownerless mutex. Returns false on EEXIST.
+// #386 review: ENOENT during PUBLICATION (temp source vanished, lock dir
+// missing) is a filesystem fault, not "entry disappeared during inspection";
+// rewrap it so the ENOENT-tolerant reporters surface it instead of dropping it.
+function publishFault(err, tmp) {
+  if (err?.code === 'ENOENT' && err && typeof err === 'object') err.publishFault = tmp;
+  return err;
+}
 function publishTokenFile(path, token) {
   const tmp = `${path}.tmp.${token}`;
   // #386 review: an EEXIST from the PRIVATE temp file is a filesystem fault
@@ -17756,10 +17763,10 @@ function publishTokenFile(path, token) {
   try { writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' }); }
   catch (err) {
     if (err?.code === 'EEXIST') throw Object.assign(new Error(`lock temp file already exists: ${tmp}`), { code: 'ETMPEXIST', cause: err });
-    throw err;
+    throw publishFault(err, tmp);
   }
   try { linkSync(tmp, path); return true; }
-  catch (err) { if (err?.code === 'EEXIST') return false; throw err; }
+  catch (err) { if (err?.code === 'EEXIST') return false; throw publishFault(err, tmp); }
   finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
 }
 // #376 review: the stale-mutex takeover NEVER vacates the mutex path. A
@@ -17787,8 +17794,8 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover,
     if (now.ino !== st.ino || now.dev !== st.dev || readOwnLockTokenStrict(mutex) !== token) return false;
     const mine = guardOwnerToken();
     const tmp = `${mutex}.tmp.${mine}`;
-    writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
-    try { renameSync(tmp, mutex); } catch (err) { report(err, mutex); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    try { writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' }); } catch (err) { throw publishFault(err, tmp); }
+    try { renameSync(tmp, mutex); } catch (err) { report(publishFault(err, tmp), mutex); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
     releaseOwnedToken(mutex, mine, report);
     return true;
   } catch (err) { report(err, mutex); return false; }
@@ -17827,8 +17834,8 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
       if (now.ino !== st.ino || now.dev !== st.dev || readOwnLockTokenStrict(claimPath) !== seen) return false;
       if (typeof beforeReplace === 'function') beforeReplace();
       const tmp = `${claimPath}.tmp.${token}`;
-      writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
-      try { renameSync(tmp, claimPath); } catch (err) { report(err, claimPath); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+      try { writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' }); } catch (err) { throw publishFault(err, tmp); }
+      try { renameSync(tmp, claimPath); } catch (err) { report(publishFault(err, tmp), claimPath); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
       // #386: the claim is ours after the rename; an unreadable verify must
       // not leak it — release it and report the error.
       let cur;
@@ -17857,8 +17864,8 @@ function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, repo
     // the reclaim mutex, so the re-verified dead instance is the one replaced.
     const mine = guardOwnerToken();
     const tmp = `${guard}.tmp.${mine}`;
-    writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
-    try { renameSync(tmp, guard); } catch (err) { report(err, guard); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    try { writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' }); } catch (err) { throw publishFault(err, tmp); }
+    try { renameSync(tmp, guard); } catch (err) { report(publishFault(err, tmp), guard); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
     // #386: after the rename the guard is OURS — release it on every path,
     // including an unreadable verify (reported, never leaked).
     let cur;
@@ -18022,7 +18029,7 @@ function lockFsError(err, op, path) {
 // regular file; a directory (or an unstattable guard) is a filesystem error.
 function inspectLockGuardPath(guard) {
   let st;
-  try { st = statSync(guard); } catch (err) {
+  try { st = lstatSync(guard); } catch (err) {
     if (err?.code === 'ENOENT') return null;
     return { diagnosis: 'fs-error', error: lockFsError(err, 'stat', guard) };
   }
@@ -18033,7 +18040,7 @@ function inspectLockGuardPath(guard) {
 }
 function inspectPendingStopLockHolder(lock, isOwnerAlive) {
   let st;
-  try { st = statSync(lock); } catch (err) {
+  try { st = lstatSync(lock); } catch (err) {
     if (err?.code === 'ENOENT') return null; // vanished: nobody holds it
     return { diagnosis: 'fs-error', error: lockFsError(err, 'stat', lock) };
   }

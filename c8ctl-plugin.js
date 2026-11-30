@@ -17593,6 +17593,15 @@ export function handoffStopPersistedCovers(persisted, force) {
 export function noteHandoffStopPersisted(prev, force) {
   return { force: Boolean(force) || prev?.force === true };
 }
+// #377 review: latch the abort-handover FALLBACK delivery. The anchor forwards
+// SIGTERM back to this successor, re-entering the stop path; if the mirror stays
+// unwritable each echo would re-broadcast, a signal loop. Deliver at most once
+// per force level (a later force escalation still goes through); the latch is
+// only set when delivery succeeded, so a failed delivery is retried.
+export function deliverHandoffFallbackOnce(latch, force, deliver) {
+  if (handoffStopPersistedCovers(latch, force)) return latch;
+  return deliver() ? noteHandoffStopPersisted(latch, force) : latch;
+}
 // #376 review: reclaimers are SERIALIZED on a second O_EXCL `<guard>.reclaim`
 // mutex. Only reclaimers remove another process's guard, so with one reclaimer
 // at a time nobody can remove the dead guard and let a live replacement appear
@@ -18426,13 +18435,14 @@ async function runSupervisorDaemon() {
   // harmless. A legacy predecessor used `process.once`: a forwarded duplicate
   // would hit the default action and kill it without rollback or cleanup, so
   // it is never forwarded to (the pre-forwarding behaviour is kept).
+  let bootFallbackDelivered = null;
   const bootStopHandler = (sig) => {
     const persisted = !(predecessorPid && predecessorPid !== process.pid) || recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, predecessorPid });
     // #376: the intent (or its legacy mirror) could not be persisted, so a
     // rollback might not see it. Abort the handover instead of trusting it:
     // deliver the stop to the predecessor directly (see abortHandoverWithStop).
     if (!persisted && isPidAlive(predecessorPid)) {
-      abortHandoverWithStop({ predecessorPid, signal: sig, log: dlogBoot });
+      bootFallbackDelivered = deliverHandoffFallbackOnce(bootFallbackDelivered, false, () => abortHandoverWithStop({ predecessorPid, signal: sig, log: dlogBoot }));
     } else if (predecessorPid && predecessorPid !== process.pid && !predecessorRepeatStopSafe) {
       dlogBoot(`upgrade mode: predecessor pid ${predecessorPid} does not advertise repeat-safe stop handlers — not forwarding ${sig}`);
     } else if (predecessorPid && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {

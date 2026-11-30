@@ -568,7 +568,8 @@ export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.g
     };
     const timer = setTimeout(() => { stderr += '\n[timed out]'; terminate(); }, opts.timeoutMs ?? timeoutMs);
     timer.unref?.();
-    const onAbort = () => { stderr += '\n[aborted]'; terminate(); };
+    let aborted = false;
+    const onAbort = () => { if (aborted) return; aborted = true; stderr += '\n[aborted]'; terminate(); };
     signal?.addEventListener?.('abort', onAbort, { once: true });
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
@@ -577,7 +578,9 @@ export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.g
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener?.('abort', onAbort);
-      resolve({ status: code, stdout, stderr });
+      // An aborted op never reports success, even if the child won the race and
+      // exited 0 before the SIGTERM landed.
+      resolve({ status: aborted ? null : code, stdout, stderr });
     });
     // An `AbortSignal` does NOT replay an abort that already fired: one that lands in
     // the window between the fast-path guard at entry and `addEventListener` above is

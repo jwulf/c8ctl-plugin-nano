@@ -2658,3 +2658,21 @@ test('#373 review: a failed stop-intent write during a handoff refuses the stop 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('#367 review: later stop requests merge into the record without weakening force/clearFleet', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s367-merge-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, signal: 'SIGINT', force: false, clearFleet: true });
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, signal: 'SIGTERM', force: false, clearFleet: false });
+    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }), { signal: 'SIGINT', force: false, clearFleet: true }, 'clearFleet stays sticky');
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, force: true });
+    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }), { signal: 'SIGINT', force: true, clearFleet: true }, 'force escalation is recorded');
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 100, force: false });
+    assert.equal(mod.readSupervisorPendingStop(4242, { predecessorPid: 100 }).force, true, 'a later graceful stop never weakens force');
+    mod.recordSupervisorPendingStop({ successorPid: 4242, predecessorPid: 200, force: false });
+    assert.deepEqual(mod.readSupervisorPendingStop(4242, { predecessorPid: 200 }), { signal: 'SIGTERM', force: false, clearFleet: false }, 'a different handoff does not inherit');
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});

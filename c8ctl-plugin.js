@@ -19181,11 +19181,14 @@ async function runSupervisorDaemon() {
       dlog(`deferring ${signal || 'shutdown request'} — a daemon upgrade owns this daemon (successor pid ${upgradeInfo?.successorPid ?? 'unknown'}); the stop is performed after a rollback or forwarded to the successor on handover`);
       return;
     }
+    // #367 review: persist (merge) the stop intent for EVERY request while a
+    // handoff predecessor is alive — including a repeat/escalation that lands
+    // after the shutdown already started — so the record never goes stale.
+    const recordHandoffStop = () => {
+      if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal === 'stop' || !signal ? 'SIGTERM' : signal, force, predecessorPid, clearFleet: fleetCleared });
+    };
     if (shutdownStarted) {
-      // #373 review: persist a FORCE escalation before anything else, so if
-      // this successor dies before its predecessor retires, the rollback sees
-      // force:true instead of the earlier drain's force:false.
-      if (force && predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force: true, predecessorPid, clearFleet: fleetCleared });
+      recordHandoffStop();
       // A shutdown is already running. A `stop --force` arriving mid-DRAIN
       // escalates it: hard-stop every worker still finishing its jobs so the
       // operator isn't stuck waiting. Idempotent — only the first force escalates.
@@ -19204,7 +19207,7 @@ async function runSupervisorDaemon() {
     // (handoff not yet retired) RECORDS the stop first, so if this process dies
     // before the predecessor retires, the predecessor's rollback performs the
     // stop instead of reviving the fleet.
-    if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal || 'SIGTERM', force, predecessorPid, clearFleet: fleetCleared });
+    recordHandoffStop();
     // Let any in-flight mutation finish before we snapshot the worker set, so
     // an add/restart racing the shutdown can't leave an orphaned child behind.
     try { await opQueue; } catch { /* mutation already logged */ }
@@ -19711,6 +19714,10 @@ async function runSupervisorDaemon() {
           // (Persisted above by guardHandoffStop, before anything was latched.)
           if (req.keepFleet !== true) { fleetCleared = true; clearFleetState(); dlog('explicit stop — desired fleet cleared'); }
           else dlog('explicit stop (--keep-fleet) — desired fleet kept for the next start');
+          // #367 review: persist the stop intent BEFORE acknowledging it, so a
+          // successor that dies inside the 250ms defer (handoff still open)
+          // cannot let the predecessor's rollback revive the fleet.
+          if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: 'SIGTERM', force, predecessorPid, clearFleet: fleetCleared });
           attachClients.add(sock);
           stopClients.add(sock);
           sock.write(encodeFrame(force

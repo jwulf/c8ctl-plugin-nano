@@ -19,7 +19,9 @@ LEGACY=1.82.4                      # the previous release
 ```sh
 npm install -g c8ctl-plugin-nano@$LEGACY    # or: c8ctl plugin install c8ctl-plugin-nano@$LEGACY
 c8ctl nano supervisor install
-LABEL=$(basename "$(ls -t ~/Library/LaunchAgents/*c8ctl-nano-supervisor*.plist | head -1)" .plist)
+# The plist is io.nanobpm.c8ctl-nano.supervisor.<hash>.plist; pick the one for THIS state home.
+LABEL=$(basename "$(grep -l "$C8CTL_NANO_HOME" ~/Library/LaunchAgents/io.nanobpm.c8ctl-nano.supervisor.*.plist)" .plist)
+test -n "$LABEL" || echo "no LaunchAgent for $C8CTL_NANO_HOME"
 c8ctl nano supervisor add <hired-profile>
 c8ctl nano supervisor status                # daemon version == $LEGACY, worker listed
 launchctl print gui/$(id -u)/$LABEL | grep -E 'state|pid|runs'   # note pid and "runs"
@@ -38,14 +40,26 @@ launchctl print gui/$(id -u)/$LABEL         # state = not running, "runs" unchan
 
 ## 3. Stop durability across a crashed successor
 
-Reinstall `$LEGACY` and repeat step 1. Then install the candidate and start
-`c8ctl nano supervisor upgrade`. While `supervisor status` shows
-`upgrade: adopting` (two daemon pids in `supervisor-service-anchor.json` `children`):
+Real workers acknowledge the watchdog retarget at once and `supervisor upgrade`
+returns as soon as the predecessor retires, so hold the handover open with an
+explicit acknowledgement gate: freeze the worker so it cannot ack.
 
 ```sh
-c8ctl nano supervisor stop &                # accepted by the successor
-cat "$C8CTL_NANO_HOME/supervisor-stop-pending.json"   # successorPid = new daemon, clearFleet: true
-kill -9 <successor pid>                     # crash it before the predecessor retires
+# Reinstall $LEGACY and repeat step 1, then:
+WPID=<worker pid>                             # PID column of `c8ctl nano supervisor status`
+kill -STOP "$WPID"                            # the gate: no retarget ack until SIGCONT
+npm install -g c8ctl-plugin-nano@<candidate>
+c8ctl nano supervisor upgrade &               # asynchronous: it waits on the frozen worker
+UP=$!
+cat "$C8CTL_NANO_HOME/supervisor-service-anchor.json"   # wait until "children" lists TWO pids
+c8ctl nano supervisor status                  # upgrade: adopting; note both daemon pids
+c8ctl nano supervisor stop &                  # accepted by the successor
+cat "$C8CTL_NANO_HOME/supervisor-stop-pending.json"
+# Proceed only when the record matches THIS handover: predecessorPid = old daemon,
+# successorPid = new daemon, clearFleet: true. Otherwise kill nothing and start over.
+kill -9 <successor pid>                       # crash it before the predecessor retires
+kill -CONT "$WPID"                            # release the gate
+wait $UP
 ```
 
 Expected: the legacy predecessor rolls back and performs the stop. The service
@@ -54,11 +68,12 @@ ends not running, launchd does not respawn it ("runs" unchanged), and
 
 ## 4. Lock recovery after a crash
 
-With the service on `$LEGACY`, leave a crashed holder's lock and make it stale:
+Leave a crashed holder's lock and make it stale. `$LEGACY` has no
+`withPendingStopLock`, so create the lock with plain filesystem calls, exactly
+as a holder that died after acquiring it would leave it:
 
 ```sh
-node --input-type=module -e "const m = await import('$(npm root -g)/c8ctl-plugin-nano/c8ctl-plugin.js'); m.withPendingStopLock(() => process.kill(process.pid, 'SIGKILL'))"
-touch -t 200001010000 "$C8CTL_NANO_HOME/supervisor-stop-pending.json.lock"
+node -e "const fs=require('fs');const p=process.env.C8CTL_NANO_HOME+'/supervisor-stop-pending.json.lock';fs.mkdirSync(require('path').dirname(p),{recursive:true});fs.writeFileSync(p,'999999.0.dead',{flag:'wx',mode:0o600});const t=new Date(946684800000);fs.utimesSync(p,t,t)"
 ```
 
 Then run step 2 with the candidate. Expected: `supervisor stop` exits 0, the service

@@ -104,7 +104,7 @@ function materializeLegacy(W) {
 // operator gets by updating the plugin and running `supervisor upgrade`.
 // `nano work` is an idle stand-in (as in the #371 test) that arms the real
 // parent-death watchdog and withholds its watchdog-retarget ack until released.
-function writeEntry(path, selectorPath, releaseAckPath) {
+function writeEntry(path, selectorPath, releaseAckPath, markerDir) {
   writeFileSync(path, [
     `import { readFileSync } from 'node:fs';`,
     `import { pathToFileURL } from 'node:url';`,
@@ -118,11 +118,13 @@ function writeEntry(path, selectorPath, releaseAckPath) {
     `    const fs = await import('node:fs'); const f = process.env.NANO_SUPERVISOR_ACTIVITY_FILE;`,
     `    let up = 0; try { up = Number.parseInt(fs.readFileSync(f + '.upgrade', 'utf8').trim(), 10); } catch {}`,
     `    if (!(up > 0)) process.exit(0);`,
+    `    try { fs.writeFileSync(${JSON.stringify(markerDir)} + '/ack-barrier-' + process.pid, String(up)); } catch {}`,
     `    while (!fs.existsSync(${JSON.stringify(releaseAckPath)})) await new Promise((r) => setTimeout(r, 50));`,
     `    if (wd && wd.retarget(up)) { try { fs.rmSync(f + '.upgrade', { force: true }); fs.writeFileSync(f, JSON.stringify({ pid: process.pid, readyAt: Date.now(), signalReadyAt: Date.now(), jobs: [], watchdogPid: wd.watchedPid() })); } catch {} }`,
     `    else process.exit(0);`,
     `  });`,
     `  try { const fs = await import('node:fs'); const p = await import('node:path'); const f = process.env.NANO_SUPERVISOR_ACTIVITY_FILE; if (f) { fs.mkdirSync(p.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify({ pid: process.pid, readyAt: Date.now(), signalReadyAt: Date.now(), jobs: [] })); } } catch {}`,
+    `  try { (await import('node:fs')).writeFileSync(${JSON.stringify(markerDir)} + '/worker-ready-' + process.pid, '1'); } catch {}`,
     `  setInterval(() => {}, 1 << 30);`,
     `} else {`,
     `  const { commands } = await import(plugin);`,
@@ -138,7 +140,8 @@ async function setup(t) {
   const legacyPluginPath = materializeLegacy(W);
   const entry = join(W, 'entry.mjs');
   const selector = join(W, 'which');
-  writeEntry(entry, selector, join(W, 'release-ack'));
+  mkdirSync(join(W, 'markers'), { recursive: true });
+  writeEntry(entry, selector, join(W, 'release-ack'), join(W, 'markers'));
   const use = (which) => writeFileSync(selector, which === 'legacy' ? legacyPluginPath : newPluginPath);
   const home = join(W, 'home');
   const env = { ...process.env, C8CTL_NANO_HOME: home, C8CTL_NANO_ENTRY: entry };
@@ -208,7 +211,11 @@ async function setup(t) {
     const base = mark.get(p) ?? 0;
     return (base <= b.length ? b.subarray(base) : b).toString('utf8');
   }).join('\n');
-  return { W, home, env, cli, cliAsync, use, unit, props, anchor, status, releaseAck, logMark, logsSince };
+  // PID-matched markers the worker stand-in publishes: `worker-ready-<pid>`
+  // once it has imported its plugin and installed its SIGUSR2 handler, and
+  // `ack-barrier-<pid>` once it is parked at the retarget-ack gate.
+  const marker = (kind, pid) => Number.isInteger(pid) && pid > 0 && existsSync(join(W, 'markers', `${kind}-${pid}`));
+  return { W, marker, home, env, cli, cliAsync, use, unit, props, anchor, status, releaseAck, logMark, logsSince };
 }
 
 /** Install/start the unit on the LEGACY release and add one idle worker. */
@@ -221,7 +228,10 @@ async function bringUpLegacy(h, { install = false } = {}) {
   const st = await until('legacy daemon serving', async () => { const s = await h.status(); return s && s.daemon?.pid === h.anchor()?.child ? s : null; });
   assert.equal(st.daemon.version, LEGACY_VERSION, 'the predecessor must run the previous release');
   ok(h.cli('add', 'it-worker'));
-  await until('worker ready', async () => { const s = await h.status(); return !!s && (s.workers || []).some((w) => w.profile === 'it-worker'); });
+  // Wait for the PID-matched ready marker (plugin imported, handler installed),
+  // not just registration: switching the selector before the import would load
+  // the checkout's watchdog instead of the legacy one.
+  await until('worker ready (plugin imported)', async () => { const s = await h.status(); return !!s && (s.workers || []).some((w) => w.profile === 'it-worker' && h.marker('worker-ready', Number(w.pid))); });
   return { mainPid: h.props().MainPID, restarts: Number(h.props().NRestarts), logMark: h.logMark() };
 }
 
@@ -239,14 +249,14 @@ async function startMixedUpgrade(h, { hold }) {
   return { oldChild, done };
 }
 
-/** The successor (new code) is serving in `adopting` state with the worker, ack still gated. */
+/** The successor (new code) is serving in `adopting` state and the worker is parked at its PID-matched ack barrier. */
 async function untilAdopting(h, oldChild) {
   return until('new successor serving in adopting state', async () => {
     const a = h.anchor();
     if (!a || a.child === oldChild) return false;
     const st = await h.status();
     return !!st && st.daemon?.pid === a.child && st.daemon?.version === NEW_VERSION && st.upgrade?.state === 'adopting'
-      && (st.workers || []).some((w) => w.profile === 'it-worker')
+      && (st.workers || []).some((w) => w.profile === 'it-worker' && h.marker('ack-barrier', Number(w.pid)))
       && (a.children || []).length >= 2 ? st : false;
   });
 }
@@ -351,12 +361,48 @@ test(`systemd: legacy ${LEGACY_VERSION} → this checkout handover — lock reco
     stop.stderr.on('data', (d) => { stopOut += d; });
     const stopDone = new Promise((r) => stop.on('exit', r));
     await until('stop accepted by the successor', () => /No jobs in flight — stopping|Draining —/.test(stopOut));
+    // The stale lock must not prevent publishing the LEGACY record: a legacy
+    // rollback can only recover the accepted stop from it.
+    const rec = await until('legacy stop record despite the stale lock', () => { try { const r = JSON.parse(readFileSync(join(h.home, 'supervisor-stop-pending.json'), 'utf8')); return r && r.successorPid === h.anchor()?.child ? r : null; } catch { return null; } });
+    assert.equal(rec.predecessorPid, oldChild);
+    assert.equal(rec.clearFleet, true, 'an explicit stop clears the fleet');
     h.releaseAck(true);
     assert.equal(await stopDone, 0, `supervisor stop exits 0:\n${stopOut}`);
     const p = await assertStoppedNoRestart(h, before);
     assert.equal(p.Result, 'success', JSON.stringify(p));
     await until('stale lock recovered', () => !existsSync(lock), { timeoutMs: 10_000 });
     assert.deepEqual(fleetWorkers(h), [], 'the stop cleared the fleet');
+    assertNoSignalLoop(h, before);
+    await done;
+  });
+
+  await t.test('signal stop through the service anchor during adoption, with a live mirror-lock holder', async () => {
+    const before = await bringUpLegacy(h);
+    // A LIVE process holds the pending-stop lock (parked until released), so
+    // the successor's mirror write contends with it while the stop signal is
+    // being forwarded.
+    const lockRelease = join(h.W, 'lock-release');
+    const lockHeld = join(h.W, 'lock-held');
+    const holder = spawn(process.execPath, ['--input-type=module', '-e',
+      `import { existsSync, writeFileSync } from 'node:fs'; const m = await import(${JSON.stringify(pathToFileURL(newPluginPath).href)}); const s = new Int32Array(new SharedArrayBuffer(4)); m.withPendingStopLock(() => { writeFileSync(${JSON.stringify(lockHeld)}, String(process.pid)); while (!existsSync(${JSON.stringify(lockRelease)})) Atomics.wait(s, 0, 0, 50); });`],
+    { env: h.env, stdio: 'ignore' });
+    const holderExit = new Promise((r) => holder.on('exit', r));
+    t.after(() => { try { writeFileSync(lockRelease, '1'); } catch { /* reaped */ } try { holder.kill('SIGKILL'); } catch { /* gone */ } });
+    await until('live lock holder', () => existsSync(lockHeld));
+    const { oldChild, done } = await startMixedUpgrade(h, { hold: true });
+    await untilAdopting(h, oldChild);
+    // Stop via the service manager: systemd signals the anchor (MainPID),
+    // which must forward to the daemons without re-signalling itself.
+    const stop = spawn('systemctl', ['--user', 'stop', h.unit], { stdio: 'ignore' });
+    const stopDone = new Promise((r) => stop.on('exit', r));
+    await until('stop signal forwarded during the handover', () => /forwarded SIG\w+|forwarding the SIG\w+ stop received during the handover|deferring SIG\w+/.test(h.logsSince(before.logMark)));
+    writeFileSync(lockRelease, '1');
+    await holderExit;
+    h.releaseAck(true);
+    await stopDone;
+    await assertStoppedNoRestart(h, before);
+    const text = h.logsSince(before.logMark);
+    assert.match(text, /received (SIGTERM|SIGINT|SIGHUP) —/, 'the signal path must have been exercised');
     assertNoSignalLoop(h, before);
     await done;
   });

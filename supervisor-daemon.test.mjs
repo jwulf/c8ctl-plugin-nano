@@ -3854,3 +3854,18 @@ test('#386: persistent read failure on release never deletes the path', async ()
     assert.ok(errs.filter(([c, p]) => c === 'EIO' && p === target).length >= 2, 'both reads reported');
   } finally { restore?.(); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#386 review: a temp-file EEXIST during token publish is an fs error, not contention', async () => {
+  const { acquireTakeoverClaim } = await import(pluginUrl);
+  const dir = mkdtempSync(join(tmpdir(), 'nano-tmpexist-'));
+  try {
+    const claim = join(dir, 'claim');
+    const token = `${process.pid}:tmpexist`;
+    writeFileSync(`${claim}.tmp.${token}`, 'leftover');
+    const reported = [];
+    const ok = acquireTakeoverClaim(claim, token, 60_000, () => true, undefined, 0, undefined, (e) => reported.push(e?.code));
+    assert.equal(ok, false);
+    assert.deepEqual(reported, ['ETMPEXIST']);
+    assert.equal(existsSync(claim), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -17750,7 +17750,14 @@ export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, 
 // crash can never leave an empty, ownerless mutex. Returns false on EEXIST.
 function publishTokenFile(path, token) {
   const tmp = `${path}.tmp.${token}`;
-  writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
+  // #386 review: an EEXIST from the PRIVATE temp file is a filesystem fault
+  // (token collision / leftover), never lock contention — rewrap it so no
+  // caller can misread it as "held" and keep a stale live-holder diagnosis.
+  try { writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' }); }
+  catch (err) {
+    if (err?.code === 'EEXIST') throw Object.assign(new Error(`lock temp file already exists: ${tmp}`), { code: 'ETMPEXIST', cause: err });
+    throw err;
+  }
   try { linkSync(tmp, path); return true; }
   catch (err) { if (err?.code === 'EEXIST') return false; throw err; }
   finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }

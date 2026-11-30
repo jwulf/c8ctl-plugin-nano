@@ -191,14 +191,24 @@ async function setup(t) {
       }
     });
   });
-  // All daemon/anchor log text in the state home (for the signal-loop bound).
-  const logs = () => {
-    const out = [];
-    const walk = (d) => { let es = []; try { es = readdirSync(d, { withFileTypes: true }); } catch { return; } for (const e of es) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.log')) { try { out.push(readFileSync(p, 'utf8')); } catch { /* raced */ } } } };
+  // Every *.log file in the state home as a Map(path -> text). Keyed per file so
+  // a scenario baseline is independent of readdir order (hash order on ext4).
+  const logFiles = () => {
+    const out = new Map();
+    const walk = (d) => { let es = []; try { es = readdirSync(d, { withFileTypes: true }); } catch { return; } for (const e of es) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (e.name.endsWith('.log')) { try { out.set(p, readFileSync(p)); } catch { /* raced */ } } } };
     walk(home);
-    return out.join('\n');
+    return out;
   };
-  return { W, home, env, cli, cliAsync, use, unit, props, anchor, status, releaseAck, logs };
+  // Per-file byte-length baseline for logsSince().
+  const logMark = () => new Map([...logFiles()].map(([p, b]) => [p, b.length]));
+  // Log text appended since `mark`: each file's bytes past its own baseline;
+  // a file absent from the mark is new and counted whole. A file that shrank
+  // (rotated/truncated) is counted whole too.
+  const logsSince = (mark) => [...logFiles()].map(([p, b]) => {
+    const base = mark.get(p) ?? 0;
+    return (base <= b.length ? b.subarray(base) : b).toString('utf8');
+  }).join('\n');
+  return { W, home, env, cli, cliAsync, use, unit, props, anchor, status, releaseAck, logMark, logsSince };
 }
 
 /** Install/start the unit on the LEGACY release and add one idle worker. */
@@ -212,7 +222,7 @@ async function bringUpLegacy(h, { install = false } = {}) {
   assert.equal(st.daemon.version, LEGACY_VERSION, 'the predecessor must run the previous release');
   ok(h.cli('add', 'it-worker'));
   await until('worker ready', async () => { const s = await h.status(); return !!s && (s.workers || []).some((w) => w.profile === 'it-worker'); });
-  return { mainPid: h.props().MainPID, restarts: Number(h.props().NRestarts), logMark: h.logs().length };
+  return { mainPid: h.props().MainPID, restarts: Number(h.props().NRestarts), logMark: h.logMark() };
 }
 
 /** Switch the plugin on disk to this checkout and start the upgrade handover. */
@@ -256,7 +266,7 @@ async function assertStoppedNoRestart(h, before) {
  * produces an unbounded stream of these lines.
  */
 function assertNoSignalLoop(h, before) {
-  const text = h.logs().slice(before.logMark);
+  const text = h.logsSince(before.logMark);
   const count = (re) => (text.match(re) || []).length;
   const received = count(/received (SIGTERM|SIGINT|SIGHUP|stop) —/g);
   const forwarded = count(/forwarded SIG\w+ to predecessor|forwarding the SIG\w+ stop received during the handover/g);

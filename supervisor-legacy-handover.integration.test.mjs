@@ -396,6 +396,12 @@ test(`systemd: legacy ${LEGACY_VERSION} → this checkout handover — lock reco
     const stop = spawn('systemctl', ['--user', 'stop', h.unit], { stdio: 'ignore' });
     const stopDone = new Promise((r) => stop.on('exit', r));
     await until('stop signal forwarded during the handover', () => /forwarded SIG\w+|forwarding the SIG\w+ stop received during the handover|deferring SIG\w+/.test(h.logsSince(before.logMark)));
+    // Contention must actually have been observed: this line is logged ONLY on
+    // the mirror's live-holder path. The holder acked (lockHeld) before the
+    // stop was sent and is released only after this line appears, so the
+    // test cannot pass on the uncontended path.
+    await until('mirror write contended with the live lock holder', () => /legacy pending-stop mirror contended: lock held by a live holder/.test(h.logsSince(before.logMark)));
+    assert.ok(existsSync(lockHeld) && !existsSync(lockRelease), 'the holder still held the lock when contention was observed');
     writeFileSync(lockRelease, '1');
     await holderExit;
     h.releaseAck(true);

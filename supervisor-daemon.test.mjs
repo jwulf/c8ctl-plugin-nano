@@ -2599,6 +2599,42 @@ test('#373 adversarial: stale-lock break is atomic and never deletes a fresh loc
   }
 });
 
+test('#380 review: legacy mirror recovers a stale lock but never waits on a live one', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s380-mirror-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const target = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${target}.lock`;
+    // live lock: skipped immediately, lock untouched
+    fs.writeFileSync(lock, 'live');
+    const seen = [];
+    mod.setLegacyPendingStopMirrorContendedHook((pid) => seen.push(pid));
+    const c0 = mod.legacyPendingStopMirrorContentions();
+    const t0 = Date.now();
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4242, predecessorPid: 7, clearFleet: true }), false);
+    assert.equal(mod.legacyPendingStopMirrorContentions(), c0 + 1, 'live-holder path counted as contended');
+    assert.deepEqual(seen, [4242], 'contended hook fired once');
+    assert.ok(Date.now() - t0 < 1000, 'nonblocking on a live lock');
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'live');
+    assert.equal(fs.existsSync(target), false);
+    // stale lock (crashed holder): broken, record published, lock released
+    const old = new Date(Date.now() - 10 * 60_000); fs.utimesSync(lock, old, old);
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4242, predecessorPid: 7, clearFleet: true }), true);
+    const rec = JSON.parse(fs.readFileSync(target, 'utf8'));
+    assert.equal(rec.successorPid, 4242); assert.equal(rec.predecessorPid, 7); assert.equal(rec.clearFleet, true);
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(mod.legacyPendingStopMirrorContentions(), c0 + 1, 'stale-lock recovery is not contention');
+    assert.deepEqual(seen, [4242]);
+    mod.setLegacyPendingStopMirrorContendedHook(null);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
 test('#373 review: a held pending-stop lock serializes the writer; a stale lock is broken', async () => {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s373-lock-'));
   const prev = process.env.C8CTL_NANO_HOME;

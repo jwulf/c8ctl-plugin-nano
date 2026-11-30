@@ -18023,13 +18023,24 @@ export function recordSupervisorPendingStop(opts = {}) {
   return ok && mirrored;
 }
 const LEGACY_MIRROR_LOCK_WAIT_MS = 250;
+// Observability for the contended (live-holder) mirror path: a counter plus an
+// optional hook the daemon points at its log, so tests can prove contention
+// was really exercised rather than passing on the uncontended path.
+let legacyMirrorContendedCount = 0;
+let legacyMirrorContendedHook = null;
+export function legacyPendingStopMirrorContentions() { return legacyMirrorContendedCount; }
+export function setLegacyPendingStopMirrorContendedHook(fn) { legacyMirrorContendedHook = typeof fn === 'function' ? fn : null; }
 export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}, { waitMs = LEGACY_MIRROR_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isLockHolderAlive, beforePublish } = {}) {
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
   const lock = `${target}.lock`;
   const token = pendingStopLockToken();
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
-  if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive })) return false;
+  if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive })) {
+    legacyMirrorContendedCount++;
+    try { legacyMirrorContendedHook?.(successorPid); } catch { /* best effort */ }
+    return false;
+  }
   const tmp = `${target}.${process.pid}.${lockClock.now()}.tmp`;
   try {
     let prev = null;
@@ -18574,6 +18585,7 @@ async function runSupervisorDaemon() {
   const dlogBoot = (msg) => {
     try { appendFileSync(daemonLogFile, `[${new Date().toISOString()}] ${msg}\n`); } catch { /* best effort */ }
   };
+  setLegacyPendingStopMirrorContendedHook((succ) => dlogBoot(`legacy pending-stop mirror contended: lock held by a live holder — skipped for successor pid ${succ} (intent file stays authoritative)`));
 
   // #309: successor boot. `upgradeMode` latches once the old daemon has been
   // asked to quiesce; `predecessorPid`/`upgradeFromVersion` feed the status

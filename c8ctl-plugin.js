@@ -17531,6 +17531,53 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
     return true;
   } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
 }
+// #376 review: lock ACQUISITION, stale-lock BREAKING and a writer's PUBLISH
+// all serialize on the same O_EXCL `<lock>.break` guard. So a breaker holding
+// the guard can never delete a lock created after its final token check (no
+// acquirer can create one while the guard is held), and a writer whose lock was
+// broken (displaced aged owner) re-verifies ownership under the guard before
+// publishing and refuses instead of overwriting a newer writer's record.
+function withLockGuard(lock, staleMs, fn) {
+  const guard = `${lock}.break`;
+  try { closeSync(openSync(guard, 'wx', 0o600)); } catch (err) {
+    if (err?.code === 'EEXIST') {
+      try { if (Date.now() - statSync(guard).mtimeMs > staleMs) rmSync(guard, { force: true }); } catch { /* raced */ }
+      return { busy: true };
+    }
+    throw err;
+  }
+  try { return { busy: false, value: fn() }; } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
+}
+// One bounded acquisition loop for every pending-stop lock user. Returns true
+// when held. Only ENOENT (the lock vanished between EEXIST and our stat) is
+// retried immediately; any other stat/removal error is treated as "not broken"
+// and every retry honours the deadline, so a persistent EACCES or a directory
+// squatting the lock path can never spin past `waitMs`.
+export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isPidAlive } = {}) {
+  const deadline = Date.now() + Math.max(0, waitMs);
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (;;) {
+    let r;
+    try {
+      r = withLockGuard(lock, staleMs, () => {
+        const fd = openSync(lock, 'wx', 0o600);
+        try { writeFileSync(fd, token); } finally { closeSync(fd); }
+        return true;
+      });
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      r = { busy: false, value: false };
+    }
+    if (r.value === true) return true;
+    if (!r.busy) {
+      let broke = false;
+      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }); } catch (err) { broke = err?.code === 'ENOENT'; }
+      if (broke && Date.now() < deadline) continue;
+    }
+    if (Date.now() >= deadline) return false;
+    Atomics.wait(sleeper, 0, 0, 10);
+  }
+}
 // Runs `fn` ONLY while holding the lock. If the lock cannot be acquired within
 // `waitMs`, `fn` is NOT run (no unowned mutation of the shared record); instead
 // `onTimeout()` runs (default: throw) so callers can preserve their intent
@@ -17538,24 +17585,8 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAli
 export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout } = {}) {
   const lock = `${getSupervisorPendingStopFile()}.lock`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced below */ }
-  const deadline = Date.now() + waitMs;
   const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
-  let held = false;
-  const sleeper = new Int32Array(new SharedArrayBuffer(4));
-  for (;;) {
-    try {
-      const fd = openSync(lock, 'wx', 0o600);
-      try { writeFileSync(fd, token); } finally { closeSync(fd); }
-      held = true; break;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') break;
-      let broke = false;
-      try { broke = breakStalePendingStopLock(lock, staleMs); } catch { broke = true; /* vanished: retry acquire */ }
-      if (broke) continue;
-      if (Date.now() >= deadline) break;
-      Atomics.wait(sleeper, 0, 0, 10);
-    }
-  }
+  const held = acquirePendingStopLock(lock, token, { waitMs, staleMs });
   if (!held) {
     if (typeof onTimeout === 'function') return onTimeout();
     throw new Error('could not acquire the pending-stop lock');
@@ -17581,8 +17612,8 @@ function writePendingStopIntent({ successorPid, signal = 'SIGTERM', force = true
     mkdirSync(getStateHome(), { recursive: true });
     writeFileSync(tmp, JSON.stringify({ successorPid, predecessorPid, signal, force: force !== false, clearFleet: clearFleet === true, at: new Date().toISOString() }), { mode: 0o600 });
     renameSync(tmp, target);
-    return true;
-  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    return target;
+  } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return null; }
 }
 export function recordSupervisorPendingStop(opts = {}) {
   if (!Number.isInteger(opts.successorPid) || opts.successorPid <= 0) return false;
@@ -17590,7 +17621,8 @@ export function recordSupervisorPendingStop(opts = {}) {
   // named intent file — there is no shared read/modify/write at all, so no
   // lock race (stale-lock break, release, re-acquire) can ever lose a
   // clear-fleet or force record. Readers merge intents monotonically.
-  const ok = writePendingStopIntent(opts);
+  const intent = writePendingStopIntent(opts);
+  const ok = !!intent;
   // #373 review (mixed-version handover): a predecessor still running the
   // pre-#373 code reads ONLY the legacy `supervisor-stop-pending.json`, never
   // the intent files. Mirror the stop into that legacy record too (merged
@@ -17603,31 +17635,20 @@ export function recordSupervisorPendingStop(opts = {}) {
   // across the handover: a socket stop is refused (guardHandoffStop) and a
   // signal-path stop proceeds locally without counting on the rollback.
   const mirrored = mirrorLegacyPendingStop(opts);
+  // #376 review: a REFUSED socket stop (retractOnMirrorFailure) must not stay
+  // actionable — retract only the intent this call wrote, so earlier accepted
+  // stops and signal-path recovery intents are preserved.
+  if (ok && !mirrored && opts.retractOnMirrorFailure === true) { try { rmSync(intent, { force: true }); } catch { /* best effort */ } }
   return ok && mirrored;
 }
 const LEGACY_MIRROR_LOCK_WAIT_MS = 250;
-export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}, { waitMs = LEGACY_MIRROR_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isPidAlive } = {}) {
+export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}, { waitMs = LEGACY_MIRROR_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isPidAlive, beforePublish } = {}) {
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
   const lock = `${target}.lock`;
   const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
-  const deadline = Date.now() + Math.max(0, waitMs);
-  const sleeper = new Int32Array(new SharedArrayBuffer(4));
-  for (let held = false; !held;) {
-    try {
-      const fd = openSync(lock, 'wx', 0o600);
-      try { writeFileSync(fd, token); } finally { closeSync(fd); }
-      held = true;
-    } catch (err) {
-      if (err?.code !== 'EEXIST') return false;
-      let broke = false;
-      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }); } catch { broke = true; /* vanished: retry */ }
-      if (broke) continue;
-      if (Date.now() >= deadline) return false;
-      Atomics.wait(sleeper, 0, 0, 10);
-    }
-  }
+  if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive })) return false;
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   try {
     let prev = null;
@@ -17642,8 +17663,21 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
       at: new Date().toISOString(),
     };
     writeFileSync(tmp, JSON.stringify(rec), { mode: 0o600 });
-    renameSync(tmp, target);
-    return true;
+    if (typeof beforePublish === 'function') beforePublish();
+    // Fenced publish: only while our lock is still ours (checked under the
+    // guard that breakers/acquirers also take). A displaced writer refuses.
+    const pubDeadline = Date.now() + Math.max(0, waitMs);
+    const sl = new Int32Array(new SharedArrayBuffer(4));
+    for (;;) {
+      const r = withLockGuard(lock, staleMs, () => {
+        if (readLockToken(lock) !== token) return false;
+        renameSync(tmp, target);
+        return true;
+      });
+      if (!r.busy) { if (r.value !== true) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } } return r.value === true; }
+      if (Date.now() >= pubDeadline) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+      Atomics.wait(sl, 0, 0, 5);
+    }
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
     if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
   }
@@ -17678,7 +17712,7 @@ export function abortHandoverWithStop({ predecessorPid, signal = 'SIGTERM', log 
 export function guardHandoffStop({ predecessorPid, selfPid, isAlive, record, force, clearFleet }) {
   if (predecessorPid == null || predecessorPid === selfPid || !isAlive(predecessorPid)) return { ok: true, persisted: false };
   let ok = false;
-  try { ok = record({ successorPid: selfPid, signal: 'SIGTERM', force, predecessorPid, clearFleet }) === true; } catch { ok = false; }
+  try { ok = record({ successorPid: selfPid, signal: 'SIGTERM', force, predecessorPid, clearFleet, retractOnMirrorFailure: true }) === true; } catch { ok = false; }
   if (ok) return { ok: true, persisted: true };
   return { ok: false, error: `could not persist the stop intent during the daemon upgrade handoff (predecessor pid ${predecessorPid} still alive) — stop refused so a rollback cannot recreate the fleet; retry once the handoff completes` };
 }

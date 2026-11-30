@@ -2757,3 +2757,64 @@ test('#373 review: a stop is mirrored into the legacy record a pre-#373 predeces
     assert.equal(legacyRead(21, 4), null, 'clear drops the legacy copy too');
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#376 review: lock acquisition/break/publish are guard-serialized and every retry is bounded', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-guard-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const target = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${target}.lock`;
+    // acquisition honours the break guard: no fresh lock is created while a breaker holds it
+    fs.writeFileSync(`${lock}.break`, '');
+    assert.equal(mod.acquirePendingStopLock(lock, 'tok', { waitMs: 50, staleMs: 5000 }), false);
+    assert.equal(fs.existsSync(lock), false, 'no lock created under a held guard');
+    fs.rmSync(`${lock}.break`);
+    // a directory squatting the lock path (persistent non-ENOENT break error) honours the deadline
+    fs.mkdirSync(lock); const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
+    let t0 = Date.now();
+    assert.equal(mod.acquirePendingStopLock(lock, 'tok', { waitMs: 100, staleMs: 5000 }), false);
+    assert.ok(Date.now() - t0 < 2000, 'bounded');
+    t0 = Date.now();
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 100, onTimeout: () => 'timeout' }), 'timeout');
+    assert.ok(Date.now() - t0 < 2000, 'cleanup loop bounded');
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 7, predecessorPid: 5 }, { waitMs: 100 }), false);
+    fs.rmdirSync(lock);
+    // a displaced writer (its aged lock was broken and re-taken by another) never publishes
+    fs.writeFileSync(target, JSON.stringify({ successorPid: 9, predecessorPid: 5, clearFleet: true }));
+    const r = mod.mirrorLegacyPendingStop({ successorPid: 9, predecessorPid: 6 }, { waitMs: 100, beforePublish: () => fs.writeFileSync(lock, 'other.owner') });
+    assert.equal(r, false, 'displaced writer refuses');
+    assert.equal(JSON.parse(fs.readFileSync(target, 'utf8')).clearFleet, true, 'newer record untouched');
+    assert.equal(fs.readFileSync(lock, 'utf8'), 'other.owner', 'new owner lock untouched');
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+test('#376 review: a refused socket stop retracts its own intent but keeps earlier accepted ones', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-retract-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    // an earlier accepted keep-fleet stop
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 200, predecessorPid: 100, clearFleet: false, force: false }), true);
+    // hold the legacy lock with a live owner so the mirror times out
+    fs.writeFileSync(join(HOME, 'supervisor-stop-pending.json.lock'), `${process.pid}.x.y`);
+    const r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => true, record: mod.recordSupervisorPendingStop, force: true, clearFleet: true });
+    assert.equal(r.ok, false);
+    const rec = mod.readSupervisorPendingStop(200, { predecessorPid: 100 });
+    assert.equal(rec?.clearFleet, false, 'refused clear-fleet stop is not actionable');
+    assert.ok(rec, 'earlier accepted stop preserved');
+    // signal-path (no retract) keeps its recovery intent
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 200, predecessorPid: 100, clearFleet: true }), false);
+    assert.equal(mod.readSupervisorPendingStop(200, { predecessorPid: 100 })?.clearFleet, true);
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(HOME, { recursive: true, force: true });
+  }
+});

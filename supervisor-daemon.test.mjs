@@ -3687,6 +3687,21 @@ test('#386: aged unreadable guard, reclaim mutex and takeover claim are never re
     fail.add(claim);
     assert.equal(mod.acquireTakeoverClaim(claim, 'mine', 1, () => false), false);
     assert.equal(fs.readFileSync(claim, 'utf8'), 'live-claim', 'unreadable aged claim preserved');
+    // #386 adversarial: an fs error on the TAKEOVER CLAIM of a dead mutex is reported, not contention.
+    const claimErrs = [];
+    assert.equal(mod.acquireTakeoverClaim(claim, 'mine', 1, () => false, undefined, 0, undefined, (e, p) => claimErrs.push([e.code, p])), false);
+    assert.deepEqual(claimErrs, [['EIO', claim]]);
+    const g4 = join(HOME, 'w.lock.break');
+    const m4 = `${g4}.reclaim`;
+    fs.writeFileSync(m4, 'pid=999999 dead-mutex'); fs.utimesSync(m4, old, old);
+    const st4 = fs.statSync(m4);
+    const c4 = `${m4}.claim.${st4.dev}-${st4.ino}-${Math.trunc(st4.mtimeMs)}`;
+    fs.writeFileSync(c4, 'live-claim4'); fs.utimesSync(c4, old, old);
+    fail.add(c4);
+    const errs4 = [];
+    assert.equal(mod.reclaimDeadLockGuard(g4, 1, () => false, { onFsError: (e, p) => errs4.push([e.code, p]) }), false);
+    assert.deepEqual(errs4, [['EIO', c4]]);
+    assert.equal(fs.readFileSync(m4, 'utf8'), 'pid=999999 dead-mutex', 'mutex untouched');
   } finally {
     restoreReader?.();
     clock?.restore();

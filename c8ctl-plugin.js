@@ -17743,7 +17743,7 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover,
     if (!dead || lockClock.now() - st.mtimeMs <= staleMs) return false;
     const c = `${mutex}.claim.${st.dev}-${st.ino}-${Math.trunc(st.mtimeMs)}`;
     const claimToken = guardOwnerToken();
-    if (!acquireTakeoverClaim(c, claimToken, staleMs, isOwnerAlive)) return false;
+    if (!acquireTakeoverClaim(c, claimToken, staleMs, isOwnerAlive, undefined, 0, undefined, report)) return false;
     claim = { path: c, token: claimToken };
     if (typeof beforeTakeover === 'function') beforeTakeover();
     const now = statSync(mutex);
@@ -17751,7 +17751,7 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover,
     const mine = guardOwnerToken();
     const tmp = `${mutex}.tmp.${mine}`;
     writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
-    try { renameSync(tmp, mutex); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    try { renameSync(tmp, mutex); } catch (err) { report(err, mutex); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
     if (readLockToken(mutex) === mine) rmSync(mutex, { force: true });
     return true;
   } catch (err) { report(err, mutex); return false; }
@@ -17762,8 +17762,10 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover,
 // recoverable: when its owner pid is dead (or it has no readable owner and is
 // past the age bound) a fresh token file is renamed OVER it (never a vacant
 // window) and ownership is re-verified; a live takeover's claim is never touched.
-export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = isPidAlive, beforeRecover, depth = 0, beforeReplace) {
-  try { if (publishTokenFile(claimPath, token)) return true; } catch { return false; }
+export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = isPidAlive, beforeRecover, depth = 0, beforeReplace, report = () => {}) {
+  // #386: fs errors on the claim/recover-lock path are reported (non-ENOENT is
+  // filtered by the caller's report) so they surface as 'fs-error', not contention.
+  try { if (publishTokenFile(claimPath, token)) return true; } catch (err) { report(err, claimPath); return false; }
   try {
     const st = statSync(claimPath);
     const seen = readOwnLockTokenStrict(claimPath);
@@ -17782,17 +17784,17 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
     if (depth >= 4) return false;
     const rlock = `${claimPath}.recover.${st.dev}-${st.ino}-${Math.trunc(st.mtimeMs)}`;
     const rtoken = guardOwnerToken();
-    if (!acquireTakeoverClaim(rlock, rtoken, staleMs, isOwnerAlive, undefined, depth + 1)) return false;
+    if (!acquireTakeoverClaim(rlock, rtoken, staleMs, isOwnerAlive, undefined, depth + 1, undefined, report)) return false;
     try {
       const now = statSync(claimPath);
       if (now.ino !== st.ino || now.dev !== st.dev || readOwnLockTokenStrict(claimPath) !== seen) return false;
       if (typeof beforeReplace === 'function') beforeReplace();
       const tmp = `${claimPath}.tmp.${token}`;
       writeFileSync(tmp, token, { mode: 0o600, flag: 'wx' });
-      try { renameSync(tmp, claimPath); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+      try { renameSync(tmp, claimPath); } catch (err) { report(err, claimPath); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
       return readLockToken(claimPath) === token;
     } finally { try { if (readLockToken(rlock) === rtoken) rmSync(rlock, { force: true }); } catch { /* best effort */ } }
-  } catch { return false; }
+  } catch (err) { report(err, claimPath); return false; }
 }
 function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, report = () => {}) {
   try {

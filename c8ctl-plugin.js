@@ -17495,10 +17495,22 @@ const PENDING_STOP_LOCK_STALE_MS = 5000;
 // touched — no rename-aside / restore window exists in which a second writer
 // could acquire. Owners release only a lock still carrying their own token.
 function readLockToken(path) { try { return readFileSync(path, 'utf8'); } catch { return null; } }
-export function breakStalePendingStopLock(lock, staleMs, { afterStat } = {}) {
+// #376: a lock is ALSO stale when its owner pid (the token's first segment) is
+// gone — a crashed writer's lock must not block the legacy mirror for the whole
+// age bound. `isOwnerAlive` defaults to the real liveness probe.
+export function pendingStopLockOwnerPid(token) {
+  const pid = Number.parseInt(String(token ?? '').split('.')[0], 10);
+  return Number.isInteger(pid) && pid > 0 ? pid : null;
+}
+function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
+  if (Date.now() - st.mtimeMs > staleMs) return true;
+  const owner = pendingStopLockOwnerPid(token);
+  return owner != null && owner !== process.pid && !isOwnerAlive(owner);
+}
+export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAlive = isPidAlive } = {}) {
   const seen = statSync(lock);
-  if (Date.now() - seen.mtimeMs <= staleMs) return false;
   const seenToken = readLockToken(lock);
+  if (!pendingStopLockIsStale(seen, seenToken, staleMs, isOwnerAlive)) return false;
   if (typeof afterStat === 'function') afterStat();
   const guard = `${lock}.break`;
   try { closeSync(openSync(guard, 'wx', 0o600)); } catch (err) {
@@ -17512,8 +17524,9 @@ export function breakStalePendingStopLock(lock, staleMs, { afterStat } = {}) {
   try {
     let now;
     try { now = statSync(lock); } catch { return false; }
-    if (now.ino !== seen.ino || now.dev !== seen.dev || Date.now() - now.mtimeMs <= staleMs) return false;
-    if (readLockToken(lock) !== seenToken) return false;
+    if (now.ino !== seen.ino || now.dev !== seen.dev) return false;
+    const nowToken = readLockToken(lock);
+    if (nowToken !== seenToken || !pendingStopLockIsStale(now, nowToken, staleMs, isOwnerAlive)) return false;
     rmSync(lock, { force: true });
     return true;
   } finally { try { rmSync(guard, { force: true }); } catch { /* best effort */ } }
@@ -17582,22 +17595,39 @@ export function recordSupervisorPendingStop(opts = {}) {
   // pre-#373 code reads ONLY the legacy `supervisor-stop-pending.json`, never
   // the intent files. Mirror the stop into that legacy record too (merged
   // monotonically, same shape the old reader parses) so its rollback still
-  // sees a stop this successor accepted. Best effort and NON-blocking: a
-  // single O_EXCL try — a busy/stale lock is never waited on or broken here;
-  // the intent file above stays the authoritative, lossless copy.
-  mirrorLegacyPendingStop(opts);
-  return ok;
+  // sees a stop this successor accepted.
+  // #376: the mirror is no longer fire-and-forget. A STALE lock (owner pid gone
+  // or older than the stale bound) is broken; a HELD lock is waited on only for
+  // a short bound. If the legacy record still cannot be written the stop is
+  // reported as NOT persisted (false), so the caller never acknowledges it
+  // across the handover: a socket stop is refused (guardHandoffStop) and a
+  // signal-path stop proceeds locally without counting on the rollback.
+  const mirrored = mirrorLegacyPendingStop(opts);
+  return ok && mirrored;
 }
-export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}) {
+const LEGACY_MIRROR_LOCK_WAIT_MS = 250;
+export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}, { waitMs = LEGACY_MIRROR_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isPidAlive } = {}) {
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
   const lock = `${target}.lock`;
   const token = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}`;
-  try {
-    mkdirSync(dirname(lock), { recursive: true });
-    const fd = openSync(lock, 'wx', 0o600);
-    try { writeFileSync(fd, token); } finally { closeSync(fd); }
-  } catch { return false; }
+  try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
+  const deadline = Date.now() + Math.max(0, waitMs);
+  const sleeper = new Int32Array(new SharedArrayBuffer(4));
+  for (let held = false; !held;) {
+    try {
+      const fd = openSync(lock, 'wx', 0o600);
+      try { writeFileSync(fd, token); } finally { closeSync(fd); }
+      held = true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return false;
+      let broke = false;
+      try { broke = breakStalePendingStopLock(lock, staleMs, { isOwnerAlive }); } catch { broke = true; /* vanished: retry */ }
+      if (broke) continue;
+      if (Date.now() >= deadline) return false;
+      Atomics.wait(sleeper, 0, 0, 10);
+    }
+  }
   const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
   try {
     let prev = null;
@@ -17616,6 +17646,25 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
     return true;
   } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; } finally {
     if (readLockToken(lock) === token) { try { rmSync(lock, { force: true }); } catch { /* best effort */ } }
+  }
+}
+/**
+ * #376: a stop whose handoff intent could not be persisted (e.g. the legacy
+ * mirror lock is held) must not rely on the predecessor's rollback reading it.
+ * Abort the handover by signalling the predecessor directly: a repeat-safe
+ * (post-#367) predecessor performs the stop; a legacy one either runs its
+ * unconsumed `once` handler or takes the default action and exits — either way
+ * it cannot roll back and recreate the fleet. Returns true when delivered.
+ */
+export function abortHandoverWithStop({ predecessorPid, signal = 'SIGTERM', log = () => {}, kill = (pid, sig) => process.kill(pid, sig) } = {}) {
+  if (!Number.isInteger(predecessorPid) || predecessorPid <= 0 || predecessorPid === process.pid) return false;
+  try {
+    kill(predecessorPid, signal);
+    log(`upgrade handoff: could not persist the stop intent — aborting the handover, sent ${signal} to predecessor pid ${predecessorPid}`);
+    return true;
+  } catch (err) {
+    log(`upgrade handoff: could not persist the stop intent and could not signal predecessor pid ${predecessorPid}: ${err?.message || err}`);
+    return false;
   }
 }
 /**
@@ -18097,8 +18146,13 @@ async function runSupervisorDaemon() {
   // would hit the default action and kill it without rollback or cleanup, so
   // it is never forwarded to (the pre-forwarding behaviour is kept).
   const bootStopHandler = (sig) => {
-    if (predecessorPid && predecessorPid !== process.pid) recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, predecessorPid });
-    if (predecessorPid && predecessorPid !== process.pid && !predecessorRepeatStopSafe) {
+    const persisted = !(predecessorPid && predecessorPid !== process.pid) || recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, predecessorPid });
+    // #376: the intent (or its legacy mirror) could not be persisted, so a
+    // rollback might not see it. Abort the handover instead of trusting it:
+    // deliver the stop to the predecessor directly (see abortHandoverWithStop).
+    if (!persisted && isPidAlive(predecessorPid)) {
+      abortHandoverWithStop({ predecessorPid, signal: sig, log: dlogBoot });
+    } else if (predecessorPid && predecessorPid !== process.pid && !predecessorRepeatStopSafe) {
       dlogBoot(`upgrade mode: predecessor pid ${predecessorPid} does not advertise repeat-safe stop handlers — not forwarding ${sig}`);
     } else if (predecessorPid && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
       try {
@@ -19224,7 +19278,13 @@ async function runSupervisorDaemon() {
     // handoff predecessor is alive — including a repeat/escalation that lands
     // after the shutdown already started — so the record never goes stale.
     const recordHandoffStop = () => {
-      if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) recordSupervisorPendingStop({ successorPid: process.pid, signal: signal === 'stop' || !signal ? 'SIGTERM' : signal, force, predecessorPid, clearFleet: fleetCleared });
+      if (predecessorPid != null && predecessorPid !== process.pid && isPidAlive(predecessorPid)) {
+        const sig = signal === 'stop' || !signal ? 'SIGTERM' : signal;
+        // #376: never count on a rollback honoring a stop we could not persist —
+        // stop locally (this shutdown) AND abort the handover by delivering the
+        // stop to the predecessor itself.
+        if (!recordSupervisorPendingStop({ successorPid: process.pid, signal: sig, force, predecessorPid, clearFleet: fleetCleared })) abortHandoverWithStop({ predecessorPid, signal: sig, log: dlog });
+      }
     };
     if (shutdownStarted) {
       recordHandoffStop();

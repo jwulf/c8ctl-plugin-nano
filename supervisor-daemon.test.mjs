@@ -2602,7 +2602,9 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
       assert.throws(() => mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50 }), /could not acquire/);
       assert.equal(mod.withPendingStopLock(() => order.push('inner'), { waitMs: 50, onTimeout: () => 'timed-out' }), 'timed-out');
       // A stop recorded while the lock is held elsewhere is preserved as an independent intent, not dropped.
-      assert.equal(mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: true }), true);
+      // #376: the lock is HELD (by us) so the legacy mirror cannot be written:
+      // the record reports not-persisted, but the lossless intent still lands.
+      assert.equal(mod.recordSupervisorPendingStop({ successorPid: 9, predecessorPid: 2, clearFleet: true }), false);
       order.push('outer');
     });
     assert.deepEqual(order, ['outer']);
@@ -2618,14 +2620,16 @@ test('#373 review: a held pending-stop lock serializes the writer; a stale lock 
     const old = new Date(Date.now() - 60_000); ut(lock, old, old);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 7, predecessorPid: 1, clearFleet: true }), true);
     assert.equal(mod.readSupervisorPendingStop(7)?.clearFleet, true);
-    assert.equal(ex(lock), true, 'the record path is lock-free: it never breaks or removes a lock (#373 review)');
+    assert.equal(ex(lock), false, '#376: a STALE mirror lock is broken so the legacy record is written');
     // A LIVE (fresh) lock never delays or blocks a record, and two writers'
     // records both survive — no shared read/modify/write exists to lose one.
     wf(lock, 'live-owner');
     const t0 = Date.now();
-    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, force: false, clearFleet: true }), true);
-    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, signal: 'SIGINT', force: true, clearFleet: false }), true);
-    assert.ok(Date.now() - t0 < 1000, 'record did not wait on the lock');
+    // #376: a HELD live lock blocks the legacy mirror → not persisted (false);
+    // the wait on it is short and bounded, and the intents still survive.
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, force: false, clearFleet: true }), false);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 11, predecessorPid: 3, signal: 'SIGINT', force: true, clearFleet: false }), false);
+    assert.ok(Date.now() - t0 < 1500, 'record waits on a held lock only for a short bound');
     assert.equal((await import('node:fs')).readFileSync(lock, 'utf8'), 'live-owner', 'a live owner lock is never touched');
     assert.deepEqual(mod.readSupervisorPendingStop(11, { predecessorPid: 3 }), { signal: 'SIGTERM', force: true, clearFleet: true });
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
@@ -2657,6 +2661,58 @@ test('#373 review: a failed stop-intent write during a handoff refuses the stop 
     if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('#376: mixed-version rollback — a STALE mirror lock (dead owner or aged) is broken and the legacy stop persists', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-stale-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+  const legacyRead = (succ, pred) => {
+    try { const r = JSON.parse(readFileSync(legacyFile, 'utf8')); return r.successorPid === succ && r.predecessorPid === pred ? r : null; } catch { return null; }
+  };
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const lock = `${legacyFile}.lock`;
+    // FRESH lock whose owner pid is gone (crashed writer) → broken immediately.
+    fs.writeFileSync(lock, '999999.1.x');
+    const t0 = Date.now();
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 31, predecessorPid: 5, clearFleet: true }, { isOwnerAlive: () => false }), true);
+    assert.ok(Date.now() - t0 < 200, 'dead-owner lock broken without waiting');
+    assert.equal(legacyRead(31, 5)?.clearFleet, true, 'legacy predecessor sees the stop');
+    assert.equal(fs.existsSync(lock), false);
+    // AGED lock with a live owner → broken past the bound.
+    fs.writeFileSync(lock, `${process.ppid}.1.y`);
+    const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
+    assert.equal(mod.recordSupervisorPendingStop({ successorPid: 32, predecessorPid: 6, force: false }), true);
+    assert.ok(legacyRead(32, 6));
+    assert.equal(mod.pendingStopLockOwnerPid('123.4.z'), 123);
+    assert.equal(mod.pendingStopLockOwnerPid('garbage'), null);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+test('#376: mixed-version rollback — a HELD mirror lock means the stop is never acknowledged across handover', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s376-held-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+    fs.writeFileSync(`${legacyFile}.lock`, `${process.ppid}.${Date.now()}.held`);
+    // Socket stop: guardHandoffStop refuses (fails the request).
+    const r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => true, record: mod.recordSupervisorPendingStop, force: false, clearFleet: true });
+    assert.equal(r.ok, false, 'stop refused — never acknowledged while the legacy record is unwritten');
+    assert.equal(fs.existsSync(legacyFile), false, 'nothing a legacy predecessor could misread');
+    assert.equal(fs.readFileSync(`${legacyFile}.lock`, 'utf8').endsWith('.held'), true, 'a live held lock is never broken');
+    // Signal path: the handover is aborted by delivering the stop to the predecessor.
+    const sent = [];
+    assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, signal: 'SIGTERM', kill: (p, s) => sent.push([p, s]) }), true);
+    assert.deepEqual(sent, [[100, 'SIGTERM']]);
+    assert.equal(mod.abortHandoverWithStop({ predecessorPid: 100, kill: () => { throw new Error('ESRCH'); } }), false);
+    assert.equal(mod.abortHandoverWithStop({ predecessorPid: process.pid, kill: () => sent.push('x') }), false);
+  } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
 
 test('#367 review: later stop requests merge into the record without weakening force/clearFleet', async () => {

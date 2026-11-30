@@ -17531,7 +17531,7 @@ let lockClock = realLockClock;
 /** Test seam: install a `{ now(), sleep(ms) }` clock; returns a restore function. */
 export function setPendingStopLockClock(clock) {
   const prev = lockClock;
-  lockClock = clock ? { now: clock.now, sleep: clock.sleep } : realLockClock;
+  lockClock = clock ? { now: clock.now, sleep: clock.sleep, schedule: clock.schedule } : realLockClock;
   return () => { lockClock = prev; };
 }
 // #382: a lock records its holder's PID AND process start fingerprint (4th
@@ -17850,17 +17850,55 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
 // #382 review: a release that timed out on guard contention must not leave a
 // live owner's lock wedged. Remember it (making it stale to our own acquirers)
 // and keep retrying the token-fenced cleanup off the critical path until done.
+// #384: a TRANSIENT failure to read the lock token (EIO/EMFILE/EACCES…) must
+// never be mistaken for "the lock is no longer ours" — that used to drop the
+// token from the queue and abandon cleanup for the rest of the daemon's life.
+// Only ENOENT means "gone"; any other read error keeps the token queued and the
+// timer re-arms with bounded exponential backoff (never dropped permanently).
+export const LEAKED_RETRY_BASE_MS = 50;
+export const LEAKED_RETRY_MAX_MS = 5_000;
+/** Backoff before retry pass `n` (0-based): base·2^n, capped. */
+export function leakedRetryDelayMs(n) {
+  return Math.min(LEAKED_RETRY_MAX_MS, LEAKED_RETRY_BASE_MS * 2 ** Math.min(Math.max(0, n), 20));
+}
+const rawReadLockFile = (path) => readFileSync(path, 'utf8');
+let leakedLockFileRead = rawReadLockFile;
+/** Test seam: replace the raw lock-file read used by leaked cleanup; returns a restore function. */
+export function setLeakedLockTokenReader(fn) {
+  const prev = leakedLockFileRead;
+  leakedLockFileRead = typeof fn === 'function' ? fn : rawReadLockFile;
+  return () => { leakedLockFileRead = prev; };
+}
+function readOwnLockTokenStrict(path) {
+  try { return leakedLockFileRead(path); } catch (err) { if (err?.code === 'ENOENT') return null; throw err; }
+}
 let leakedRetryTimer = null;
+let leakedRetryFailures = 0;
+function scheduleLeakedRetry(fn, ms) {
+  if (typeof lockClock.schedule === 'function') return lockClock.schedule(fn, ms);
+  const t = setTimeout(fn, ms);
+  t.unref?.();
+  return t;
+}
+/** Test seam: cancel any armed leaked-cleanup retry timer (the queue is kept). */
+export function cancelLeakedRetryTimer() {
+  if (leakedRetryTimer && typeof lockClock.schedule !== 'function') clearTimeout(leakedRetryTimer);
+  leakedRetryTimer = null;
+}
 function noteLeakedPendingStopLock(lock, token, staleMs) {
   leakedPendingStopTokens.set(token, lock);
   if (leakedRetryTimer) return;
+  leakedRetryFailures = 0;
   const tick = () => {
     leakedRetryTimer = null;
+    const before = leakedPendingStopTokens.size;
     retryLeakedPendingStopLocks(staleMs);
-    if (leakedPendingStopTokens.size) { leakedRetryTimer = setTimeout(tick, 50); leakedRetryTimer.unref?.(); }
+    if (!leakedPendingStopTokens.size) { leakedRetryFailures = 0; return; }
+    // Progress resets the backoff; a pass that cleaned nothing backs off further.
+    leakedRetryFailures = leakedPendingStopTokens.size < before ? 0 : leakedRetryFailures + 1;
+    leakedRetryTimer = scheduleLeakedRetry(tick, leakedRetryDelayMs(leakedRetryFailures));
   };
-  leakedRetryTimer = setTimeout(tick, 50);
-  leakedRetryTimer.unref?.();
+  leakedRetryTimer = scheduleLeakedRetry(tick, leakedRetryDelayMs(0));
 }
 /** Retry every leaked own release (token-fenced, under the guard). Exported for tests. */
 export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS) {
@@ -17868,7 +17906,8 @@ export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS
     let r;
     try {
       r = withLockGuard(lock, staleMs, () => {
-        if (readLockToken(lock) === token) rmSync(lock, { force: true });
+        // Throws on a transient read error ⇒ caught below ⇒ token stays queued.
+        if (readOwnLockTokenStrict(lock) === token) rmSync(lock, { force: true });
         return true;
       });
     } catch {

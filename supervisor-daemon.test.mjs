@@ -2608,41 +2608,55 @@ test('#380 review: legacy mirror recovers a stale lock but never waits on a live
     const fs = await import('node:fs');
     const target = join(HOME, 'supervisor-stop-pending.json');
     const lock = `${target}.lock`;
-    // live lock: skipped immediately, lock untouched
-    fs.writeFileSync(lock, 'live');
-    const seen = [];
-    mod.setLegacyPendingStopMirrorContendedHook((pid) => seen.push(pid));
-    const c0 = mod.legacyPendingStopMirrorContentions();
-    const t0 = Date.now();
-    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4242, predecessorPid: 7, clearFleet: true }), false);
-    assert.equal(mod.legacyPendingStopMirrorContentions(), c0 + 1, 'live-holder path counted as contended');
-    assert.deepEqual(seen, [4242], 'contended hook fired once');
-    assert.ok(Date.now() - t0 < 1000, 'nonblocking on a live lock');
-    assert.equal(fs.readFileSync(lock, 'utf8'), 'live');
-    assert.equal(fs.existsSync(target), false);
-    // stale lock (crashed holder): broken, record published, lock released
-    const old = new Date(Date.now() - 10 * 60_000); fs.utimesSync(lock, old, old);
-    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4242, predecessorPid: 7, clearFleet: true }), true);
-    const rec = JSON.parse(fs.readFileSync(target, 'utf8'));
-    assert.equal(rec.successorPid, 4242); assert.equal(rec.predecessorPid, 7); assert.equal(rec.clearFleet, true);
-    assert.equal(fs.existsSync(lock), false);
-    assert.equal(mod.legacyPendingStopMirrorContentions(), c0 + 1, 'stale-lock recovery is not contention');
-    assert.deepEqual(seen, [4242]);
-    // FRESH lock whose owner pid is dead: recovered by the mirror itself (not
-    // by age), and only this path fires the recovery hook/counter.
-    const rec0 = mod.legacyPendingStopMirrorRecoveries();
-    const recSeen = [];
-    mod.setLegacyPendingStopMirrorRecoveredHook((pid) => recSeen.push(pid));
-    fs.writeFileSync(lock, '999999.0.dead');
-    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4243, predecessorPid: 7 }, { isOwnerAlive: () => false }), true);
-    assert.equal(mod.legacyPendingStopMirrorRecoveries(), rec0 + 1, 'dead-holder recovery counted');
-    assert.deepEqual(recSeen, [4243]);
-    assert.equal(fs.existsSync(lock), false);
-    // an uncontended write does not count as recovery
-    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4243, predecessorPid: 7 }), true);
-    assert.equal(mod.legacyPendingStopMirrorRecoveries(), rec0 + 1);
-    mod.setLegacyPendingStopMirrorRecoveredHook(null);
-    mod.setLegacyPendingStopMirrorContendedHook(null);
+    // Virtual clock (no wall-clock timing): `sleep` advances `now` and is
+    // recorded, so "nonblocking" is asserted on virtual time, and staleness is
+    // set relative to the fixed virtual now, never to Date.now().
+    const T0 = 1_700_000_000_000;
+    let vnow = T0;
+    const sleeps = [];
+    const restoreClock = mod.setPendingStopLockClock({ now: () => vnow, sleep: (ms) => { sleeps.push(ms); vnow += ms; } });
+    const setMtime = (ms) => { const d = new Date(ms); fs.utimesSync(lock, d, d); };
+    try {
+      // live lock: skipped within the mirror's bounded wait, lock untouched
+      fs.writeFileSync(lock, 'live');
+      setMtime(T0);
+      const seen = [];
+      mod.setLegacyPendingStopMirrorContendedHook((pid) => seen.push(pid));
+      const c0 = mod.legacyPendingStopMirrorContentions();
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4242, predecessorPid: 7, clearFleet: true }, { waitMs: 250 }), false);
+      assert.equal(mod.legacyPendingStopMirrorContentions(), c0 + 1, 'live-holder path counted as contended');
+      assert.deepEqual(seen, [4242], 'contended hook fired once');
+      assert.ok(vnow - T0 <= 250 + 10, `bounded wait on a live lock (virtual ${vnow - T0}ms)`);
+      assert.ok(sleeps.length > 0 && sleeps.every((ms) => ms <= 10), 'only short virtual retry pauses');
+      assert.equal(fs.readFileSync(lock, 'utf8'), 'live');
+      assert.equal(fs.existsSync(target), false);
+      // stale lock (crashed holder): broken, record published, lock released
+      setMtime(vnow - 10 * 60_000);
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4242, predecessorPid: 7, clearFleet: true }), true);
+      const rec = JSON.parse(fs.readFileSync(target, 'utf8'));
+      assert.equal(rec.successorPid, 4242); assert.equal(rec.predecessorPid, 7); assert.equal(rec.clearFleet, true);
+      assert.equal(fs.existsSync(lock), false);
+      assert.equal(mod.legacyPendingStopMirrorContentions(), c0 + 1, 'stale-lock recovery is not contention');
+      assert.deepEqual(seen, [4242]);
+      // FRESH lock whose owner pid is dead: recovered by the mirror itself (not
+      // by age), and only this path fires the recovery hook/counter.
+      const rec0 = mod.legacyPendingStopMirrorRecoveries();
+      const recSeen = [];
+      mod.setLegacyPendingStopMirrorRecoveredHook((pid) => recSeen.push(pid));
+      fs.writeFileSync(lock, '999999.0.dead');
+      setMtime(vnow); // fresh by the virtual clock: only dead-owner recovery can break it
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4243, predecessorPid: 7 }, { isOwnerAlive: () => false }), true);
+      assert.equal(mod.legacyPendingStopMirrorRecoveries(), rec0 + 1, 'dead-holder recovery counted');
+      assert.deepEqual(recSeen, [4243]);
+      assert.equal(fs.existsSync(lock), false);
+      // an uncontended write does not count as recovery
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 4243, predecessorPid: 7 }), true);
+      assert.equal(mod.legacyPendingStopMirrorRecoveries(), rec0 + 1);
+    } finally {
+      restoreClock();
+      mod.setLegacyPendingStopMirrorRecoveredHook(null);
+      mod.setLegacyPendingStopMirrorContendedHook(null);
+    }
   } finally {
     if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
     rmSync(HOME, { recursive: true, force: true });

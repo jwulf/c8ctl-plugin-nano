@@ -22,8 +22,15 @@ c8ctl nano supervisor install
 # The plist is io.nanobpm.c8ctl-nano.supervisor.<hash>.plist; pick the one for THIS state home.
 LABEL=$(basename "$(grep -l "$C8CTL_NANO_HOME" ~/Library/LaunchAgents/io.nanobpm.c8ctl-nano.supervisor.*.plist)" .plist)
 test -n "$LABEL" || echo "no LaunchAgent for $C8CTL_NANO_HOME"
-c8ctl nano supervisor add <hired-profile>
-c8ctl nano supervisor status                # daemon version == $LEGACY, worker listed
+# A throwaway profile in THIS state home (config.json lives under $C8CTL_NANO_HOME).
+# The harness never runs: no process is deployed, so the worker only sits idle,
+# which is all the handover needs. `true` exists on every macOS host.
+c8ctl nano start                            # local engine for the worker to poll
+c8ctl nano hire --name handover-check --rank senior --command true \
+  --model none --capabilities handover-check
+c8ctl nano hire --list                      # handover-check listed
+c8ctl nano supervisor add handover-check
+c8ctl nano supervisor status                # daemon version == $LEGACY, worker handover-check listed
 launchctl print gui/$(id -u)/$LABEL | grep -E 'state|pid|runs'   # note pid and "runs"
 ```
 
@@ -45,7 +52,8 @@ returns as soon as the predecessor retires, so hold the handover open with an
 explicit acknowledgement gate: freeze the worker so it cannot ack.
 
 ```sh
-# Reinstall $LEGACY and repeat step 1, then:
+# Reinstall $LEGACY and repeat step 1 (the profile from step 1 is reused;
+# `hire` again only if you started with a fresh $C8CTL_NANO_HOME), then:
 WPID=<worker pid>                             # PID column of `c8ctl nano supervisor status`
 kill -STOP "$WPID"                            # the gate: no retarget ack until SIGCONT
 npm install -g c8ctl-plugin-nano@<candidate>
@@ -92,4 +100,5 @@ that recovery path).
 
 For each scenario above, check the daemon log (`supervisor logs` lists its path, `<logs>/supervisor/daemon.log`). You should see
 at most a few `received SIG…` / `forwarded SIG…` / `deferring SIG…` lines per stop,
-not a repeating stream. Clean up with `c8ctl nano supervisor uninstall`.
+not a repeating stream. Clean up with `c8ctl nano supervisor uninstall`, `c8ctl nano stop`, then
+`rm -rf "$(dirname "$C8CTL_NANO_HOME")"`.

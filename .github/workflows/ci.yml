@@ -46,7 +46,7 @@ jobs:
   systemd-it:
     name: Supervisor handover under real systemd
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
 
@@ -74,6 +74,15 @@ jobs:
           NANO_SYSTEMD_IT: '1'
           NANO_SYSTEMD_IT_DUMP: '1'
         run: node --test --test-timeout=300000 supervisor-systemd.integration.test.mjs
+
+      # Issue #380: hand over from a REAL previous release (npm tarball) to this
+      # checkout — lock recovery, stop durability across a crashed successor,
+      # no shutdown-signal loop.
+      - name: Legacy-predecessor handover integration test (real systemd)
+        env:
+          NANO_SYSTEMD_IT: '1'
+          NANO_SYSTEMD_IT_DUMP: '1'
+        run: node --test --test-timeout=600000 supervisor-legacy-handover.integration.test.mjs
 
       - name: Dump user journal on failure
         if: failure()

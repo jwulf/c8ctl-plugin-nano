@@ -3120,3 +3120,19 @@ test('#377 answer: two contenders on the .break guard — ownership is token che
     assert.equal(mod.releasePendingStopLock(lock, 'B', { waitMs: 50 }), true);
   } finally { restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
 });
+
+test('#377 review: handoff fallback is latched per force level (no signal loop)', async () => {
+  const mod = await import('./c8ctl-plugin.js');
+  let calls = 0; const ok = () => { calls++; return true; };
+  let l = mod.deliverHandoffFallbackOnce(null, false, ok);
+  l = mod.deliverHandoffFallbackOnce(l, false, ok);
+  l = mod.deliverHandoffFallbackOnce(l, false, ok);
+  assert.equal(calls, 1, 'echoed SIGTERMs must not re-broadcast');
+  l = mod.deliverHandoffFallbackOnce(l, true, ok);
+  l = mod.deliverHandoffFallbackOnce(l, true, ok);
+  assert.equal(calls, 2, 'force escalation delivers once more');
+  let f = mod.deliverHandoffFallbackOnce(null, false, () => { calls++; return false; });
+  assert.equal(f, null);
+  mod.deliverHandoffFallbackOnce(f, false, ok);
+  assert.equal(calls, 4, 'failed delivery is retried');
+});

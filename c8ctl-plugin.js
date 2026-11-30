@@ -9868,10 +9868,26 @@ function pidStartToken(pid = process.pid) {
     }
   } catch { /* not Linux / no procfs */ }
   try {
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf-8', timeout: 5_000 }).trim();
-    if (out) return `ps:${out}`;
+    // #382 review: `lstart` is rendered in the caller's timezone/locale, so pin
+    // both (UTC, C locale) and tag the normalized format `psu:` so it is never
+    // compared against a legacy, zone-dependent `ps:` token.
+    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf-8', timeout: 5_000, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
+    }).trim();
+    if (out) return `psu:${out}`;
   } catch { /* best effort */ }
   return null;
+}
+
+// Compare a recorded start token with a fresh one: 'same' | 'different' |
+// 'unknown'. Tokens of different schemes (e.g. a legacy zone-dependent `ps:`
+// vs normalized `psu:`, or `lx:` vs `ps*`) are INCOMPARABLE ⇒ 'unknown', so a
+// format change can never masquerade as PID reuse.
+export function compareStartTokens(recorded, current) {
+  if (recorded == null || current == null) return 'unknown';
+  const scheme = (t) => { const i = String(t).indexOf(':'); return i === -1 ? '' : String(t).slice(0, i); };
+  if (scheme(recorded) !== scheme(current) || scheme(recorded) === 'ps') return 'unknown';
+  return recorded === current ? 'same' : 'different';
 }
 
 // A fresh, unique-per-process incarnation id. NOT the reusable configured worker
@@ -9935,7 +9951,8 @@ function incarnationLiveness(owner, { isAlive = isPidAlive, startToken = pidStar
   let current;
   try { current = startToken(owner.pid); } catch { current = null; }
   if (current == null) return 'unknown'; // can't re-fingerprint ⇒ conservative
-  return current === owner.pidStart ? 'alive' : 'dead';
+  const cmp = compareStartTokens(owner.pidStart, current);
+  return cmp === 'same' ? 'alive' : cmp === 'different' ? 'dead' : 'unknown';
 }
 
 function jobMarkerPath(nsDir, jobKey) {
@@ -17481,8 +17498,9 @@ function getSupervisorPendingStopFile() {
 // #373 review: the predecessor and successor can both record a stop for the
 // same handover concurrently. The read/merge/write is serialized across
 // processes by an O_EXCL lock file so a keep-fleet write can never overwrite a
-// concurrent clear-fleet record (lost update). A lock older than the stale
-// bound (its holder died mid-write) is broken; failing to acquire within the
+// concurrent clear-fleet record (lost update). A lock whose holder (pid +
+// start time) is dead is broken; a LIVE holder's lock is never broken (#382);
+// only an ownerless lock falls back to the stale age bound; failing to acquire within the
 // wait bound still writes (best effort) rather than dropping the stop.
 const PENDING_STOP_LOCK_WAIT_MS = 2000;
 const PENDING_STOP_LOCK_STALE_MS = 5000;
@@ -17516,12 +17534,76 @@ export function setPendingStopLockClock(clock) {
   lockClock = clock ? { now: clock.now, sleep: clock.sleep } : realLockClock;
   return () => { lockClock = prev; };
 }
-function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
-  if (lockClock.now() - st.mtimeMs > staleMs) return true;
-  const owner = pendingStopLockOwnerPid(token);
-  return owner != null && owner !== process.pid && !isOwnerAlive(owner);
+// #382: a lock records its holder's PID AND process start fingerprint (4th
+// token segment, base64url of `pidStartToken`). Staleness is decided by holder
+// LIVENESS first: a lock whose holder is alive (same PID, same start time) is
+// NEVER broken, however long the holder stalls. A dead holder — or a reused PID
+// whose start fingerprint no longer matches — makes the lock stale at once. The
+// age bound applies only to a lock with no parseable owner (legacy/foreign).
+export function pendingStopLockOwnerStart(token) {
+  const seg = String(token ?? '').split('.')[3];
+  if (!seg) return null;
+  try { const v = Buffer.from(seg, 'base64url').toString('utf8'); return v || null; } catch { return null; }
 }
-export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAlive = isPidAlive } = {}) {
+let ownStartTokenMemo;
+function ownPidStartToken() {
+  if (ownStartTokenMemo === undefined) ownStartTokenMemo = pidStartToken(process.pid);
+  return ownStartTokenMemo;
+}
+/** A fresh pending-stop lock owner token: `<pid>.<now>.<rand>[.<b64url start>]`. */
+export function pendingStopLockToken() {
+  const start = ownPidStartToken();
+  const base = `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`;
+  return start ? `${base}.${Buffer.from(start, 'utf8').toString('base64url')}` : base;
+}
+/** Default holder-liveness probe: PID alive AND (when recorded) same start time. */
+export function isLockHolderAlive(pid, startToken, { isAlive = isPidAlive, startOf = pidStartToken } = {}) {
+  if (!isAlive(pid)) return false;
+  if (!startToken) return true;
+  const current = startOf(pid);
+  // Unknown current start ⇒ cannot prove reuse ⇒ treat as alive (never break).
+  return compareStartTokens(startToken, current) !== 'different';
+}
+// #382: a LIVE owner's lock is never broken on age alone — an unknown start
+// fingerprint (pre-#382 writer, or no procfs/ps) does not prove PID reuse.
+// Age-based takeover is reserved for ownerless tokens. Tokens whose release we gave up on (guard contention) are tracked in
+// `leakedPendingStopTokens` and are stale by construction (critical section done).
+export const leakedPendingStopTokens = new Map(); // token -> lock path
+// #382 escalation: a PARTIAL write (writer crashed / ENOSPC mid-write, or a
+// pre-atomic-publish writer) must never leave a lock a live pid "holds" that
+// nobody can recover. New locks are published atomically (temp + link), so a
+// well-formed token is always complete; an EMPTY file, or a token that parses
+// an owner pid but is not a complete `<pid>.<ms>.<rand>[.<b64url start>]`
+// (with a recognised start scheme), is a torn write and stale regardless of
+// the pid's liveness.
+const PENDING_STOP_TOKEN_RE = /^[1-9]\d*\.\d+\.[a-z0-9]+(?:\.[A-Za-z0-9_-]+)?$/;
+export function isTornPendingStopLockToken(token) {
+  if (token == null) return false; // unreadable ≠ torn (handled by the caller)
+  const t = String(token);
+  if (t.trim() === '') return true;
+  if (pendingStopLockOwnerPid(t) == null) return false; // foreign/ownerless: age bound
+  if (!PENDING_STOP_TOKEN_RE.test(t)) return true;
+  if (t.split('.').length === 4) {
+    const start = pendingStopLockOwnerStart(t);
+    if (!start || !/^(?:lx:\d+|psu?:\S.*)$/.test(start)) return true;
+  }
+  return false;
+}
+function pendingStopLockIsStale(st, token, staleMs, isOwnerAlive) {
+  if (leakedPendingStopTokens.has(token)) return true;
+  if (isTornPendingStopLockToken(token)) return true;
+  const owner = pendingStopLockOwnerPid(token);
+  if (owner != null) {
+    const start = pendingStopLockOwnerStart(token);
+    if (owner === process.pid) {
+      const mine = ownPidStartToken();
+      return start != null && mine != null && start !== mine;
+    }
+    return !isOwnerAlive(owner, start);
+  }
+  return lockClock.now() - st.mtimeMs > staleMs;
+}
+export function breakStalePendingStopLock(lock, staleMs, { afterStat, isOwnerAlive = isLockHolderAlive } = {}) {
   const seen = statSync(lock);
   const seenToken = readLockToken(lock);
   if (!pendingStopLockIsStale(seen, seenToken, staleMs, isOwnerAlive)) return false;
@@ -17754,26 +17836,66 @@ export function releasePendingStopLock(lock, token, { staleMs = PENDING_STOP_LOC
         rmSync(lock, { force: true });
         return true;
       });
-    } catch { return false; }
-    if (!r.busy) return r.value === true;
-    if (lockClock.now() >= deadline) return false;
+    } catch {
+      // #382 review: guard publication/rm threw (e.g. ENOSPC) — we still own the
+      // lock, so queue token-fenced cleanup instead of stranding it.
+      noteLeakedPendingStopLock(lock, token, staleMs);
+      return false;
+    }
+    if (!r.busy) { leakedPendingStopTokens.delete(token); return r.value === true; }
+    if (lockClock.now() >= deadline) { noteLeakedPendingStopLock(lock, token, staleMs); return false; }
     lockClock.sleep(5);
   }
+}
+// #382 review: a release that timed out on guard contention must not leave a
+// live owner's lock wedged. Remember it (making it stale to our own acquirers)
+// and keep retrying the token-fenced cleanup off the critical path until done.
+let leakedRetryTimer = null;
+function noteLeakedPendingStopLock(lock, token, staleMs) {
+  leakedPendingStopTokens.set(token, lock);
+  if (leakedRetryTimer) return;
+  const tick = () => {
+    leakedRetryTimer = null;
+    retryLeakedPendingStopLocks(staleMs);
+    if (leakedPendingStopTokens.size) { leakedRetryTimer = setTimeout(tick, 50); leakedRetryTimer.unref?.(); }
+  };
+  leakedRetryTimer = setTimeout(tick, 50);
+  leakedRetryTimer.unref?.();
+}
+/** Retry every leaked own release (token-fenced, under the guard). Exported for tests. */
+export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS) {
+  for (const [token, lock] of [...leakedPendingStopTokens]) {
+    let r;
+    try {
+      r = withLockGuard(lock, staleMs, () => {
+        if (readLockToken(lock) === token) rmSync(lock, { force: true });
+        return true;
+      });
+    } catch {
+      // Lock dir gone (home torn down) ⇒ nothing left to release.
+      if (!existsSync(dirname(lock))) leakedPendingStopTokens.delete(token);
+      continue;
+    }
+    if (!r.busy) leakedPendingStopTokens.delete(token);
+  }
+  return leakedPendingStopTokens.size === 0;
 }
 // One bounded acquisition loop for every pending-stop lock user. Returns true
 // when held. Only ENOENT (the lock vanished between EEXIST and our stat) is
 // retried immediately; any other stat/removal error is treated as "not broken"
 // and every retry honours the deadline, so a persistent EACCES or a directory
 // squatting the lock path can never spin past `waitMs`.
-export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isPidAlive } = {}) {
+export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive } = {}) {
+  if (leakedPendingStopTokens.size) retryLeakedPendingStopLocks(staleMs);
   const deadline = lockClock.now() + Math.max(0, waitMs);
   for (;;) {
     let r;
     try {
       r = withLockGuard(lock, staleMs, () => {
-        const fd = openSync(lock, 'wx', 0o600);
-        try { writeFileSync(fd, token); } finally { closeSync(fd); }
-        return true;
+        // #382: publish atomically (temp + link) so the lock is never observed
+        // empty or torn — a failed write leaves only our temp file, removed.
+        if (publishTokenFile(lock, token)) return true;
+        throw Object.assign(new Error('pending-stop lock held'), { code: 'EEXIST' });
       }, isOwnerAlive);
     } catch (err) {
       if (err?.code !== 'EEXIST') return false;
@@ -17796,7 +17918,7 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
 export function withPendingStopLock(fn, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, onTimeout } = {}) {
   const lock = `${getSupervisorPendingStopFile()}.lock`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced below */ }
-  const token = `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`;
+  const token = pendingStopLockToken();
   const held = acquirePendingStopLock(lock, token, { waitMs, staleMs });
   if (!held) {
     if (typeof onTimeout === 'function') return onTimeout();
@@ -17857,11 +17979,11 @@ export function recordSupervisorPendingStop(opts = {}) {
   return ok && mirrored;
 }
 const LEGACY_MIRROR_LOCK_WAIT_MS = 250;
-export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}, { waitMs = LEGACY_MIRROR_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isPidAlive, beforePublish } = {}) {
+export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', force = true, predecessorPid = null, clearFleet = false } = {}, { waitMs = LEGACY_MIRROR_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isLockHolderAlive, beforePublish } = {}) {
   if (!Number.isInteger(successorPid) || successorPid <= 0) return false;
   const target = getSupervisorPendingStopFile();
   const lock = `${target}.lock`;
-  const token = `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`;
+  const token = pendingStopLockToken();
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
   if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive })) return false;
   const tmp = `${target}.${process.pid}.${lockClock.now()}.tmp`;
@@ -17974,11 +18096,11 @@ export function clearSupervisorPendingStop(opts = {}) {
 // guard (bounded retry while busy), so a clearer whose lock aged past stale
 // and was replaced can never delete a NEWER writer's legacy stop record.
 // `afterCheck` is a test seam (runs between the successor check and the rm).
-export function clearLegacyPendingStopFenced({ successorPid } = {}, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isPidAlive, afterCheck } = {}) {
+export function clearLegacyPendingStopFenced({ successorPid } = {}, { waitMs = PENDING_STOP_LOCK_WAIT_MS, staleMs = PENDING_STOP_LOCK_STALE_MS, isOwnerAlive = isLockHolderAlive, afterCheck } = {}) {
   const target = getSupervisorPendingStopFile();
   const lock = `${target}.lock`;
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
-  const token = `${process.pid}.${lockClock.now()}.${Math.random().toString(36).slice(2)}`;
+  const token = pendingStopLockToken();
   if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive })) return false;
   try {
     const deadline = lockClock.now() + Math.max(0, waitMs);

@@ -2696,8 +2696,9 @@ test('#376: mixed-version rollback — a STALE mirror lock (dead owner or aged) 
     assert.equal(clock.now() - t0, 0, 'dead-owner lock broken without waiting');
     assert.equal(legacyRead(31, 5)?.clearFleet, true, 'legacy predecessor sees the stop');
     assert.equal(fs.existsSync(lock), false);
-    // AGED lock with a live owner → broken past the bound.
-    fs.writeFileSync(lock, `${process.ppid}.1.y`);
+    // AGED lock with no parseable owner (legacy/foreign) → broken past the bound.
+    // (#382: an aged lock with a LIVE owner is never broken — see the #382 tests.)
+    fs.writeFileSync(lock, 'legacy-no-owner');
     const old = new Date(Date.now() - 60_000); fs.utimesSync(lock, old, old);
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 32, predecessorPid: 6, force: false }), true);
     assert.ok(legacyRead(32, 6));
@@ -2898,7 +2899,7 @@ test('#376 review: a refused socket stop retracts its own intent but keeps earli
     // an earlier accepted keep-fleet stop
     assert.equal(mod.recordSupervisorPendingStop({ successorPid: 200, predecessorPid: 100, clearFleet: false, force: false }), true);
     // hold the legacy lock with a live owner so the mirror times out
-    fs.writeFileSync(join(HOME, 'supervisor-stop-pending.json.lock'), `${process.pid}.x.y`);
+    fs.writeFileSync(join(HOME, 'supervisor-stop-pending.json.lock'), `${process.pid}.1.y`);
     const r = mod.guardHandoffStop({ predecessorPid: 100, selfPid: 200, isAlive: () => true, record: mod.recordSupervisorPendingStop, force: true, clearFleet: true });
     assert.equal(r.ok, false);
     const rec = mod.readSupervisorPendingStop(200, { predecessorPid: 100 });
@@ -3227,4 +3228,163 @@ test('#378: shutdown signalling is idempotent under a contended mirror lock (no 
     assert.equal(covered.abortSent, false);
     assert.equal(sent.length, 1);
   } finally { clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+// #382: stale-lock breaking checks holder LIVENESS (pid + start time) before age.
+test('#382: dead holder → lock broken; live but stalled holder → kept (both lock helpers)', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s382-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${legacyFile}.lock`;
+    const old = new Date(Date.now() - 10 * 60_000);
+    const start = Buffer.from('lx:777', 'utf8').toString('base64url');
+    // Token carries pid AND start time.
+    const tok = mod.pendingStopLockToken();
+    assert.equal(mod.pendingStopLockOwnerPid(tok), process.pid);
+    assert.equal(mod.pendingStopLockOwnerStart(`4242.1.z.${start}`), 'lx:777');
+
+    // LIVE holder stalled far past the age bound: never broken, by either helper.
+    const alive = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:777' });
+    fs.writeFileSync(lock, `4242.1.live.${start}`); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: alive }), false);
+    assert.equal(mod.acquirePendingStopLock(lock, 'X', { waitMs: 50, staleMs: 5000, isOwnerAlive: alive }), false);
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 41, predecessorPid: 7 }, { waitMs: 50, isOwnerAlive: alive }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), `4242.1.live.${start}`, 'a live holder\'s lock is kept');
+
+    // Same pid alive but a DIFFERENT start time (PID reuse) → holder is dead → broken.
+    const reused = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:999' });
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: reused }), true);
+    assert.equal(fs.existsSync(lock), false);
+
+    // DEAD holder, fresh lock → broken at once, by either helper.
+    const dead = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => false });
+    fs.writeFileSync(lock, `4242.1.dead.${start}`);
+    assert.equal(mod.acquirePendingStopLock(lock, 'Y', { waitMs: 50, staleMs: 5000, isOwnerAlive: dead }), true);
+    assert.equal(mod.releasePendingStopLock(lock, 'Y'), true);
+    fs.writeFileSync(lock, `4242.1.dead.${start}`);
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 42, predecessorPid: 8 }, { waitMs: 50, isOwnerAlive: dead }), true);
+    assert.equal(fs.existsSync(lock), false);
+
+    // STARTLESS token (pre-#382 writer / no start probe) with a LIVE pid: an
+    // unknown fingerprint does not prove reuse, so it is kept regardless of age.
+    const liveNoStart = (pid, st) => mod.isLockHolderAlive(pid, st, { isAlive: () => true, startOf: () => 'lx:1' });
+    fs.writeFileSync(lock, '4242.1.legacy');
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false, 'young startless live lock kept');
+    fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false, 'aged startless live lock kept');
+    assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 43, predecessorPid: 9 }, { waitMs: 50, isOwnerAlive: liveNoStart }), false);
+    assert.equal(fs.readFileSync(lock, 'utf8'), '4242.1.legacy');
+    // Same for a startless token naming our own (live) pid: kept.
+    fs.writeFileSync(lock, `${process.pid}.1.legacy`); fs.utimesSync(lock, old, old);
+    assert.equal(mod.breakStalePendingStopLock(lock, 5000, { isOwnerAlive: liveNoStart }), false);
+
+    // Release timing out on guard contention must not wedge our own lock:
+    // the leaked token is retried (token-fenced) once the guard clears.
+    mod.retryLeakedPendingStopLocks(); mod.leakedPendingStopTokens.clear();
+    const ltok = mod.pendingStopLockToken();
+    rmSync(lock, { force: true });
+    assert.equal(mod.acquirePendingStopLock(lock, ltok, { waitMs: 50, staleMs: 5000 }), true);
+    fs.writeFileSync(`${lock}.break`, `${process.pid}.1.g`);
+    assert.equal(mod.releasePendingStopLock(lock, ltok, { waitMs: 20 }), false);
+    assert.equal(fs.existsSync(lock), true);
+    rmSync(`${lock}.break`, { force: true });
+    assert.equal(mod.retryLeakedPendingStopLocks(), true);
+    assert.equal(fs.existsSync(lock), false, 'leaked release cleaned up after contention');
+    // ...and a fresh acquirer also reclaims a leaked token directly.
+    assert.equal(mod.acquirePendingStopLock(lock, ltok, { waitMs: 50, staleMs: 5000 }), true);
+    fs.writeFileSync(`${lock}.break`, `${process.pid}.1.g`);
+    assert.equal(mod.releasePendingStopLock(lock, ltok, { waitMs: 20 }), false);
+    rmSync(`${lock}.break`, { force: true });
+    const tok2 = mod.pendingStopLockToken();
+    assert.equal(mod.acquirePendingStopLock(lock, tok2, { waitMs: 50, staleMs: 5000 }), true);
+    assert.equal(mod.releasePendingStopLock(lock, tok2), true);
+    assert.equal(mod.leakedPendingStopTokens.size, 0);
+
+    // withPendingStopLock (default probe): our own live process's aged lock is kept.
+    fs.writeFileSync(lock, mod.pendingStopLockToken()); fs.utimesSync(lock, old, old);
+    assert.equal(mod.withPendingStopLock(() => 'ran', { waitMs: 50, onTimeout: () => 'timeout' }), 'timeout');
+    rmSync(lock, { force: true });
+  } finally {
+    clock?.restore(); restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true }); }
+});
+
+// #382 review: start fingerprints of different schemes (legacy zone-dependent
+// `ps:` vs normalized `psu:`) are incomparable, never "reuse"; and a release whose
+// guarded section THROWS still queues token-fenced cleanup.
+test('#382: incomparable start tokens never prove reuse; throwing release queues cleanup', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s382b-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    assert.equal(mod.compareStartTokens('lx:1', 'lx:1'), 'same');
+    assert.equal(mod.compareStartTokens('lx:1', 'lx:2'), 'different');
+    assert.equal(mod.compareStartTokens('psu:Mon', 'psu:Tue'), 'different');
+    assert.equal(mod.compareStartTokens('ps:Mon 10:00', 'psu:Mon 09:00'), 'unknown');
+    assert.equal(mod.compareStartTokens('ps:Mon 10:00', 'ps:Mon 09:00'), 'unknown');
+    assert.equal(mod.compareStartTokens('lx:1', 'psu:x'), 'unknown');
+    assert.equal(mod.compareStartTokens(null, 'lx:1'), 'unknown');
+    const alive = () => true;
+    assert.equal(mod.isLockHolderAlive(1, 'ps:Mon 10:00', { isAlive: alive, startOf: () => 'psu:Mon 09:00' }), true);
+    assert.equal(mod.isLockHolderAlive(1, 'psu:a', { isAlive: alive, startOf: () => 'psu:b' }), false);
+
+    const lock = join(HOME, 'supervisor-stop-pending.json.lock');
+    const tok = mod.pendingStopLockToken();
+    writeFileSync(lock, tok);
+    const ok = mod.releasePendingStopLock(lock, tok, { afterCheck: () => { throw Object.assign(new Error('nospc'), { code: 'ENOSPC' }); } });
+    assert.equal(ok, false);
+    assert.equal(mod.leakedPendingStopTokens.get(tok), lock);
+    assert.equal(mod.retryLeakedPendingStopLocks(), true);
+    assert.equal(existsSync(lock), false);
+  } finally {
+    restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
+  }
+});
+
+// #382 escalation: a PARTIAL lock write must never strand a lock that a live
+// pid "holds" — the next mirror takes it at once (no wait-bound timeout), and
+// acquisition itself publishes atomically (never an empty/torn lock file).
+test('#382: a torn/partial lock write is stale whatever the holder liveness', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s382p-'));
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  let clock = null;
+  try {
+    const mod = await import(pluginUrl);
+    clock = installVirtualLockClock(mod);
+    const fs = await import('node:fs');
+    const legacyFile = join(HOME, 'supervisor-stop-pending.json');
+    const lock = `${legacyFile}.lock`;
+    const alive = () => true; // the (partial) holder pid is LIVE
+    const full = mod.pendingStopLockToken();
+    const torn = ['', `${process.pid + 1}`, `${process.pid + 1}.`, `${process.pid + 1}.17`, `${process.pid + 1}.17.`,
+      `${process.pid + 1}.17.abc.${Buffer.from('l', 'utf8').toString('base64url')}`];
+    for (const [i, t] of torn.entries()) {
+      assert.equal(mod.isTornPendingStopLockToken(t), true, `torn: ${JSON.stringify(t)}`);
+      fs.writeFileSync(lock, t); // fresh mtime: the age bound would NOT break it
+      const t0 = clock.now();
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 60 + i, predecessorPid: 7 }, { waitMs: 250, isOwnerAlive: alive }), true, `mirror takes torn lock ${JSON.stringify(t)}`);
+      assert.ok(clock.now() - t0 < 250, 'taken without waiting out the bound');
+      assert.equal(existsSync(lock), false);
+    }
+    // Well-formed tokens (and foreign/ownerless ones) are not torn.
+    assert.equal(mod.isTornPendingStopLockToken(full), false);
+    assert.equal(mod.isTornPendingStopLockToken('4242.1.live'), false);
+    assert.equal(mod.isTornPendingStopLockToken(`4242.1.z.${Buffer.from('psu:Mon', 'utf8').toString('base64url')}`), false);
+    assert.equal(mod.isTornPendingStopLockToken('other.owner'), false);
+    // Acquisition publishes the complete token atomically, leaving no temp file.
+    assert.equal(mod.acquirePendingStopLock(lock, full, { waitMs: 0, staleMs: 5000 }), true);
+    assert.equal(fs.readFileSync(lock, 'utf8'), full);
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.includes('.tmp')), []);
+    assert.equal(mod.releasePendingStopLock(lock, full), true);
+  } finally {
+    clock?.restore?.();
+    restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
+  }
 });

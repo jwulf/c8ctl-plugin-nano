@@ -3708,3 +3708,27 @@ test('#386: aged unreadable guard, reclaim mutex and takeover claim are never re
     rmSync(HOME, { recursive: true, force: true });
   }
 });
+
+// #386 review: a failed rename of our token OVER a dead `.break` guard is an
+// fs error reported to the diagnosis, never silently treated as contention.
+test('#386: guard replacement rename failure is reported via onFsError', async () => {
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s386-ren-'));
+  try {
+    const mod = await import(pluginUrl);
+    const fs = await import('node:fs');
+    const guard = join(HOME, 'r.lock.break');
+    fs.writeFileSync(guard, 'pid=999999 dead-guard');
+    const old = new Date(0); fs.utimesSync(guard, old, old);
+    const errs = [];
+    const ok = mod.reclaimDeadLockGuard(guard, 1, () => false, {
+      // Swap the guard for a non-empty directory so renameSync(tmp, guard) fails.
+      afterCheck: () => { fs.rmSync(guard); fs.mkdirSync(guard); fs.writeFileSync(join(guard, 'x'), 'x'); },
+      onFsError: (e, p) => errs.push([e.code, p]),
+    });
+    assert.equal(ok, false);
+    assert.equal(errs.length, 1);
+    assert.equal(errs[0][1], guard);
+    assert.ok(errs[0][0] && errs[0][0] !== 'ENOENT');
+    assert.deepEqual(fs.readdirSync(HOME).filter((n) => n.includes('.tmp.')), [], 'tmp cleaned up');
+  } finally { rmSync(HOME, { recursive: true, force: true }); }
+});

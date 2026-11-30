@@ -17815,7 +17815,7 @@ function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, repo
     const mine = guardOwnerToken();
     const tmp = `${guard}.tmp.${mine}`;
     writeFileSync(tmp, mine, { mode: 0o600, flag: 'wx' });
-    try { renameSync(tmp, guard); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
+    try { renameSync(tmp, guard); } catch (err) { report(err, guard); try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
     if (readLockToken(guard) !== mine) return false;
     releaseGuardToken(guard, mine);
     return true;

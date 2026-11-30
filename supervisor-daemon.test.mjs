@@ -3563,3 +3563,33 @@ test('#384: releasePendingStopLock queues cleanup when its own token read fails 
     restoreEnv('C8CTL_NANO_HOME', prev); rmSync(HOME, { recursive: true, force: true });
   }
 });
+
+test('#380 review: a filesystem acquisition failure is reported as an error, never as contention', async () => {
+  const ROOT = mkdtempSync(join(tmpdir(), 'c8ctl-sup-s380-fserr-'));
+  const HOME = join(ROOT, 'not-a-dir');
+  writeFileSync(HOME, 'file'); // a FILE where the state dir should be: every lock write fails ENOTDIR
+  const prev = process.env.C8CTL_NANO_HOME;
+  process.env.C8CTL_NANO_HOME = HOME;
+  try {
+    const mod = await import(pluginUrl);
+    const reasons = [];
+    assert.equal(mod.acquirePendingStopLock(join(HOME, 'x.lock'), 'tok', { waitMs: 50, staleMs: 5000, onFail: (r) => reasons.push(r) }), false);
+    assert.deepEqual(reasons, ['error']);
+    const contended = []; const errored = [];
+    mod.setLegacyPendingStopMirrorContendedHook((pid) => contended.push(pid));
+    mod.setLegacyPendingStopMirrorErrorHook((pid, err) => errored.push([pid, err?.code]));
+    const c0 = mod.legacyPendingStopMirrorContentions(); const e0 = mod.legacyPendingStopMirrorErrors();
+    try {
+      assert.equal(mod.mirrorLegacyPendingStop({ successorPid: 31, predecessorPid: 7 }, { waitMs: 50 }), false);
+    } finally {
+      mod.setLegacyPendingStopMirrorContendedHook(null); mod.setLegacyPendingStopMirrorErrorHook(null);
+    }
+    assert.equal(mod.legacyPendingStopMirrorContentions(), c0, 'a filesystem error is not contention');
+    assert.deepEqual(contended, []);
+    assert.equal(mod.legacyPendingStopMirrorErrors(), e0 + 1);
+    assert.equal(errored.length, 1); assert.equal(errored[0][0], 31); assert.ok(errored[0][1], 'error code preserved');
+  } finally {
+    if (prev === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev;
+    rmSync(ROOT, { recursive: true, force: true });
+  }
+});

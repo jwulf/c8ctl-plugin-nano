@@ -17,7 +17,7 @@ LEGACY=1.82.4                      # the previous release
 ## 1. Bring up the previous release under launchd
 
 ```sh
-npm install -g c8ctl-plugin-nano@$LEGACY    # or: c8ctl plugin install c8ctl-plugin-nano@$LEGACY
+c8ctl load plugin c8ctl-plugin-nano@$LEGACY   # managed install; npm -g would update a separate copy
 c8ctl nano supervisor install
 # The plist is io.nanobpm.c8ctl-nano.supervisor.<hash>.plist; pick the one for THIS state home.
 LABEL=$(basename "$(grep -l "$C8CTL_NANO_HOME" ~/Library/LaunchAgents/io.nanobpm.c8ctl-nano.supervisor.*.plist)" .plist)
@@ -37,7 +37,7 @@ launchctl print gui/$(id -u)/$LABEL | grep -E 'state|pid|runs'   # note pid and 
 ## 2. Mixed-version upgrade, then stop
 
 ```sh
-npm install -g c8ctl-plugin-nano@<candidate>   # the build under test
+c8ctl load plugin c8ctl-plugin-nano@<candidate>   # the build under test
 c8ctl nano supervisor upgrade
 c8ctl nano supervisor status                # daemon version == candidate
 launchctl print gui/$(id -u)/$LABEL         # same pid as step 1 (the anchor), "runs" unchanged
@@ -56,7 +56,7 @@ explicit acknowledgement gate: freeze the worker so it cannot ack.
 # `hire` again only if you started with a fresh $C8CTL_NANO_HOME), then:
 WPID=<worker pid>                             # PID column of `c8ctl nano supervisor status`
 kill -STOP "$WPID"                            # the gate: no retarget ack until SIGCONT
-npm install -g c8ctl-plugin-nano@<candidate>
+c8ctl load plugin c8ctl-plugin-nano@<candidate>
 c8ctl nano supervisor upgrade &               # asynchronous: it waits on the frozen worker
 UP=$!
 cat "$C8CTL_NANO_HOME/supervisor-service-anchor.json"   # wait until "children" lists TWO pids

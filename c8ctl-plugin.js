@@ -17929,7 +17929,11 @@ export function retryLeakedPendingStopLocks(staleMs = PENDING_STOP_LOCK_STALE_MS
 // retried immediately; any other stat/removal error is treated as "not broken"
 // and every retry honours the deadline, so a persistent EACCES or a directory
 // squatting the lock path can never spin past `waitMs`.
-export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive, onBroke } = {}) {
+// `onFail(reason)` (optional) reports WHY it returned false: 'contended' (a
+// holder kept the lock past the deadline) or 'error' (a filesystem failure such
+// as ENOSPC/EACCES while acquiring), so callers never misreport one as the other.
+export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive = isLockHolderAlive, onBroke, onFail } = {}) {
+  const fail = (reason, err) => { if (typeof onFail === 'function') { try { onFail(reason, err); } catch { /* best effort */ } } return false; };
   if (leakedPendingStopTokens.size) retryLeakedPendingStopLocks(staleMs);
   const deadline = lockClock.now() + Math.max(0, waitMs);
   for (;;) {
@@ -17942,7 +17946,7 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
         throw Object.assign(new Error('pending-stop lock held'), { code: 'EEXIST' });
       }, isOwnerAlive);
     } catch (err) {
-      if (err?.code !== 'EEXIST') return false;
+      if (err?.code !== 'EEXIST') return fail('error', err);
       r = { busy: false, value: false };
     }
     if (r.value === true) return true;
@@ -17956,7 +17960,7 @@ export function acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAl
       if (broke && typeof onBroke === 'function') { try { onBroke(); } catch { /* best effort */ } }
       if ((broke || vanished) && lockClock.now() < deadline) continue;
     }
-    if (lockClock.now() >= deadline) return false;
+    if (lockClock.now() >= deadline) return fail('contended');
     lockClock.sleep(10);
   }
 }
@@ -18038,6 +18042,10 @@ export function setLegacyPendingStopMirrorContendedHook(fn) { legacyMirrorConten
 // Same for the RECOVERY path: fires only when the mirror itself broke a stale
 // (dead-owner or aged) lock, so a test can prove legacy-mirror lock recovery
 // ran rather than some other actor having cleaned the lock up first.
+let legacyMirrorErrorCount = 0;
+let legacyMirrorErrorHook = null;
+export function legacyPendingStopMirrorErrors() { return legacyMirrorErrorCount; }
+export function setLegacyPendingStopMirrorErrorHook(fn) { legacyMirrorErrorHook = typeof fn === 'function' ? fn : null; }
 let legacyMirrorRecoveredCount = 0;
 let legacyMirrorRecoveredHook = null;
 export function legacyPendingStopMirrorRecoveries() { return legacyMirrorRecoveredCount; }
@@ -18049,9 +18057,19 @@ export function mirrorLegacyPendingStop({ successorPid, signal = 'SIGTERM', forc
   const token = pendingStopLockToken();
   try { mkdirSync(dirname(lock), { recursive: true }); } catch { /* surfaced by open */ }
   const onBroke = () => { legacyMirrorRecoveredCount++; try { legacyMirrorRecoveredHook?.(successorPid); } catch { /* best effort */ } };
-  if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive, onBroke })) {
-    legacyMirrorContendedCount++;
-    try { legacyMirrorContendedHook?.(successorPid); } catch { /* best effort */ }
+  let failReason = null;
+  let failErr = null;
+  const onFail = (reason, err) => { failReason = reason; failErr = err ?? null; };
+  if (!acquirePendingStopLock(lock, token, { waitMs, staleMs, isOwnerAlive, onBroke, onFail })) {
+    // Only CONFIRMED contention (a live holder outlasted the wait) counts as
+    // contention; a filesystem failure is reported separately.
+    if (failReason === 'contended') {
+      legacyMirrorContendedCount++;
+      try { legacyMirrorContendedHook?.(successorPid); } catch { /* best effort */ }
+    } else {
+      legacyMirrorErrorCount++;
+      try { legacyMirrorErrorHook?.(successorPid, failErr); } catch { /* best effort */ }
+    }
     return false;
   }
   const tmp = `${target}.${process.pid}.${lockClock.now()}.tmp`;
@@ -18599,6 +18617,7 @@ async function runSupervisorDaemon() {
     try { appendFileSync(daemonLogFile, `[${new Date().toISOString()}] ${msg}\n`); } catch { /* best effort */ }
   };
   setLegacyPendingStopMirrorContendedHook((succ) => dlogBoot(`legacy pending-stop mirror contended: lock held by a live holder — skipped for successor pid ${succ} (intent file stays authoritative)`));
+  setLegacyPendingStopMirrorErrorHook((succ, err) => dlogBoot(`legacy pending-stop mirror failed: could not acquire the lock (${err?.code || err?.message || 'filesystem error'}) — skipped for successor pid ${succ} (intent file stays authoritative)`));
   setLegacyPendingStopMirrorRecoveredHook((succ) => dlogBoot(`legacy pending-stop mirror recovered a crashed holder's lock for successor pid ${succ}`));
 
   // #309: successor boot. `upgradeMode` latches once the old daemon has been

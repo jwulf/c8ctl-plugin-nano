@@ -17698,16 +17698,20 @@ export function deliverHandoffFallbackOnce(latch, force, deliver) {
 // re-verified; if it is not the file judged dead (a concurrent takeover + fresh
 // acquire replaced it), it is linked back (no-clobber) and we refuse. The
 // owner's release is token-fenced too, so it never removes another's mutex.
-export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck, beforeTakeover } = {}) {
+export function reclaimDeadLockGuard(guard, staleMs, isOwnerAlive = isPidAlive, { afterCheck, beforeTakeover, onFsError } = {}) {
   const mutex = `${guard}.reclaim`;
   const myToken = guardOwnerToken();
+  // #386 review: a filesystem error (anything but ENOENT) anywhere on the
+  // reclaim/takeover path is reported via `onFsError(err, path)` so the
+  // acquisition diagnosis can surface it instead of reporting contention.
+  const report = (err, path) => { if (err?.code !== 'ENOENT' && typeof onFsError === 'function') onFsError(err, path); };
   let held = false;
-  try { held = publishTokenFile(mutex, myToken); } catch { return false; }
+  try { held = publishTokenFile(mutex, myToken); } catch (err) { report(err, mutex); return false; }
   if (!held) {
-    takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover);
+    takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover, report);
     return false;
   }
-  try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck); }
+  try { return reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, report); }
   finally { try { if (readLockToken(mutex) === myToken) rmSync(mutex, { force: true }); } catch { /* best effort */ } }
 }
 // #376 review: ownership is published ATOMICALLY — the token is written to a
@@ -17729,7 +17733,7 @@ function publishTokenFile(path, token) {
 // mutex (rename replaces in place — no vacant window), immediately releasing it
 // (token-fenced) so normal O_EXCL acquisition resumes. A mutex with no readable
 // owner (legacy / pre-atomic-publish crash) is taken over on the age bound.
-function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover) {
+function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover, report = () => {}) {
   let claim = null;
   try {
     const st = statSync(mutex);
@@ -17750,7 +17754,7 @@ function takeOverStaleReclaimMutex(mutex, staleMs, isOwnerAlive, beforeTakeover)
     try { renameSync(tmp, mutex); } catch { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } return false; }
     if (readLockToken(mutex) === mine) rmSync(mutex, { force: true });
     return true;
-  } catch { return false; }
+  } catch (err) { report(err, mutex); return false; }
   finally { if (claim) { try { if (readLockToken(claim.path) === claim.token) rmSync(claim.path, { force: true }); } catch { /* best effort */ } } }
 }
 // #376 review: the takeover claim carries its owner token (atomic publish), so
@@ -17790,7 +17794,7 @@ export function acquireTakeoverClaim(claimPath, token, staleMs, isOwnerAlive = i
     } finally { try { if (readLockToken(rlock) === rtoken) rmSync(rlock, { force: true }); } catch { /* best effort */ } }
   } catch { return false; }
 }
-function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
+function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck, report = () => {}) {
   try {
     const seen = statSync(guard);
     const token = readOwnLockTokenStrict(guard);
@@ -17813,14 +17817,15 @@ function reclaimDeadLockGuardHeld(guard, staleMs, isOwnerAlive, afterCheck) {
     if (readLockToken(guard) !== mine) return false;
     releaseGuardToken(guard, mine);
     return true;
-  } catch { return false; }
+  } catch (err) { report(err, guard); return false; }
 }
 function withLockGuard(lock, staleMs, fn, isOwnerAlive = isPidAlive) {
   const guard = `${lock}.break`;
   const gtoken = guardOwnerToken();
   if (!publishTokenFile(guard, gtoken)) {
-    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive);
-    return { busy: true };
+    let fsError = null;
+    reclaimDeadLockGuard(guard, staleMs, isOwnerAlive, { onFsError: (err, path) => { fsError ??= { err, path }; } });
+    return fsError ? { busy: true, fsError } : { busy: true };
   }
   try { return { busy: false, value: fn() }; } finally { releaseGuardToken(guard, gtoken); }
 }
@@ -18019,7 +18024,11 @@ export function acquirePendingStopLockDiagnosed(lock, token, { waitMs, staleMs, 
     }
     if (r.value === true) return { held: true, diagnosis: 'acquired' };
     if (r.busy) {
-      last = inspectLockGuardPath(`${lock}.break`) ?? { diagnosis: 'held', holder: null, guardBusy: true };
+      // #386 review: a filesystem error on the reclaim/takeover path is an
+      // error, never contention.
+      last = r.fsError
+        ? { diagnosis: 'fs-error', error: lockFsError(r.fsError.err, 'reclaim', r.fsError.path) }
+        : inspectLockGuardPath(`${lock}.break`) ?? { diagnosis: 'held', holder: null, guardBusy: true };
     } else {
       let broke = false;
       let breakErr = null;

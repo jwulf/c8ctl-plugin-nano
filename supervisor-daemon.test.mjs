@@ -3668,6 +3668,19 @@ test('#386: aged unreadable guard, reclaim mutex and takeover claim are never re
     fail.add(`${g2}.reclaim`);
     assert.equal(mod.reclaimDeadLockGuard(g2, 1, () => false), false);
     assert.equal(fs.readFileSync(`${g2}.reclaim`, 'utf8'), 'live-mutex', 'unreadable aged mutex preserved');
+    // #386 review: the reclaim error reaches the caller and the acquisition diagnosis.
+    const errs = [];
+    mod.reclaimDeadLockGuard(g2, 1, () => false, { onFsError: (e, p) => errs.push([e.code, p]) });
+    assert.deepEqual(errs, [['EIO', `${g2}.reclaim`]]);
+    const lock3 = join(HOME, 'z.lock');
+    fs.writeFileSync(`${lock3}.break`, 'pid=999999 dead-breaker');
+    fs.writeFileSync(`${lock3}.break.reclaim`, 'live-mutex3'); fs.utimesSync(`${lock3}.break.reclaim`, old, old);
+    fail.add(`${lock3}.break.reclaim`);
+    const d = mod.acquirePendingStopLockDiagnosed(lock3, 'X', { waitMs: 30, staleMs: 1, isOwnerAlive: () => false });
+    assert.equal(d.held, false);
+    assert.equal(d.diagnosis, 'fs-error');
+    assert.equal(d.error.code, 'EIO');
+    assert.equal(d.error.op, 'reclaim');
     // Takeover claim.
     const claim = join(HOME, 'm.claim');
     fs.writeFileSync(claim, 'live-claim'); fs.utimesSync(claim, old, old);

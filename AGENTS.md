@@ -570,7 +570,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   installs the real `systemd --user` unit and asserts upgrade-then-stop and
   stop-during-upgrade (via `supervisor stop` and `systemctl --user stop`) leave
   the unit `inactive`/`success` with `NRestarts` unchanged. Opt-in
-  (`NANO_SYSTEMD_IT=1`, Linux); run by the CI `systemd-it` job, skipped by `npm test`. `status` surfaces a code update the running daemon hasn't
+  (`NANO_SYSTEMD_IT=1`, Linux); run by the CI `systemd-it` job, skipped by `npm test`. **Legacy predecessor (issue #380):** `supervisor-legacy-handover.integration.test.mjs` (same opt-in/CI job) installs the unit on a PREVIOUS RELEASE (npm tarball, `NANO_LEGACY_VERSION`, default 1.82.4) and upgrades to the checkout: mixed-version upgrade-then-stop, a successor-accepted stop surviving the successor's SIGKILL (legacy rollback stops, fleet not recreated), a crashed holder's pending-stop lock recovered, and a bounded count of stop receipts/forwards (no signal loop). macOS/launchd: manual check in `docs/launchd-legacy-handover.md`. `status` surfaces a code update the running daemon hasn't
   adopted: the frame carries `pluginVersion` (the version on disk, re-read each
   call) alongside the daemon's running `version`, and the render flags "update
   available — run `supervisor reload` … and `supervisor upgrade`" when they

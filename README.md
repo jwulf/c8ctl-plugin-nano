@@ -2016,7 +2016,7 @@ cd ~/workspace/nanobpmn && make release            # includes the web console
 State, config, logs, per-node data, and the workspace live under a per-user
 directory (override with `C8CTL_NANO_HOME`):
 
-- **macOS**: `~/Library/Application Support/c8ctl-nano`
+- **macOS**: `~/.local/share/c8ctl-nano` (no whitespace, so agent builds work in `agent-runs`). An existing install at `~/Library/Application Support/c8ctl-nano` keeps being used for state, hires and fleet (or, if it is a symlink to the new path, the two are the same dir), but its agent workspaces go to `~/.local/share/c8ctl-nano-agent-runs`. A worker/supervisor warns at start if the agent-runs path still contains whitespace (e.g. via `C8CTL_NANO_HOME`).
 - **Linux**: `$XDG_DATA_HOME/c8ctl-nano` (or `~/.local/share/c8ctl-nano`)
 - **Windows**: `%LOCALAPPDATA%\c8ctl-nano`
 

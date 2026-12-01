@@ -573,7 +573,9 @@ function sameDir(a, b, realpath = realpathSync) {
 
 /**
  * Resolve the macOS default layout (issue #388). Returns `{ stateHome, runsRoot, legacy }`:
- * - new home exists (or the legacy path is a symlink to it) → the new home;
+ * - legacy path is a symlink to the new home → the legacy path literally (keeps
+ *   the supervisor service label stable) with agent-runs under the new home;
+ * - new home exists → the new home;
  * - only the legacy home exists → keep state/config/fleet there (existing hires
  *   and fleet survive the upgrade) but put agent workspaces in a space-free
  *   sibling `<xdg>/c8ctl-nano-agent-runs` (NOT inside the new home, so creating
@@ -584,7 +586,13 @@ function sameDir(a, b, realpath = realpathSync) {
 function resolveDarwinStateLayout({ env = process.env, home = homedir(), exists = existsSync, realpath = realpathSync } = {}) {
   const fresh = xdgStateHome(env, home);
   const legacy = legacyDarwinStateHome(home);
-  if (exists(fresh) || !exists(legacy) || sameDir(legacy, fresh, realpath)) {
+  // Symlinked legacy → new home: same directory, but keep the LITERAL legacy path
+  // as the state home so supervisorServiceHash() (which hashes the path) still
+  // finds the existing LaunchAgent; agent workspaces use the space-free path.
+  if (exists(legacy) && sameDir(legacy, fresh, realpath)) {
+    return { stateHome: legacy, runsRoot: join(fresh, 'agent-runs'), legacy: true };
+  }
+  if (exists(fresh) || !exists(legacy)) {
     return { stateHome: fresh, runsRoot: join(fresh, 'agent-runs'), legacy: false };
   }
   return { stateHome: legacy, runsRoot: join(dirname(fresh), 'c8ctl-nano-agent-runs'), legacy: true };
@@ -22260,7 +22268,7 @@ function launchdServiceTarget(uid, label) {
 // Curate the env a persistent service should inherit — enough to re-invoke the
 // CLI and locate its state, but NOT the whole SSH environment (which could bleed
 // short-lived tokens into a persistent plist/unit that outlives the session).
-const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME'];
+const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME'];
 function supervisorServiceEnv(env = process.env) {
   const out = {};
   for (const k of SUPERVISOR_SERVICE_ENV_KEYS) {

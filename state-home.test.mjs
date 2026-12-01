@@ -49,17 +49,25 @@ test('#388 legacy path symlinked to the new home is treated as the same dir', (t
   mkdirSync(join(home, 'Library', 'Application Support'), { recursive: true });
   symlinkSync(freshOf(home), legacyOf(home));
   const l = resolveDarwinStateLayout({ env: {}, home });
-  assert.equal(l.stateHome, freshOf(home));
+  assert.equal(l.stateHome, legacyOf(home), 'literal legacy path keeps the service label hash stable');
   assert.equal(l.runsRoot, join(freshOf(home), 'agent-runs'));
+  assert.doesNotMatch(l.runsRoot.slice(home.length), /\s/);
 });
 
 test('#388 symlink check works even if the new home is only reachable via the link', () => {
+  const home = join(tmpdir(), 'h');
   const l = resolveDarwinStateLayout({
-    env: {}, home: '/h',
-    exists: (p) => p === '/h/Library/Application Support/c8ctl-nano',
+    env: {}, home,
+    exists: (p) => p === legacyOf(home),
     realpath: () => '/same',
   });
-  assert.equal(l.stateHome, '/h/.local/share/c8ctl-nano');
+  assert.equal(l.stateHome, legacyOf(home));
+  assert.equal(l.runsRoot, join(freshOf(home), 'agent-runs'));
+});
+
+test('#388 LaunchAgent env forwards XDG_DATA_HOME so service and CLI agree', async () => {
+  const mod = await import('./c8ctl-plugin.js');
+  assert.equal(mod.supervisorServiceEnv({ XDG_DATA_HOME: '/x/data' }).XDG_DATA_HOME, '/x/data');
 });
 
 test('#388 whitespace warning names the path and C8CTL_NANO_HOME', () => {

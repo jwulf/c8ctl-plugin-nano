@@ -553,20 +553,74 @@ function getStateHome() {
   return defaultStateHome();
 }
 
+/**
+ * The space-free XDG-style home (`~/.local/share/c8ctl-nano`). Since issue #388
+ * this is the macOS default too: the old `~/Library/Application Support` path
+ * has a space, which breaks many builds agents run in their workspaces.
+ */
+function xdgStateHome(env = process.env, home = homedir()) {
+  return join(env.XDG_DATA_HOME || join(home, '.local', 'share'), 'c8ctl-nano');
+}
+
+/** The pre-#388 macOS state home (path contains a space). */
+function legacyDarwinStateHome(home = homedir()) {
+  return join(home, 'Library', 'Application Support', 'c8ctl-nano');
+}
+
+function sameDir(a, b, realpath = realpathSync) {
+  try { return realpath(a) === realpath(b); } catch { return false; }
+}
+
+/**
+ * Resolve the macOS default layout (issue #388). Returns `{ stateHome, runsRoot, legacy }`:
+ * - legacy path is a symlink to the new home → the legacy path literally (keeps
+ *   the supervisor service label stable) with agent-runs under the new home;
+ * - new home exists → the new home;
+ * - only the legacy home exists → keep state/config/fleet there (existing hires
+ *   and fleet survive the upgrade) but put agent workspaces in a space-free
+ *   sibling `<xdg>/c8ctl-nano-agent-runs` (NOT inside the new home, so creating
+ *   it never flips the next resolution away from the legacy state);
+ * - neither exists → the new home.
+ * Injectable fs seams make every case unit-testable on any OS.
+ */
+function resolveDarwinStateLayout({ env = process.env, home = homedir(), exists = existsSync, realpath = realpathSync } = {}) {
+  const fresh = xdgStateHome(env, home);
+  const legacy = legacyDarwinStateHome(home);
+  // Symlinked legacy → new home: same directory, but keep the LITERAL legacy path
+  // as the state home so supervisorServiceHash() (which hashes the path) still
+  // finds the existing LaunchAgent; agent workspaces use the space-free path.
+  if (exists(legacy) && sameDir(legacy, fresh, realpath)) {
+    return { stateHome: legacy, runsRoot: join(fresh, 'agent-runs'), legacy: true };
+  }
+  if (exists(fresh) || !exists(legacy)) {
+    return { stateHome: fresh, runsRoot: join(fresh, 'agent-runs'), legacy: false };
+  }
+  return { stateHome: legacy, runsRoot: join(dirname(fresh), 'c8ctl-nano-agent-runs'), legacy: true };
+}
+
 /** The platform-default state home, ignoring any C8CTL_NANO_HOME override. */
 function defaultStateHome() {
   const home = homedir();
   switch (osPlatform()) {
     case 'darwin':
-      return join(home, 'Library', 'Application Support', 'c8ctl-nano');
+      return resolveDarwinStateLayout({ home }).stateHome;
     case 'win32':
       return join(
         process.env.LOCALAPPDATA || join(home, 'AppData', 'Local'),
         'c8ctl-nano',
       );
     default:
-      return join(process.env.XDG_DATA_HOME || join(home, '.local', 'share'), 'c8ctl-nano');
+      return xdgStateHome(process.env, home);
   }
+}
+
+/**
+ * Warning text when the agent-runs dir contains whitespace (issue #388), else
+ * null. Logged at worker and supervisor start.
+ */
+function agentRunsWhitespaceWarning(runsRoot = agentRunsRoot()) {
+  if (!/\s/.test(runsRoot)) return null;
+  return `agent workspaces dir "${runsRoot}" contains whitespace, which breaks many builds agents run there (configure scripts, make, MAVEN_OPTS, %20 in file URLs). Set C8CTL_NANO_HOME to a path without spaces (e.g. ~/.local/share/c8ctl-nano).`;
 }
 
 function getStateFile() {
@@ -6330,6 +6384,7 @@ function reapAgentContainers(engine, { maxAgeMs = 0, liveRunIds = new Set() } = 
 // Container-side provisioning (strong isolation) is a later increment.
 
 function agentRunsRoot() {
+  if (!process.env.C8CTL_NANO_HOME && osPlatform() === 'darwin') return resolveDarwinStateLayout().runsRoot;
   return join(getStateHome(), 'agent-runs');
 }
 
@@ -13547,6 +13602,7 @@ async function workAgent(req, flags, ctx) {
   try {
   syncWorkerLogTimestamps();
   const logger = getLogger();
+  { const w = agentRunsWhitespaceWarning(); if (w) logger.warn(w); }
   // The hire to run always comes from the positional profile. `--name` no longer
   // selects the hire (that was a footgun: `work reviewer --name coder` silently
   // ran `coder`); it now names THIS worker instance (see `workerName` below).
@@ -18800,6 +18856,7 @@ async function runSupervisorDaemon() {
   const dlogBoot = (msg) => {
     try { appendFileSync(daemonLogFile, `[${new Date().toISOString()}] ${msg}\n`); } catch { /* best effort */ }
   };
+  { const w = agentRunsWhitespaceWarning(); if (w) dlogBoot(`warning: ${w}`); }
   setLegacyPendingStopMirrorContendedHook((succ) => dlogBoot(`legacy pending-stop mirror contended: lock held by a live holder — skipped for successor pid ${succ} (intent file stays authoritative)`));
   setLegacyPendingStopMirrorErrorHook((succ, err) => dlogBoot(`legacy pending-stop mirror failed: could not acquire the lock (${err?.code || err?.message || 'filesystem error'}) — skipped for successor pid ${succ} (intent file stays authoritative)`));
   setLegacyPendingStopMirrorRecoveredHook((succ) => dlogBoot(`legacy pending-stop mirror recovered a crashed holder's lock for successor pid ${succ}`));
@@ -22211,7 +22268,7 @@ function launchdServiceTarget(uid, label) {
 // Curate the env a persistent service should inherit — enough to re-invoke the
 // CLI and locate its state, but NOT the whole SSH environment (which could bleed
 // short-lived tokens into a persistent plist/unit that outlives the session).
-const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME'];
+const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME'];
 function supervisorServiceEnv(env = process.env) {
   const out = {};
   for (const k of SUPERVISOR_SERVICE_ENV_KEYS) {
@@ -25993,6 +26050,8 @@ export {
   sshAutoInstallPolicy,
   serviceDirOverride,
   defaultStateHome,
+  resolveDarwinStateLayout,
+  agentRunsWhitespaceWarning,
   xmlEscape,
   supervisorServiceLabel,
   launchAgentPlistPath,

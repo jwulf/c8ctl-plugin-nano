@@ -515,7 +515,8 @@ NANO_AGENTIC_PROTOCOL=pipe c8ctl nano work coder
 NANO_AGENTIC_PERMISSION=escalate c8ctl nano work coder
 ```
 
-- `--protocol pipe|acp` (default `pipe`) selects the harness protocol.
+- `--protocol pipe|acp|decide` (default `pipe`) selects the harness protocol
+  (`decide`: see [Decision workers](#decision-workers---protocol-decide)).
   `NANO_AGENTIC_PROTOCOL` overrides it at work time (mirroring
   `NANO_AGENTIC_TERMINAL`).
 - `--permission yolo|escalate|filter` (default `yolo`) selects the ACP permission
@@ -625,6 +626,73 @@ c8ctl nano hire --name coder --rank senior --command 'copilot --acp --model gpt-
 (Equivalently, set a harness-specific env var with `--env` when the harness reads
 the model from its environment.) This is the seam the nano-workforce install
 script uses to route a detected model to each harness deterministically.
+
+### Decision workers (`--protocol decide`)
+
+Some tasks only need a judgement, not an agent: route a ticket, decide whether a
+plan is in scope, rate a severity. A role hired with `--protocol decide` answers
+each job with **one** `nano-coder --decide -` run (nano-coder ≥ the release with
+`--decide`; see its `docs/decisions.md`) instead of an agent loop: no workspace,
+no git, no AgentInstance, no result nudge. With a decision model such as
+`github-copilot/gpt-6-luna-decisions` a job takes a second or two.
+
+```bash
+c8ctl nano hire --name decider --rank decider --capabilities route \
+  --command nano-coder --model github-copilot/gpt-6-luna-decisions --protocol decide
+c8ctl nano work decider     # or: --auto, like any other worker
+```
+
+The worker runs `<command> <args> --model <model> --decide -` (no `--model` when
+the args already pick one), on the host only: `--protocol decide` doesn't combine
+with a container `--sandbox`.
+
+**The questions are the task's prompt.** Link a JSON file as the task's
+`linkName: prompt` resource (or put it in the prompt header):
+
+```json
+{
+  "stateVariables": ["ticket", "plan"],
+  "questions": {
+    "team": {"type": "choice", "instructions": "Which team should handle this?",
+             "criteria": {"billing": "Payments, refunds", "technical": "Product bugs"}},
+    "urgent": {"type": "predicate", "instructions": "Is the customer losing money right now?"},
+    "severity": {"type": "score", "instructions": "How badly is the customer affected?",
+                 "levels": ["cosmetic", "workaround", "blocked"]}
+  }
+}
+```
+
+**The state** the questions are decided on is, in order: the `decisionState`
+variable; else the variables named in the document's `stateVariables`; else the
+document's own `state`/`context`; else every job variable except harness plumbing
+(`io.nanobpm.*`, `prompt`, `appendPrompt`, `task`). Name the variables when the
+process carries anything large or irrelevant (the state is capped at 768 KiB).
+
+**The answers** are written to one variable, `decision` by default (set
+`decisionVariable` as a task header or variable to use another name, e.g. one per
+decision task in the same process):
+
+```json
+{"answers": {
+   "team": {"type": "choice", "choice": "billing", "confidence": 0.66,
+            "probabilities": {"billing": 0.83, "technical": 0.17}},
+   "urgent": {"type": "noul", "noul": 0.63},
+   "severity": {"type": "score", "score": 1.61, "level": "blocked", "confidence": 0.41,
+                "probabilities": {"cosmetic": 0.03, "workaround": 0.33, "blocked": 0.64}}},
+ "model": "github-copilot/gpt-6-luna-decisions", "attempts": 1}
+```
+
+Route on it with FEEL, sending low confidence or a refused question to a person:
+
+```
+=decision.answers.team.choice = "billing" and decision.answers.team.confidence >= 0.6
+=decision.answers.team.refused = true or decision.answers.team.confidence < 0.6
+```
+
+**Failures:** nano-coder's exit 1 (request failed, no valid answer, timeout) fails
+the job with a retry; exit 2 (the questions or state don't validate) and a prompt
+that isn't decision JSON fail it with **no retries**, so the modelling error
+surfaces as an incident at once.
 
 ### Live profile reload (no restart on `assign`)
 

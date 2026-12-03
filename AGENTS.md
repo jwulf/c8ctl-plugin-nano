@@ -53,6 +53,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (never `system prune`), age-gated, and skips in-flight run ids. Secrets are
   resolved by **name** (pluggable resolver; `host` only) and forwarded as
   `-e NAME` so values never hit argv/`docker inspect`.
+- **Decision workers (`protocol: decide`, `decide.mjs`).** A `decide` role answers
+  each job with one `<command> <args> --model <model> --decide -` run (`runDecideJob`):
+  the task prompt is nano-coder's decision JSON (plus our `stateVariables`), the
+  state is `decisionState` → `stateVariables` → the document's state → all non-plumbing
+  variables, and the answers land in ONE variable (`decisionVariable`, default
+  `decision`). No workspace/git/AgentInstance/nudge/empty-job guard. Exit 1 is
+  retryable; exit 2 and a non-JSON prompt fail with retries 0. Host only (a container
+  sandbox is refused at hire and work). Tests: `decide.test.mjs` (stub harness).
 - Harness **env** (non-secret startup config, e.g. permission toggles): a static
   `env` map on the profile (`hire --env NAME=VALUE`, repeatable), extended/
   overridden at work time (`work --env`). Applied on host + container; per-job

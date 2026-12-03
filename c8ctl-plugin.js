@@ -68,6 +68,7 @@ import { createInterface } from 'node:readline/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { createInterface as createReadline, cursorTo as rlCursorTo, moveCursor as rlMoveCursor, clearScreenDown as rlClearScreenDown } from 'node:readline';
 import { platformForHost } from './platforms.mjs';
+import { buildDecideRequest, decideArgs, interpretDecideRun } from './decide.mjs';
 import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
@@ -2328,7 +2329,9 @@ const TERMINAL_MODES = ['pipe', 'pty'];
 // `pipe` (the default floor) or `acp` (Agent Client Protocol, JSON-RPC over
 // stdio). Default is `pipe`; `acp` is opt-in per role. The ACP executor lands in
 // a downstream task — this seam only carries the schema/plumbing.
-const PROTOCOLS = ['pipe', 'acp'];
+// `decide`: answer the job with one `nano-coder --decide -` run (decide.mjs),
+// not an agent loop. Host only (sandbox none).
+const PROTOCOLS = ['pipe', 'acp', 'decide'];
 
 // #110: the ACP permission policy for a role. Only `yolo` (auto-allow-all) is
 // enforced today; `escalate`/`filter` are RESERVED pending nano-workforce#559
@@ -2976,6 +2979,10 @@ async function hireWorker(req, flags) {
     logger.warn(`Permission policy "${permission}" is RESERVED and NOT enforced in this build (pending nano-workforce#559): it does not gate anything today and effectively behaves like yolo (auto-allow all permission requests). The value is persisted as-is for forward-compatibility.`);
   }
 
+  if (protocol === 'decide' && CONTAINER_SANDBOXES.has(sandbox)) {
+    logger.error('--protocol decide runs nano-coder on the host; it does not combine with a container --sandbox.');
+    process.exit(1);
+  }
   if (CONTAINER_SANDBOXES.has(sandbox) && !image) {
     logger.error(`--sandbox ${sandbox} requires --image <ref> (the container image the agent runs in).`);
     process.exit(1);
@@ -11804,6 +11811,50 @@ export function providerTimeoutWarning(env, idleTimeoutMs) {
   return `configured harness provider timeout ${PROVIDER_TIMEOUT_ENV}=${raw}s is >= the worker idle budget (${ms}ms) — a hung model request will idle-kill the whole run instead of being retried inside the harness; lower it below ${Math.floor(ms / 1000)}s (derived default: ${deriveProviderTimeoutSecs(ms) ?? 'unset'}s)`;
 }
 
+/**
+ * Answer a job with one `nano-coder --decide -` run (`protocol: decide`,
+ * decide.mjs): the task prompt is the decision document, the job's variables
+ * supply its state, and the answers become one process variable. Returns how
+ * to settle: `{kind: 'complete', variables}`, `{kind: 'fail', fail: {errorMessage,
+ * retries, retryBackOff?}}` (retries 0 for input that can never validate), or
+ * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
+ */
+export async function runDecideJob(profile, job, opts = {}) {
+  const { envelope, args, env = {}, timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
+  const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
+  if (!req.ok) {
+    logger?.warn(`${logPrefix} decision input invalid — ${req.error}`);
+    return { kind: 'fail', fail: { errorMessage: req.error.slice(0, 2000), retries: 0 } };
+  }
+  const started = Date.now();
+  const run = await spawnCaptureOneShot({
+    command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
+    shell: true,
+    detached: process.platform !== 'win32',
+    env: { ...process.env, ...env, ...baseAgentEnv(profile, job) },
+    stdinData: req.input,
+    timeoutMs,
+    idleTimeoutMs,
+    recoveryWindowMs,
+    onTimeout: (child) => killTree(child),
+    abortSignal,
+  });
+  if (run.aborted) {
+    logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
+    return { kind: 'aborted' };
+  }
+  const outcome = interpretDecideRun(run, req.resultVariable);
+  const ms = Date.now() - started;
+  if (outcome.kind === 'complete') {
+    logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(outcome.variables[req.resultVariable]).slice(0, 500)}`);
+    return { kind: 'complete', variables: outcome.variables };
+  }
+  const retries = outcome.retryable ? retriesLeft : 0;
+  logger?.warn(`${logPrefix} decision failed after ${ms}ms — ${outcome.message}; retries left ${retries}`);
+  return { kind: 'fail', fail: { errorMessage: outcome.message.slice(0, 2000), retries, ...(outcome.retryable ? { retryBackOff: 15_000 } : {}) } };
+}
+
 function runAgentJob(profile, job, opts = {}) {
   const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, profileEnv = {}, gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
@@ -14679,6 +14730,9 @@ async function workAgent(req, flags, ctx) {
   // so the refusal covers that pipe-only executor too, not just the host (thread
   // 4118327651). `effectiveProtocol` is computed earlier (issue #289 review).
   const startupMismatch = detectProtocolMismatch({ command: profile.command, args: effectiveArgs, protocol: effectiveProtocol });
+  if (roleProtocol === 'decide' && isContainer) {
+    exitConfigError(logger, `Cannot work "${name}": protocol decide runs nano-coder on the host; it does not combine with sandbox ${sandbox}.`);
+  }
   if (startupMismatch) {
     // Non-restartable config failure: under the supervisor this must exit with
     // NANO_EXIT_CONFIG so the daemon stops retrying instead of restart-looping the
@@ -14875,6 +14929,31 @@ async function workAgent(req, flags, ctx) {
           effectiveHardCapMs !== hardCapMs
         ) {
           logger.info(`[${jobType}] job ${job.jobKey} liveness (envelope override) → idle timeout: ${effectiveIdleTimeoutMs}ms; recovery window: ${effectiveRecoveryWindowMs}ms; hard cap: ${effectiveHardCapMs > 0 ? `${effectiveHardCapMs}ms` : 'off'}`);
+        }
+
+        // Decision workers (protocol decide): one `nano-coder --decide -` run
+        // answers the job; no workspace, git, AgentInstance, result nudge or
+        // empty-job guard. The task prompt is the decision document.
+        if (roleProtocol === 'decide') {
+          const settlement = await runDecideJob(profile, job, {
+            envelope,
+            args: effectiveArgs,
+            env: {
+              ...providerTimeoutEnv(effectiveIdleTimeoutMs),
+              ...normalizeEnvMap(profileEnv),
+              ...normalizeEnvMap(envelope?.setup?.env),
+              ...resolved,
+            },
+            timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
+            idleTimeoutMs: effectiveIdleTimeoutMs,
+            recoveryWindowMs: effectiveRecoveryWindowMs,
+            abortSignal,
+            logger,
+            logPrefix: `[${jobType}] job ${job.jobKey}`,
+          });
+          if (settlement.kind === 'aborted') return;
+          if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
+          return settleJob.fail(settlement.fail);
         }
 
         const runId = randomUUID();
@@ -26225,7 +26304,7 @@ export const commands = {
       sandbox: { type: 'string', description: 'hire/work: execution sandbox none|docker|podman (default none). Containers isolate each job.' },
       image: { type: 'string', description: 'hire/work: container image the agent runs in (required for --sandbox docker|podman)' },
       terminal: { type: 'string', description: 'hire: live-terminal mode for this role — pty (full terminal, streamed + steerable on the relay lane) or pipe (default). NANO_AGENTIC_TERMINAL overrides at work time.' },
-      protocol: { type: 'string', description: 'hire: harness protocol pipe|acp (default pipe). acp drives the harness over ACP (JSON-RPC 2.0 over stdio) on the host executor (sandbox=none); container sandboxes (docker/podman) do NOT yet run ACP and are pipe-only today (--terminal pty is host-only; container ACP lands downstream). NANO_AGENTIC_PROTOCOL overrides at work time.' },
+      protocol: { type: 'string', description: 'hire: harness protocol pipe|acp|decide (default pipe). decide answers each job with one `nano-coder --decide -` run (the task prompt is the decision JSON; answers go to the `decision` variable). acp drives the harness over ACP (JSON-RPC 2.0 over stdio) on the host executor (sandbox=none); container sandboxes (docker/podman) do NOT yet run ACP and are pipe-only today (--terminal pty is host-only; container ACP lands downstream). NANO_AGENTIC_PROTOCOL overrides at work time.' },
       permission: { type: 'string', description: 'hire: ACP permission policy (default yolo). yolo auto-allows all permission requests. escalate|filter are RESERVED/not-yet-active in this build (pending nano-workforce#559): they are persisted but not enforced and effectively behave like yolo (auto-allow). NANO_AGENTIC_PERMISSION overrides at work time.' },
       env: { type: 'string', multiple: true, description: 'hire/work: static env var for the harness as NAME=VALUE (repeatable); persisted on hire, work extends/overrides. E.g. permission toggles.' },
       'secret-resolver': { type: 'string', description: 'work: secret resolver for task secretRefs (host = process env + <stateHome>/secrets.env; file or file:<path> = dotenv/JSON file; default host)' },
@@ -26414,7 +26493,7 @@ function printUsage() {
   console.log('  c8ctl nano unset <bin|model-dir>');
   console.log('  c8ctl nano config');
   console.log('  c8ctl nano update [--check]');
-  console.log('  c8ctl nano hire [--name <n>] [--rank <r>] [--command <c>] [--arg <switch> ...] [--model <m>] [--capabilities <a,b>] [--sandbox none|docker|podman] [--image <ref>] [--terminal pty|pipe] [--protocol pipe|acp] [--permission yolo|escalate|filter] [--env NAME=VALUE ...] [--list]');
+  console.log('  c8ctl nano hire [--name <n>] [--rank <r>] [--command <c>] [--arg <switch> ...] [--model <m>] [--capabilities <a,b>] [--sandbox none|docker|podman] [--image <ref>] [--terminal pty|pipe] [--protocol pipe|acp|decide] [--permission yolo|escalate|filter] [--env NAME=VALUE ...] [--list]');
   console.log('  c8ctl nano assign <profileName> <cap[,cap...]> [--name <n>] [--capabilities <a,b>]');
   console.log('  c8ctl nano work <profileName> [--auto [--auto-scope <p>]] [--arg <switch> ...] [--recovery-window <ms>] [--idle-timeout <ms>] [--job-timeout <ms>] [--poll-timeout <ms>] [--job-type <token> ...] [--sandbox none|docker|podman] [--image <ref>] [--env NAME=VALUE ...] [--secret-resolver host|file|file:<path>] [--min-free-mb <n>] [--clone-timeout <ms>] [--keep-runs] [--stream]');
   console.log('  c8ctl nano supervisor [start|install|uninstall|status|add|remove|restart|reload|reload-credentials|secret|stop|logs|attach] ... (manage many workers from one terminal)');
@@ -26461,7 +26540,7 @@ function printUsage() {
   console.log('  --sandbox <s>        hire/work: execution sandbox none|docker|podman (default none)');
   console.log('  --image <ref>        hire/work: container image the agent runs in (required for docker|podman)');
   console.log('  --terminal <m>       hire: live-terminal mode pty|pipe (default pipe); pty streams a steerable terminal on the relay lane');
-  console.log('  --protocol <p>       hire: harness protocol pipe|acp (default pipe); acp drives the harness over ACP (JSON-RPC/stdio) on the host executor (sandbox=none) — container sandboxes do not yet run ACP (pipe-only today; --terminal pty is host-only). NANO_AGENTIC_PROTOCOL overrides at work time');
+  console.log('  --protocol <p>       hire: harness protocol pipe|acp|decide (default pipe); decide answers each job with one `nano-coder --decide -` run; acp drives the harness over ACP (JSON-RPC/stdio) on the host executor (sandbox=none) — container sandboxes do not yet run ACP (pipe-only today; --terminal pty is host-only). NANO_AGENTIC_PROTOCOL overrides at work time');
   console.log('  --permission <p>     hire: ACP permission policy yolo|escalate|filter (default yolo); yolo auto-allows all requests. escalate|filter are RESERVED/not-yet-active (pending nano-workforce#559) — persisted but not enforced, effectively behave like yolo (auto-allow). NANO_AGENTIC_PERMISSION overrides at work time');
   console.log('  --env NAME=VALUE     hire/work: static env var for the harness (repeatable); persisted on hire, work extends/overrides');
   console.log('  --list               hire: list existing agent profiles instead of creating one');

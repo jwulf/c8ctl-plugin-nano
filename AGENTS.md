@@ -814,8 +814,9 @@ uploads an asset named exactly `PLATFORMS[].asset`.
 - **Bootstrapping a NEW platform package (one-time):** OIDC trusted publishing
   needs the package to already exist on npm, so a brand-new package name must be
   published once with a token before CI can take over. From a clean checkout
-  with the real binary assets in `./binaries` (download the rolling `binaries`
-  release, which only carries the new assets after the Nano BPM CI has run a
+  with the real binary assets in `./binaries` (download and verify them with
+  `scripts/fetch-binaries.sh jwulf/c8ctl-plugin-nano nanobpmn-binary.json ./binaries`,
+  the marker names a release only after the Nano BPM CI has run a
   tagged release):
   ```bash
   npm whoami                                     # be logged in (token/2FA)

@@ -2279,9 +2279,16 @@ shared by the build/publish scripts and the plugin's runtime resolution.
 ### Binary delivery contract (upstream CI)
 
 This repo never builds or references the private Nano BPM source. Instead, the
-upstream cross-compile pipeline uploads prebuilt binaries as assets on a rolling
-GitHub Release named **`binaries`** in this repo. The release workflow downloads
-them (`gh release download binaries`) and packs them into the platform packages.
+upstream cross-compile pipeline uploads prebuilt binaries, with a `SHA256SUMS`
+asset, to an IMMUTABLE release **`nanobpmn-v<version>`** in this repo and records
+that release in `nanobpmn-binary.json` (`"release"`). Each binary also has a
+Sigstore build-provenance attestation in `nanobpm/nano-bpm`. The release workflow
+runs `scripts/fetch-binaries.sh`, which downloads exactly that release and fails
+closed unless every file matches `SHA256SUMS` and `gh attestation verify <file>
+--repo nanobpm/nano-bpm` passes; it then packs them into the platform packages.
+Markers written before nanobpm/nano-bpm#2288 have no `release` and fall back to
+the legacy rolling
+GitHub Release named **`binaries`** (unverified).
 
 Each asset must be named exactly (see `PLATFORMS[].asset` in `platforms.mjs`):
 
@@ -2295,8 +2302,9 @@ nanobpm-gateway-rest-server-linux-armv6
 nanobpm-gateway-rest-server-win32-x64.exe
 ```
 
-The upstream job needs a token with `contents: write` on this repo and can upload
-with e.g. `gh release upload binaries <files> --clobber`.
+The upstream job authenticates with a short-lived GitHub App installation token
+(`contents: write` + `pull-requests: write` on this repo only) and never
+overwrites a published asset.
 
 ### What triggers a release
 

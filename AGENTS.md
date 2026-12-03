@@ -60,7 +60,10 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   variables, and the answers land in ONE variable (`decisionVariable`, default
   `decision`). No workspace/git/AgentInstance/nudge/empty-job guard. Exit 1 is
   retryable; exit 2 and a non-JSON prompt fail with retries 0. Host only (a container
-  sandbox is refused at hire and work). Tests: `decide.test.mjs` (stub harness).
+  sandbox is refused at hire and work). Under `--auto`, tasks with the property
+  `io.nanobpm.agentTask.protocol=decide` go only to decide workers, which take nothing
+  else (`scanAgentTaskLeaves(..., {protocol})`, threaded through `resolveAutoJobTypes`
+  and the supervisor reconcile `scan`). Tests: `decide.test.mjs` (stub harness).
 - Harness **env** (non-secret startup config, e.g. permission toggles): a static
   `env` map on the profile (`hire --env NAME=VALUE`, repeatable), extended/
   overridden at work time (`work --env`). Applied on host + container; per-job

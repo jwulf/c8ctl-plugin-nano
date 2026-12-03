@@ -4840,6 +4840,33 @@ function autoSubscribeOptOutElementIds(xml) {
   return serviceTaskElementIds(xml, AGENT_TASK_AUTO_SUBSCRIBE_PROP, serviceTaskOptsOutOfAutoSubscribe);
 }
 
+// Decision tasks: an external agent task authored with
+//
+//     <zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" />
+//
+// is answered by a `protocol: decide` worker (one `nano-coder --decide -` run,
+// decide.mjs). Under `--auto` a decide worker serves ONLY these tasks and every
+// other worker skips them, so neither runs the other's jobs.
+const AGENT_TASK_PROTOCOL_PROP = `${AGENT_TASK_NS}.protocol`;
+
+// True when `body` (a service task's inner XML) declares the decide protocol.
+function serviceTaskIsDecision(body) {
+  const src = String(body || '');
+  if (!src.includes(AGENT_TASK_PROTOCOL_PROP)) return false;
+  const propRe = /<(?:\w+:)?property(?=[\s/>])([^>]*?)\/?>/g;
+  let m;
+  while ((m = propRe.exec(src)) !== null) {
+    if (readXmlAttr(m[1], 'name') !== AGENT_TASK_PROTOCOL_PROP) continue;
+    if (readXmlAttr(m[1], 'value') === 'decide') return true;
+  }
+  return false;
+}
+
+// The set of service-task element ids in `xml` marked as decision tasks.
+function decisionTaskElementIds(xml) {
+  return serviceTaskElementIds(xml, AGENT_TASK_PROTOCOL_PROP, serviceTaskIsDecision);
+}
+
 // Scan one deployed BPMN document for its `--auto`-eligible *agent* task-definition
 // leaves: the subset of `@nanobpm/agentic` `demand.scanTaskDefinitions(xml)` leaves
 // that carry the single-convention external-agent marker (issue #235) — preferring
@@ -4849,7 +4876,9 @@ function autoSubscribeOptOutElementIds(xml) {
 // leaves in first-occurrence order. The published `scanTaskDefinitions` is INJECTED
 // so this stays a pure, synchronous function; `readDeployedAgentJobTypes` supplies
 // the real one from the lazily-imported demand surface (`agentic.mjs`).
-function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
+// `protocol` (the worker's harness protocol), when given, keeps only the leaves
+// that worker can run: decision tasks for `decide`, every other task otherwise.
+function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {}) {
   if (typeof scanTaskDefinitions !== 'function') {
     throw new TypeError(
       'scanAgentTaskLeaves: `scanTaskDefinitions` must be an injected function ' +
@@ -4859,6 +4888,7 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
   const src = String(xml || '');
   const externalIds = externalAgentElementIds(src);
   const optedOutIds = autoSubscribeOptOutElementIds(src);
+  const decisionIds = protocol === undefined ? null : decisionTaskElementIds(src);
   return scanTaskDefinitions(src)
     // A package-supplied boolean `leaf.external` is AUTHORITATIVE: `false` is not
     // the same as absent — it explicitly classifies the leaf as non-external, so
@@ -4868,6 +4898,7 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
     .filter((leaf) =>
       typeof leaf.external === 'boolean' ? leaf.external : externalIds.has(leaf.elementId))
     .filter((leaf) => !optedOutIds.has(leaf.elementId))
+    .filter((leaf) => decisionIds === null || decisionIds.has(leaf.elementId) === (protocol === 'decide'))
     .map((leaf) => ({ taskType: leaf.taskType, process: leaf.process }));
 }
 
@@ -4876,14 +4907,14 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
 // agent leaves, and return the distinct job types in first-occurrence order. An
 // optional `scope` narrows to one app/network — kept only when the leaf's
 // `bpmn:process` id equals or is prefixed by the scope string.
-async function readDeployedAgentJobTypes(reader, { scope = '' } = {}) {
+async function readDeployedAgentJobTypes(reader, { scope = '', protocol } = {}) {
   const { demand } = await import('./agentic.mjs');
   const keys = await reader.searchProcessDefinitionKeys();
   const seen = new Set();
   const out = [];
   for (const key of keys) {
     const xml = await reader.getProcessDefinitionXml(key);
-    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions)) {
+    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol })) {
       if (scope && !(leaf.process === scope || leaf.process.startsWith(scope))) continue;
       if (seen.has(leaf.taskType)) continue;
       seen.add(leaf.taskType);
@@ -5186,7 +5217,7 @@ async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl
 // with a clear error, so a stalled engine read settles the awaited promise
 // (KEEP the running set) instead of wedging the reconcile — and, via shutdown's
 // `await inFlightReconcile`, wedging `Ctrl-C`/SIGTERM.
-async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS } = {}) {
+async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS } = {}) {
   // Abort the read itself on timeout (not just stop awaiting it), so the
   // retrying fetch never keeps attempting in the background past the deadline
   // and overlaps the next crawl (PR #324 review).
@@ -5195,7 +5226,7 @@ async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl
     const reader = readerFactory
       ? await readerFactory({ signal: controller.signal })
       : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal });
-    return readDeployedAgentJobTypes(reader, { scope });
+    return readDeployedAgentJobTypes(reader, { scope, protocol });
   })();
   if (!(timeoutMs > 0)) return read;
   read.catch(() => {}); // a post-timeout abort rejection is expected, not unhandled
@@ -5589,6 +5620,7 @@ async function createSupervisorDeps(opts = {}) {
     workers = [],
     autoWorkerId,
     autoExtraTypes,
+    autoProtocol,
     agenticEndpoint,
     agenticConfig,
     scope = '',
@@ -5638,7 +5670,7 @@ async function createSupervisorDeps(opts = {}) {
   // caller may already hold one, and a test drives the crawl without a socket.
   const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl }));
   const reconcileReader = rt.makeReconcileReader(rawReader);
-  const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions);
+  const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol: autoProtocol });
   const logger = rt.asLogger(getLogger());
 
   const registry = await rt.Effect.runPromise(rt.makeRegistry());
@@ -14051,7 +14083,7 @@ async function workAgent(req, flags, ctx) {
   let jobTypes;
   if (autoMode) {
     try {
-      const autoTypes = await resolveAutoJobTypes({ restConfig, camunda, scope: autoScope });
+      const autoTypes = await resolveAutoJobTypes({ restConfig, camunda, scope: autoScope, protocol: roleProtocol });
       jobTypes = [...new Set([...autoTypes, ...extraJobTypes])];
     } catch (err) {
       if (isEngineAuthError(err)) {
@@ -14078,7 +14110,7 @@ async function workAgent(req, flags, ctx) {
     else if (deriveProviderTimeoutSecs(idleTimeoutMs) != null && !(PROVIDER_TIMEOUT_ENV in profileEnv)) logger.info(`  harness provider timeout: ${PROVIDER_TIMEOUT_ENV}=${deriveProviderTimeoutSecs(idleTimeoutMs)}s (derived from idle budget ${idleTimeoutMs}ms)`);
   }
   if (autoMode) {
-    logger.info(`  enrolment: --auto (zero-config engine read${autoScope ? `, scope "${autoScope}"` : ', all agent job types'}) — no capability gate; serves any deployed agent job on this engine.`);
+    logger.info(`  enrolment: --auto (zero-config engine read${autoScope ? `, scope "${autoScope}"` : ', all agent job types'}) — no capability gate; serves any deployed ${roleProtocol === 'decide' ? 'decision task (io.nanobpm.agentTask.protocol=decide)' : 'agent job except decision tasks'} on this engine.`);
   }
   const extraNote = extraJobTypes.length > 0 ? ` (${extraJobTypes.length} via --job-type)` : '';
   logger.info(`  listening on ${jobTypes.length} job type(s)${extraNote}: ${jobTypes.join('  ')}`);
@@ -16270,6 +16302,9 @@ async function workAgent(req, flags, ctx) {
     // extras through to be unioned into every reconcile write (else an explicit
     // subscription stops being served once reconcile succeeds).
     autoExtraTypes: autoMode && extraJobTypes.length > 0 ? extraJobTypes : undefined,
+    // Decision tasks go only to decide workers (and only decide workers' --auto
+    // set holds them): see AGENT_TASK_PROTOCOL_PROP.
+    autoProtocol: autoMode ? roleProtocol : undefined,
     scope: autoScope,
     // The ONE multiplexed host connection (issue #173): the runtime owns its
     // connect/reconnect/resync + teardown lifecycle. Omitted (undefined) when the

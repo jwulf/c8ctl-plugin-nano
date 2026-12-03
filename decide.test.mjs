@@ -135,3 +135,25 @@ test('runDecideJob: exit 1 is retryable, exit 2 and bad input are not', () => wi
   const s3 = await runDecideJob(profile(stub), job(), { envelope: { task: { prompt: 'not json' } } });
   assert.equal(s3.fail.retries, 0);
 }));
+
+// --auto: decision tasks (io.nanobpm.agentTask.protocol=decide) go only to
+// decide workers, and decide workers take nothing else.
+import { scanAgentTaskLeaves, readDeployedAgentJobTypes, resolveAutoJobTypes } from './c8ctl-plugin.js';
+import { demand } from './agentic.mjs';
+
+const AUTO_XML = `<?xml version="1.0"?><bpmn:definitions xmlns:bpmn="http://x" xmlns:zeebe="http://y"><bpmn:process id="app" isExecutable="true">
+<bpmn:serviceTask id="plan"><bpmn:extensionElements><zeebe:taskDefinition type="senior:plan" /><zeebe:agentDefinition agentType="external" /></bpmn:extensionElements></bpmn:serviceTask>
+<bpmn:serviceTask id="route"><bpmn:extensionElements><zeebe:taskDefinition type="decider:route" /><zeebe:agentDefinition agentType="external" /><zeebe:properties><zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" /></zeebe:properties></bpmn:extensionElements></bpmn:serviceTask>
+<bpmn:serviceTask id="inert"><bpmn:extensionElements><zeebe:taskDefinition type="decider:inert" /><zeebe:agentDefinition agentType="external" /><!-- <zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" /> --></bpmn:extensionElements></bpmn:serviceTask>
+</bpmn:process></bpmn:definitions>`;
+const types = (protocol) => scanAgentTaskLeaves(AUTO_XML, demand.scanTaskDefinitions, protocol === undefined ? undefined : { protocol }).map((l) => l.taskType);
+const memReader = { searchProcessDefinitionKeys: async () => ['1'], getProcessDefinitionXml: async () => AUTO_XML };
+
+test('--auto: a decide worker serves only decision tasks; other workers skip them', async () => {
+  assert.deepEqual(types('decide'), ['decider:route']);
+  assert.deepEqual(types('pipe'), ['senior:plan', 'decider:inert'], 'a commented-out marker does not count');
+  assert.deepEqual(types('acp'), ['senior:plan', 'decider:inert']);
+  assert.deepEqual(types(undefined), ['senior:plan', 'decider:route', 'decider:inert'], 'no protocol: unfiltered');
+  assert.deepEqual(await readDeployedAgentJobTypes(memReader, { protocol: 'decide' }), ['decider:route']);
+  assert.deepEqual(await resolveAutoJobTypes({ readerFactory: async () => memReader, protocol: 'pipe', timeoutMs: 0 }), ['senior:plan', 'decider:inert']);
+});

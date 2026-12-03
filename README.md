@@ -259,6 +259,10 @@ How it works and why it needs no wiring:
   of `--auto` with `<zeebe:property name="io.nanobpm.agentTask.autoSubscribe"
   value="false" />` — it is then served only by explicit `--job-type`/profile
   subscription.
+- **Protocol filter.** Decision tasks (`<zeebe:property
+  name="io.nanobpm.agentTask.protocol" value="decide" />`) are served only by
+  `--protocol decide` workers, which serve nothing else (see
+  [Decision workers](#decision-workers---protocol-decide)).
 - **One poller per agent job type, reconciled on change.** It opens one poller
   per agent job type and re-reads the engine periodically, adding pollers for
   newly deployed agent processes and draining pollers for undeployed ones — the
@@ -639,12 +643,27 @@ no git, no AgentInstance, no result nudge. With a decision model such as
 ```bash
 c8ctl nano hire --name decider --rank decider --capabilities route \
   --command nano-coder --model github-copilot/gpt-6-luna-decisions --protocol decide
-c8ctl nano work decider     # or: --auto, like any other worker
+c8ctl nano work decider          # by capability, or:
+c8ctl nano work decider --auto   # every decision task on the engine (see below)
 ```
 
 The worker runs `<command> <args> --model <model> --decide -` (no `--model` when
 the args already pick one), on the host only: `--protocol decide` doesn't combine
 with a container `--sandbox`.
+
+**Mark decision tasks** with a property, so `--auto` routes them correctly:
+
+```xml
+<zeebe:properties>
+  <zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" />
+</zeebe:properties>
+```
+
+Under `--auto`, a decide worker subscribes **only** to tasks carrying this
+property, and every other worker (pipe/ACP) skips them. Without the marker an
+`--auto` coding worker would run the decision JSON through an agent loop, and an
+`--auto` decide worker would fail every coding job. Capability or `--job-type`
+subscription is not filtered: it serves exactly the types it names.
 
 **The questions are the task's prompt.** Link a JSON file as the task's
 `linkName: prompt` resource (or put it in the prompt header):

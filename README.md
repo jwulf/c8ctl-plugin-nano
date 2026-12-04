@@ -2058,6 +2058,11 @@ Additionally every node gets:
 - `NANOBPMN_RF` — replication factor (default `1`)
 - `NANOBPMN_RAFT=1` — set automatically when `RF > 1` (or via `--raft`)
 - `NANOBPMN_DATA_DIR` — a per-node engine data directory
+- `NANOBPMN_CLUSTER_SECRET` — required by nanobpmn >= 0.16.0 on every node of a
+  multi-node cluster. `nano start <n>` (n > 1) generates a random 256-bit secret
+  once, stores it at `<state home>/cluster-secret` (mode 0600) and passes the same
+  value to every node, so restarts reuse it. Export your own
+  `NANOBPMN_CLUSTER_SECRET` before `nano start` to override it.
 - `NANOBPMN_DURABILITY=async` — set by default for throughput; override by
   exporting `NANOBPMN_DURABILITY` (e.g. `sync`) before `nano start`
 - `NANOBPMN_REPLICATE_ACTIVATION=digest` — set by default so activated-job

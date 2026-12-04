@@ -1312,6 +1312,58 @@ function isPidAlive(pid) {
   }
 }
 
+/**
+ * Multi-node cluster secret (issue #394). nanobpmn >= 0.16.0 refuses to start a
+ * gateway in a multi-node topology without NANOBPMN_CLUSTER_SECRET. Precedence:
+ * a user-exported NANOBPMN_CLUSTER_SECRET wins; otherwise a strong random
+ * secret is generated once and persisted (mode 0600) beside the cluster state,
+ * so stop/start/restart reuse it. Single-node clusters need none (returns the
+ * exported value, or null) and never generate a file.
+ */
+export const CLUSTER_SECRET_ENV = 'NANOBPMN_CLUSTER_SECRET';
+export function getClusterSecretFile() {
+  return join(getStateHome(), 'cluster-secret');
+}
+export function resolveClusterSecret({ nodeCount, env = process.env, file = getClusterSecretFile(), gen = () => randomBytes(32).toString('hex') } = {}) {
+  const exported = typeof env[CLUSTER_SECRET_ENV] === 'string' ? env[CLUSTER_SECRET_ENV].trim() : '';
+  if (exported) return { secret: exported, source: 'env' };
+  if (!(nodeCount > 1)) return { secret: null, source: 'none' };
+  if (existsSync(file)) {
+    try {
+      const saved = readFileSync(file, 'utf-8').trim();
+      if (saved) {
+        try { chmodSync(file, 0o600); } catch { /* best effort */ }
+        return { secret: saved, source: 'persisted' };
+      }
+    } catch { /* fall through and regenerate */ }
+  }
+  const secret = gen();
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${secret}\n`, { mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch { /* best effort */ }
+  return { secret, source: 'generated' };
+}
+
+/** Per-node env for a cluster node; every node gets the same cluster secret. */
+export function buildNodeEnv({ baseEnv = process.env, markers = {}, id, port, nodesEnv, partitions, rf, workspaceDir, consoleProfile, clusterSecret = null }) {
+  const env = {
+    ...baseEnv,
+    ...markers,
+    PORT: String(port),
+    NANOBPMN_NODE_ID: String(id),
+    NANOBPMN_NODES: nodesEnv,
+    NANOBPMN_PARTITIONS: String(partitions),
+    NANOBPMN_RF: String(rf),
+    NANOBPMN_DURABILITY: baseEnv.NANOBPMN_DURABILITY ?? 'async',
+    NANOBPMN_REPLICATE_ACTIVATION: baseEnv.NANOBPMN_REPLICATE_ACTIVATION ?? 'digest',
+    NANOBPMN_REPLICATION: baseEnv.NANOBPMN_REPLICATION ?? 'leader-durable',
+    NANOBPMN_WORKSPACE_DIR: workspaceDir,
+    NANOBPMN_CONSOLE: consoleProfile,
+  };
+  if (clusterSecret) env[CLUSTER_SECRET_ENV] = clusterSecret;
+  return env;
+}
+
 function readState() {
   const file = getStateFile();
   if (!existsSync(file)) return null;
@@ -1591,6 +1643,12 @@ async function startCluster(req) {
   logger.info(`Binary:    ${binary}`);
   logger.info(`Workspace: ${workspaceDir} (models/, workers/)`);
 
+  // Same secret on every node (required by nanobpmn >= 0.16.0 for multi-node).
+  const { secret: clusterSecret, source: secretSource } = resolveClusterSecret({ nodeCount });
+  if (secretSource === 'generated') logger.info(`Cluster secret: generated (${getClusterSecretFile()}, mode 0600)`);
+  else if (secretSource === 'persisted') logger.info(`Cluster secret: ${getClusterSecretFile()}`);
+  else if (secretSource === 'env') logger.info('Cluster secret: from exported NANOBPMN_CLUSTER_SECRET');
+
   const nodes = [];
   for (let id = 0; id < nodeCount; id++) {
     const port = ports[id];
@@ -1598,36 +1656,12 @@ async function startCluster(req) {
     const logFile = join(getLogDir(), `node-${id}.log`);
     if (!inMemory) mkdirSync(dataDir, { recursive: true });
 
-    const env = {
-      ...process.env,
-      // Launcher-identity + binary-provenance markers (after the process.env
-      // spread so the launcher's own values win over any inherited stale ones).
-      ...launcherMarkers,
-      PORT: String(port),
-      NANOBPMN_NODE_ID: String(id),
-      NANOBPMN_NODES: nodesEnv,
-      NANOBPMN_PARTITIONS: String(partitions),
-      NANOBPMN_RF: String(rf),
-      // Default to async durability (group-commit) for throughput; the user can
-      // override per the spread of process.env above by exporting
-      // NANOBPMN_DURABILITY (e.g. "sync") before running.
-      NANOBPMN_DURABILITY: process.env.NANOBPMN_DURABILITY ?? 'async',
-      // Replicate job activation as a digest by default so activated-job state
-      // is observable across the cluster; override by exporting
-      // NANOBPMN_REPLICATE_ACTIVATION (e.g. "off"/"full") before running.
-      NANOBPMN_REPLICATE_ACTIVATION:
-        process.env.NANOBPMN_REPLICATE_ACTIVATION ?? 'digest',
-      // Acknowledge writes once durable on the leader by default; override by
-      // exporting NANOBPMN_REPLICATION before running.
-      NANOBPMN_REPLICATION: process.env.NANOBPMN_REPLICATION ?? 'leader-durable',
-      // Shared, persistent authoring workspace (models + workers). Lives
-      // outside the per-node data dir so "nano clean" never wipes it.
-      NANOBPMN_WORKSPACE_DIR: workspaceDir,
-      // Runtime console profile (off | observe | studio). Default studio (full
-      // IDE); pass-through so --console or an inherited NANOBPMN_CONSOLE
-      // picks the observability-only or headless surface. See nano-bpm ADR 0035 §C.
-      NANOBPMN_CONSOLE: consoleProfile,
-    };
+    // Durability/replication defaults and the shared workspace/console are set
+    // in buildNodeEnv; exported NANOBPMN_* values override the defaults.
+    const env = buildNodeEnv({
+      markers: launcherMarkers, id, port, nodesEnv, partitions, rf,
+      workspaceDir, consoleProfile, clusterSecret,
+    });
     // Storage axis: an on-disk journal + read-model under the per-node data dir
     // (default), or a fully in-memory engine (in-memory journal + :memory: read
     // store) when --in-memory is set. In in-memory mode, scrub any inherited

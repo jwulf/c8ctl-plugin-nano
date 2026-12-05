@@ -68,6 +68,7 @@ import { createInterface } from 'node:readline/promises';
 import { StringDecoder } from 'node:string_decoder';
 import { createInterface as createReadline, cursorTo as rlCursorTo, moveCursor as rlMoveCursor, clearScreenDown as rlClearScreenDown } from 'node:readline';
 import { platformForHost } from './platforms.mjs';
+import { buildDecideRequest, decideArgs, interpretDecideRun } from './decide.mjs';
 import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
@@ -1311,6 +1312,58 @@ function isPidAlive(pid) {
   }
 }
 
+/**
+ * Multi-node cluster secret (issue #394). nanobpmn >= 0.16.0 refuses to start a
+ * gateway in a multi-node topology without NANOBPMN_CLUSTER_SECRET. Precedence:
+ * a user-exported NANOBPMN_CLUSTER_SECRET wins; otherwise a strong random
+ * secret is generated once and persisted (mode 0600) beside the cluster state,
+ * so stop/start/restart reuse it. Single-node clusters need none (returns the
+ * exported value, or null) and never generate a file.
+ */
+export const CLUSTER_SECRET_ENV = 'NANOBPMN_CLUSTER_SECRET';
+export function getClusterSecretFile() {
+  return join(getStateHome(), 'cluster-secret');
+}
+export function resolveClusterSecret({ nodeCount, env = process.env, file = getClusterSecretFile(), gen = () => randomBytes(32).toString('hex') } = {}) {
+  const exported = typeof env[CLUSTER_SECRET_ENV] === 'string' ? env[CLUSTER_SECRET_ENV].trim() : '';
+  if (exported) return { secret: exported, source: 'env' };
+  if (!(nodeCount > 1)) return { secret: null, source: 'none' };
+  if (existsSync(file)) {
+    try {
+      const saved = readFileSync(file, 'utf-8').trim();
+      if (saved) {
+        try { chmodSync(file, 0o600); } catch { /* best effort */ }
+        return { secret: saved, source: 'persisted' };
+      }
+    } catch { /* fall through and regenerate */ }
+  }
+  const secret = gen();
+  mkdirSync(dirname(file), { recursive: true });
+  writeFileSync(file, `${secret}\n`, { mode: 0o600 });
+  try { chmodSync(file, 0o600); } catch { /* best effort */ }
+  return { secret, source: 'generated' };
+}
+
+/** Per-node env for a cluster node; every node gets the same cluster secret. */
+export function buildNodeEnv({ baseEnv = process.env, markers = {}, id, port, nodesEnv, partitions, rf, workspaceDir, consoleProfile, clusterSecret = null }) {
+  const env = {
+    ...baseEnv,
+    ...markers,
+    PORT: String(port),
+    NANOBPMN_NODE_ID: String(id),
+    NANOBPMN_NODES: nodesEnv,
+    NANOBPMN_PARTITIONS: String(partitions),
+    NANOBPMN_RF: String(rf),
+    NANOBPMN_DURABILITY: baseEnv.NANOBPMN_DURABILITY ?? 'async',
+    NANOBPMN_REPLICATE_ACTIVATION: baseEnv.NANOBPMN_REPLICATE_ACTIVATION ?? 'digest',
+    NANOBPMN_REPLICATION: baseEnv.NANOBPMN_REPLICATION ?? 'leader-durable',
+    NANOBPMN_WORKSPACE_DIR: workspaceDir,
+    NANOBPMN_CONSOLE: consoleProfile,
+  };
+  if (clusterSecret) env[CLUSTER_SECRET_ENV] = clusterSecret;
+  return env;
+}
+
 function readState() {
   const file = getStateFile();
   if (!existsSync(file)) return null;
@@ -1590,6 +1643,12 @@ async function startCluster(req) {
   logger.info(`Binary:    ${binary}`);
   logger.info(`Workspace: ${workspaceDir} (models/, workers/)`);
 
+  // Same secret on every node (required by nanobpmn >= 0.16.0 for multi-node).
+  const { secret: clusterSecret, source: secretSource } = resolveClusterSecret({ nodeCount });
+  if (secretSource === 'generated') logger.info(`Cluster secret: generated (${getClusterSecretFile()}, mode 0600)`);
+  else if (secretSource === 'persisted') logger.info(`Cluster secret: ${getClusterSecretFile()}`);
+  else if (secretSource === 'env') logger.info('Cluster secret: from exported NANOBPMN_CLUSTER_SECRET');
+
   const nodes = [];
   for (let id = 0; id < nodeCount; id++) {
     const port = ports[id];
@@ -1597,36 +1656,12 @@ async function startCluster(req) {
     const logFile = join(getLogDir(), `node-${id}.log`);
     if (!inMemory) mkdirSync(dataDir, { recursive: true });
 
-    const env = {
-      ...process.env,
-      // Launcher-identity + binary-provenance markers (after the process.env
-      // spread so the launcher's own values win over any inherited stale ones).
-      ...launcherMarkers,
-      PORT: String(port),
-      NANOBPMN_NODE_ID: String(id),
-      NANOBPMN_NODES: nodesEnv,
-      NANOBPMN_PARTITIONS: String(partitions),
-      NANOBPMN_RF: String(rf),
-      // Default to async durability (group-commit) for throughput; the user can
-      // override per the spread of process.env above by exporting
-      // NANOBPMN_DURABILITY (e.g. "sync") before running.
-      NANOBPMN_DURABILITY: process.env.NANOBPMN_DURABILITY ?? 'async',
-      // Replicate job activation as a digest by default so activated-job state
-      // is observable across the cluster; override by exporting
-      // NANOBPMN_REPLICATE_ACTIVATION (e.g. "off"/"full") before running.
-      NANOBPMN_REPLICATE_ACTIVATION:
-        process.env.NANOBPMN_REPLICATE_ACTIVATION ?? 'digest',
-      // Acknowledge writes once durable on the leader by default; override by
-      // exporting NANOBPMN_REPLICATION before running.
-      NANOBPMN_REPLICATION: process.env.NANOBPMN_REPLICATION ?? 'leader-durable',
-      // Shared, persistent authoring workspace (models + workers). Lives
-      // outside the per-node data dir so "nano clean" never wipes it.
-      NANOBPMN_WORKSPACE_DIR: workspaceDir,
-      // Runtime console profile (off | observe | studio). Default studio (full
-      // IDE); pass-through so --console or an inherited NANOBPMN_CONSOLE
-      // picks the observability-only or headless surface. See nano-bpm ADR 0035 §C.
-      NANOBPMN_CONSOLE: consoleProfile,
-    };
+    // Durability/replication defaults and the shared workspace/console are set
+    // in buildNodeEnv; exported NANOBPMN_* values override the defaults.
+    const env = buildNodeEnv({
+      markers: launcherMarkers, id, port, nodesEnv, partitions, rf,
+      workspaceDir, consoleProfile, clusterSecret,
+    });
     // Storage axis: an on-disk journal + read-model under the per-node data dir
     // (default), or a fully in-memory engine (in-memory journal + :memory: read
     // store) when --in-memory is set. In in-memory mode, scrub any inherited
@@ -2328,7 +2363,9 @@ const TERMINAL_MODES = ['pipe', 'pty'];
 // `pipe` (the default floor) or `acp` (Agent Client Protocol, JSON-RPC over
 // stdio). Default is `pipe`; `acp` is opt-in per role. The ACP executor lands in
 // a downstream task — this seam only carries the schema/plumbing.
-const PROTOCOLS = ['pipe', 'acp'];
+// `decide`: answer the job with one `nano-coder --decide -` run (decide.mjs),
+// not an agent loop. Host only (sandbox none).
+const PROTOCOLS = ['pipe', 'acp', 'decide'];
 
 // #110: the ACP permission policy for a role. Only `yolo` (auto-allow-all) is
 // enforced today; `escalate`/`filter` are RESERVED pending nano-workforce#559
@@ -2976,6 +3013,10 @@ async function hireWorker(req, flags) {
     logger.warn(`Permission policy "${permission}" is RESERVED and NOT enforced in this build (pending nano-workforce#559): it does not gate anything today and effectively behaves like yolo (auto-allow all permission requests). The value is persisted as-is for forward-compatibility.`);
   }
 
+  if (protocol === 'decide' && CONTAINER_SANDBOXES.has(sandbox)) {
+    logger.error('--protocol decide runs nano-coder on the host; it does not combine with a container --sandbox.');
+    process.exit(1);
+  }
   if (CONTAINER_SANDBOXES.has(sandbox) && !image) {
     logger.error(`--sandbox ${sandbox} requires --image <ref> (the container image the agent runs in).`);
     process.exit(1);
@@ -4833,6 +4874,33 @@ function autoSubscribeOptOutElementIds(xml) {
   return serviceTaskElementIds(xml, AGENT_TASK_AUTO_SUBSCRIBE_PROP, serviceTaskOptsOutOfAutoSubscribe);
 }
 
+// Decision tasks: an external agent task authored with
+//
+//     <zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" />
+//
+// is answered by a `protocol: decide` worker (one `nano-coder --decide -` run,
+// decide.mjs). Under `--auto` a decide worker serves ONLY these tasks and every
+// other worker skips them, so neither runs the other's jobs.
+const AGENT_TASK_PROTOCOL_PROP = `${AGENT_TASK_NS}.protocol`;
+
+// True when `body` (a service task's inner XML) declares the decide protocol.
+function serviceTaskIsDecision(body) {
+  const src = String(body || '');
+  if (!src.includes(AGENT_TASK_PROTOCOL_PROP)) return false;
+  const propRe = /<(?:\w+:)?property(?=[\s/>])([^>]*?)\/?>/g;
+  let m;
+  while ((m = propRe.exec(src)) !== null) {
+    if (readXmlAttr(m[1], 'name') !== AGENT_TASK_PROTOCOL_PROP) continue;
+    if (readXmlAttr(m[1], 'value') === 'decide') return true;
+  }
+  return false;
+}
+
+// The set of service-task element ids in `xml` marked as decision tasks.
+function decisionTaskElementIds(xml) {
+  return serviceTaskElementIds(xml, AGENT_TASK_PROTOCOL_PROP, serviceTaskIsDecision);
+}
+
 // Scan one deployed BPMN document for its `--auto`-eligible *agent* task-definition
 // leaves: the subset of `@nanobpm/agentic` `demand.scanTaskDefinitions(xml)` leaves
 // that carry the single-convention external-agent marker (issue #235) — preferring
@@ -4842,7 +4910,9 @@ function autoSubscribeOptOutElementIds(xml) {
 // leaves in first-occurrence order. The published `scanTaskDefinitions` is INJECTED
 // so this stays a pure, synchronous function; `readDeployedAgentJobTypes` supplies
 // the real one from the lazily-imported demand surface (`agentic.mjs`).
-function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
+// `protocol` (the worker's harness protocol), when given, keeps only the leaves
+// that worker can run: decision tasks for `decide`, every other task otherwise.
+function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {}) {
   if (typeof scanTaskDefinitions !== 'function') {
     throw new TypeError(
       'scanAgentTaskLeaves: `scanTaskDefinitions` must be an injected function ' +
@@ -4852,6 +4922,7 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
   const src = String(xml || '');
   const externalIds = externalAgentElementIds(src);
   const optedOutIds = autoSubscribeOptOutElementIds(src);
+  const decisionIds = protocol === undefined ? null : decisionTaskElementIds(src);
   return scanTaskDefinitions(src)
     // A package-supplied boolean `leaf.external` is AUTHORITATIVE: `false` is not
     // the same as absent — it explicitly classifies the leaf as non-external, so
@@ -4861,6 +4932,7 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
     .filter((leaf) =>
       typeof leaf.external === 'boolean' ? leaf.external : externalIds.has(leaf.elementId))
     .filter((leaf) => !optedOutIds.has(leaf.elementId))
+    .filter((leaf) => decisionIds === null || decisionIds.has(leaf.elementId) === (protocol === 'decide'))
     .map((leaf) => ({ taskType: leaf.taskType, process: leaf.process }));
 }
 
@@ -4869,14 +4941,14 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions) {
 // agent leaves, and return the distinct job types in first-occurrence order. An
 // optional `scope` narrows to one app/network — kept only when the leaf's
 // `bpmn:process` id equals or is prefixed by the scope string.
-async function readDeployedAgentJobTypes(reader, { scope = '' } = {}) {
+async function readDeployedAgentJobTypes(reader, { scope = '', protocol } = {}) {
   const { demand } = await import('./agentic.mjs');
   const keys = await reader.searchProcessDefinitionKeys();
   const seen = new Set();
   const out = [];
   for (const key of keys) {
     const xml = await reader.getProcessDefinitionXml(key);
-    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions)) {
+    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol })) {
       if (scope && !(leaf.process === scope || leaf.process.startsWith(scope))) continue;
       if (seen.has(leaf.taskType)) continue;
       seen.add(leaf.taskType);
@@ -5179,7 +5251,7 @@ async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl
 // with a clear error, so a stalled engine read settles the awaited promise
 // (KEEP the running set) instead of wedging the reconcile — and, via shutdown's
 // `await inFlightReconcile`, wedging `Ctrl-C`/SIGTERM.
-async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS } = {}) {
+async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS } = {}) {
   // Abort the read itself on timeout (not just stop awaiting it), so the
   // retrying fetch never keeps attempting in the background past the deadline
   // and overlaps the next crawl (PR #324 review).
@@ -5188,7 +5260,7 @@ async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl
     const reader = readerFactory
       ? await readerFactory({ signal: controller.signal })
       : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal });
-    return readDeployedAgentJobTypes(reader, { scope });
+    return readDeployedAgentJobTypes(reader, { scope, protocol });
   })();
   if (!(timeoutMs > 0)) return read;
   read.catch(() => {}); // a post-timeout abort rejection is expected, not unhandled
@@ -5582,6 +5654,7 @@ async function createSupervisorDeps(opts = {}) {
     workers = [],
     autoWorkerId,
     autoExtraTypes,
+    autoProtocol,
     agenticEndpoint,
     agenticConfig,
     scope = '',
@@ -5631,7 +5704,7 @@ async function createSupervisorDeps(opts = {}) {
   // caller may already hold one, and a test drives the crawl without a socket.
   const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl }));
   const reconcileReader = rt.makeReconcileReader(rawReader);
-  const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions);
+  const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol: autoProtocol });
   const logger = rt.asLogger(getLogger());
 
   const registry = await rt.Effect.runPromise(rt.makeRegistry());
@@ -11804,6 +11877,50 @@ export function providerTimeoutWarning(env, idleTimeoutMs) {
   return `configured harness provider timeout ${PROVIDER_TIMEOUT_ENV}=${raw}s is >= the worker idle budget (${ms}ms) — a hung model request will idle-kill the whole run instead of being retried inside the harness; lower it below ${Math.floor(ms / 1000)}s (derived default: ${deriveProviderTimeoutSecs(ms) ?? 'unset'}s)`;
 }
 
+/**
+ * Answer a job with one `nano-coder --decide -` run (`protocol: decide`,
+ * decide.mjs): the task prompt is the decision document, the job's variables
+ * supply its state, and the answers become one process variable. Returns how
+ * to settle: `{kind: 'complete', variables}`, `{kind: 'fail', fail: {errorMessage,
+ * retries, retryBackOff?}}` (retries 0 for input that can never validate), or
+ * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
+ */
+export async function runDecideJob(profile, job, opts = {}) {
+  const { envelope, args, env = {}, timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
+  const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
+  if (!req.ok) {
+    logger?.warn(`${logPrefix} decision input invalid — ${req.error}`);
+    return { kind: 'fail', fail: { errorMessage: req.error.slice(0, 2000), retries: 0 } };
+  }
+  const started = Date.now();
+  const run = await spawnCaptureOneShot({
+    command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
+    shell: true,
+    detached: process.platform !== 'win32',
+    env: { ...process.env, ...env, ...baseAgentEnv(profile, job) },
+    stdinData: req.input,
+    timeoutMs,
+    idleTimeoutMs,
+    recoveryWindowMs,
+    onTimeout: (child) => killTree(child),
+    abortSignal,
+  });
+  if (run.aborted) {
+    logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
+    return { kind: 'aborted' };
+  }
+  const outcome = interpretDecideRun(run, req.resultVariable);
+  const ms = Date.now() - started;
+  if (outcome.kind === 'complete') {
+    logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(outcome.variables[req.resultVariable]).slice(0, 500)}`);
+    return { kind: 'complete', variables: outcome.variables };
+  }
+  const retries = outcome.retryable ? retriesLeft : 0;
+  logger?.warn(`${logPrefix} decision failed after ${ms}ms — ${outcome.message}; retries left ${retries}`);
+  return { kind: 'fail', fail: { errorMessage: outcome.message.slice(0, 2000), retries, ...(outcome.retryable ? { retryBackOff: 15_000 } : {}) } };
+}
+
 function runAgentJob(profile, job, opts = {}) {
   const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, profileEnv = {}, gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
@@ -14000,7 +14117,7 @@ async function workAgent(req, flags, ctx) {
   let jobTypes;
   if (autoMode) {
     try {
-      const autoTypes = await resolveAutoJobTypes({ restConfig, camunda, scope: autoScope });
+      const autoTypes = await resolveAutoJobTypes({ restConfig, camunda, scope: autoScope, protocol: roleProtocol });
       jobTypes = [...new Set([...autoTypes, ...extraJobTypes])];
     } catch (err) {
       if (isEngineAuthError(err)) {
@@ -14027,7 +14144,7 @@ async function workAgent(req, flags, ctx) {
     else if (deriveProviderTimeoutSecs(idleTimeoutMs) != null && !(PROVIDER_TIMEOUT_ENV in profileEnv)) logger.info(`  harness provider timeout: ${PROVIDER_TIMEOUT_ENV}=${deriveProviderTimeoutSecs(idleTimeoutMs)}s (derived from idle budget ${idleTimeoutMs}ms)`);
   }
   if (autoMode) {
-    logger.info(`  enrolment: --auto (zero-config engine read${autoScope ? `, scope "${autoScope}"` : ', all agent job types'}) — no capability gate; serves any deployed agent job on this engine.`);
+    logger.info(`  enrolment: --auto (zero-config engine read${autoScope ? `, scope "${autoScope}"` : ', all agent job types'}) — no capability gate; serves any deployed ${roleProtocol === 'decide' ? 'decision task (io.nanobpm.agentTask.protocol=decide)' : 'agent job except decision tasks'} on this engine.`);
   }
   const extraNote = extraJobTypes.length > 0 ? ` (${extraJobTypes.length} via --job-type)` : '';
   logger.info(`  listening on ${jobTypes.length} job type(s)${extraNote}: ${jobTypes.join('  ')}`);
@@ -14679,6 +14796,9 @@ async function workAgent(req, flags, ctx) {
   // so the refusal covers that pipe-only executor too, not just the host (thread
   // 4118327651). `effectiveProtocol` is computed earlier (issue #289 review).
   const startupMismatch = detectProtocolMismatch({ command: profile.command, args: effectiveArgs, protocol: effectiveProtocol });
+  if (roleProtocol === 'decide' && isContainer) {
+    exitConfigError(logger, `Cannot work "${name}": protocol decide runs nano-coder on the host; it does not combine with sandbox ${sandbox}.`);
+  }
   if (startupMismatch) {
     // Non-restartable config failure: under the supervisor this must exit with
     // NANO_EXIT_CONFIG so the daemon stops retrying instead of restart-looping the
@@ -14875,6 +14995,31 @@ async function workAgent(req, flags, ctx) {
           effectiveHardCapMs !== hardCapMs
         ) {
           logger.info(`[${jobType}] job ${job.jobKey} liveness (envelope override) → idle timeout: ${effectiveIdleTimeoutMs}ms; recovery window: ${effectiveRecoveryWindowMs}ms; hard cap: ${effectiveHardCapMs > 0 ? `${effectiveHardCapMs}ms` : 'off'}`);
+        }
+
+        // Decision workers (protocol decide): one `nano-coder --decide -` run
+        // answers the job; no workspace, git, AgentInstance, result nudge or
+        // empty-job guard. The task prompt is the decision document.
+        if (roleProtocol === 'decide') {
+          const settlement = await runDecideJob(profile, job, {
+            envelope,
+            args: effectiveArgs,
+            env: {
+              ...providerTimeoutEnv(effectiveIdleTimeoutMs),
+              ...normalizeEnvMap(profileEnv),
+              ...normalizeEnvMap(envelope?.setup?.env),
+              ...resolved,
+            },
+            timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
+            idleTimeoutMs: effectiveIdleTimeoutMs,
+            recoveryWindowMs: effectiveRecoveryWindowMs,
+            abortSignal,
+            logger,
+            logPrefix: `[${jobType}] job ${job.jobKey}`,
+          });
+          if (settlement.kind === 'aborted') return;
+          if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
+          return settleJob.fail(settlement.fail);
         }
 
         const runId = randomUUID();
@@ -16191,6 +16336,9 @@ async function workAgent(req, flags, ctx) {
     // extras through to be unioned into every reconcile write (else an explicit
     // subscription stops being served once reconcile succeeds).
     autoExtraTypes: autoMode && extraJobTypes.length > 0 ? extraJobTypes : undefined,
+    // Decision tasks go only to decide workers (and only decide workers' --auto
+    // set holds them): see AGENT_TASK_PROTOCOL_PROP.
+    autoProtocol: autoMode ? roleProtocol : undefined,
     scope: autoScope,
     // The ONE multiplexed host connection (issue #173): the runtime owns its
     // connect/reconnect/resync + teardown lifecycle. Omitted (undefined) when the
@@ -26225,7 +26373,7 @@ export const commands = {
       sandbox: { type: 'string', description: 'hire/work: execution sandbox none|docker|podman (default none). Containers isolate each job.' },
       image: { type: 'string', description: 'hire/work: container image the agent runs in (required for --sandbox docker|podman)' },
       terminal: { type: 'string', description: 'hire: live-terminal mode for this role — pty (full terminal, streamed + steerable on the relay lane) or pipe (default). NANO_AGENTIC_TERMINAL overrides at work time.' },
-      protocol: { type: 'string', description: 'hire: harness protocol pipe|acp (default pipe). acp drives the harness over ACP (JSON-RPC 2.0 over stdio) on the host executor (sandbox=none); container sandboxes (docker/podman) do NOT yet run ACP and are pipe-only today (--terminal pty is host-only; container ACP lands downstream). NANO_AGENTIC_PROTOCOL overrides at work time.' },
+      protocol: { type: 'string', description: 'hire: harness protocol pipe|acp|decide (default pipe). decide answers each job with one `nano-coder --decide -` run (the task prompt is the decision JSON; answers go to the `decision` variable). acp drives the harness over ACP (JSON-RPC 2.0 over stdio) on the host executor (sandbox=none); container sandboxes (docker/podman) do NOT yet run ACP and are pipe-only today (--terminal pty is host-only; container ACP lands downstream). NANO_AGENTIC_PROTOCOL overrides at work time.' },
       permission: { type: 'string', description: 'hire: ACP permission policy (default yolo). yolo auto-allows all permission requests. escalate|filter are RESERVED/not-yet-active in this build (pending nano-workforce#559): they are persisted but not enforced and effectively behave like yolo (auto-allow). NANO_AGENTIC_PERMISSION overrides at work time.' },
       env: { type: 'string', multiple: true, description: 'hire/work: static env var for the harness as NAME=VALUE (repeatable); persisted on hire, work extends/overrides. E.g. permission toggles.' },
       'secret-resolver': { type: 'string', description: 'work: secret resolver for task secretRefs (host = process env + <stateHome>/secrets.env; file or file:<path> = dotenv/JSON file; default host)' },
@@ -26414,7 +26562,7 @@ function printUsage() {
   console.log('  c8ctl nano unset <bin|model-dir>');
   console.log('  c8ctl nano config');
   console.log('  c8ctl nano update [--check]');
-  console.log('  c8ctl nano hire [--name <n>] [--rank <r>] [--command <c>] [--arg <switch> ...] [--model <m>] [--capabilities <a,b>] [--sandbox none|docker|podman] [--image <ref>] [--terminal pty|pipe] [--protocol pipe|acp] [--permission yolo|escalate|filter] [--env NAME=VALUE ...] [--list]');
+  console.log('  c8ctl nano hire [--name <n>] [--rank <r>] [--command <c>] [--arg <switch> ...] [--model <m>] [--capabilities <a,b>] [--sandbox none|docker|podman] [--image <ref>] [--terminal pty|pipe] [--protocol pipe|acp|decide] [--permission yolo|escalate|filter] [--env NAME=VALUE ...] [--list]');
   console.log('  c8ctl nano assign <profileName> <cap[,cap...]> [--name <n>] [--capabilities <a,b>]');
   console.log('  c8ctl nano work <profileName> [--auto [--auto-scope <p>]] [--arg <switch> ...] [--recovery-window <ms>] [--idle-timeout <ms>] [--job-timeout <ms>] [--poll-timeout <ms>] [--job-type <token> ...] [--sandbox none|docker|podman] [--image <ref>] [--env NAME=VALUE ...] [--secret-resolver host|file|file:<path>] [--min-free-mb <n>] [--clone-timeout <ms>] [--keep-runs] [--stream]');
   console.log('  c8ctl nano supervisor [start|install|uninstall|status|add|remove|restart|reload|reload-credentials|secret|stop|logs|attach] ... (manage many workers from one terminal)');
@@ -26461,7 +26609,7 @@ function printUsage() {
   console.log('  --sandbox <s>        hire/work: execution sandbox none|docker|podman (default none)');
   console.log('  --image <ref>        hire/work: container image the agent runs in (required for docker|podman)');
   console.log('  --terminal <m>       hire: live-terminal mode pty|pipe (default pipe); pty streams a steerable terminal on the relay lane');
-  console.log('  --protocol <p>       hire: harness protocol pipe|acp (default pipe); acp drives the harness over ACP (JSON-RPC/stdio) on the host executor (sandbox=none) — container sandboxes do not yet run ACP (pipe-only today; --terminal pty is host-only). NANO_AGENTIC_PROTOCOL overrides at work time');
+  console.log('  --protocol <p>       hire: harness protocol pipe|acp|decide (default pipe); decide answers each job with one `nano-coder --decide -` run; acp drives the harness over ACP (JSON-RPC/stdio) on the host executor (sandbox=none) — container sandboxes do not yet run ACP (pipe-only today; --terminal pty is host-only). NANO_AGENTIC_PROTOCOL overrides at work time');
   console.log('  --permission <p>     hire: ACP permission policy yolo|escalate|filter (default yolo); yolo auto-allows all requests. escalate|filter are RESERVED/not-yet-active (pending nano-workforce#559) — persisted but not enforced, effectively behave like yolo (auto-allow). NANO_AGENTIC_PERMISSION overrides at work time');
   console.log('  --env NAME=VALUE     hire/work: static env var for the harness (repeatable); persisted on hire, work extends/overrides');
   console.log('  --list               hire: list existing agent profiles instead of creating one');

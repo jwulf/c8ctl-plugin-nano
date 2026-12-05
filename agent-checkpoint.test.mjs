@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -994,7 +994,7 @@ test('createGitRunner is cancellable: an aborted signal fails ops fast without t
   } finally { f.cleanup(); }
 });
 
-test('createGitRunner rechecks the signal after wiring handlers: a race-landed abort tears the child down (issue: abort race)', async () => {
+test('createGitRunner rechecks the signal after wiring handlers: a race-landed abort tears the child down (issue: abort race)', { skip: process.platform === 'win32' && 'POSIX-only: Windows kills via child.kill, not a process-group process.kill' }, async () => {
   const f = fixture();
   try {
     const { dir } = f.clone('c');
@@ -1009,13 +1009,24 @@ test('createGitRunner rechecks the signal after wiring handlers: a race-landed a
       addEventListener() {},
       removeEventListener() {},
     };
-    const git = createGitRunner({ cwd: dir, env: ENV, signal });
-    const r = await git(['rev-parse', '--verify', 'HEAD']);
-    // Without the recheck the op would spawn and run to its normal timeout; with it the
-    // child is torn down at once and the result carries the abort marker.
-    assert.match(r.stderr, /\[aborted\]/);
-    assert.notEqual(r.status, 0);
-    assert.equal(reads, 2, 'exactly the entry guard + the post-registration recheck read the signal');
+    // Issue #401: this test used to fail intermittently in CI (Node 22) with
+    // `status === 0` despite the `[aborted]` marker. Root cause was in the PRODUCT:
+    // the recheck's SIGTERM races the child's own exit, and a fast `rev-parse` that
+    // exits 0 before the signal lands was reported as success. Pin that losing
+    // interleaving deterministically: stub `process.kill` so the group SIGTERM/SIGKILL
+    // never reach the child, which therefore ALWAYS exits 0 on its own. The runner must
+    // still report the op as aborted (never status 0).
+    const kills = [];
+    const killMock = mock.method(process, 'kill', (pid, sig) => { kills.push([pid, sig]); return true; });
+    try {
+      const git = createGitRunner({ cwd: dir, env: ENV, signal, killGraceMs: 10 });
+      const r = await git(['rev-parse', '--verify', 'HEAD']);
+      assert.ok(kills.some(([pid, sig]) => pid < 0 && sig === 'SIGTERM'), 'the recheck must signal the child group');
+      assert.match(r.stdout, /^[0-9a-f]{40}/, 'the child ran to completion (won the race)');
+      assert.match(r.stderr, /\[aborted\]/);
+      assert.equal(r.status, null, 'an aborted op never reports success, even when the child exited 0 first');
+      assert.equal(reads, 2, 'exactly the entry guard + the post-registration recheck read the signal');
+    } finally { killMock.mock.restore(); }
   } finally { f.cleanup(); }
 });
 

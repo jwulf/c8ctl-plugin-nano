@@ -434,7 +434,7 @@ test('guard (#399): idle-monitor tests never wait on real time', () => {
   const offenders = self.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => realTimer.test(l));
   assert.deepEqual(offenders, [], 'idle-monitor.test.mjs must step time with the mocked clock, never sleep on real timers');
   for (const { title, body } of testBlocks(self)) {
-    if (!/createIdleLivenessMonitor|runSeqMonitor/.test(body) || /^guard/.test(title)) continue;
+    if (!/createIdleLivenessMonitor|runSeqMonitor|\bmonitor\(/.test(body) || /^guard/.test(title)) continue;
     assert.match(body, /useClock\(t\)|runSeqMonitor\(t,/, `test "${title}" must enable the mocked clock`);
   }
 

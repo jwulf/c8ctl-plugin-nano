@@ -994,7 +994,7 @@ test('createGitRunner is cancellable: an aborted signal fails ops fast without t
   } finally { f.cleanup(); }
 });
 
-test('createGitRunner rechecks the signal after wiring handlers: a race-landed abort tears the child down (issue: abort race)', async () => {
+test('createGitRunner rechecks the signal after wiring handlers: a race-landed abort tears the child down (issue: abort race)', { skip: process.platform === 'win32' && 'POSIX-only: Windows kills via child.kill, not a process-group process.kill' }, async () => {
   const f = fixture();
   try {
     const { dir } = f.clone('c');

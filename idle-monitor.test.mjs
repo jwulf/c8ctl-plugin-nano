@@ -430,17 +430,19 @@ const REAL_TIME_ALLOWLIST = [/survives a real silent subtree/];
 test('guard (#399): idle-monitor tests never wait on real time', () => {
   const self = readFileSync(new URL(import.meta.url), 'utf8');
   // Build the needles so this guard's own source does not match them.
-  const realTimer = new RegExp(['set', 'Timeout\\(|set', 'Interval\\(|set', 'Immediate\\(|timers/', 'promises'].join(''));
-  const offenders = self.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => realTimer.test(l));
+  // `\s*` before `(` also covers a space or line break between the timer name and its call paren, so
+  // scan the whole source and report the line each match starts on.
+  const realTimer = new RegExp(['\\bset', '(?:Timeout|Interval|Immediate)\\s*\\(|timers/', 'promises'].join(''), 'g');
+  const offenders = [...self.matchAll(realTimer)].map((m) => [self.slice(0, m.index).split('\n').length, m[0]]);
   assert.deepEqual(offenders, [], 'idle-monitor.test.mjs must step time with the mocked clock, never sleep on real timers');
   for (const { title, body } of testBlocks(self)) {
-    if (!/createIdleLivenessMonitor|runSeqMonitor|\bmonitor\(/.test(body) || /^guard/.test(title)) continue;
-    assert.match(body, /useClock\(t\)|runSeqMonitor\(t,/, `test "${title}" must enable the mocked clock`);
+    if (!/createIdleLivenessMonitor|runSeqMonitor|\bmonitor\s*\(/.test(body) || /^guard/.test(title)) continue;
+    assert.match(body, /useClock\s*\(\s*t\s*\)|runSeqMonitor\s*\(\s*t\s*,/, `test "${title}" must enable the mocked clock`);
   }
 
   const other = readFileSync(new URL('./agent-workers.test.mjs', import.meta.url), 'utf8');
   for (const { title, body } of testBlocks(other)) {
-    if (!/createIdleLivenessMonitor\(/.test(body)) continue;
+    if (!/createIdleLivenessMonitor\s*\(/.test(body)) continue;
     assert.ok(
       REAL_TIME_ALLOWLIST.some((re) => re.test(title)),
       `agent-workers.test.mjs test "${title}" drives createIdleLivenessMonitor; move it to idle-monitor.test.mjs on mocked timers (issue #399)`,

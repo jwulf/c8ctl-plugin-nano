@@ -5728,7 +5728,7 @@ test('createIdleLivenessMonitor treats a CPU regression as progress (busy descen
     onIdleKill: () => { killed += 1; },
   });
   mon.arm();
-  await new Promise((r) => setTimeout(r, 60)); // baseline + the regression probe
+  await new Promise((r) => setTimeout(r, 50)); // baseline (20ms) + the regression probe (40ms); mid-window, before the 60ms kill probe (nano-bpm #2527)
   assert.equal(killed, 0, 'a CPU regression (descendant exit) is not treated as a stall');
   await new Promise((r) => setTimeout(r, 80)); // now CPU holds flat → true stall
   mon.stop();

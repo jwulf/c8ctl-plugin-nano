@@ -86,19 +86,14 @@ jobs:
           echo "NODE_AUTH_TOKEN=" >> "$GITHUB_ENV"
           echo "node $(node --version) / npm $(npm --version)"
 
-      - name: Download prebuilt binaries
+      - name: Download and verify prebuilt binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          mkdir -p binaries
-          # Binaries are uploaded to a rolling "binaries" release on this repo by
-          # the upstream cross-compile pipeline. Same-repo download, no external
-          # references and no extra secrets.
-          gh release download binaries \
-            --repo "${{ github.repository }}" \
-            --dir binaries \
-            --clobber
+        # Downloads the immutable `nanobpmn-v<version>` release named by
+        # nanobpmn-binary.json and fails closed unless every binary matches the
+        # release's SHA256SUMS and its build provenance verifies against
+        # nanobpm/nano-bpm (nanobpm/nano-bpm#2288). See scripts/fetch-binaries.sh.
+        run: scripts/fetch-binaries.sh "${{ github.repository }}" nanobpmn-binary.json binaries
 
       - name: Publish (semantic-release)
         env:

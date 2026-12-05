@@ -428,13 +428,25 @@ test('createIdleLivenessMonitor: subtree 1 → 0 → 0 with an empty workspace s
 // Guard (#399): the race class must not come back.
 // ---------------------------------------------------------------------------
 
-/** Split a test file into `{ title, body }` per top-level `test(` call. */
-function testBlocks(src) {
-  const re = /^\s*test\(\s*(['"`])(.*?)\1/gm;
-  const starts = [];
-  let m;
-  while ((m = re.exec(src))) starts.push({ index: m.index, title: m[2] });
-  return starts.map((s, i) => ({ title: s.title, body: src.slice(s.index, i + 1 < starts.length ? starts[i + 1].index : src.length) }));
+/**
+ * Return a message for every createIdleLivenessMonitor call in `src` that is NOT inside the
+ * callback of an allowlisted top-level test. A test's extent ends at its first column-0 `})`, so
+ * code after it (e.g. a helper defined between tests) is never folded into the exemption, and
+ * only factory calls are counted, so a test that merely calls a helper cannot slip through.
+ */
+function realTimeMonitorOffenders(src, allowlist) {
+  const allowed = [];
+  for (const m of src.matchAll(/^test\(\s*(['"`])(.*?)\1/gm)) {
+    if (!allowlist.some((re) => re.test(m[2]))) continue;
+    const end = src.slice(m.index).search(/^\}\)/m);
+    allowed.push([m.index, end < 0 ? m.index : m.index + end]);
+  }
+  const out = [];
+  for (const m of src.matchAll(/createIdleLivenessMonitor\s*\(/g)) {
+    if (allowed.some(([a, b]) => m.index > a && m.index < b)) continue;
+    out.push(`line ${src.slice(0, m.index).split('\n').length} calls createIdleLivenessMonitor outside an allowlisted real-time test; move it to idle-monitor.test.mjs on mocked timers (issue #399)`);
+  }
+  return out;
 }
 
 // The one monitor test that must stay on real time: it drives a REAL process
@@ -455,11 +467,18 @@ test('guard (#399): idle-monitor tests never wait on real time', () => {
   assert.equal(direct.length, 1, 'only the wrapper may call the real createIdleLivenessMonitor');
 
   const other = readFileSync(new URL('./agent-workers.test.mjs', import.meta.url), 'utf8');
-  for (const { title, body } of testBlocks(other)) {
-    if (!/createIdleLivenessMonitor\s*\(/.test(body)) continue;
-    assert.ok(
-      REAL_TIME_ALLOWLIST.some((re) => re.test(title)),
-      `agent-workers.test.mjs test "${title}" drives createIdleLivenessMonitor; move it to idle-monitor.test.mjs on mocked timers (issue #399)`,
-    );
-  }
+  assert.deepEqual(realTimeMonitorOffenders(other, REAL_TIME_ALLOWLIST), []);
+});
+
+test('guard (#399): a helper placed after the allowlisted test does not inherit its exemption', () => {
+  const call = ['createIdle', 'LivenessMonitor('].join('');
+  const src = [
+    "test('x survives a real silent subtree', async () => {", `  ${call}{});`, '});',
+    'function runSeqMonitor() {', `  return ${call}{});`, '}',
+    "test('later', () => { runSeqMonitor(); });",
+  ].join('\n');
+  const offenders = realTimeMonitorOffenders(src, REAL_TIME_ALLOWLIST);
+  assert.equal(offenders.length, 1);
+  assert.match(offenders[0], /^line 5 /);
+  assert.deepEqual(realTimeMonitorOffenders(src.split('\n').slice(0, 3).join('\n'), REAL_TIME_ALLOWLIST), []);
 });

@@ -46,7 +46,12 @@ fi
   const out = join(dir, 'out');
   const r = spawnSync('bash', [SCRIPT, 'o/r', markerFile, out], {
     encoding: 'utf8',
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ATTEST_FAIL: attestFails.join(' ') },
+    env: {
+      ...process.env,
+      PATH: `${bin}:${process.env.PATH}`,
+      ATTEST_FAIL: attestFails.join(' '),
+      HOST_BINARY: 'nanobpm-gateway-rest-server-linux-x64',
+    },
   });
   let calls = '';
   try {
@@ -55,13 +60,22 @@ fi
   return { status: r.status, stderr: r.stderr, out, calls };
 }
 
-const assets = { 'nanobpm-gateway-rest-server-linux-x64': 'A', 'nanobpm-gateway-rest-server-darwin-arm64': 'B' };
-const goodSums = Object.entries(assets)
-  .map(([n, b]) => `${sha(b)}  ${n}\n`)
-  .join('');
+/** A fake server binary that reports `version` like the real one does. */
+const fakeServer = (version) => `#!/bin/sh\necho "nanobpm-gateway-rest-server ${version}"\n`;
+const sumsFor = (a) =>
+  Object.entries(a)
+    .map(([n, b]) => `${sha(b)}  ${n}\n`)
+    .join('');
+const assets = { 'nanobpm-gateway-rest-server-linux-x64': fakeServer('1.0.0'), 'nanobpm-gateway-rest-server-darwin-arm64': 'B' };
+const goodSums = sumsFor(assets);
 const marker = { version: '1.0.0', commit: 'abc1234', release: 'nanobpmn-v1.0.0' };
 
-test('a release that matches SHA256SUMS and attests is accepted', () => {
+// The script needs bash and jq, plus sha256sum or shasum (stock Windows has no bash).
+const hasTools = ['bash', 'jq'].every((t) => spawnSync(t, ['--version']).status === 0) &&
+  (spawnSync('sha256sum', ['--version']).status === 0 || spawnSync('shasum', ['--version']).status === 0);
+const opts = { skip: !hasTools && 'needs bash, jq and sha256sum/shasum' };
+
+test('a release that matches SHA256SUMS, attests and reports the marker version is accepted', opts, () => {
   const r = run({ marker, assets, sums: goodSums });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.calls, /release download nanobpmn-v1\.0\.0 /);
@@ -69,28 +83,50 @@ test('a release that matches SHA256SUMS and attests is accepted', () => {
   assert.deepEqual(readdirSync(r.out).sort(), ['SHA256SUMS', ...Object.keys(assets)].sort());
 });
 
-test('a replaced binary (checksum mismatch) is rejected', () => {
-  const r = run({ marker, assets: { ...assets, 'nanobpm-gateway-rest-server-linux-x64': 'EVIL' }, sums: goodSums });
+test('provenance is pinned to the upstream publishing workflow and the release tag', opts, () => {
+  const r = run({ marker, assets, sums: goodSums });
+  assert.equal(r.status, 0, r.stderr);
+  for (const line of r.calls.split('\n').filter((l) => l.startsWith('attestation verify'))) {
+    assert.match(line, /--repo nanobpm\/nano-bpm /);
+    assert.match(line, /--signer-workflow nanobpm\/nano-bpm\/\.github\/workflows\/publish-c8ctl-binaries\.yml /);
+    assert.match(line, /--source-ref refs\/tags\/v1\.0\.0$/);
+  }
+});
+
+// nanobpm/nano-bpm#2535: 1.85.0 shipped a 0.15.0 server under a 0.16.0 marker.
+test('a binary that reports a different version than the marker is rejected', opts, () => {
+  const stale = { ...assets, 'nanobpm-gateway-rest-server-linux-x64': fakeServer('0.15.0') };
+  const r = run({ marker, assets: stale, sums: sumsFor(stale) });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /reports 'nanobpm-gateway-rest-server 0\.15\.0', but the marker says 1\.0\.0/);
+});
+
+test('a release without a runnable binary for the runner is rejected', opts, () => {
+  const only = { 'nanobpm-gateway-rest-server-darwin-arm64': 'B' };
+  assert.notEqual(run({ marker, assets: only, sums: sumsFor(only) }).status, 0);
+});
+
+test('a replaced binary (checksum mismatch) is rejected', opts, () => {
+  const r = run({ marker, assets: { ...assets, 'nanobpm-gateway-rest-server-darwin-arm64': 'EVIL' }, sums: goodSums });
   assert.notEqual(r.status, 0);
 });
 
-test('a release without SHA256SUMS is rejected', () => {
+test('a release without SHA256SUMS is rejected', opts, () => {
   assert.notEqual(run({ marker, assets }).status, 0);
 });
 
-test('a file not listed in SHA256SUMS is rejected', () => {
+test('a file not listed in SHA256SUMS is rejected', opts, () => {
   const r = run({ marker, assets: { ...assets, extra: 'X' }, sums: goodSums });
   assert.notEqual(r.status, 0);
 });
 
-test('a binary whose build provenance does not verify is rejected', () => {
+test('a binary whose build provenance does not verify is rejected', opts, () => {
   const r = run({ marker, assets, sums: goodSums, attestFails: ['nanobpm-gateway-rest-server-darwin-arm64'] });
   assert.notEqual(r.status, 0);
 });
 
-test('a legacy marker (no release) falls back to the rolling binaries release', () => {
+test('a marker without a release is rejected: no unverified fallback', opts, () => {
   const r = run({ marker: { version: '0.15.0', commit: '2b0c541' }, assets, sums: goodSums });
-  assert.equal(r.status, 0, r.stderr);
-  assert.match(r.calls, /release download binaries /);
-  assert.doesNotMatch(r.calls, /attestation verify/);
+  assert.notEqual(r.status, 0);
+  assert.doesNotMatch(r.calls, /release download binaries /);
 });

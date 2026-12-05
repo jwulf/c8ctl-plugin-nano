@@ -15,7 +15,21 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-import { createIdleLivenessMonitor } from './c8ctl-plugin.js';
+import { createIdleLivenessMonitor as realCreateIdleLivenessMonitor } from './c8ctl-plugin.js';
+
+// Captured before any test enables mocked timers. node:test's MockTimers swaps
+// globalThis.setTimeout while enabled, so a monitor built while the global is
+// still this real one would schedule its probes on wall-clock time (#399).
+const REAL_SET_TIMEOUT = globalThis.setTimeout;
+
+// Every monitor in this file is built through this wrapper, which fails the
+// test at runtime unless the mocked clock is active. This replaces a textual
+// per-test scan, which could not see through helpers or test boundaries.
+function createIdleLivenessMonitor(opts) {
+  assert.notEqual(globalThis.setTimeout, REAL_SET_TIMEOUT,
+    'createIdleLivenessMonitor built on real timers: call useClock(t) first (issue #399)');
+  return realCreateIdleLivenessMonitor(opts);
+}
 
 // Enable mocked timers for this test and return a stepping helper.
 function useClock(t) {
@@ -435,10 +449,10 @@ test('guard (#399): idle-monitor tests never wait on real time', () => {
   const realTimer = new RegExp(['\\bset', '(?:Timeout|Interval|Immediate)\\s*\\(|timers/', 'promises'].join(''), 'g');
   const offenders = [...self.matchAll(realTimer)].map((m) => [self.slice(0, m.index).split('\n').length, m[0]]);
   assert.deepEqual(offenders, [], 'idle-monitor.test.mjs must step time with the mocked clock, never sleep on real timers');
-  for (const { title, body } of testBlocks(self)) {
-    if (!/createIdleLivenessMonitor|runSeqMonitor|\bmonitor\s*\(/.test(body) || /^guard/.test(title)) continue;
-    assert.match(body, /useClock\s*\(\s*t\s*\)|runSeqMonitor\s*\(\s*t\s*,/, `test "${title}" must enable the mocked clock`);
-  }
+  // Mocked-clock use is enforced at runtime by the createIdleLivenessMonitor wrapper; here only
+  // make sure nothing bypasses it by calling the real factory directly.
+  const direct = [...self.matchAll(new RegExp(['\\brealCreate', 'IdleLivenessMonitor\\s*\\('].join(''), 'g'))];
+  assert.equal(direct.length, 1, 'only the wrapper may call the real createIdleLivenessMonitor');
 
   const other = readFileSync(new URL('./agent-workers.test.mjs', import.meta.url), 'utf8');
   for (const { title, body } of testBlocks(other)) {

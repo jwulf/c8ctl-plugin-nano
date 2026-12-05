@@ -5814,10 +5814,14 @@ test('createIdleLivenessMonitor defers while an activity hold (in-flight tool ca
     // case), the hold must defer the kill.
     sampleCpu: () => ({ descendants: 0, cpu: 0 }),
     isActivityHold: () => held,
+    // This test is about the hold, not its cap (covered by the cap tests
+    // below). The default cap is 4 idle windows (120ms here), which would end
+    // the hold inside the 155ms wait and race the assertion (nano-bpm #2527).
+    maxActivityHoldMs: 60_000,
     onIdleKill: () => { killed += 1; },
   });
   mon.arm();
-  await new Promise((r) => setTimeout(r, 150)); // several windows, all held
+  await new Promise((r) => setTimeout(r, 155)); // several windows, all held (off the 30ms probe grid)
   assert.equal(killed, 0, 'an in-flight tool call defers the idle-kill');
   held = false; // the tool call completed
   await new Promise((r) => setTimeout(r, 80));

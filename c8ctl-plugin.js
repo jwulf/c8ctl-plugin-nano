@@ -21702,17 +21702,24 @@ async function streamSupervisorReload(socketPath, req, logger, { label = 'fleet'
       try { if (sock) sock.end(); } catch { /* ignore */ }
     };
     const finish = (result) => { if (done) return; done = true; cleanup(); resolve(result); };
+    // Detach is honored from the start: a detach that lands while the connect is
+    // still pending is remembered and applied once the request has been written,
+    // so the roll still starts and continues in the background.
+    let sent = false;
+    let detachPending = false;
+    const detach = () => {
+      if (done) return;
+      if (!sent) { detachPending = true; return; }
+      logger.info('Detached — supervisor keeps reloading in the background. Rerun `nano supervisor status` to check progress.');
+      finish('detached');
+    };
+    if (onDetach) onDetach(detach);
+    else { onSigint = detach; process.on('SIGINT', onSigint); }
 
     supervisorConnect(socketPath).then((s) => {
+      if (done) { try { s.end(); } catch { /* ignore */ } return; }
       sock = s;
       sock.setEncoding('utf8');
-      const detach = () => {
-        if (done) return;
-        logger.info('Detached — supervisor keeps reloading in the background. Rerun `nano supervisor status` to check progress.');
-        finish('detached');
-      };
-      if (onDetach) onDetach(detach);
-      else { onSigint = detach; process.on('SIGINT', onSigint); }
 
       sock.on('data', (chunk) => {
         buf += chunk;
@@ -21752,7 +21759,10 @@ async function streamSupervisorReload(socketPath, req, logger, { label = 'fleet'
       });
       sock.on('error', () => finish('closed'));
       sock.on('close', () => finish('closed'));
-      sock.write(encodeFrame(req));
+      sock.write(encodeFrame(req), () => {
+        sent = true;
+        if (detachPending) detach();
+      });
     }).catch(() => finish('unreachable'));
   });
 }
@@ -22281,6 +22291,9 @@ async function attachSupervisorConsole(state, io = {}) {
   // While the daemon is being swapped its old socket closes by design: the
   // console reattaches to the successor instead of ending.
   let upgrading = false;
+  // Set once the console session has ended (detach / EOF / stop / lost
+  // connection): background upgrade work must not reconnect after that.
+  let sessionOver = false;
 
   const onFrames = (frames) => {
     for (const frame of frames) {
@@ -22344,15 +22357,17 @@ async function attachSupervisorConsole(state, io = {}) {
     for (;;) {
       const st = runningSupervisor();
       socketPath = socketPathOf(st);
+      if (sessionOver) return null;
       try {
         const s = await supervisorConnect(socketPath);
+        if (sessionOver) { try { s.end(); } catch { /* ignore */ } return null; }
         const old = sock;
         sock = s;
         wire(s);
         try { old.end(); } catch { /* ignore */ }
         return st?.pid ?? null;
       } catch {
-        if (Date.now() >= deadline) return null;
+        if (sessionOver || Date.now() >= deadline) return null;
         await new Promise((r) => setTimeout(r, 200));
       }
     }
@@ -22379,20 +22394,38 @@ async function attachSupervisorConsole(state, io = {}) {
     let detachRequested = false;
     detachBusy = () => { detachRequested = true; };
     upgrading = true;
-    let outcome;
-    try {
-      outcome = await runSupervisorUpgrade({ logger: consoleLogger, detached: () => detachRequested });
-    } finally {
-      // Reattach to the daemon that now serves (successor, or the old one on a
-      // failure/rollback). A detached upgrade may still be mid-swap: reattach
-      // too, so the console follows whichever daemon ends up owning the fleet.
+    const oldPid = runningSupervisor()?.pid ?? null;
+    let outcome = 'error';
+    // Reattach to the daemon that now serves (successor, or the old one on a
+    // failure/rollback) — unless the console session already ended.
+    const settle = async () => {
+      if (sessionOver) { upgrading = false; return; }
       const pid = await reattach();
       upgrading = false;
+      if (sessionOver) return;
       if (pid == null) {
         out('! Could not reattach to the supervisor after the upgrade — run `c8ctl nano supervisor` to attach again.');
         finish();
       } else if (outcome === 'upgraded') out(`• Reattached to the upgraded supervisor (pid ${pid}).`);
       else out(`• Attached to supervisor pid ${pid}.`);
+    };
+    try {
+      outcome = await runSupervisorUpgrade({ logger: consoleLogger, detached: () => detachRequested });
+    } finally {
+      if (outcome === 'detached' && !sessionOver && oldPid != null) {
+        // The user stopped waiting but the swap may still be in flight: stay
+        // handoff-aware (the old socket closing is expected) until the old
+        // daemon exits or the upgrade budget runs out, then reattach.
+        void (async () => {
+          const until = Date.now() + supervisorUpgradeCliWaitBudgetMs();
+          while (!sessionOver && isPidAlive(oldPid) && Date.now() < until) {
+            await new Promise((r) => setTimeout(r, 200));
+          }
+          await settle();
+        })().catch((err) => { upgrading = false; out(`! upgrade reattach failed: ${err?.message || err}`); });
+      } else {
+        await settle();
+      }
     }
   });
 
@@ -22416,6 +22449,7 @@ async function attachSupervisorConsole(state, io = {}) {
     finish = () => {
       if (finished) return;
       finished = true;
+      sessionOver = true;
       if (tickTimer) { try { clearInterval(tickTimer); } catch { /* ignore */ } tickTimer = null; }
       if (onResize) { try { outStream.off('resize', onResize); } catch { /* ignore */ } onResize = null; }
       if (detachBusy) { try { detachBusy(); } catch { /* ignore */ } }

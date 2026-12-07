@@ -4159,4 +4159,31 @@ test('attach console: reload rolls workers, upgrade swaps the daemon and the con
   await consoleDone;
   assert.match(text.slice(mark), /Detaching — supervisor keeps running/);
   assert.ok(mod.runningSupervisor(), 'detaching leaves the upgraded daemon running');
+
+  // Detach / EOF racing a long operation must END the console: no reload
+  // waiter left behind while its connect is pending, and no reattach after the
+  // session closed during an upgrade (the CLI must not stay alive).
+  const runDetached = async (script, what) => {
+    const inp = new PassThrough();
+    const outp = new PassThrough();
+    let txt = '';
+    outp.on('data', (c) => { txt += c; });
+    const st = mod.runningSupervisor();
+    const done = mod.attachSupervisorConsole(st, { input: inp, output: outp });
+    inp.end(script);
+    let timer;
+    await Promise.race([done, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${what}: console did not end:\n${txt}`)), 10_000); })]);
+    clearTimeout(timer);
+    await sleep(1500);
+    assert.doesNotMatch(txt, /Reattached to the upgraded supervisor|Attached to supervisor pid|Could not reattach/, `${what}: no reattach after the session ended:\n${txt}`);
+    return txt;
+  };
+  await runDetached('reload\ndetach\n', 'reload then detach');
+  await runDetached('upgrade\n', 'upgrade then EOF');
+  // Let the background swap settle before teardown.
+  for (let i = 0; i < 100; i++) {
+    const s = mod.runningSupervisor();
+    if (s && s.pid !== newPid) break;
+    await sleep(100);
+  }
 });

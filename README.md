@@ -1356,6 +1356,11 @@ c8ctl nano supervisor start --worker reviewer --worker coder --worker decider
 
 # Attach an interactive console (starts the daemon if needed).
 # Detach with `detach` or Ctrl-D — the daemon KEEPS RUNNING. `stop` tears it down.
+# The console takes the commands below without the `c8ctl nano supervisor` prefix
+# (type `help`): status, add, remove, restart, reload [id|profile|all] [--surge <n>],
+# upgrade (alias `reload --daemon`; the console then reattaches to the new daemon),
+# reload-credentials, logs [id], detach, stop. Ctrl-C stops waiting on a running
+# reload or upgrade, which then completes in the background.
 c8ctl nano supervisor
 
 # Manage the fleet without the console (any terminal, any time):

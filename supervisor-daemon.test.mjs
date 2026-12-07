@@ -4043,3 +4043,163 @@ test('#380 adversarial: a stale-break filesystem failure (directory at the lock 
     rmSync(ROOT, { recursive: true, force: true });
   }
 });
+
+test('attach console: daemon commands are blocked during an upgrade handoff, local ones are not (PR #409)', async () => {
+  const mod = await import(pluginUrl);
+  const p = mod.parseSupervisorConsoleCommand;
+  const needs = mod.consoleCommandNeedsDaemon;
+  for (const l of ['status', 'reload-credentials', 'add someprofile', 'remove w1', 'restart w1', 'reload', 'upgrade', 'stop']) {
+    const a = p(l);
+    assert.ok(!a.error, `${l} parses: ${JSON.stringify(a)}`);
+    assert.equal(needs(a.cmd), true, `${l} needs the daemon`);
+  }
+  for (const l of ['help', 'logs', 'detach', '']) assert.equal(needs(p(l).cmd), false, `${l} is local`);
+});
+
+test('attach console grammar: reload and upgrade (hot reload from the console)', async () => {
+  const mod = await import(pluginUrl);
+  const p = mod.parseSupervisorConsoleCommand;
+  assert.deepEqual(p('reload'), { cmd: 'reload', target: 'all', surge: null });
+  assert.deepEqual(p('reload web --surge 2'), { cmd: 'reload', target: 'web', surge: '2' });
+  assert.deepEqual(p('Reload --surge=3 all'), { cmd: 'reload', target: 'all', surge: '3' });
+  assert.deepEqual(p('upgrade'), { cmd: 'upgrade' });
+  assert.deepEqual(p('reload --daemon'), { cmd: 'upgrade' }, 'the CLI alias works in the console too');
+  assert.ok(p('reload --daemon web').error, '--daemon takes no target');
+  assert.ok(p('reload --surge').error, '--surge needs a value');
+  assert.ok(p('reload a b').error, 'one target at most');
+  assert.ok(p('reload --bogus').error);
+  assert.ok(p('reload --surge --daemon').error, '--surge must not swallow a flag');
+  assert.ok(p('reload --surge abc').error, 'non-numeric surge is refused, not defaulted');
+  assert.ok(p('reload --surge=-1').error);
+  assert.deepEqual(p('reload --surge all'), { cmd: 'reload', target: 'all', surge: 'all' });
+  assert.ok(p('upgrade now').error);
+  // The existing commands keep their grammar.
+  assert.deepEqual(p(''), { cmd: '' });
+  assert.deepEqual(p('rm web --force'), { cmd: 'remove', target: 'web', force: true });
+  assert.ok(p('remove').error);
+  assert.deepEqual(p('reload-credentials'), { cmd: 'reload-credentials', target: 'all' });
+  assert.deepEqual(p('exit'), { cmd: 'detach' });
+  assert.deepEqual(p('frobnicate'), { cmd: 'unknown', name: 'frobnicate' });
+  assert.ok(mod.SUPERVISOR_CONSOLE_HELP.some((l) => /\breload \[id\|profile\|all\]/.test(l)), 'help lists reload');
+  assert.ok(mod.SUPERVISOR_CONSOLE_HELP.some((l) => /\bupgrade\b/.test(l)), 'help lists upgrade');
+});
+
+test('attach console: reload rolls workers, upgrade swaps the daemon and the console reattaches to the successor', async (t) => {
+  if (process.platform === 'win32') { t.skip('daemon upgrade is Unix-only (SIGUSR2 watchdog retarget)'); return; }
+  const { PassThrough } = await import('node:stream');
+  const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-sup-console-'));
+  const saved = ['C8CTL_NANO_HOME', 'C8CTL_NANO_ENTRY', 'NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS', 'NANO_SUPERVISOR_MONITOR_MS']
+    .map((k) => [k, process.env[k]]);
+  process.env.C8CTL_NANO_HOME = HOME;
+  process.env.NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS = '800';
+  process.env.NANO_SUPERVISOR_MONITOR_MS = '80';
+  writeFileSync(join(HOME, 'config.json'), JSON.stringify({
+    hires: { faker: { name: 'faker', rank: 'senior', command: 'true', model: '', capabilities: [] } },
+  }));
+  const shim = join(HOME, 'fake-entry.mjs');
+  writeShim(shim, { fakeJob: true });
+  process.env.C8CTL_NANO_ENTRY = shim;
+  const mod = await import(pluginUrl);
+  t.after(async () => {
+    try { await mod.supervisorRequest({ op: 'stop', force: true }, { timeoutMs: 500, responseTimeoutMs: 2000 }); } catch { /* ignore */ }
+    const st = mod.runningSupervisor();
+    if (st) { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } }
+    killDaemonsForHome(HOME);
+    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+    mod.clearSupervisorState();
+    for (const [k, v] of saved) restoreEnv(k, v);
+    try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+  });
+
+  const state = await mod.startSupervisorDaemon();
+  const oldPid = state.pid;
+  const added = await mod.supervisorRequest({ op: 'add', profile: 'faker' });
+  assert.equal(added.ok, true);
+  let workerPid = null;
+  for (let i = 0; i < 60 && !workerPid; i++) {
+    const s = await mod.supervisorRequest({ op: 'status' });
+    const w = (s.workers || []).find((x) => x.id === added.worker.id);
+    if (w && w.state === 'running' && w.pid) workerPid = w.pid; else await sleep(50);
+  }
+  assert.ok(workerPid, 'the worker is running before the console drives it');
+
+  // Drive the real console over pipes (a non-TTY, so it appends lines).
+  const input = new PassThrough();
+  const output = new PassThrough();
+  let text = '';
+  output.on('data', (c) => { text += c; });
+  const consoleDone = mod.attachSupervisorConsole(state, { input, output });
+  const waitFor = async (re, what, ms = 20_000) => {
+    const until = Date.now() + ms;
+    while (!re.test(text)) {
+      if (Date.now() > until) assert.fail(`timed out waiting for ${what}; console output:\n${text}`);
+      await sleep(50);
+    }
+  };
+
+  input.write('help\n');
+  await waitFor(/upgrade \(swap the supervisor daemon/, 'the help text');
+
+  // reload: the console streams the roll and the worker gets a new pid.
+  input.write('reload\n');
+  await waitFor(/Reloaded 1 worker\(s\)|No workers were reloaded|reload failed/, 'the reload result');
+  assert.match(text, /Reloaded 1 worker\(s\): /, `the console reports the rolled worker:\n${text}`);
+  let reloadedPid = null;
+  for (let i = 0; i < 60 && !reloadedPid; i++) {
+    const s = await mod.supervisorRequest({ op: 'status' });
+    const w = (s.workers || [])[0];
+    if (w && w.state === 'running' && w.pid && w.pid !== workerPid) reloadedPid = w.pid; else await sleep(50);
+  }
+  assert.ok(reloadedPid, 'the worker was respawned onto new code');
+
+  // upgrade: the daemon is swapped and the console follows the successor
+  // instead of ending when the old daemon's socket closes.
+  input.write('upgrade\n');
+  await waitFor(/Reattached to the upgraded supervisor \(pid \d+\)|Could not reattach|Attached to supervisor pid/, 'the upgrade result', 30_000);
+  const m = /Reattached to the upgraded supervisor \(pid (\d+)\)/.exec(text);
+  assert.ok(m, `the console reattached after a successful upgrade:\n${text}`);
+  const newPid = Number(m[1]);
+  assert.notEqual(newPid, oldPid, 'a new daemon serves the fleet');
+  assert.doesNotMatch(text, /Supervisor connection closed/, 'the swap is not reported as a lost connection');
+  const after = await mod.supervisorRequest({ op: 'status' });
+  assert.equal(after.daemon.pid, newPid);
+  assert.equal((after.workers || [])[0]?.pid, reloadedPid, 'the upgrade did not touch the worker');
+
+  // The reattached console still works: a status request gets an answer and
+  // a mutation lands on the successor.
+  const mark = text.length;
+  input.write('status\n');
+  input.write('frobnicate\n');
+  await waitFor(/unknown command "frobnicate"/, 'the console to keep reading commands');
+  input.write('detach\n');
+  await consoleDone;
+  assert.match(text.slice(mark), /Detaching — supervisor keeps running/);
+  assert.ok(mod.runningSupervisor(), 'detaching leaves the upgraded daemon running');
+
+  // Detach / EOF racing a long operation must END the console: no reload
+  // waiter left behind while its connect is pending, and no reattach after the
+  // session closed during an upgrade (the CLI must not stay alive).
+  const runDetached = async (script, what) => {
+    const inp = new PassThrough();
+    const outp = new PassThrough();
+    let txt = '';
+    outp.on('data', (c) => { txt += c; });
+    const st = mod.runningSupervisor();
+    const done = mod.attachSupervisorConsole(st, { input: inp, output: outp });
+    inp.end(script);
+    let timer;
+    await Promise.race([done, new Promise((_, rej) => { timer = setTimeout(() => rej(new Error(`${what}: console did not end:\n${txt}`)), 10_000); })]);
+    clearTimeout(timer);
+    await sleep(1500);
+    assert.doesNotMatch(txt, /Reattached to the upgraded supervisor|Attached to supervisor pid|Could not reattach/, `${what}: no reattach after the session ended:\n${txt}`);
+    return txt;
+  };
+  await runDetached('reload\ndetach\n', 'reload then detach');
+  await runDetached('upgrade\n', 'upgrade then EOF');
+  // Let the background swap settle before teardown.
+  for (let i = 0; i < 100; i++) {
+    const s = mod.runningSupervisor();
+    if (s && s.pid !== newPid) break;
+    await sleep(100);
+  }
+});

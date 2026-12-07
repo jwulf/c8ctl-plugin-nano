@@ -21877,11 +21877,21 @@ async function runSupervisorUpgrade({ logger, detached: isDetached = null }) {
     mkdirSync(getSupervisorLogDir(), { recursive: true });
     let fd;
     try { fd = openSync(logFile, 'a'); } catch { fd = 'ignore'; }
-    const child = spawn(exec, [entry, 'nano', 'supervisor', '__daemon'], {
-      env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' },
-      detached: true,
-      stdio: ['ignore', fd, fd],
-    });
+    let child;
+    try {
+      child = spawn(exec, [entry, 'nano', 'supervisor', '__daemon'], {
+        env: { ...process.env, NANO_SUPERVISOR_UPGRADE: '1' },
+        detached: true,
+        stdio: ['ignore', fd, fd],
+      });
+    } catch (err) {
+      if (typeof fd === 'number') { try { closeSync(fd); } catch { /* ignore */ } }
+      logger.error(`Failed to spawn the successor supervisor daemon: ${err?.message || err}`);
+      return 'error';
+    }
+    // A spawn failure (ENOENT/EACCES) is emitted asynchronously as 'error'; without a
+    // listener it would crash the attached console/CLI. The missing pid below reports it.
+    child.on('error', () => {});
     child.unref();
     if (typeof fd === 'number') { try { closeSync(fd); } catch { /* ignore */ } }
     if (typeof child.pid !== 'number') { logger.error('Failed to spawn the successor supervisor daemon.'); return 'error'; }
@@ -22213,7 +22223,9 @@ export function parseSupervisorConsoleCommand(line) {
         if (a === '--daemon') daemon = true;
         else if (a === '--surge' || a.startsWith('--surge=')) {
           const v = a === '--surge' ? parts[++i] : a.slice('--surge='.length);
-          if (v == null || v === '') return { error: 'usage: reload [id|profile|all] [--surge <n>]' };
+          // Validate here: a bad value (or a swallowed flag like `--surge --daemon`)
+          // must never silently fall back to the default surge and roll workers.
+          if (v == null || v === '' || v.startsWith('--') || parseReloadSurge(v, null) == null) return { error: 'reload: --surge needs a positive integer, 0 or all — usage: reload [id|profile|all] [--surge <n>]' };
           surge = v;
         } else if (a.startsWith('--')) return { error: `reload: unknown flag ${a} — usage: reload [id|profile|all] [--surge <n>] | reload --daemon` };
         else if (target == null) target = a;

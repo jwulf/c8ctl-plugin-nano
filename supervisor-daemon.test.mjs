@@ -4068,6 +4068,10 @@ test('attach console grammar: reload and upgrade (hot reload from the console)',
   assert.ok(p('reload --surge').error, '--surge needs a value');
   assert.ok(p('reload a b').error, 'one target at most');
   assert.ok(p('reload --bogus').error);
+  assert.ok(p('reload --surge --daemon').error, '--surge must not swallow a flag');
+  assert.ok(p('reload --surge abc').error, 'non-numeric surge is refused, not defaulted');
+  assert.ok(p('reload --surge=-1').error);
+  assert.deepEqual(p('reload --surge all'), { cmd: 'reload', target: 'all', surge: 'all' });
   assert.ok(p('upgrade now').error);
   // The existing commands keep their grammar.
   assert.deepEqual(p(''), { cmd: '' });

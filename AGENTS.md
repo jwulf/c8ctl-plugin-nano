@@ -470,6 +470,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   reload|stop|logs`) are thin socket clients (`supervisorRequest`) needing no
   interactive surface; the interactive `attach` console streams events and can
   **detach** (Ctrl-D / `detach`, leaving the daemon running) or `stop` the fleet.
+  Its line grammar is the pure, exported `parseSupervisorConsoleCommand` (help:
+  `SUPERVISOR_CONSOLE_HELP`). It hot-reloads too: `reload` streams the worker roll
+  (`streamSupervisorReload` with `onDetach`, so the console's Ctrl-C detaches it)
+  and `upgrade` / `reload --daemon` runs `runSupervisorUpgrade` (outcome-returning;
+  the CLI `supervisorUpgradeCmd` maps `error` to exit 1), then **reattaches** to
+  whichever daemon owns the socket; the old socket's close is expected and not
+  reported as a lost connection. Tests: the `attach console` cases in
+  `supervisor-daemon.test.mjs` (a real daemon driven over pipes).
 - **Bounded worker teardown (issue #328).** A worker's runtime interrupt
   (`SupervisorFiber.interrupt`) is raced against `NANO_WORKER_TEARDOWN_TIMEOUT_MS`
   (default 30s, `raceTeardown`) on both graceful drain and force abort; on expiry it

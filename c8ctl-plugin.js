@@ -21689,7 +21689,9 @@ async function supervisorRestartCmd(req) {
  * the stream ('reloaded' | 'detached' | 'closed' | 'unreachable'). Ctrl-C
  * DETACHES the client — the daemon keeps reloading in the background.
  */
-async function streamSupervisorReload(socketPath, req, logger, { label = 'fleet' } = {}) {
+// `onDetach(fn)`, when given, replaces the process SIGINT hook: the caller (the
+// attach console, whose readline owns Ctrl-C) calls `fn` to stop waiting.
+async function streamSupervisorReload(socketPath, req, logger, { label = 'fleet', onDetach = null } = {}) {
   return await new Promise((resolve) => {
     let sock = null;
     let buf = '';
@@ -21704,11 +21706,13 @@ async function streamSupervisorReload(socketPath, req, logger, { label = 'fleet'
     supervisorConnect(socketPath).then((s) => {
       sock = s;
       sock.setEncoding('utf8');
-      onSigint = () => {
+      const detach = () => {
+        if (done) return;
         logger.info('Detached — supervisor keeps reloading in the background. Rerun `nano supervisor status` to check progress.');
         finish('detached');
       };
-      process.on('SIGINT', onSigint);
+      if (onDetach) onDetach(detach);
+      else { onSigint = detach; process.on('SIGINT', onSigint); }
 
       sock.on('data', (chunk) => {
         buf += chunk;
@@ -21803,13 +21807,26 @@ async function supervisorReloadCmd(req, flags) {
  * detaches — the handoff completes in the background.
  */
 async function supervisorUpgradeCmd() {
-  const logger = getLogger();
+  const outcome = await runSupervisorUpgrade({ logger: getLogger() });
+  if (outcome === 'error') process.exit(1);
+}
+
+/**
+ * The daemon upgrade behind `supervisor upgrade` and the attach console's
+ * `upgrade` command. Logs through `logger` and returns an outcome instead of
+ * exiting, so the console can keep running (and reattach to the successor):
+ * 'upgraded' (the successor serves the socket and the old daemon is gone),
+ * 'detached' (`detached()` turned true; the handoff completes in the
+ * background) or 'error' (already logged). Without `detached`, Ctrl-C (SIGINT)
+ * detaches, as the CLI always did.
+ */
+async function runSupervisorUpgrade({ logger, detached: isDetached = null }) {
   if (osPlatform() === 'win32') {
     logger.error('supervisor upgrade is not supported on Windows (its worker watchdog retarget relies on SIGUSR2, which Windows cannot deliver) — use `supervisor stop` + `start` to adopt new supervisor code.');
-    process.exit(1);
+    return 'error';
   }
   const running = await liveSupervisor();
-  if (!running) { logger.error('Supervisor is not running.'); process.exit(1); }
+  if (!running) { logger.error('Supervisor is not running.'); return 'error'; }
   const socketPath = running.socket || getSupervisorSocketPath();
   const oldPid = running.pid;
   const fromVersion = running.version || null;
@@ -21830,20 +21847,20 @@ async function supervisorUpgradeCmd() {
   const handover = chooseUpgradeHandover({ installed, usesAnchor, anchor, runningPid: oldPid });
   if (handover === 'refuse') {
     logger.error(upgradeRefusalMessage({ usesAnchor, platform: plat }));
-    process.exit(1);
+    return 'error';
   }
   const logFile = supervisorDaemonLogFile();
   let successorPid;
   if (handover === 'service') {
     try { process.kill(anchor.pid, 'SIGUSR2'); }
-    catch (err) { logger.error(`Could not signal the supervisor service anchor (pid ${anchor.pid}): ${err?.message || err}`); process.exit(1); }
+    catch (err) { logger.error(`Could not signal the supervisor service anchor (pid ${anchor.pid}): ${err?.message || err}`); return 'error'; }
     const until = Date.now() + SUPERVISOR_ANCHOR_SPAWN_TIMEOUT_MS;
     while (Date.now() < until) {
       const a = readSupervisorServiceAnchor();
       if (a && typeof a.child === 'number' && a.child !== oldPid && isPidAlive(a.child)) { successorPid = a.child; break; }
       await new Promise((r) => setTimeout(r, 100));
     }
-    if (!successorPid) { logger.error(`The supervisor service did not start a successor daemon in time — the old daemon (pid ${oldPid}) still owns the fleet. See ${logFile}.`); process.exit(1); }
+    if (!successorPid) { logger.error(`The supervisor service did not start a successor daemon in time — the old daemon (pid ${oldPid}) still owns the fleet. See ${logFile}.`); return 'error'; }
     logger.info(`Upgrading the supervisor daemon (pid ${oldPid}${fromVersion ? `, v${fromVersion}` : ''}) → successor pid ${successorPid}${toVersion ? ` (v${toVersion})` : ''}, started under the installed service. Workers keep serving; only the daemon process is swapped. Press Ctrl-C to detach.`);
   } else {
     const { exec, entry } = c8ctlInvocation();
@@ -21857,7 +21874,7 @@ async function supervisorUpgradeCmd() {
     });
     child.unref();
     if (typeof fd === 'number') { try { closeSync(fd); } catch { /* ignore */ } }
-    if (typeof child.pid !== 'number') { logger.error('Failed to spawn the successor supervisor daemon.'); process.exit(1); }
+    if (typeof child.pid !== 'number') { logger.error('Failed to spawn the successor supervisor daemon.'); return 'error'; }
     successorPid = child.pid;
     logger.info(`Upgrading the supervisor daemon (pid ${oldPid}${fromVersion ? `, v${fromVersion}` : ''}) → successor pid ${successorPid}${toVersion ? ` (v${toVersion})` : ''}. Workers keep serving; only the parent process is swapped. Press Ctrl-C to detach.`);
   }
@@ -21866,19 +21883,20 @@ async function supervisorUpgradeCmd() {
   //    its pid) and the old daemon exits (released by the successor's SIGUSR1
   //    once the workers' watchdogs are retargeted). Ctrl-C detaches — the
   //    handoff completes in the background.
-  let detached = false;
-  const onSigint = () => { detached = true; };
-  process.on('SIGINT', onSigint);
+  let sigint = false;
+  const onSigint = () => { sigint = true; };
+  if (!isDetached) process.on('SIGINT', onSigint);
+  const detachedNow = () => sigint || (isDetached ? !!isDetached() : false);
   const deadline = Date.now() + supervisorUpgradeCliWaitBudgetMs();
   try {
     for (;;) {
-      if (detached) {
+      if (detachedNow()) {
         logger.info('Detached — the daemon upgrade completes in the background. Rerun `nano supervisor status` to confirm.');
-        return;
+        return 'detached';
       }
       if (!isPidAlive(successorPid)) {
         logger.error(`The successor daemon (pid ${successorPid}) died during the upgrade — the old daemon (pid ${oldPid}) may still be in place. See ${logFile}.`);
-        process.exit(1);
+        return 'error';
       }
       let successorServing = false;
       try {
@@ -21888,12 +21906,12 @@ async function supervisorUpgradeCmd() {
       const oldGone = !isPidAlive(oldPid);
       if (successorServing && oldGone) {
         logger.info(`Supervisor daemon upgraded${fromVersion || toVersion ? ` (${fromVersion ?? '?'} → ${toVersion ?? '?'})` : ''} — successor pid ${successorPid} owns the fleet; no worker was stopped.`);
-        return;
+        return 'upgraded';
       }
       if (Date.now() >= deadline) {
         if (!successorServing) logger.warn(`The successor daemon (pid ${successorPid}) did not take the control socket in time — the old daemon (pid ${oldPid}) may still own the fleet. Check \`nano supervisor status\` and ${logFile}.`);
         else logger.warn(`The old daemon (pid ${oldPid}) has not exited yet — the watchdog handoff is still completing. Check \`nano supervisor status\` in a moment.`);
-        process.exit(1);
+        return 'error';
       }
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -22133,14 +22151,94 @@ function supervisorLogsCmd(req) {
   });
 }
 
+/** The attach console's `help` text, one line per entry. */
+const SUPERVISOR_CONSOLE_HELP = [
+  'Commands: status | add <profile> [--name <worker>] [--instances <n>] [work flags] |',
+  '          remove <id|profile|all> [--force] (drains by default) | restart <id|profile|all> |',
+  '          reload [id|profile|all] [--surge <n>] (roll workers onto new code) |',
+  '          upgrade (swap the supervisor daemon onto new code; workers keep running; alias: reload --daemon) |',
+  '          reload-credentials [id|profile|all] | logs [id] | detach | stop | help',
+  'Ctrl-C detaches from a running reload or upgrade (it completes in the background).',
+];
+
+/**
+ * Parse one attach-console line into an action (pure, so the console's grammar
+ * is testable without a daemon). Returns `{ cmd: '' }` for a blank line,
+ * `{ error }` for a usage error, `{ cmd: 'unknown', name }` for an unknown
+ * command, else `{ cmd, ... }` with the command's arguments.
+ */
+export function parseSupervisorConsoleCommand(line) {
+  const parts = String(line).trim().split(/\s+/).filter(Boolean);
+  const cmd = (parts.shift() || '').toLowerCase();
+  switch (cmd) {
+    case '': return { cmd: '' };
+    case 'help': case '?': return { cmd: 'help' };
+    case 'status': return { cmd: 'status' };
+    case 'reload-credentials': return { cmd: 'reload-credentials', target: parts.shift() || 'all' };
+    case 'add': {
+      const profile = parts.shift();
+      if (!profile) return { error: 'usage: add <profile> [--name <worker>] [--instances <n>] [work flags]' };
+      const { name, rest } = extractNameFlag(parts);
+      const { count, rest: workArgs, error } = extractInstancesFlag(rest);
+      if (error) return { error };
+      if (name && count > 1) return { error: '--name cannot be combined with --instances > 1; omit --name to auto-name them.' };
+      return { cmd: 'add', profile, name, count, workArgs };
+    }
+    case 'remove': case 'rm': {
+      const { target, force } = parseConsoleRemoveArgs(parts);
+      if (!target) return { error: 'usage: remove <id|profile|all> [--force]  (drains by default)' };
+      return { cmd: 'remove', target, force };
+    }
+    case 'restart': {
+      const target = parts.shift();
+      if (!target) return { error: 'usage: restart <id|profile|all>' };
+      return { cmd: 'restart', target };
+    }
+    case 'reload': {
+      let target = null;
+      let surge = null;
+      let daemon = false;
+      for (let i = 0; i < parts.length; i++) {
+        const a = parts[i];
+        if (a === '--daemon') daemon = true;
+        else if (a === '--surge' || a.startsWith('--surge=')) {
+          const v = a === '--surge' ? parts[++i] : a.slice('--surge='.length);
+          if (v == null || v === '') return { error: 'usage: reload [id|profile|all] [--surge <n>]' };
+          surge = v;
+        } else if (a.startsWith('--')) return { error: `reload: unknown flag ${a} — usage: reload [id|profile|all] [--surge <n>] | reload --daemon` };
+        else if (target == null) target = a;
+        else return { error: 'usage: reload [id|profile|all] [--surge <n>]' };
+      }
+      if (daemon) {
+        if (target != null || surge != null) return { error: 'reload --daemon swaps the whole daemon; it takes no target or --surge' };
+        return { cmd: 'upgrade' };
+      }
+      return { cmd: 'reload', target: target || 'all', surge };
+    }
+    case 'upgrade':
+      if (parts.length) return { error: 'usage: upgrade  (no arguments: swaps the supervisor daemon onto the on-disk code)' };
+      return { cmd: 'upgrade' };
+    case 'logs': case 'log': return { cmd: 'logs', id: parts[0] || null };
+    case 'detach': case 'quit': case 'exit': return { cmd: 'detach' };
+    case 'stop': return { cmd: 'stop' };
+    default: return { cmd: 'unknown', name: cmd };
+  }
+}
+
 /**
  * Interactive attach console. Streams live events from the daemon and accepts
- * line commands. `detach` (or Ctrl-D) disconnects but leaves the daemon
- * running; `stop` tears the fleet down.
+ * line commands (see SUPERVISOR_CONSOLE_HELP). `detach` (or Ctrl-D)
+ * disconnects but leaves the daemon running; `stop` tears the fleet down.
+ * `reload` rolls workers onto new code and `upgrade` swaps the daemon itself,
+ * after which the console reattaches to the successor. `io` replaces
+ * stdin/stdout (tests).
  */
-async function attachSupervisorConsole(state) {
+async function attachSupervisorConsole(state, io = {}) {
   const logger = getLogger();
-  const socketPath = state?.socket || getSupervisorSocketPath();
+  const input = io.input || process.stdin;
+  const outStream = io.output || process.stdout;
+  const socketPathOf = (st) => st?.socket || getSupervisorSocketPath();
+  let socketPath = socketPathOf(state);
   let sock;
   try {
     sock = await supervisorConnect(socketPath);
@@ -22149,7 +22247,6 @@ async function attachSupervisorConsole(state) {
     process.exit(1);
   }
 
-  const outStream = process.stdout;
   // The pinned in-place block needs cursor addressing; on a non-TTY / dumb
   // terminal we fall back to the classic append-and-scroll behavior.
   const isTty = !!outStream.isTTY && process.env.TERM !== 'dumb';
@@ -22164,17 +22261,28 @@ async function attachSupervisorConsole(state) {
   });
   // All scrolling output (intro, events, command replies) goes ABOVE the block.
   const out = (s) => view.write(s);
+  // Long operations (reload, upgrade) log through this, into the console.
+  const consoleLogger = {
+    info: (s) => out(`• ${s}`),
+    warn: (s) => out(`⚠ ${s}`),
+    error: (s) => out(`! ${s}`),
+    output: (s) => out(s),
+  };
 
   out('Attached to nano worker supervisor. Type "help" for commands.');
   out('Detach (leave it running) with "detach" or Ctrl-D; tear it down with "stop".');
-  sock.write(encodeFrame({ op: 'attach' }));
 
-  let buf = '';
-  sock.on('data', (chunk) => {
-    buf += chunk;
-    const { frames, rest } = decodeFrames(buf);
-    buf = rest;
-    if (frames.length === 0) return;
+  // Set when the session ends; also lets a socket close end it.
+  let finish = () => {};
+  let stopping = false;
+  // The running reload/upgrade (one at a time) and its Ctrl-C detach hook.
+  let busy = null;
+  let detachBusy = null;
+  // While the daemon is being swapped its old socket closes by design: the
+  // console reattaches to the successor instead of ending.
+  let upgrading = false;
+
+  const onFrames = (frames) => {
     for (const frame of frames) {
       if (frame.type === 'status') {
         // Mutate the pinned block in place (TTY) or append (non-TTY) — never a
@@ -22185,7 +22293,7 @@ async function attachSupervisorConsole(state) {
         if (frame.event === 'worker-start') out(`• worker ${w.id} started (pid ${w.pid}).`);
         else if (frame.event === 'worker-exit') out(`• worker ${w.id} exited (${w.lastExit}); restarting in ${formatDuration(frame.restartInMs)}.`);
         else if (frame.event === 'worker-remove') out(`• worker ${frame.id} removed.`);
-        else if (frame.event === 'daemon-stop') out('• supervisor stopping.');
+        else if (frame.event === 'daemon-stop' && !upgrading) out('• supervisor stopping.');
       } else if (frame.type === 'added') {
         out(`• added worker ${frame.worker.id}.`);
       } else if (frame.type === 'removed') {
@@ -22207,9 +22315,88 @@ async function attachSupervisorConsole(state) {
     // redraw, so only nudge the prompt so an async push doesn't leave the input
     // line half-rendered.
     if (!isTty && rl) { try { rl.prompt(true); } catch { /* ignore */ } }
+  };
+
+  // Wire a (re)connected control socket into the console and subscribe.
+  const wire = (s) => {
+    let buf = '';
+    s.on('data', (chunk) => {
+      buf += chunk;
+      const { frames, rest } = decodeFrames(buf);
+      buf = rest;
+      if (frames.length) onFrames(frames);
+    });
+    s.on('error', () => { /* 'close' follows */ });
+    s.on('close', () => {
+      if (s !== sock || upgrading) return; // replaced, or reattached after the swap
+      if (!stopping) out('\nSupervisor connection closed.');
+      finish();
+    });
+    s.write(encodeFrame({ op: 'attach' }));
+  };
+  wire(sock);
+
+  // After an upgrade: attach to whichever daemon now owns the socket (the
+  // successor, or the old one after a rollback). Bounded retries ride out the
+  // socket handoff.
+  const reattach = async () => {
+    const deadline = Date.now() + 10_000;
+    for (;;) {
+      const st = runningSupervisor();
+      socketPath = socketPathOf(st);
+      try {
+        const s = await supervisorConnect(socketPath);
+        const old = sock;
+        sock = s;
+        wire(s);
+        try { old.end(); } catch { /* ignore */ }
+        return st?.pid ?? null;
+      } catch {
+        if (Date.now() >= deadline) return null;
+        await new Promise((r) => setTimeout(r, 200));
+      }
+    }
+  };
+
+  const runBusy = (label, fn) => {
+    if (busy) { out(`! ${busy} is still running — wait for it, or press Ctrl-C to stop waiting.`); return; }
+    busy = label;
+    fn().catch((err) => out(`! ${label} failed: ${err?.message || err}`))
+      .finally(() => { busy = null; detachBusy = null; if (rl) { try { rl.prompt(); } catch { /* ignore */ } } });
+  };
+
+  const runReload = (target, surge) => runBusy('reload', async () => {
+    const req = { op: 'reload', target, ...(surge != null ? { surge: String(surge) } : {}) };
+    const outcome = await streamSupervisorReload(socketPath, req, consoleLogger, {
+      label: target === 'all' ? 'the fleet' : `"${target}"`,
+      onDetach: (fn) => { detachBusy = fn; },
+    });
+    if (outcome === 'unreachable') out('! Could not reach the supervisor control socket to reload it.');
+    else if (outcome === 'closed') out('! The supervisor closed the connection before the reload finished — the roll may be incomplete; type "status" to check the fleet.');
   });
 
-  rl = createReadline({ input: process.stdin, output: process.stdout, prompt: 'supervisor> ' });
+  const runUpgrade = () => runBusy('upgrade', async () => {
+    let detachRequested = false;
+    detachBusy = () => { detachRequested = true; };
+    upgrading = true;
+    let outcome;
+    try {
+      outcome = await runSupervisorUpgrade({ logger: consoleLogger, detached: () => detachRequested });
+    } finally {
+      // Reattach to the daemon that now serves (successor, or the old one on a
+      // failure/rollback). A detached upgrade may still be mid-swap: reattach
+      // too, so the console follows whichever daemon ends up owning the fleet.
+      const pid = await reattach();
+      upgrading = false;
+      if (pid == null) {
+        out('! Could not reattach to the supervisor after the upgrade — run `c8ctl nano supervisor` to attach again.');
+        finish();
+      } else if (outcome === 'upgraded') out(`• Reattached to the upgraded supervisor (pid ${pid}).`);
+      else out(`• Attached to supervisor pid ${pid}.`);
+    }
+  });
+
+  rl = createReadline({ input, output: outStream, prompt: 'supervisor> ' });
 
   // Local ~5s tick: re-age the block so UPTIME / job-age advance even when the
   // fleet is quiet (the daemon's change-gated push stays silent). And reflow the
@@ -22225,82 +22412,70 @@ async function attachSupervisorConsole(state) {
   rl.prompt();
 
   await new Promise((resolve) => {
-    let stopping = false;
-    const finish = () => {
+    let finished = false;
+    finish = () => {
+      if (finished) return;
+      finished = true;
       if (tickTimer) { try { clearInterval(tickTimer); } catch { /* ignore */ } tickTimer = null; }
       if (onResize) { try { outStream.off('resize', onResize); } catch { /* ignore */ } onResize = null; }
+      if (detachBusy) { try { detachBusy(); } catch { /* ignore */ } }
       try { rl.close(); } catch { /* ignore */ } try { sock.end(); } catch { /* ignore */ } resolve();
     };
 
-    sock.on('close', () => { if (!stopping) out('\nSupervisor connection closed.'); finish(); });
+    // Ctrl-C: stop waiting on a running reload/upgrade (it completes in the
+    // background); otherwise say how to leave.
+    rl.on('SIGINT', () => {
+      if (detachBusy) { const d = detachBusy; detachBusy = null; d(); }
+      else out('(type "detach" or press Ctrl-D to leave; "stop" tears the fleet down)');
+      rl.prompt();
+    });
 
     rl.on('line', (line) => {
-      const parts = String(line).trim().split(/\s+/).filter(Boolean);
-      const cmd = (parts.shift() || '').toLowerCase();
-      switch (cmd) {
+      const a = parseSupervisorConsoleCommand(line);
+      if (a.error) { out(a.error); rl.prompt(); return; }
+      switch (a.cmd) {
         case '': break;
-        case 'help':
-          out('Commands: status | add <profile> [--name <worker>] [--instances <n>] [work flags] |');
-          out('          remove <id|profile|all> [--force] (drains by default) | restart <id|profile|all> | reload-credentials [id|profile|all] |');
-          out('          logs [id] | detach | stop | help');
-          break;
+        case 'help': for (const l of SUPERVISOR_CONSOLE_HELP) out(l); break;
         case 'status': sock.write(encodeFrame({ op: 'status' })); break;
-        case 'reload-credentials': {
-          const target = parts.shift() || 'all';
-          sock.write(encodeFrame({ op: 'reload-credentials', target }));
-          break;
-        }
-        case 'add': {
-          const profile = parts.shift();
-          if (!profile) { out('usage: add <profile> [--name <worker>] [--instances <n>] [work flags]'); break; }
-          const { name, rest } = extractNameFlag(parts);
-          const { count, rest: workArgs, error } = extractInstancesFlag(rest);
-          if (error) { out(error); break; }
-          if (name && count > 1) { out('--name cannot be combined with --instances > 1; omit --name to auto-name them.'); break; }
-          for (let i = 0; i < count; i++) {
-            sock.write(encodeFrame({ op: 'add', profile, name, args: withConnectionProfileArg(workArgs) }));
+        case 'reload-credentials': sock.write(encodeFrame({ op: 'reload-credentials', target: a.target })); break;
+        case 'add':
+          for (let i = 0; i < a.count; i++) {
+            sock.write(encodeFrame({ op: 'add', profile: a.profile, name: a.name, args: withConnectionProfileArg(a.workArgs) }));
           }
           break;
-        }
-        case 'remove': case 'rm': {
-          const { target, force } = parseConsoleRemoveArgs(parts);
-          if (!target) { out('usage: remove <id|profile|all> [--force]  (drains by default)'); break; }
-          sock.write(encodeFrame({ op: 'remove', target, force }));
-          break;
-        }
-        case 'restart': {
-          const target = parts.shift();
-          if (!target) { out('usage: restart <id|profile|all>'); break; }
-          sock.write(encodeFrame({ op: 'restart', target }));
-          break;
-        }
-        case 'logs': case 'log': {
-          const file = parts[0] ? supervisorWorkerLogFile(parts[0]) : supervisorDaemonLogFile();
+        case 'remove': sock.write(encodeFrame({ op: 'remove', target: a.target, force: a.force })); break;
+        case 'restart': sock.write(encodeFrame({ op: 'restart', target: a.target })); break;
+        case 'reload': runReload(a.target, a.surge); break;
+        case 'upgrade': runUpgrade(); break;
+        case 'logs': {
+          const file = a.id ? supervisorWorkerLogFile(a.id) : supervisorDaemonLogFile();
           try {
             const lines = readFileSync(file, 'utf-8').split('\n');
             out(lines.slice(-30).join('\n'));
           } catch { out(`no log at ${file}`); }
           break;
         }
-        case 'detach': case 'quit': case 'exit':
+        case 'detach':
           out('Detaching — supervisor keeps running. Reattach with: c8ctl nano supervisor');
           finish();
           return;
         case 'stop':
+          if (busy) { out(`! ${busy} is running — wait for it (or Ctrl-C to stop waiting) before stopping the fleet.`); break; }
           stopping = true;
           out('Stopping supervisor…');
           sock.write(encodeFrame({ op: 'stop' }));
           setTimeout(finish, 500);
           return;
         default:
-          out(`unknown command "${cmd}" — type "help"`);
+          out(`unknown command "${a.name}" — type "help"`);
       }
       rl.prompt();
     });
 
-    // Ctrl-D (EOF) detaches, leaving the daemon running.
+    // Ctrl-D (EOF) detaches, leaving the daemon running — after a running
+    // reload/upgrade's console wait, which detaches too.
     rl.on('close', () => {
-      if (stopping) return;
+      if (stopping || finished) return;
       out('\nDetaching — supervisor keeps running. Reattach with: c8ctl nano supervisor');
       finish();
     });
@@ -25900,6 +26075,7 @@ export {
   READ_MODEL_BACKUP_RING,
 };
 export { setConfig, unsetConfig, readConfig, writeConfig, getConfigFile, SETTING_ALIASES };
+export { attachSupervisorConsole, runSupervisorUpgrade, SUPERVISOR_CONSOLE_HELP };
 export { buildNpmInvocation };
 export { resolveAgenticConfig, LOCAL_AGENTIC_TOKEN };
 export { resolveAgenticSetting, PROTOCOLS, PERMISSION_MODES };

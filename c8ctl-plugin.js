@@ -22243,6 +22243,15 @@ export function parseSupervisorConsoleCommand(line) {
  * after which the console reattaches to the successor. `io` replaces
  * stdin/stdout (tests).
  */
+/**
+ * Console commands that talk to the daemon over the control socket. These are
+ * refused while an upgrade handoff has the socket down (PR #409 review).
+ */
+const SUPERVISOR_CONSOLE_DAEMON_CMDS = new Set(['status', 'reload-credentials', 'add', 'remove', 'restart', 'reload', 'upgrade', 'stop']);
+export function consoleCommandNeedsDaemon(cmd) {
+  return SUPERVISOR_CONSOLE_DAEMON_CMDS.has(cmd);
+}
+
 async function attachSupervisorConsole(state, io = {}) {
   const logger = getLogger();
   const input = io.input || process.stdin;
@@ -22467,6 +22476,14 @@ async function attachSupervisorConsole(state, io = {}) {
     rl.on('line', (line) => {
       const a = parseSupervisorConsoleCommand(line);
       if (a.error) { out(a.error); rl.prompt(); return; }
+      // An upgrade handoff (even one detached with Ctrl-C) closes the attached
+      // socket: refuse daemon commands until the replacement connection is wired,
+      // or they are silently lost (and `stop` would close the console only).
+      if (upgrading && consoleCommandNeedsDaemon(a.cmd)) {
+        out(`! the supervisor upgrade handoff is still in progress — "${a.cmd}" is unavailable until the console reattaches.`);
+        rl.prompt();
+        return;
+      }
       switch (a.cmd) {
         case '': break;
         case 'help': for (const l of SUPERVISOR_CONSOLE_HELP) out(l); break;

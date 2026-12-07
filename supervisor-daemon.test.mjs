@@ -4044,6 +4044,18 @@ test('#380 adversarial: a stale-break filesystem failure (directory at the lock 
   }
 });
 
+test('attach console: daemon commands are blocked during an upgrade handoff, local ones are not (PR #409)', async () => {
+  const mod = await import(pluginUrl);
+  const p = mod.parseSupervisorConsoleCommand;
+  const needs = mod.consoleCommandNeedsDaemon;
+  for (const l of ['status', 'reload-credentials', 'add someprofile', 'remove w1', 'restart w1', 'reload', 'upgrade', 'stop']) {
+    const a = p(l);
+    assert.ok(!a.error, `${l} parses: ${JSON.stringify(a)}`);
+    assert.equal(needs(a.cmd), true, `${l} needs the daemon`);
+  }
+  for (const l of ['help', 'logs', 'detach', '']) assert.equal(needs(p(l).cmd), false, `${l} is local`);
+});
+
 test('attach console grammar: reload and upgrade (hot reload from the console)', async () => {
   const mod = await import(pluginUrl);
   const p = mod.parseSupervisorConsoleCommand;

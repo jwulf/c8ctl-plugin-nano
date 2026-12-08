@@ -1909,6 +1909,14 @@ overridden: `.NET`'s `MSBUILDDISABLENODEREUSE`/`DOTNET_CLI_USE_MSBUILD_SERVER`/`
 sccache wrapper is blanked. Other wrappers are left alone. Cache-location variables (`CARGO_HOME`
 paths, `GOCACHE`, …) point at the capped shared caches. Set any of them in profile/setup env to override.
 
+**Caps follow the dirs jobs actually use.** Each job resolves its effective cache dirs from its
+FINAL environment (inherited + build + profile/setup env), so an inherited or overridden
+`CARGO_HOME` (`registry`/`git`), `GRADLE_USER_HOME` (`caches`), `NUGET_PACKAGES`, `npm_config_cache`,
+`SCCACHE_DIR`, `GOCACHE`, … is recorded under `<state>/build-env/caches` and the LRU sweep caps
+exactly those dirs (with the same live-job protection). A dir outside the managed cache root
+(`buildEnv.cacheRoot`, default `$HOME`) is never deleted in: it is logged as UNMANAGED and listed
+by `c8ctl nano status`, so it never silently escapes its cap.
+
 **Configuration** — `config.json` key `buildEnv`:
 
 ```json

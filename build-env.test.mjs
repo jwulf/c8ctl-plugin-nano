@@ -8,7 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary,
   checkSharedDirs, sweepSharedCaches, killSccacheServersFor, waitSccacheServersExit, removeUnit, normalizeUnitDepth, findSccacheServersFor, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
-  sccacheStopTimeoutMs,
+  sccacheStopTimeoutMs, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets,
 } from './build-env.mjs';
 
 const GiB = 1024 ** 3;
@@ -448,4 +448,63 @@ test('#413: inherited GRADLE_OPTS is extended, not clobbered; daemon still disab
   assert.match(env.GRADLE_OPTS, /-Dorg\.gradle\.daemon=false/);
   const bare = buildJobEnv(conf, { buildDir: '/b', inheritedEnv: {} });
   assert.equal(bare.GRADLE_OPTS, '-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process');
+});
+
+test('effective cache dirs follow the job final env: inherited CARGO_HOME inside the root is recorded and swept/capped', async () => {
+  const home = tmp();
+  const state = tmp();
+  try {
+    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const cargoHome = join(home, 'alt-cargo');
+    const eff = effectiveCacheDirs(conf, { CARGO_HOME: cargoHome, GRADLE_USER_HOME: join(home, 'g'), NUGET_PACKAGES: join(home, 'nu') });
+    const reg = eff.find((c) => c.name === 'cargo-registry');
+    assert.equal(reg.path, join(cargoHome, 'registry'));
+    assert.equal(reg.source, 'CARGO_HOME');
+    assert.equal(reg.managed, true);
+    assert.equal(eff.find((c) => c.name === 'cargo-git').path, join(cargoHome, 'git'));
+    assert.equal(eff.find((c) => c.name === 'gradle').path, join(home, 'g', 'caches'));
+    assert.equal(eff.find((c) => c.name === 'nuget').path, join(home, 'nu'));
+    const fresh = recordEffectiveCaches(state, eff);
+    assert.equal(fresh.unmanaged.length, 0);
+    const targets = sweepTargets(conf, readRecordedCaches(state, 'managed'));
+    const t = targets.find((c) => c.path === reg.path);
+    assert.ok(t, 'inherited CARGO_HOME registry is a sweep target');
+    assert.ok(targets.some((c) => c.path === join(home, '.cargo/registry')), 'configured default still swept');
+    // Fill the inherited registry over its cap: old unit evicted, in-use (live job) unit kept.
+    const now = Date.now() / 1000;
+    mk(reg.path, 'src/idx/old-1.0/a', 100, now - 1000);
+    mk(reg.path, 'src/idx/new-1.0/a', 100, now - 10);
+    const protectSince = (now - 100) * 1000;
+    const [r] = await sweepSharedCaches([{ ...t, capBytes: 50 }], { protectSince });
+    assert.equal(r.removed, 1);
+    assert.ok(!existsSync(join(reg.path, 'src/idx/old-1.0')));
+    assert.ok(existsSync(join(reg.path, 'src/idx/new-1.0/a')), 'unit used by a live job is protected');
+  } finally { rmSync(home, { recursive: true, force: true }); rmSync(state, { recursive: true, force: true }); }
+});
+
+test('an inherited CARGO_HOME outside the managed root is reported unmanaged and never swept', async () => {
+  const home = tmp();
+  const outside = tmp();
+  const state = tmp();
+  try {
+    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const eff = effectiveCacheDirs(conf, { CARGO_HOME: outside });
+    const reg = eff.find((c) => c.name === 'cargo-registry');
+    assert.equal(reg.managed, false);
+    const fresh = recordEffectiveCaches(state, eff);
+    assert.ok(fresh.unmanaged.some((c) => c.path === reg.path));
+    assert.equal(recordEffectiveCaches(state, eff).unmanaged.length, 0, 'reported once (new only)');
+    assert.ok(readRecordedCaches(state, 'unmanaged').some((c) => c.path === reg.path));
+    const targets = sweepTargets(conf, [...readRecordedCaches(state, 'managed'), { ...reg, managed: true }]);
+    assert.ok(!targets.some((c) => c.path.startsWith(outside)), 'never swept outside the root');
+    // A configured cacheRoot that contains it makes it managed.
+    const conf2 = resolveBuildEnvConfig({ cacheRoot: outside }, { env: {}, home });
+    assert.equal(effectiveCacheDirs(conf2, { CARGO_HOME: outside }).find((c) => c.name === 'cargo-registry').managed, true);
+  } finally { for (const d of [home, outside, state]) rmSync(d, { recursive: true, force: true }); }
+});
+
+test('per-run dirs (SCCACHE_DIR in the build dir) are not recorded as shared caches', () => {
+  const conf = resolveBuildEnvConfig({}, { env: {}, home: '/h' });
+  const eff = effectiveCacheDirs(conf, { SCCACHE_DIR: '/h/run/build/sccache' }, { ephemeralRoots: ['/h/run/build'] });
+  assert.ok(!eff.some((c) => c.name === 'sccache'));
 });

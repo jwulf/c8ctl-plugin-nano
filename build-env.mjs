@@ -23,7 +23,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join, sep } from 'node:path';
+import { delimiter, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
+import { createHash } from 'node:crypto';
 
 const GiB = 1024 ** 3;
 
@@ -43,8 +44,8 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
   rust: {
     perRun: { CARGO_TARGET_DIR: 'cargo-target' },
     shared: {
-      'cargo-registry': { path: '.cargo/registry', capBytes: 10 * GiB, unitDepth: 3 },
-      'cargo-git': { path: '.cargo/git', capBytes: 5 * GiB, unitDepth: 2 },
+      'cargo-registry': { redirect: [{ key: 'CARGO_HOME', sub: 'registry' }], path: '.cargo/registry', capBytes: 10 * GiB, unitDepth: 3 },
+      'cargo-git': { redirect: [{ key: 'CARGO_HOME', sub: 'git' }], path: '.cargo/git', capBytes: 5 * GiB, unitDepth: 2 },
       sccache: { env: 'SCCACHE_DIR', path: '.cache/sccache', capBytes: 20 * GiB, unitDepth: 0 },
     },
     daemonEnv: {},
@@ -70,7 +71,7 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
     perRun: {},
     shared: {
       maven: { path: '.m2/repository', capBytes: 20 * GiB, unitDepth: 'leafDir' },
-      gradle: { path: '.gradle/caches', capBytes: 10 * GiB, unitDepth: 1 },
+      gradle: { redirect: [{ key: 'GRADLE_USER_HOME', sub: 'caches' }], path: '.gradle/caches', capBytes: 10 * GiB, unitDepth: 1 },
     },
     // Kotlin's execution strategy is a Gradle PROJECT property: a bare JVM -D does not
     // set it, the `org.gradle.project.` system-property prefix does.
@@ -80,7 +81,7 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
     perRun: {},
     // No NUGET_PACKAGES: exporting it suppresses nano-coder's sandbox-writable NuGet
     // fallback; we only cap the tool's default location.
-    shared: { nuget: { path: '.nuget/packages', capBytes: 10 * GiB, unitDepth: 2 } },
+    shared: { nuget: { redirect: [{ key: 'NUGET_PACKAGES', sub: '' }], path: '.nuget/packages', capBytes: 10 * GiB, unitDepth: 2 } },
     daemonEnv: { MSBUILDDISABLENODEREUSE: '1', DOTNET_CLI_USE_MSBUILD_SERVER: '0', UseSharedCompilation: 'false' },
   },
   ada: {
@@ -141,10 +142,93 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
       let capBytes = o.capBytes ?? (o.capGiB != null ? Number(o.capGiB) * GiB : sd.capBytes);
       const envCap = env[`NANO_BUILD_CACHE_CAP_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`];
       if (envCap != null && envCap !== '' && Number.isFinite(Number(envCap))) capBytes = Number(envCap) * GiB;
-      caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0, unitDepth: normalizeUnitDepth(o.unitDepth ?? sd.unitDepth), include: Array.isArray(sd.include) ? [...sd.include] : null });
+      caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0, unitDepth: normalizeUnitDepth(o.unitDepth ?? sd.unitDepth), include: Array.isArray(sd.include) ? [...sd.include] : null, redirect: Array.isArray(sd.redirect) ? sd.redirect.map((r) => ({ ...r })) : [] });
     }
   }
-  return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches, warnings };
+  const rootRaw = c.cacheRoot != null && String(c.cacheRoot).trim() ? String(c.cacheRoot).trim() : home;
+  const cacheRoot = resolvePath(isAbsolute(rootRaw) ? rootRaw : join(home, rootRaw));
+  return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches, warnings, cacheRoot };
+}
+
+function within(p, root) {
+  return p === root || p.startsWith(root.endsWith(sep) ? root : root + sep);
+}
+
+// The cache dirs a job ACTUALLY uses, resolved from its FINAL environment (inherited
+// process env + build env + profile/setup env). A tool redirected by an env var
+// (CARGO_HOME, GRADLE_USER_HOME, NUGET_PACKAGES, npm_config_cache, SCCACHE_DIR, ...)
+// writes there, not at the table default, so the sweep must cap THAT dir. A dir
+// outside the plugin-managed cache root (`buildEnv.cacheRoot`, default $HOME) is
+// marked `managed: false`: it is never swept (we don't delete in someone else's
+// tree) and is reported as unmanaged instead of silently escaping its cap.
+export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [] } = {}) {
+  const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
+  const out = [];
+  for (const c of conf?.caches || []) {
+    let path = c.path;
+    let source = 'default';
+    const redirects = [...(c.redirect || [])];
+    if (c.env) redirects.push({ key: c.env, sub: '' });
+    for (const r of redirects) {
+      const v = finalEnv?.[r.key];
+      if (typeof v === 'string' && v.trim() && isAbsolute(v.trim())) { path = join(v.trim(), r.sub || ''); source = r.key; }
+    }
+    path = resolvePath(path);
+    // A per-run dir (e.g. SCCACHE_DIR in the run's build dir) is reaped with the run.
+    if (ephemeralRoots.some((r) => r && within(path, resolvePath(r)))) continue;
+    // sccache's dir is per-run (inside the build dir) when the per-run server is on.
+    // The operator-configured path itself is always managed.
+    out.push({ ...c, path, source, managed: path === resolvePath(c.path) || (root ? within(path, root) : false) });
+  }
+  return out;
+}
+
+// Stable registry of effective cache dirs observed by jobs (shared across workers),
+// so the sweep caps exactly the dirs jobs use. One file per (name, path).
+function cacheRecordName(c) {
+  return createHash('sha256').update(`${c.name}\0${c.path}`).digest('hex').slice(0, 24) + '.json';
+}
+export function recordEffectiveCaches(dir, caches, { now = Date.now() } = {}) {
+  const fresh = { managed: [], unmanaged: [] };
+  if (!dir) return fresh;
+  for (const c of caches || []) {
+    const sub = join(dir, c.managed ? 'managed' : 'unmanaged');
+    const f = join(sub, cacheRecordName(c));
+    const isNew = !existsSync(f);
+    try {
+      mkdirSync(sub, { recursive: true });
+      writeFileSync(f, JSON.stringify({ name: c.name, toolchain: c.toolchain, path: c.path, source: c.source, capBytes: c.capBytes, unitDepth: c.unitDepth, include: c.include ?? null, seenAt: now }));
+    } catch { continue; }
+    if (isNew) (c.managed ? fresh.managed : fresh.unmanaged).push(c);
+  }
+  return fresh;
+}
+export function readRecordedCaches(dir, kind = 'managed') {
+  const out = [];
+  let ents = [];
+  try { ents = readdirSync(join(dir, kind)); } catch { return out; }
+  for (const n of ents) {
+    try {
+      const j = JSON.parse(readFileSync(join(dir, kind, n), 'utf8'));
+      if (j && typeof j.path === 'string' && isAbsolute(j.path) && typeof j.name === 'string') out.push({ ...j, managed: kind === 'managed' });
+    } catch { /* torn/foreign file */ }
+  }
+  return out;
+}
+// The sweep set: dirs jobs were observed using (managed only) — keyed by path so a
+// dir is swept once — plus the configured defaults (jobs that inherit nothing use
+// them). A recorded dir that is no longer inside the managed root is dropped.
+export function sweepTargets(conf, recorded = []) {
+  const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
+  const byPath = new Map();
+  for (const c of conf?.caches || []) if (c?.path) byPath.set(resolvePath(c.path), { ...c, path: resolvePath(c.path) });
+  for (const c of recorded) {
+    if (!c?.path) continue;
+    const p = resolvePath(c.path);
+    if (!root || !within(p, root)) continue;
+    if (!byPath.has(p)) byPath.set(p, { ...c, path: p });
+  }
+  return [...byPath.values()];
 }
 
 // Class-1 dir beside the per-job TMPDIR: `<clone>/.git/nano-build`, else

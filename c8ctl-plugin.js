@@ -95,7 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
+import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -1911,7 +1911,18 @@ function printTopology(topo, endpoint) {
   console.log('');
 }
 
+// #413: cache dirs jobs use that lie outside the managed cache root (never swept).
+function printUnmanagedBuildCaches() {
+  let rows = [];
+  try { rows = readRecordedCaches(join(getStateHome(), 'build-env', 'caches'), 'unmanaged'); } catch { rows = []; }
+  const live = rows.filter((r) => existsSync(r.path));
+  if (!live.length) return;
+  console.log(`Build env: ${live.length} UNMANAGED shared cache dir(s) (outside the cache root; not size-capped):`);
+  for (const r of live) console.log(`  ${r.name}: ${r.path} (via ${r.source || 'default'})`);
+}
+
 async function statusCluster(req) {
+  try { printUnmanagedBuildCaches(); } catch { /* best effort */ }
   const state = readState();
 
   // Where to look for a live topology: the recorded cluster's nodes if we have
@@ -13941,6 +13952,7 @@ async function workAgent(req, flags, ctx) {
   const buildEnvConf = isContainer ? { ...resolveBuildEnvConfig({}), enabled: false } : resolveBuildEnvConfig(readConfig().buildEnv);
   const buildEnvSccacheBin = sccacheBinary(buildEnvConf);
   const buildEnvLiveDir = join(getStateHome(), 'build-env', 'live');
+  const buildEnvCachesDir = join(getStateHome(), 'build-env', 'caches');
   let buildEnvTimer = null;
   if (buildEnvConf.enabled) {
     for (const w of buildEnvConf.warnings || []) logger.warn(`Build env: ${w}`);
@@ -13959,7 +13971,9 @@ async function workAgent(req, flags, ctx) {
       if (sweeping) return;
       sweeping = true;
       try {
-        const rep = await sweepSharedCaches(buildEnvConf.caches, { protectSince: () => liveJobsSince(buildEnvLiveDir) });
+        // Cap the dirs jobs ACTUALLY use (recorded from each job's final env), not
+        // only the table defaults; unmanaged dirs are reported, never swept.
+        const rep = await sweepSharedCaches(sweepTargets(buildEnvConf, readRecordedCaches(buildEnvCachesDir, 'managed')), { protectSince: () => liveJobsSince(buildEnvLiveDir) });
         for (const r of rep) if (r.failed > 0) logger.warn(`Build env: shared cache "${r.name}" still ${Math.round(r.after / 1048576)}MB (cap ${Math.round(r.capBytes / 1048576)}MB): ${r.failed} unit(s) could not be evicted.`);
         for (const r of rep) if (r.removed > 0) logger.info(`Build env: capped shared cache "${r.name}" ${Math.round(r.before / 1048576)}MB → ${Math.round(r.after / 1048576)}MB (${r.removed} LRU unit(s) evicted).`);
       } catch (e) { logger.warn(`Build env cache sweep failed: ${e?.message || e}`); }
@@ -15586,6 +15600,11 @@ async function workAgent(req, flags, ctx) {
                   mkdirSync(buildEnvLiveDir, { recursive: true });
                   const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`);
                   writeFileSync(m, ''); jobLiveMarker = m;
+                  // Record the cache dirs this job will really use (its final env:
+                  // inherited + build + profile/setup), so the sweep caps exactly those.
+                  const finalEnv = { ...process.env, ...jobBuildEnv, ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env) };
+                  const fresh = recordEffectiveCaches(buildEnvCachesDir, effectiveCacheDirs(buildEnvConf, finalEnv, { ephemeralRoots: [jobBuildDir] }));
+                  for (const u of fresh.unmanaged) logger.warn?.(`Build env: shared cache "${u.name}" resolves to ${u.path} (via ${u.source}), outside the managed cache root ${buildEnvConf.cacheRoot} — UNMANAGED: it is not size-capped or swept. Move it under the root or set buildEnv.cacheRoot.`);
                 } catch (e) {
                   // Fail closed: without a live marker the shared caches are not
                   // protected from eviction, so run this job WITHOUT the build env.

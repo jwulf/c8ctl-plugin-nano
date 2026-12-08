@@ -288,20 +288,44 @@ export async function waitSccacheServersExit(socket, { timeoutMs = 10_000, inter
   return left;
 }
 
+// Kills the server(s) bound to this socket AND their descendants (compilers /
+// linkers it spawned): a SIGKILLed server can't run its kill-on-drop cleanup, so
+// orphaned children would otherwise keep writing into dirs we are about to reap.
+// Descendants are killed deepest-first, then the server. Linux /proc only.
+function readPpid(procDir, n) {
+  try {
+    const stat = readFileSync(join(procDir, n, 'stat'), 'latin1');
+    const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+    const ppid = Number(rest[1]);
+    return Number.isInteger(ppid) ? ppid : null;
+  } catch { return null; }
+}
 export function killSccacheServersFor(socket, { procDir = '/proc', kill = (pid) => process.kill(pid, 'SIGKILL') } = {}) {
   const killed = [];
   if (!socket) return killed;
-  const needle = `SCCACHE_SERVER_UDS=${socket}`;
+  const servers = findSccacheServersFor(socket, { procDir });
+  if (!servers.length) return killed;
+  const children = new Map();
   let pids = [];
-  try { pids = readdirSync(procDir).filter((n) => /^\d+$/.test(n)); } catch { return killed; }
+  try { pids = readdirSync(procDir).filter((n) => /^\d+$/.test(n)); } catch { /* servers only */ }
   for (const n of pids) {
-    const pid = Number(n);
-    if (pid === process.pid) continue;
-    let environ, comm;
-    try { environ = readFileSync(join(procDir, n, 'environ'), 'latin1'); comm = readFileSync(join(procDir, n, 'comm'), 'latin1').trim(); } catch { continue; }
-    if (!/sccache/.test(comm)) continue;
-    if (!environ.split('\0').includes(needle)) continue;
-    try { kill(pid); killed.push(pid); } catch { /* gone */ }
+    const pp = readPpid(procDir, n);
+    if (pp == null) continue;
+    if (!children.has(pp)) children.set(pp, []);
+    children.get(pp).push(Number(n));
+  }
+  for (const server of servers) {
+    const order = [];
+    const seen = new Set([server]);
+    const walk = (pid) => {
+      for (const c of children.get(pid) || []) {
+        if (seen.has(c) || c === process.pid) continue;
+        seen.add(c); walk(c); order.push(c);
+      }
+    };
+    walk(server);
+    order.push(server);
+    for (const pid of order) { try { kill(pid); killed.push(pid); } catch { /* gone */ } }
   }
   return killed;
 }

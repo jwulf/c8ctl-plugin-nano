@@ -209,6 +209,20 @@ test('killSccacheServersFor kills only sccache processes bound to this socket', 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('killSccacheServersFor also kills the server\'s descendant compilers, deepest first', () => {
+  const root = tmp();
+  try {
+    const mk = (pid, comm, envs, ppid) => { mkdirSync(join(root, pid)); writeFileSync(join(root, pid, 'comm'), comm + '\n'); writeFileSync(join(root, pid, 'environ'), envs.join('\0') + '\0'); writeFileSync(join(root, pid, 'stat'), `${pid} (${comm}) S ${ppid} 1 1`); };
+    mk('11', 'sccache', ['SCCACHE_SERVER_UDS=/t/a.sock'], 1);
+    mk('20', 'rustc', [], 11);
+    mk('21', 'cc ) x', [], 20);
+    mk('30', 'rustc', [], 12);
+    const k = [];
+    assert.deepEqual(killSccacheServersFor('/t/a.sock', { procDir: root, kill: (p) => k.push(p) }), [21, 20, 11]);
+    assert.deepEqual(k, [21, 20, 11]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('removeUnit deletes read-only module trees (Go extracts modules 0555)', { skip: process.getuid?.() === 0 && 'root bypasses perms' }, async () => {
   const root = tmp();
   try {

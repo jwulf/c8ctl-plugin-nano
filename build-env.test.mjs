@@ -56,7 +56,7 @@ test('sccache: per-run UDS + no idle timeout only when opted in and installed', 
   const conf = resolveBuildEnvConfig({ sccache: 'auto' }, { env: {}, home: '/h' });
   const env = buildJobEnv(conf, { buildDir: '/b', sccacheSocket: '/t/sccache.sock', sccacheBin: '/usr/bin/sccache' });
   assert.equal(env.SCCACHE_SERVER_UDS, '/t/sccache.sock');
-  assert.equal(env.SCCACHE_IDLE_TIMEOUT, '0');
+  assert.equal(env.SCCACHE_IDLE_TIMEOUT, '600'); // crash-safe bound, never 0 (immortal)
   assert.equal(env.RUSTC_WRAPPER, '/usr/bin/sccache');
   assert.equal(env.SCCACHE_DIR, '/b/sccache', 'per-run server never shares a local cache dir');
   const other = buildJobEnv(conf, { buildDir: '/b2', sccacheSocket: '/t2/s.sock', sccacheBin: '/usr/bin/sccache' });
@@ -397,7 +397,7 @@ test('#413: inherited sccache via cargo sibling wrapper keys is disabled when no
 test('#413: sccache lifecycle keys are locked over profile/setup overrides', () => {
   const conf = resolveBuildEnvConfig({}, {});
   const env = buildJobEnv(conf, { buildDir: '/b', sccacheSocket: '/t/s.sock', sccacheBin: '/x/sccache' });
-  assert.deepEqual(sccacheLifecycleEnv(env), { SCCACHE_SERVER_UDS: '/t/s.sock', SCCACHE_IDLE_TIMEOUT: '0' });
+  assert.deepEqual(sccacheLifecycleEnv(env), { SCCACHE_SERVER_UDS: '/t/s.sock', SCCACHE_IDLE_TIMEOUT: '600' });
   assert.deepEqual(sccacheLifecycleEnv(buildJobEnv(conf, { buildDir: '/b' })), {});
   const merged = { ...env, ...{ SCCACHE_SERVER_UDS: '/evil.sock' }, ...sccacheLifecycleEnv(env) };
   assert.equal(merged.SCCACHE_SERVER_UDS, '/t/s.sock');

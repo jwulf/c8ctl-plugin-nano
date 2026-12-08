@@ -170,6 +170,7 @@ export function findOnPath(cmd, env = process.env) {
 // Pure: the env a job gets. `sccacheSocket` (short path) enables the per-run server.
 // Keys that bind the per-run sccache server to the socket cleanup tracks; they
 // are re-applied over profile/setup env so an override can't orphan a server.
+export const SCCACHE_IDLE_TIMEOUT_SECS = '600';
 export const SCCACHE_LIFECYCLE_KEYS = Object.freeze(['SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT']);
 export function sccacheLifecycleEnv(jobEnv) {
   const out = {};
@@ -190,7 +191,11 @@ export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin =
   if (sccacheSocket && sccacheBin) {
     env.RUSTC_WRAPPER = sccacheBin;
     env.SCCACHE_SERVER_UDS = sccacheSocket;
-    env.SCCACHE_IDLE_TIMEOUT = '0';
+    // Finite idle timeout = crash-safe lifetime bound: if the worker is SIGKILLed/
+    // OOM-killed its finally never stops this detached server, so it must exit on
+    // its own once idle. Idle-only, so it never interrupts a build; a later rustc
+    // call simply auto-restarts the server.
+    env.SCCACHE_IDLE_TIMEOUT = SCCACHE_IDLE_TIMEOUT_SECS;
     // sccache's local backend supports only ONE server per cache dir; concurrent
     // per-run servers sharing SCCACHE_DIR race and fail builds. Each run's server
     // gets its own local cache under the per-run build dir (reaped with it).
@@ -255,7 +260,7 @@ export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_
 }
 
 // Fallback when --stop-server fails/times out: the per-run server runs with
-// SCCACHE_IDLE_TIMEOUT=0, so once its socket dir is reaped nothing would ever stop
+// an idle timeout (only bounded, not prompt), so once its socket dir is reaped nothing would ever stop
 // it. Find the server(s) owned by THIS socket (Linux: /proc/<pid>/environ carries
 // SCCACHE_SERVER_UDS=<socket>, same uid only) and SIGKILL them. Bounded, best effort.
 export function findSccacheServersFor(socket, { procDir = '/proc' } = {}) {

@@ -499,7 +499,7 @@ test('an inherited CARGO_HOME outside the managed root is reported unmanaged and
     assert.ok(!targets.some((c) => c.path.startsWith(outside)), 'never swept outside the root');
     // A configured cacheRoot that contains it makes it managed.
     const conf2 = resolveBuildEnvConfig({ cacheRoot: outside }, { env: {}, home });
-    assert.equal(effectiveCacheDirs(conf2, { CARGO_HOME: outside }).find((c) => c.name === 'cargo-registry').managed, true);
+    assert.equal(effectiveCacheDirs(conf2, { CARGO_HOME: join(outside, 'cargo') }).find((c) => c.name === 'cargo-registry').managed, true);
   } finally { for (const d of [home, outside, state]) rmSync(d, { recursive: true, force: true }); }
 });
 
@@ -507,4 +507,23 @@ test('per-run dirs (SCCACHE_DIR in the build dir) are not recorded as shared cac
   const conf = resolveBuildEnvConfig({}, { env: {}, home: '/h' });
   const eff = effectiveCacheDirs(conf, { SCCACHE_DIR: '/h/run/build/sccache' }, { ephemeralRoots: ['/h/run/build'] });
   assert.ok(!eff.some((c) => c.name === 'sccache'));
+});
+
+test('broad redirects (root itself, ancestor, state dir) are never managed or swept; recorded entries expire', () => {
+  const home = tmp();
+  const state = join(home, '.local', 'state', 'nano');
+  try {
+    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const eff = effectiveCacheDirs(conf, { NUGET_PACKAGES: home, SCCACHE_DIR: home, GRADLE_USER_HOME: home, CARGO_HOME: join(state, 'agent-runs', 'run-x') }, { excludeRoots: [state] });
+    for (const n of ['nuget', 'gradle', 'cargo-registry', 'cargo-git']) assert.equal(eff.find((c) => c.name === n).managed, false, n);
+    const sc = eff.find((c) => c.name === 'sccache');
+    if (sc) assert.equal(sc.managed, false);
+    const now = Date.now();
+    const bogus = [{ name: 'nuget', path: home, seenAt: now }, { name: 'x', path: join(state, 'a'), seenAt: now }];
+    const t = sweepTargets(conf, bogus, { now, excludeRoots: [state] });
+    assert.ok(!t.some((c) => c.path === home || c.path.startsWith(state)));
+    const old = { name: 'cargo-registry', path: join(home, 'p', 'registry'), seenAt: now - 8 * 24 * 3600 * 1000 };
+    assert.ok(!sweepTargets(conf, [old], { now }).some((c) => c.path === old.path), 'expired record dropped');
+    assert.ok(sweepTargets(conf, [{ ...old, seenAt: now }], { now }).some((c) => c.path === old.path));
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

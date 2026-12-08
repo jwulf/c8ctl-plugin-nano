@@ -161,24 +161,35 @@ function within(p, root) {
 // outside the plugin-managed cache root (`buildEnv.cacheRoot`, default $HOME) is
 // marked `managed: false`: it is never swept (we don't delete in someone else's
 // tree) and is reported as unmanaged instead of silently escaping its cap.
-export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [] } = {}) {
+// A redirected dir is managed only when both the env value and the resolved dir are
+// STRICTLY below the root (never the root itself or an ancestor, e.g.
+// NUGET_PACKAGES=$HOME or GRADLE_USER_HOME=$HOME) and outside every excluded root
+// (the plugin state / agent-runs dirs): a broad redirect must never turn the LRU
+// cap sweep into deletion of arbitrary user files.
+function strictlyBelow(p, root) { return !!root && p !== root && within(p, root); }
+function safeManaged(p, root, excludeRoots = []) {
+  if (!strictlyBelow(p, root)) return false;
+  return !excludeRoots.some((x) => x && (within(p, resolvePath(x)) || within(resolvePath(x), p)));
+}
+export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [], excludeRoots = [] } = {}) {
   const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
   const out = [];
   for (const c of conf?.caches || []) {
     let path = c.path;
     let source = 'default';
+    let base = null;
     const redirects = [...(c.redirect || [])];
     if (c.env) redirects.push({ key: c.env, sub: '' });
     for (const r of redirects) {
       const v = finalEnv?.[r.key];
-      if (typeof v === 'string' && v.trim() && isAbsolute(v.trim())) { path = join(v.trim(), r.sub || ''); source = r.key; }
+      if (typeof v === 'string' && v.trim() && isAbsolute(v.trim())) { path = join(v.trim(), r.sub || ''); source = r.key; base = resolvePath(v.trim()); }
     }
     path = resolvePath(path);
     // A per-run dir (e.g. SCCACHE_DIR in the run's build dir) is reaped with the run.
     if (ephemeralRoots.some((r) => r && within(path, resolvePath(r)))) continue;
     // sccache's dir is per-run (inside the build dir) when the per-run server is on.
     // The operator-configured path itself is always managed.
-    out.push({ ...c, path, source, managed: path === resolvePath(c.path) || (root ? within(path, root) : false) });
+    out.push({ ...c, path, source, managed: path === resolvePath(c.path) || (safeManaged(path, root, excludeRoots) && (base == null || safeManaged(base, root, excludeRoots))) });
   }
   return out;
 }
@@ -218,14 +229,18 @@ export function readRecordedCaches(dir, kind = 'managed') {
 // The sweep set: dirs jobs were observed using (managed only) — keyed by path so a
 // dir is swept once — plus the configured defaults (jobs that inherit nothing use
 // them). A recorded dir that is no longer inside the managed root is dropped.
-export function sweepTargets(conf, recorded = []) {
+// Recorded entries expire after `ttlMs` since last seen (seenAt), so a one-off redirect
+// is not swept forever after no job uses it.
+export const RECORDED_CACHE_TTL_MS = 7 * 24 * 3600 * 1000;
+export function sweepTargets(conf, recorded = [], { now = Date.now(), ttlMs = RECORDED_CACHE_TTL_MS, excludeRoots = [] } = {}) {
   const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
   const byPath = new Map();
   for (const c of conf?.caches || []) if (c?.path) byPath.set(resolvePath(c.path), { ...c, path: resolvePath(c.path) });
   for (const c of recorded) {
     if (!c?.path) continue;
     const p = resolvePath(c.path);
-    if (!root || !within(p, root)) continue;
+    if (!safeManaged(p, root, excludeRoots)) continue;
+    if (!Number.isFinite(c.seenAt) || now - c.seenAt > ttlMs) continue;
     if (!byPath.has(p)) byPath.set(p, { ...c, path: p });
   }
   return [...byPath.values()];

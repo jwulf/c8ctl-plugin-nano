@@ -13973,7 +13973,7 @@ async function workAgent(req, flags, ctx) {
       try {
         // Cap the dirs jobs ACTUALLY use (recorded from each job's final env), not
         // only the table defaults; unmanaged dirs are reported, never swept.
-        const rep = await sweepSharedCaches(sweepTargets(buildEnvConf, readRecordedCaches(buildEnvCachesDir, 'managed')), { protectSince: () => liveJobsSince(buildEnvLiveDir) });
+        const rep = await sweepSharedCaches(sweepTargets(buildEnvConf, readRecordedCaches(buildEnvCachesDir, 'managed'), { excludeRoots: [getStateHome()] }), { protectSince: () => liveJobsSince(buildEnvLiveDir) });
         for (const r of rep) if (r.failed > 0) logger.warn(`Build env: shared cache "${r.name}" still ${Math.round(r.after / 1048576)}MB (cap ${Math.round(r.capBytes / 1048576)}MB): ${r.failed} unit(s) could not be evicted.`);
         for (const r of rep) if (r.removed > 0) logger.info(`Build env: capped shared cache "${r.name}" ${Math.round(r.before / 1048576)}MB → ${Math.round(r.after / 1048576)}MB (${r.removed} LRU unit(s) evicted).`);
       } catch (e) { logger.warn(`Build env cache sweep failed: ${e?.message || e}`); }
@@ -15603,7 +15603,7 @@ async function workAgent(req, flags, ctx) {
                   // Record the cache dirs this job will really use (its final env:
                   // inherited + build + profile/setup), so the sweep caps exactly those.
                   const finalEnv = { ...process.env, ...jobBuildEnv, ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env) };
-                  const fresh = recordEffectiveCaches(buildEnvCachesDir, effectiveCacheDirs(buildEnvConf, finalEnv, { ephemeralRoots: [jobBuildDir] }));
+                  const fresh = recordEffectiveCaches(buildEnvCachesDir, effectiveCacheDirs(buildEnvConf, finalEnv, { ephemeralRoots: [jobBuildDir], excludeRoots: [getStateHome()] }));
                   for (const u of fresh.unmanaged) logger.warn?.(`Build env: shared cache "${u.name}" resolves to ${u.path} (via ${u.source}), outside the managed cache root ${buildEnvConf.cacheRoot} — UNMANAGED: it is not size-capped or swept. Move it under the root or set buildEnv.cacheRoot.`);
                 } catch (e) {
                   // Fail closed: without a live marker the shared caches are not

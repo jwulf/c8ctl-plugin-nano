@@ -94,7 +94,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
+import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -15511,7 +15511,15 @@ async function workAgent(req, flags, ctx) {
             if (existsSync(sock)) {
               // Share the force-stop deadline so the PID fallback still runs before SIGKILL.
               const r = await stopJobSccache({ bin: buildEnvSccacheBin, socket: sock, timeoutMs: sccacheStopTimeoutMs(forceStopDeadline) });
-              if (!r.stopped) {
+              if (r.stopped) {
+                // Stop acknowledged, but the server may still be draining: wait for it
+                // to exit (bounded by the same deadline) before its dirs are removed.
+                const left = await waitSccacheServersExit(sock, { timeoutMs: sccacheStopTimeoutMs(forceStopDeadline) });
+                if (left.length) {
+                  const killed = killSccacheServersFor(sock);
+                  logger.warn(`[${jobType}] job ${job.jobKey}: per-run sccache server did not exit after --stop-server${killed.length ? `; killed pid ${killed.join(',')}` : ''}`);
+                }
+              } else {
                 // Its socket dir is about to be reaped and it has no idle timeout:
                 // kill the server owned by THIS socket so it can't be stranded.
                 const killed = killSccacheServersFor(sock);
@@ -15568,7 +15576,7 @@ async function workAgent(req, flags, ctx) {
                 jobBuildEnv = buildJobEnv(buildEnvConf, { buildDir: jobBuildDir, sccacheSocket: jobSccacheSocket, sccacheBin: buildEnvSccacheBin });
                 try {
                   mkdirSync(buildEnvLiveDir, { recursive: true });
-                  const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}`);
+                  const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`);
                   writeFileSync(m, ''); jobLiveMarker = m;
                 } catch { jobLiveMarker = null; }
               }

@@ -234,6 +234,36 @@ export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_
 // SCCACHE_IDLE_TIMEOUT=0, so once its socket dir is reaped nothing would ever stop
 // it. Find the server(s) owned by THIS socket (Linux: /proc/<pid>/environ carries
 // SCCACHE_SERVER_UDS=<socket>, same uid only) and SIGKILL them. Bounded, best effort.
+export function findSccacheServersFor(socket, { procDir = '/proc' } = {}) {
+  const found = [];
+  if (!socket) return found;
+  const needle = `SCCACHE_SERVER_UDS=${socket}`;
+  let pids = [];
+  try { pids = readdirSync(procDir).filter((n) => /^\d+$/.test(n)); } catch { return found; }
+  for (const n of pids) {
+    const pid = Number(n);
+    if (pid === process.pid) continue;
+    let environ, comm;
+    try { environ = readFileSync(join(procDir, n, 'environ'), 'latin1'); comm = readFileSync(join(procDir, n, 'comm'), 'latin1').trim(); } catch { continue; }
+    if (!/sccache/.test(comm)) continue;
+    if (environ.split('\0').includes(needle)) found.push(pid);
+  }
+  return found;
+}
+
+// A successful --stop-server only ACKNOWLEDGES shutdown; the server may still drain
+// in-flight requests (upstream: up to 10s). Poll until no server owned by this socket
+// remains, bounded by timeoutMs; returns the pids still alive (caller kills them).
+export async function waitSccacheServersExit(socket, { timeoutMs = 10_000, intervalMs = 100, find = findSccacheServersFor, now = Date.now } = {}) {
+  const end = now() + Math.max(0, timeoutMs);
+  let left = find(socket);
+  while (left.length && now() < end) {
+    await new Promise((r) => setTimeout(r, intervalMs));
+    left = find(socket);
+  }
+  return left;
+}
+
 export function killSccacheServersFor(socket, { procDir = '/proc', kill = (pid) => process.kill(pid, 'SIGKILL') } = {}) {
   const killed = [];
   if (!socket) return killed;

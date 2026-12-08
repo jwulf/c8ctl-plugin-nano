@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary,
-  checkSharedDirs, sweepSharedCaches, killSccacheServersFor, removeUnit, normalizeUnitDepth, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
+  checkSharedDirs, sweepSharedCaches, killSccacheServersFor, waitSccacheServersExit, removeUnit, normalizeUnitDepth, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
   sccacheStopTimeoutMs,
 } from './build-env.mjs';
 
@@ -327,4 +327,22 @@ test('worker runs the socket-owned PID fallback when the sccache socket is missi
   const body = src.slice(src.indexOf('const releaseJobBuildEnv = async'), src.indexOf('if (jobBuildDir) { try { rmSync(jobBuildDir'));
   assert.match(body, /timeoutMs: sccacheStopTimeoutMs\(forceStopDeadline\)/);
   assert.match(body, /\} else \{[\s\S]*killSccacheServersFor\(sock\)/);
+});
+
+test('waitSccacheServersExit: waits for a draining server after an acknowledged stop, bounded', async () => {
+  let calls = 0;
+  const left = await waitSccacheServersExit('/s', { timeoutMs: 1000, intervalMs: 5, find: () => (++calls < 3 ? [42] : []) });
+  assert.deepEqual(left, []);
+  assert.equal(calls, 3);
+  const stuck = await waitSccacheServersExit('/s', { timeoutMs: 30, intervalMs: 5, find: () => [7] });
+  assert.deepEqual(stuck, [7]);
+});
+
+test('live markers of overlapping activations of one job are distinct (runId in name)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'live-'));
+  const a = join(dir, `${process.pid}-123-runA`), b = join(dir, `${process.pid}-123-runB`);
+  writeFileSync(a, ''); writeFileSync(b, '');
+  rmSync(a); // older activation unwinds
+  assert.notEqual(liveJobsSince(dir), Infinity);
+  rmSync(dir, { recursive: true, force: true });
 });

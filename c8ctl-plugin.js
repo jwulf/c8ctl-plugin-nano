@@ -94,7 +94,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, checkSharedDirs, stopJobSccache, killSccacheServersFor, sweepSharedCaches, liveJobsSince } from './build-env.mjs';
+import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, checkSharedDirs, stopJobSccache, killSccacheServersFor, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -15593,7 +15593,7 @@ async function workAgent(req, flags, ctx) {
             // #205: record the spawned harness's PID (its process-group leader) in
             // the in-flight job marker so cross-process orphan reclamation can tell
             // a still-running orphaned harness from a genuinely abandoned namespace.
-            onSpawn: (pid) => recordHarnessPid(workerNsDir, job.jobKey, pid),
+            onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); },
             // #202: the supervisor fiber's interruption AbortSignal (a
             // `stop --force`/abort). runAgentJob wires it to killTree the harness
             // process group so an abort CANCELS the work instead of orphaning the

@@ -21,7 +21,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, sep } from 'node:path';
 
@@ -320,8 +320,10 @@ export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse
         try {
           const real = await fsp.realpath(u.path);
           if (real !== rootReal && !real.startsWith(rootReal + sep)) { failed++; continue; }
-          const st = await fsp.lstat(u.path);
-          if (!st.isDirectory() && Math.max(st.atimeMs, st.mtimeMs) > u.used) continue;
+          // Every descendant of a directory unit too: a package file read after the
+          // walk must not be deleted on its stale timestamp.
+          if ((await unitLastUsed(u.path)) > u.used) continue;
+          if (u.used >= cutoff()) continue;
         } catch { continue; }
         try { await rm(u.path); total -= u.size; removed++; } catch { failed++; }
       }
@@ -329,6 +331,23 @@ export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse
     report.push({ name: c.name, path: c.path, before, after: total, removed, failed, capBytes: c.capBytes });
   }
   return report;
+}
+
+// Newest atime/mtime of a unit (a file, or every file under a directory; lstat,
+// never following symlinks). Infinity on an unreadable dir, so the caller skips it.
+export async function unitLastUsed(p) {
+  let newest = -Infinity;
+  const stack = [p];
+  while (stack.length) {
+    const cur = stack.pop();
+    let st;
+    try { st = await fsp.lstat(cur); } catch (e) { if (e?.code === 'ENOENT') continue; return Infinity; }
+    if (!st.isDirectory()) { newest = Math.max(newest, st.atimeMs, st.mtimeMs); continue; }
+    let ents;
+    try { ents = await fsp.readdir(cur); } catch (e) { if (e?.code === 'ENOENT') continue; return Infinity; }
+    for (const n of ents) stack.push(join(cur, n));
+  }
+  return newest;
 }
 
 // Delete one eviction unit. Go (and others) extract module trees read-only, so an
@@ -354,7 +373,8 @@ export async function removeUnit(p) {
 }
 
 // Cross-worker live-job registry: each live job drops `<dir>/<pid>-<key>` (mtime
-// = job start). Entries whose pid is dead are ignored (and cleaned).
+// = job start; content optionally JSON `{harnessPids:[...]}`). An entry is dropped
+// only when its worker pid AND every recorded (detached) harness pid are dead.
 export function liveJobsSince(dir, { isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } } } = {}) {
   let oldest = Infinity;
   let ents = [];
@@ -362,10 +382,27 @@ export function liveJobsSince(dir, { isAlive = (pid) => { try { process.kill(pid
   for (const n of ents) {
     const pid = Number(n.split('-')[0]);
     const p = join(dir, n);
-    if (!Number.isInteger(pid) || pid <= 0 || !isAlive(pid)) { try { rmSync(p, { force: true }); } catch { /* */ } continue; }
+    let harness = [];
+    try { const j = JSON.parse(readFileSync(p, 'utf8') || '{}'); if (Array.isArray(j?.harnessPids)) harness = j.harnessPids; } catch { /* legacy/empty */ }
+    const anyHarness = harness.some((h) => { try { return Number.isInteger(h) && h > 0 && isAlive(h); } catch { return true; } });
+    if (!Number.isInteger(pid) || pid <= 0 || (!isAlive(pid) && !anyHarness)) { try { rmSync(p, { force: true }); } catch { /* */ } continue; }
     try { oldest = Math.min(oldest, statSync(p).mtimeMs); } catch { /* */ }
   }
   return oldest;
+}
+
+// Record a spawned harness pid in a live marker (keeps the marker's mtime = job start).
+export function recordLiveHarnessPid(marker, pid) {
+  if (!marker || !Number.isInteger(pid) || pid <= 0) return;
+  try {
+    const st = statSync(marker);
+    let j = {};
+    try { j = JSON.parse(readFileSync(marker, 'utf8') || '{}') || {}; } catch { j = {}; }
+    const pids = Array.isArray(j.harnessPids) ? j.harnessPids : [];
+    if (!pids.includes(pid)) pids.push(pid);
+    writeFileSync(marker, JSON.stringify({ harnessPids: pids }));
+    utimesSync(marker, st.atime, st.mtime);
+  } catch { /* best effort */ }
 }
 
 export function sccacheInstalled(env = process.env) {

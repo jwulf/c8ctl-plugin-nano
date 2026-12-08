@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary,
-  checkSharedDirs, sweepSharedCaches, killSccacheServersFor, removeUnit, normalizeUnitDepth, liveJobsSince, stopJobSccache, findOnPath,
+  checkSharedDirs, sweepSharedCaches, killSccacheServersFor, removeUnit, normalizeUnitDepth, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
 } from './build-env.mjs';
 
 const GiB = 1024 ** 3;
@@ -274,4 +274,32 @@ test('worker releases the build env on every exit path, before the TMPDIR (holdi
   const fin = src.indexOf('await releaseJobBuildEnv();');
   const tmpRm = src.indexOf('if (jobTmpDir) { try { rmSync(jobTmpDir', fin - 2000);
   assert.ok(fin < tmpRm, 'stop sccache before deleting the TMPDIR');
+});
+
+test('liveJobsSince keeps a dead-worker marker while a recorded harness is alive', () => {
+  const root = mkdtempSync(join(tmpdir(), 'be-live-h-'));
+  try {
+    const m = join(root, '999999-job');
+    writeFileSync(m, '');
+    utimesSync(m, 2000, 2000);
+    recordLiveHarnessPid(m, 4242);
+    assert.equal(liveJobsSince(root, { isAlive: (p) => p === 4242 }), 2_000_000, 'mtime preserved, marker kept');
+    assert.equal(liveJobsSince(root, { isAlive: () => false }), Infinity);
+    assert.equal(existsSync(m), false, 'dropped once worker and harness are dead');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('sweep skips a directory unit whose child was used after the walk', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'be-desc-'));
+  try {
+    const pkg = join(root, 'pkg'); mkdirSync(pkg);
+    const f = join(pkg, 'a.bin'); writeFileSync(f, Buffer.alloc(2048));
+    utimesSync(f, 1000, 1000);
+    const rep = await sweepSharedCaches([{ name: 'x', path: root, capBytes: 1, unitDepth: 1 }], {
+      rm: async () => { throw new Error('must not delete'); },
+      protectSince: (() => { let first = true; return () => { if (first) { first = false; utimesSync(f, new Date(), new Date()); } return Infinity; }; })(),
+    });
+    assert.equal(rep[0].removed, 0);
+    assert.ok((await unitLastUsed(pkg)) > 1_000_000);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -1,13 +1,13 @@
 // Issue #413: per-job build environment.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, utimesSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary,
-  checkSharedDirs, sweepSharedCaches, normalizeUnitDepth, liveJobsSince, stopJobSccache, findOnPath,
+  checkSharedDirs, sweepSharedCaches, killSccacheServersFor, removeUnit, normalizeUnitDepth, liveJobsSince, stopJobSccache, findOnPath,
 } from './build-env.mjs';
 
 const GiB = 1024 ** 3;
@@ -18,7 +18,8 @@ test('table → job env: class-1 under the run build dir, class-2 shared paths, 
   const env = buildJobEnv(conf, { buildDir: '/run/build' });
   assert.equal(env.CARGO_TARGET_DIR, '/run/build/cargo-target');
   assert.equal(env.GOCACHE, '/h/.cache/go-build');
-  assert.equal(env.NUGET_PACKAGES, '/h/.nuget/packages');
+  assert.equal(env.NUGET_PACKAGES, undefined, 'keep nano-coder sandbox NuGet fallback');
+  assert.match(env.GRADLE_OPTS, /-Dorg\.gradle\.project\.kotlin\.compiler\.execution\.strategy=in-process/);
   assert.equal(env.SCCACHE_DIR, '/h/.cache/sccache');
   assert.equal(env.MSBUILDDISABLENODEREUSE, '1');
   assert.equal(env.DOTNET_CLI_USE_MSBUILD_SERVER, '0');
@@ -36,6 +37,12 @@ test('config + env override paths and caps; NANO_BUILD_ENV=off disables', () => 
   assert.equal(by.sccache.capBytes, 60 * GiB);
   assert.equal(by.gocache.path, '/fast/go');
   assert.equal(by.npm.capBytes, 2 * GiB);
+  // a path override with no redirecting env var is rejected, not silently swept
+  const m = resolveBuildEnvConfig({ caches: { maven: { path: '/fast/m2' }, 'cargo-registry': { path: '/x' } } }, { env: {}, home: '/h' });
+  const mb = Object.fromEntries(m.caches.map((c) => [c.name, c]));
+  assert.equal(mb.maven.path, '/h/.m2/repository');
+  assert.equal(mb['cargo-registry'].path, '/h/.cargo/registry');
+  assert.equal(m.warnings.length, 2);
   assert.equal(resolveBuildEnvConfig({}, { env: { NANO_BUILD_ENV: 'off' } }).enabled, false);
   // a new toolchain is data, not code
   const extra = resolveBuildEnvConfig({ toolchains: { zig: { perRun: { ZIG_LOCAL_CACHE_DIR: 'zig' }, shared: { zig: { env: 'ZIG_GLOBAL_CACHE_DIR', path: '.cache/zig', capBytes: 1 } } } } }, { env: {}, home: '/h' });
@@ -153,6 +160,53 @@ test('stopJobSccache is a no-op without a socket and bounded on a hung binary', 
   assert.deepEqual(await stopJobSccache({}), { stopped: false });
   const r = await stopJobSccache({ bin: process.execPath, socket: '/x', timeoutMs: 200, spawnFn: () => spawn(process.execPath, ['-e', 'setTimeout(()=>{},5000)']) });
   assert.equal(r.error, 'timeout');
+  const t = await stopJobSccache({ bin: 'x', socket: '/x', spawnFn: () => { throw new Error('boom'); } });
+  assert.deepEqual(t, { stopped: false, error: 'boom' }, 'a synchronous spawn throw resolves, never a TDZ ReferenceError');
+});
+
+test('killSccacheServersFor kills only sccache processes bound to this socket', () => {
+  const root = tmp();
+  try {
+    const mk = (pid, comm, envs) => { mkdirSync(join(root, pid)); writeFileSync(join(root, pid, 'comm'), comm + '\n'); writeFileSync(join(root, pid, 'environ'), envs.join('\0') + '\0'); };
+    mk('11', 'sccache', ['A=1', 'SCCACHE_SERVER_UDS=/t/a.sock']);
+    mk('12', 'sccache', ['SCCACHE_SERVER_UDS=/t/b.sock']);
+    mk('13', 'bash', ['SCCACHE_SERVER_UDS=/t/a.sock']);
+    mk('14', 'sccache', ['SCCACHE_SERVER_UDS=/t/a.sock.x']);
+    const k = [];
+    assert.deepEqual(killSccacheServersFor('/t/a.sock', { procDir: root, kill: (p) => k.push(p) }), [11]);
+    assert.deepEqual(k, [11]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('removeUnit deletes read-only module trees (Go extracts modules 0555)', { skip: process.getuid?.() === 0 && 'root bypasses perms' }, async () => {
+  const root = tmp();
+  try {
+    const u = join(root, 'mod@v1'); mkdirSync(join(u, 'sub'), { recursive: true });
+    writeFileSync(join(u, 'sub', 'f.go'), 'x'); chmodSync(join(u, 'sub'), 0o555); chmodSync(u, 0o555);
+    await removeUnit(u);
+    assert.equal(existsSync(u), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('sweep re-validates before deleting: escaped symlink, fresh use, late-registered job', async () => {
+  const root = tmp();
+  try {
+    const cache = join(root, 'c'); const outside = join(root, 'outside');
+    mkdirSync(join(cache, 'a'), { recursive: true }); mkdirSync(outside);
+    writeFileSync(join(cache, 'a', 'f'), Buffer.alloc(100)); utimesSync(join(cache, 'a', 'f'), 1, 1);
+    // late registration: cutoff function re-sampled before each delete
+    let late = Infinity; let calls = 0;
+    const rep1 = await sweepSharedCaches([{ name: 'c', path: cache, capBytes: 10, unitDepth: 1 }], { protectSince: () => (++calls > 0 ? (late = 0) : late) });
+    assert.equal(rep1[0].removed, 0); assert.ok(existsSync(join(cache, 'a', 'f')));
+    // unit dir swapped for a symlink escaping the root → refused, counted as failed
+    let swapped = false;
+    const rep2 = await sweepSharedCaches([{ name: 'c', path: cache, capBytes: 10, unitDepth: 1 }], { protectSince: () => {
+      if (!swapped) { swapped = true; rmSync(join(cache, 'a'), { recursive: true }); writeFileSync(join(outside, 'keep'), 'k'); symlinkSync(outside, join(cache, 'a')); }
+      return Infinity;
+    } });
+    assert.equal(rep2[0].removed, 0); assert.equal(rep2[0].failed, 1);
+    assert.ok(existsSync(join(outside, 'keep')));
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 const sccache = findOnPath('sccache');
@@ -170,7 +224,13 @@ test('two concurrent per-run sccache servers are isolated and stop cleanly', { s
     const stats = spawnSync(sccache, ['--show-stats'], { env: { ...process.env, SCCACHE_SERVER_UDS: socks[1], SCCACHE_NO_DAEMON: '1' }, encoding: 'utf8', timeout: 20_000 });
     assert.equal(stats.status, 0, stats.stderr);
     assert.equal((await stopJobSccache({ bin: sccache, socket: socks[1] })).stopped, true);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+  } finally {
+    // stop both before removing their socket dir (IDLE_TIMEOUT=0 → else orphans)
+    for (const s of [join(root, 'a.sock'), join(root, 'b.sock')]) {
+      if (existsSync(s) && !(await stopJobSccache({ bin: sccache, socket: s })).stopped) killSccacheServersFor(s);
+    }
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test('no Gradle daemon is left behind under the job env', { skip: !findOnPath('gradle') && 'gradle not installed' }, () => {

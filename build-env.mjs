@@ -21,9 +21,9 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { delimiter, isAbsolute, join, sep } from 'node:path';
 
 const GiB = 1024 ** 3;
 
@@ -72,11 +72,15 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
       maven: { path: '.m2/repository', capBytes: 20 * GiB, unitDepth: 'leafDir' },
       gradle: { path: '.gradle/caches', capBytes: 10 * GiB, unitDepth: 1 },
     },
-    daemonEnv: { GRADLE_OPTS: '-Dorg.gradle.daemon=false -Dkotlin.compiler.execution.strategy=in-process', KOTLIN_DAEMON_ENABLED: 'false' },
+    // Kotlin's execution strategy is a Gradle PROJECT property: a bare JVM -D does not
+    // set it, the `org.gradle.project.` system-property prefix does.
+    daemonEnv: { GRADLE_OPTS: '-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process' },
   },
   dotnet: {
     perRun: {},
-    shared: { nuget: { env: 'NUGET_PACKAGES', path: '.nuget/packages', capBytes: 10 * GiB, unitDepth: 2 } },
+    // No NUGET_PACKAGES: exporting it suppresses nano-coder's sandbox-writable NuGet
+    // fallback; we only cap the tool's default location.
+    shared: { nuget: { path: '.nuget/packages', capBytes: 10 * GiB, unitDepth: 2 } },
     daemonEnv: { MSBUILDDISABLENODEREUSE: '1', DOTNET_CLI_USE_MSBUILD_SERVER: '0', UseSharedCompilation: 'false' },
   },
   ada: {
@@ -115,6 +119,7 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
   const perRun = {};
   const daemonEnv = {};
   let wantSccache = false;
+  const warnings = [];
   for (const [tc, def] of Object.entries(toolchains)) {
     if (!def || typeof def !== 'object') continue;
     Object.assign(perRun, def.perRun || {});
@@ -122,7 +127,14 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
     if (def.sccache) wantSccache = true;
     for (const [name, sd] of Object.entries(def.shared || {})) {
       const o = (c.caches && c.caches[name]) || {};
-      const raw = o.path ?? sd.path;
+      // A path override only means something when an env var redirects the tool;
+      // without one the tool keeps using its default, so sweeping the override would
+      // cap an unused dir and leave the real cache uncapped. Reject it loudly.
+      let raw = sd.path;
+      if (o.path != null) {
+        if (sd.env) raw = o.path;
+        else warnings.push(`buildEnv.caches.${name}.path ignored: ${name} has no redirecting env var, so the tool would keep using ${sd.path}`);
+      }
       const path = isAbsolute(raw) ? raw : join(home, raw);
       let capBytes = o.capBytes ?? (o.capGiB != null ? Number(o.capGiB) * GiB : sd.capBytes);
       const envCap = env[`NANO_BUILD_CACHE_CAP_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`];
@@ -130,7 +142,7 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
       caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0, unitDepth: normalizeUnitDepth(o.unitDepth ?? sd.unitDepth) });
     }
   }
-  return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches };
+  return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches, warnings };
 }
 
 // Class-1 dir beside the per-job TMPDIR: `<clone>/.git/nano-build`, else
@@ -193,15 +205,38 @@ export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_
   if (!bin || !socket) return Promise.resolve({ stopped: false });
   return new Promise((resolve) => {
     let done = false;
-    const finish = (r) => { if (!done) { done = true; clearTimeout(t); resolve(r); } };
+    let t = null; // declared before spawn: a synchronous spawn throw calls finish()
+    const finish = (r) => { if (!done) { done = true; if (t) clearTimeout(t); resolve(r); } };
     let child;
     try {
       child = spawnFn(bin, ['--stop-server'], { env: { ...env, SCCACHE_SERVER_UDS: socket }, stdio: 'ignore' });
     } catch (e) { finish({ stopped: false, error: String(e?.message || e) }); return; }
-    const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } finish({ stopped: false, error: 'timeout' }); }, timeoutMs);
+    t = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } finish({ stopped: false, error: 'timeout' }); }, timeoutMs);
     child.on('error', (e) => finish({ stopped: false, error: String(e?.message || e) }));
     child.on('exit', (code) => finish({ stopped: code === 0 }));
   });
+}
+
+// Fallback when --stop-server fails/times out: the per-run server runs with
+// SCCACHE_IDLE_TIMEOUT=0, so once its socket dir is reaped nothing would ever stop
+// it. Find the server(s) owned by THIS socket (Linux: /proc/<pid>/environ carries
+// SCCACHE_SERVER_UDS=<socket>, same uid only) and SIGKILL them. Bounded, best effort.
+export function killSccacheServersFor(socket, { procDir = '/proc', kill = (pid) => process.kill(pid, 'SIGKILL') } = {}) {
+  const killed = [];
+  if (!socket) return killed;
+  const needle = `SCCACHE_SERVER_UDS=${socket}`;
+  let pids = [];
+  try { pids = readdirSync(procDir).filter((n) => /^\d+$/.test(n)); } catch { return killed; }
+  for (const n of pids) {
+    const pid = Number(n);
+    if (pid === process.pid) continue;
+    let environ, comm;
+    try { environ = readFileSync(join(procDir, n, 'environ'), 'latin1'); comm = readFileSync(join(procDir, n, 'comm'), 'latin1').trim(); } catch { continue; }
+    if (!/sccache/.test(comm)) continue;
+    if (!environ.split('\0').includes(needle)) continue;
+    try { kill(pid); killed.push(pid); } catch { /* gone */ }
+  }
+  return killed;
 }
 
 // --- LRU size cap ---------------------------------------------------------
@@ -251,26 +286,63 @@ async function collectUnits(root, unitDepth) {
 // the oldest live job, across every worker — see liveJobsSince) is ever deleted,
 // and a unit overlapping a path in `inUse` is skipped entirely. Async: callers must
 // not run overlapping sweeps (the worker guards with an in-flight flag).
-export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse = [], rm = (p) => fsp.rm(p, { recursive: true, force: true }) } = {}) {
+export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse = [], rm = removeUnit } = {}) {
   const report = [];
+  // protectSince may be a function: it is RE-SAMPLED before every deletion so a job
+  // that registered after the walk began still protects what it uses.
+  const cutoff = typeof protectSince === 'function' ? protectSince : () => protectSince;
   for (const c of caches || []) {
     if (!c?.path || !(c.capBytes > 0) || !existsSync(c.path)) continue;
+    let rootReal;
+    try { rootReal = await fsp.realpath(c.path); } catch { continue; }
     const units = await collectUnits(c.path, normalizeUnitDepth(c.unitDepth));
     let total = units.reduce((a, f) => a + f.size, 0);
     const before = total;
     let removed = 0;
+    let failed = 0;
     if (total > c.capBytes) {
       units.sort((a, b) => a.used - b.used);
       for (const u of units) {
         if (total <= c.capBytes) break;
-        if (u.used >= protectSince) break; // sorted: everything after is newer
+        if (u.used >= cutoff()) break; // sorted: everything after is newer
         if (inUse.some((x) => u.path === x || u.path.startsWith(x + '/') || x.startsWith(u.path + '/'))) continue;
-        try { await rm(u.path); total -= u.size; removed++; } catch { /* best effort */ }
+        // Re-validate right before deleting: the unit must still resolve inside the
+        // cache root (a parent swapped for a symlink would redirect the delete), and
+        // for a single-file unit, must not have been used since the walk.
+        try {
+          const real = await fsp.realpath(u.path);
+          if (real !== rootReal && !real.startsWith(rootReal + sep)) { failed++; continue; }
+          const st = await fsp.lstat(u.path);
+          if (!st.isDirectory() && Math.max(st.atimeMs, st.mtimeMs) > u.used) continue;
+        } catch { continue; }
+        try { await rm(u.path); total -= u.size; removed++; } catch { failed++; }
       }
     }
-    report.push({ name: c.name, path: c.path, before, after: total, removed, capBytes: c.capBytes });
+    report.push({ name: c.name, path: c.path, before, after: total, removed, failed, capBytes: c.capBytes });
   }
   return report;
+}
+
+// Delete one eviction unit. Go (and others) extract module trees read-only, so an
+// unprivileged rm fails with EACCES/EPERM: on that, make the unit's DIRECTORIES
+// owner-writable (lstat-walk, never following symlinks) and retry once. Throws on
+// final failure so the sweep reports it instead of silently staying over cap.
+export async function removeUnit(p) {
+  try { await fsp.rm(p, { recursive: true, force: true }); return; } catch (e) {
+    if (e?.code !== 'EACCES' && e?.code !== 'EPERM') throw e;
+  }
+  const stack = [p];
+  while (stack.length) {
+    const d = stack.pop();
+    let st;
+    try { st = await fsp.lstat(d); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    try { await fsp.chmod(d, st.mode | 0o700); } catch { /* not ours */ }
+    let ents = [];
+    try { ents = await fsp.readdir(d, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) if (e.isDirectory()) stack.push(join(d, e.name));
+  }
+  await fsp.rm(p, { recursive: true, force: true });
 }
 
 // Cross-worker live-job registry: each live job drops `<dir>/<pid>-<key>` (mtime

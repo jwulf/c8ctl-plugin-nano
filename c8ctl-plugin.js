@@ -25280,17 +25280,111 @@ async function fetchProcessosVersionMeta(rawUrl, timeoutMs = 4000) {
 }
 
 /** Download a binary to `dest` (atomic via temp + rename; +x on unix). */
-async function downloadProcessosBinary(url, dest) {
+/** Repository whose CI publishes the ProcessOS binaries + provenance attestations. */
+const PROCESSOS_ATTESTATION_REPO = 'nanobpm/nano-bpm';
+
+/**
+ * Parse a `sha256sum`-format SHA256SUMS file into a Map of file name -> lowercase
+ * hex digest. Accepts both text (`<hex>  <name>`) and binary (`<hex> *<name>`)
+ * modes; blank/comment/malformed lines are ignored.
+ */
+function parseSha256Sums(text) {
+  const out = new Map();
+  for (const raw of String(text ?? '').split(/\r?\n/)) {
+    const m = /^([0-9a-fA-F]{64})\s+\*?(.+?)\s*$/.exec(raw.trim());
+    if (m) out.set(m[2].replace(/^\.\//, ''), m[1].toLowerCase());
+  }
+  return out;
+}
+
+/**
+ * Verify `buf` (the downloaded `asset`) against a SHA256SUMS text. Fails closed:
+ * throws when the asset has no entry or its digest does not match.
+ */
+function verifyProcessosChecksum(buf, asset, sumsText, sumsUrl = 'SHA256SUMS') {
+  const sums = parseSha256Sums(sumsText);
+  const expected = sums.get(asset);
+  if (!expected) {
+    throw new Error(
+      `ProcessOS download refused: ${sumsUrl} has no entry for ${asset} (cannot verify integrity).`,
+    );
+  }
+  const actual = createHash('sha256').update(buf).digest('hex');
+  if (actual !== expected) {
+    throw new Error(
+      `ProcessOS download refused: SHA-256 mismatch for ${asset} (expected ${expected}, got ${actual}).`,
+    );
+  }
+  return actual;
+}
+
+/**
+ * Optional build-provenance check: when `gh` is on PATH, run
+ * `gh attestation verify <file> --repo nanobpm/nano-bpm`. Returns 'skipped'
+ * when gh is unavailable (or PROCESSOS_SKIP_ATTESTATION=1), 'verified' on
+ * success, and throws (fail closed) when gh reports a failed verification.
+ */
+function verifyProcessosAttestation(file, { run = spawnSync, env = process.env } = {}) {
+  if (env.PROCESSOS_SKIP_ATTESTATION === '1') return 'skipped';
+  const probe = run('gh', ['--version'], { encoding: 'utf8', timeout: 5000 });
+  if (!probe || probe.error || probe.status !== 0) return 'skipped';
+  const res = run('gh', ['attestation', 'verify', file, '--repo', PROCESSOS_ATTESTATION_REPO], {
+    encoding: 'utf8',
+    timeout: 120_000,
+  });
+  if (!res || res.error || res.status !== 0) {
+    const detail = String(res?.stderr || res?.stdout || res?.error?.message || '').trim();
+    throw new Error(
+      `ProcessOS download refused: build-provenance attestation failed ` +
+        `(gh attestation verify --repo ${PROCESSOS_ATTESTATION_REPO})` +
+        (detail ? `: ${detail}` : '.') +
+        `\nSet PROCESSOS_SKIP_ATTESTATION=1 to skip this optional check (SHA256SUMS is still enforced).`,
+    );
+  }
+  return 'verified';
+}
+
+/**
+ * Download the ProcessOS binary at `url` to `dest`, verified against the
+ * `SHA256SUMS` published next to it (fail closed on a missing file, missing
+ * entry or mismatch) and, when `gh` is available, its Sigstore attestation.
+ * Nothing is written to `dest` unless every check passes.
+ */
+async function downloadProcessosBinary(
+  url,
+  dest,
+  { fetchImpl = fetch, attest = verifyProcessosAttestation } = {},
+) {
   const logger = getLogger();
   logger.info(`Downloading ProcessOS for ${process.platform}/${process.arch} from ${url} ...`);
-  const res = await fetch(url, { redirect: 'follow' });
+  const res = await fetchImpl(url, { redirect: 'follow' });
   if (!res.ok) {
     throw new Error(`ProcessOS download failed: HTTP ${res.status} ${res.statusText} for ${url}`);
   }
   const buf = Buffer.from(await res.arrayBuffer());
-  mkdirSync(getProcessosBinDir(), { recursive: true });
+
+  const cut = url.lastIndexOf('/');
+  const asset = decodeURIComponent(url.slice(cut + 1).split(/[?#]/)[0]);
+  const sumsUrl = `${url.slice(0, cut)}/SHA256SUMS`;
+  const sumsRes = await fetchImpl(sumsUrl, { redirect: 'follow' });
+  if (!sumsRes.ok) {
+    throw new Error(
+      `ProcessOS download refused: could not fetch ${sumsUrl} (HTTP ${sumsRes.status} ${sumsRes.statusText}); ` +
+        `cannot verify integrity.`,
+    );
+  }
+  verifyProcessosChecksum(buf, asset, await sumsRes.text(), sumsUrl);
+  logger.info(`Verified ${asset} against SHA256SUMS.`);
+
+  mkdirSync(dirname(dest), { recursive: true });
   const tmp = `${dest}.download`;
   writeFileSync(tmp, buf);
+  try {
+    if (attest(tmp) === 'verified') logger.info('Verified ProcessOS build provenance (gh attestation).');
+  } catch (err) {
+    rmSync(tmp, { force: true });
+    throw err;
+  }
   if (process.platform !== 'win32') chmodSync(tmp, 0o755);
   renameSync(tmp, dest);
   logger.info(`Saved ProcessOS to ${dest} (${(buf.length / 1_000_000).toFixed(1)} MB).`);
@@ -26133,6 +26227,10 @@ function parseProcessosRequest(args, flags) {
 export { resolveBinary, findBinary, launcherEnvMarkers };
 export {
   backupReadModelsBeforeUpgrade,
+  parseSha256Sums,
+  verifyProcessosChecksum,
+  verifyProcessosAttestation,
+  downloadProcessosBinary,
   pruneReadModelBackups,
   sanitizeVersionTag,
   READ_MODEL_BACKUP_RING,

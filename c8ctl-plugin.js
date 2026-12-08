@@ -25270,8 +25270,8 @@ function processosBinaryUrl(rawUrl) {
  */
 function processosReleaseBase(rawUrl, meta) {
   const base = processosDownloadBase(rawUrl);
-  const tag = typeof meta?.tag === 'string' ? meta.tag.trim() : '';
-  if (!/^v[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(tag) || tag.includes('..')) return base;
+  const tag = safeProcessosTag(meta?.tag);
+  if (!tag) return base;
   const m = /^(.*)\/latest$/.exec(base);
   return m ? `${m[1]}/${encodeURIComponent(tag)}` : base;
 }
@@ -25298,6 +25298,14 @@ async function fetchProcessosVersionMeta(rawUrl, timeoutMs = 4000) {
 /** Download a binary to `dest` (atomic via temp + rename; +x on unix). */
 /** Repository whose CI publishes the ProcessOS binaries + provenance attestations. */
 const PROCESSOS_ATTESTATION_REPO = 'nanobpm/nano-bpm';
+/** The only workflow allowed to sign ProcessOS provenance (publisher's verification contract). */
+const PROCESSOS_SIGNER_WORKFLOW = 'nanobpm/nano-bpm/.github/workflows/publish-processos-binaries.yml';
+
+/** A version.json `tag` that is safe to use in a URL path / git ref, else ''. */
+function safeProcessosTag(tag) {
+  const t = typeof tag === 'string' ? tag.trim() : '';
+  return /^v[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(t) && !t.includes('..') ? t : '';
+}
 
 /**
  * Parse a `sha256sum`-format SHA256SUMS file into a Map of file name -> lowercase
@@ -25336,11 +25344,14 @@ function verifyProcessosChecksum(buf, asset, sumsText, sumsUrl = 'SHA256SUMS') {
 
 /**
  * Optional build-provenance check: when `gh` is on PATH, run
- * `gh attestation verify <file> --repo nanobpm/nano-bpm`. Returns 'skipped'
+ * `gh attestation verify <file> --repo nanobpm/nano-bpm --signer-workflow <publisher>`
+ * plus `--source-ref refs/tags/<tag>` when the selected release tag is known, so
+ * an older (legitimately attested) binary swapped into a newer release fails.
+ * Returns 'skipped'
  * when gh is unavailable (or PROCESSOS_SKIP_ATTESTATION=1), 'verified' on
  * success, and throws (fail closed) when gh reports a failed verification.
  */
-function verifyProcessosAttestation(file, { run = spawnSync, env = process.env } = {}) {
+function verifyProcessosAttestation(file, { run = spawnSync, env = process.env, tag } = {}) {
   if (env.PROCESSOS_SKIP_ATTESTATION === '1') return 'skipped';
   const probe = run('gh', ['--version'], { encoding: 'utf8', timeout: 5000 });
   // Skip ONLY when gh is confirmed absent (ENOENT). Any other probe failure
@@ -25353,7 +25364,14 @@ function verifyProcessosAttestation(file, { run = spawnSync, env = process.env }
         `\nSet PROCESSOS_SKIP_ATTESTATION=1 to skip this optional check (SHA256SUMS is still enforced).`,
     );
   }
-  const res = run('gh', ['attestation', 'verify', file, '--repo', PROCESSOS_ATTESTATION_REPO], {
+  const safeTag = safeProcessosTag(tag);
+  if (tag != null && tag !== '' && !safeTag) {
+    throw new Error(`ProcessOS download refused: unsafe release tag ${JSON.stringify(String(tag))}; cannot verify build provenance.`);
+  }
+  const args = ['attestation', 'verify', file, '--repo', PROCESSOS_ATTESTATION_REPO,
+    '--signer-workflow', PROCESSOS_SIGNER_WORKFLOW];
+  if (safeTag) args.push('--source-ref', `refs/tags/${safeTag}`);
+  const res = run('gh', args, {
     encoding: 'utf8',
     timeout: 120_000,
   });
@@ -25361,7 +25379,7 @@ function verifyProcessosAttestation(file, { run = spawnSync, env = process.env }
     const detail = String(res?.stderr || res?.stdout || res?.error?.message || '').trim();
     throw new Error(
       `ProcessOS download refused: build-provenance attestation failed ` +
-        `(gh attestation verify --repo ${PROCESSOS_ATTESTATION_REPO})` +
+        `(gh ${args.slice(0, 2).join(' ')} ${args.slice(3).join(' ')})` +
         (detail ? `: ${detail}` : '.') +
         `\nSet PROCESSOS_SKIP_ATTESTATION=1 to skip this optional check (SHA256SUMS is still enforced).`,
     );
@@ -25378,7 +25396,7 @@ function verifyProcessosAttestation(file, { run = spawnSync, env = process.env }
 async function downloadProcessosBinary(
   url,
   dest,
-  { fetchImpl = fetch, attest = verifyProcessosAttestation } = {},
+  { fetchImpl = fetch, attest = verifyProcessosAttestation, tag } = {},
 ) {
   const logger = getLogger();
   logger.info(`Downloading ProcessOS for ${process.platform}/${process.arch} from ${url} ...`);
@@ -25407,7 +25425,7 @@ async function downloadProcessosBinary(
   const tmp = `${dest}.${process.pid}-${randomBytes(6).toString('hex')}.download`;
   writeFileSync(tmp, buf, { flag: 'wx' });
   try {
-    if (attest(tmp) === 'verified') logger.info('Verified ProcessOS build provenance (gh attestation).');
+    if (attest(tmp, { tag }) === 'verified') logger.info('Verified ProcessOS build provenance (gh attestation).');
   } catch (err) {
     rmSync(tmp, { force: true });
     throw err;
@@ -25615,7 +25633,9 @@ async function resolveProcessosBinary(req) {
         }
       }
       // Binary + SHA256SUMS from ONE immutable release dir (see processosReleaseBase).
-      await downloadProcessosBinary(processosBinaryUrl(`${processosReleaseBase(dlUrl, meta)}/`), cached);
+      await downloadProcessosBinary(processosBinaryUrl(`${processosReleaseBase(dlUrl, meta)}/`), cached, {
+        tag: safeProcessosTag(meta?.tag) || undefined,
+      });
       // Record what we fetched so the update notifier/status can compare later.
       try {
         mkdirSync(getProcessosBinDir(), { recursive: true });

@@ -124,7 +124,12 @@ test('verifyProcessosAttestation: skips without gh, verifies with gh, fails clos
   const calls = [];
   const okGh = (cmd, args) => { calls.push([cmd, ...args]); return { status: 0, stdout: '' }; };
   assert.equal(verifyProcessosAttestation('/f', { run: okGh, env: {} }), 'verified');
-  assert.deepEqual(calls[1], ['gh', 'attestation', 'verify', '/f', '--repo', 'nanobpm/nano-bpm']);
+  const W = 'nanobpm/nano-bpm/.github/workflows/publish-processos-binaries.yml';
+  assert.deepEqual(calls[1], ['gh', 'attestation', 'verify', '/f', '--repo', 'nanobpm/nano-bpm', '--signer-workflow', W]);
+  calls.length = 0;
+  assert.equal(verifyProcessosAttestation('/f', { run: okGh, env: {}, tag: 'v0.18.0' }), 'verified');
+  assert.deepEqual(calls[1], ['gh', 'attestation', 'verify', '/f', '--repo', 'nanobpm/nano-bpm', '--signer-workflow', W, '--source-ref', 'refs/tags/v0.18.0']);
+  assert.throws(() => verifyProcessosAttestation('/f', { run: okGh, env: {}, tag: '../evil' }), /unsafe release tag/);
 
   const badGh = (cmd, args) => (args[0] === '--version' ? { status: 0 } : { status: 1, stderr: 'no attestations' });
   assert.throws(() => verifyProcessosAttestation('/f', { run: badGh, env: {} }), /no attestations/);
@@ -166,6 +171,8 @@ test('downloadProcessosBinary uses a unique temp file per download', async () =>
       downloadProcessosBinary(`${BASE}/${ASSET}`, dest, { fetchImpl: fakeFetch(routes), attest }),
     ]);
     assert.equal(seen.length, 2);
+    await downloadProcessosBinary(`${BASE}/${ASSET}`, dest, { fetchImpl: fakeFetch(routes), tag: 'v9.9.9', attest: (f, o) => { seen.push(o.tag); return 'skipped'; } });
+    assert.equal(seen.pop(), 'v9.9.9');
     assert.notEqual(seen[0], seen[1]);
     assert.ok(seen.every((f) => f !== `${dest}.download` && f.endsWith('.download')));
     assert.deepEqual((existsSync(dirname(dest)) ? readdirSync(dirname(dest)) : []).filter((f) => f.endsWith('.download')), []);

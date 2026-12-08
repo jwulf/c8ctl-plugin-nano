@@ -2204,7 +2204,7 @@ Every download is verified before it is installed. The plugin fetches the
 `SHA256SUMS` file published next to the binary and refuses to install it when
 that file is missing, has no entry for the asset, or the SHA-256 does not
 match (fail closed). When the `gh` CLI is on `PATH`, it also runs
-`gh attestation verify <file> --repo nanobpm/nano-bpm` to check the Sigstore
+`gh attestation verify <file> --repo nanobpm/nano-bpm --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-processos-binaries.yml --source-ref refs/tags/<tag>` to check the Sigstore
 build provenance, and refuses on a failed verification. The check is skipped
 only when `gh` is absent (`ENOENT`); a `gh --version` probe that times out or
 exits non-zero also refuses the install. Set

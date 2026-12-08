@@ -195,6 +195,21 @@ function safeManaged(p, root, excludeRoots = []) {
   const cx = excludeRoots.filter(Boolean).map((x) => canonicalPath(x) ?? resolvePath(x));
   return lexicalManaged(cp, cr, cx);
 }
+// Built-in/configured cache paths: one lexically inside the managed root must stay
+// inside it canonically (a symlinked ~/.cache/go-build can't redirect the sweep);
+// an explicitly configured EXTERNAL path is authorized as-is, but no target may
+// canonically be (or contain/sit in) an excluded root such as the state dir.
+function safeBuiltin(p, root, excludeRoots = []) {
+  if (root && strictlyBelow(p, root)) return safeManaged(p, root, excludeRoots);
+  const cp = canonicalPath(p);
+  if (!cp) return false;
+  for (const x of excludeRoots.filter(Boolean)) {
+    for (const cx of new Set([resolvePath(x), canonicalPath(x) ?? resolvePath(x)])) {
+      if (cp === cx || strictlyBelow(cp, cx) || strictlyBelow(cx, cp)) return false;
+    }
+  }
+  return true;
+}
 export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [], excludeRoots = [] } = {}) {
   const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
   const out = [];
@@ -259,7 +274,12 @@ export const RECORDED_CACHE_TTL_MS = 7 * 24 * 3600 * 1000;
 export function sweepTargets(conf, recorded = [], { now = Date.now(), ttlMs = RECORDED_CACHE_TTL_MS, excludeRoots = [] } = {}) {
   const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
   const byPath = new Map();
-  for (const c of conf?.caches || []) if (c?.path) byPath.set(resolvePath(c.path), { ...c, path: resolvePath(c.path) });
+  for (const c of conf?.caches || []) {
+    if (!c?.path) continue;
+    const p = resolvePath(c.path);
+    if (!safeBuiltin(p, root, excludeRoots)) continue;
+    byPath.set(p, { ...c, path: p });
+  }
   for (const c of recorded) {
     if (!c?.path) continue;
     const p = resolvePath(c.path);
@@ -296,9 +316,10 @@ export function findOnPath(cmd, env = process.env) {
 
 // Pure: the env a job gets. `sccacheSocket` (short path) enables the per-run server.
 // Keys that bind the per-run sccache server to the socket cleanup tracks; they
-// are re-applied over profile/setup env so an override can't orphan a server.
+// are re-applied over profile/setup env so an override can't orphan a server or
+// point two per-run servers at one shared SCCACHE_DIR (unsupported upstream).
 export const SCCACHE_IDLE_TIMEOUT_SECS = '600';
-export const SCCACHE_LIFECYCLE_KEYS = Object.freeze(['SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT']);
+export const SCCACHE_LIFECYCLE_KEYS = Object.freeze(['SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT', 'SCCACHE_DIR']);
 export function sccacheLifecycleEnv(jobEnv) {
   const out = {};
   if (!jobEnv?.SCCACHE_SERVER_UDS) return out;

@@ -405,10 +405,11 @@ test('#413: inherited sccache via cargo sibling wrapper keys is disabled when no
 test('#413: sccache lifecycle keys are locked over profile/setup overrides', () => {
   const conf = resolveBuildEnvConfig({}, {});
   const env = buildJobEnv(conf, { buildDir: '/b', sccacheSocket: '/t/s.sock', sccacheBin: '/x/sccache' });
-  assert.deepEqual(sccacheLifecycleEnv(env), { SCCACHE_SERVER_UDS: '/t/s.sock', SCCACHE_IDLE_TIMEOUT: '600' });
+  assert.deepEqual(sccacheLifecycleEnv(env), { SCCACHE_SERVER_UDS: '/t/s.sock', SCCACHE_IDLE_TIMEOUT: '600', SCCACHE_DIR: join('/b', 'sccache') });
   assert.deepEqual(sccacheLifecycleEnv(buildJobEnv(conf, { buildDir: '/b' })), {});
-  const merged = { ...env, ...{ SCCACHE_SERVER_UDS: '/evil.sock' }, ...sccacheLifecycleEnv(env) };
+  const merged = { ...env, ...{ SCCACHE_SERVER_UDS: '/evil.sock', SCCACHE_DIR: '/shared/sccache' }, ...sccacheLifecycleEnv(env) };
   assert.equal(merged.SCCACHE_SERVER_UDS, '/t/s.sock');
+  assert.equal(merged.SCCACHE_DIR, join('/b', 'sccache'), 'profile/setup SCCACHE_DIR cannot share one cache across per-run servers');
 });
 
 test('findSccacheServersFor matches a non-ASCII (UTF-8) socket path byte-exactly', () => {
@@ -546,4 +547,23 @@ test('symlinked redirect escaping the cache root is unmanaged and never swept; r
     assert.equal(t.capBytes, 60 * 1024 ** 3);
     assert.equal(t.unitDepth, conf2.caches.find((c) => c.name === 'cargo-registry').unitDepth);
   } finally { rmSync(home, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('built-in cache paths are canonically validated before sweeping', () => {
+  const home = tmp();
+  const outside = tmp();
+  const state = tmp();
+  try {
+    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const gb = conf.caches.find((c) => c.path.endsWith('go-build'));
+    mkdirSync(join(gb.path, '..'), { recursive: true });
+    symlinkSync(outside, gb.path);
+    assert.ok(!sweepTargets(conf, [], { excludeRoots: [state] }).some((c) => c.path === gb.path), 'escaping built-in dropped');
+    rmSync(gb.path); symlinkSync(state, gb.path);
+    assert.ok(!sweepTargets(conf, [], { excludeRoots: [state] }).some((c) => c.path === gb.path), 'built-in into state dropped');
+    const ext = { ...conf, caches: [{ ...gb, path: join(outside, 'gocache') }] };
+    assert.ok(sweepTargets(ext, [], { excludeRoots: [state] }).some((c) => c.path === join(outside, 'gocache')), 'explicit external kept');
+    const bad = { ...conf, caches: [{ ...gb, path: join(state, 'gocache') }] };
+    assert.equal(sweepTargets(bad, [], { excludeRoots: [state] }).length, 0, 'external inside state dropped');
+  } finally { for (const d of [home, outside, state]) rmSync(d, { recursive: true, force: true }); }
 });

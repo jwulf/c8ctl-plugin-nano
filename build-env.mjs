@@ -228,7 +228,7 @@ export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [], e
     if (ephemeralRoots.some((r) => r && within(path, resolvePath(r)))) continue;
     // sccache's dir is per-run (inside the build dir) when the per-run server is on.
     // The operator-configured path itself is always managed.
-    out.push({ ...c, path, source, managed: path === resolvePath(c.path) || (safeManaged(path, root, excludeRoots) && (base == null || safeManaged(base, root, excludeRoots))) });
+    out.push({ ...c, path, source, managed: path === resolvePath(c.path) ? safeBuiltin(path, root, excludeRoots) : (safeManaged(path, root, excludeRoots) && (base == null || safeManaged(base, root, excludeRoots))) });
   }
   return out;
 }

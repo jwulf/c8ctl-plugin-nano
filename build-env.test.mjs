@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, symlinkSync, utimesSync, existsSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary,
@@ -566,4 +566,18 @@ test('built-in cache paths are canonically validated before sweeping', () => {
     const bad = { ...conf, caches: [{ ...gb, path: join(state, 'gocache') }] };
     assert.equal(sweepTargets(bad, [], { excludeRoots: [state] }).length, 0, 'external inside state dropped');
   } finally { for (const d of [home, outside, state]) rmSync(d, { recursive: true, force: true }); }
+});
+
+test('a default cache path symlinked outside the cache root is reported unmanaged, matching sweepTargets', () => {
+  const home = tmp();
+  const outside = tmp();
+  try {
+    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const c = conf.caches.find((x) => !x.env && !(x.redirect || []).length) || conf.caches[0];
+    mkdirSync(dirname(c.path), { recursive: true });
+    symlinkSync(outside, c.path);
+    const e = effectiveCacheDirs(conf, {}).find((x) => x.name === c.name);
+    assert.equal(e.managed, false);
+    assert.ok(!sweepTargets(conf, [], {}).some((x) => x.name === c.name && x.path === e.path));
+  } finally { rmSync(home, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
 });

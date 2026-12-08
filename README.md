@@ -1888,7 +1888,7 @@ the per-job `TMPDIR`. Each build cache is one of three classes:
 
 | Toolchain | Per-run (class 1) | Shared (class 2, default cap) | Daemon (class 3) |
 |---|---|---|---|
-| Rust | `CARGO_TARGET_DIR=<build>/cargo-target` | `~/.cargo/registry` (10G), `~/.cargo/git` (5G), `SCCACHE_DIR=~/.cache/sccache` (20G) | sccache (opt-in): `RUSTC_WRAPPER`, `SCCACHE_SERVER_UDS=<job TMPDIR>/sccache.sock`, `SCCACHE_IDLE_TIMEOUT=0`; `sccache --stop-server` at job end |
+| Rust | `CARGO_TARGET_DIR=<build>/cargo-target` | `~/.cargo/registry` (10G), `~/.cargo/git` (5G), `SCCACHE_DIR=~/.cache/sccache` (20G) | sccache (opt-in): `RUSTC_WRAPPER`, `SCCACHE_SERVER_UDS=<job TMPDIR>/sccache.sock`, `SCCACHE_IDLE_TIMEOUT=0`, per-run `SCCACHE_DIR=<build>/sccache` (sccache's local backend allows one server per cache dir); `sccache --stop-server` at job end |
 | Node | `node_modules` in workspace | `npm_config_cache=~/.npm` (5G), `npm_config_store_dir=~/.local/share/pnpm/store` (10G) | — |
 | Go | — | `GOCACHE=~/.cache/go-build` (10G), `GOMODCACHE=~/go/pkg/mod` (10G) | — |
 | Java | `target/`/`build/` in workspace | `~/.m2/repository` (20G), `~/.gradle/caches` (10G) | `GRADLE_OPTS=-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process` |

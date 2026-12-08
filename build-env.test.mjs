@@ -57,6 +57,9 @@ test('sccache: per-run UDS + no idle timeout only when opted in and installed', 
   assert.equal(env.SCCACHE_SERVER_UDS, '/t/sccache.sock');
   assert.equal(env.SCCACHE_IDLE_TIMEOUT, '0');
   assert.equal(env.RUSTC_WRAPPER, '/usr/bin/sccache');
+  assert.equal(env.SCCACHE_DIR, '/b/sccache', 'per-run server never shares a local cache dir');
+  const other = buildJobEnv(conf, { buildDir: '/b2', sccacheSocket: '/t2/s.sock', sccacheBin: '/usr/bin/sccache' });
+  assert.notEqual(other.SCCACHE_DIR, env.SCCACHE_DIR);
   assert.equal(sccacheBinary(conf, { PATH: '' }), null, 'a host without sccache is unaffected');
   assert.equal(sccacheBinary(resolveBuildEnvConfig({}, { env: {} })), null, 'default off');
 });

@@ -178,6 +178,10 @@ export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin =
     env.RUSTC_WRAPPER = sccacheBin;
     env.SCCACHE_SERVER_UDS = sccacheSocket;
     env.SCCACHE_IDLE_TIMEOUT = '0';
+    // sccache's local backend supports only ONE server per cache dir; concurrent
+    // per-run servers sharing SCCACHE_DIR race and fail builds. Each run's server
+    // gets its own local cache under the per-run build dir (reaped with it).
+    env.SCCACHE_DIR = join(buildDir, 'sccache');
   }
   return env;
 }

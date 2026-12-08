@@ -25343,7 +25343,16 @@ function verifyProcessosChecksum(buf, asset, sumsText, sumsUrl = 'SHA256SUMS') {
 function verifyProcessosAttestation(file, { run = spawnSync, env = process.env } = {}) {
   if (env.PROCESSOS_SKIP_ATTESTATION === '1') return 'skipped';
   const probe = run('gh', ['--version'], { encoding: 'utf8', timeout: 5000 });
-  if (!probe || probe.error || probe.status !== 0) return 'skipped';
+  // Skip ONLY when gh is confirmed absent (ENOENT). Any other probe failure
+  // (timeout, non-zero exit, unexpected shape) fails closed.
+  if (probe?.error?.code === 'ENOENT') return 'skipped';
+  if (!probe || probe.error || probe.status !== 0) {
+    const why = probe?.error ? String(probe.error.code || probe.error.message) : `exit ${probe?.status}`;
+    throw new Error(
+      `ProcessOS download refused: gh is installed but \`gh --version\` failed (${why}); cannot verify build provenance.` +
+        `\nSet PROCESSOS_SKIP_ATTESTATION=1 to skip this optional check (SHA256SUMS is still enforced).`,
+    );
+  }
   const res = run('gh', ['attestation', 'verify', file, '--repo', PROCESSOS_ATTESTATION_REPO], {
     encoding: 'utf8',
     timeout: 120_000,
@@ -25393,8 +25402,10 @@ async function downloadProcessosBinary(
   logger.info(`Verified ${asset} against SHA256SUMS.`);
 
   mkdirSync(dirname(dest), { recursive: true });
-  const tmp = `${dest}.download`;
-  writeFileSync(tmp, buf);
+  // Unique per-download temp path: concurrent invocations must never share the
+  // file that is verified and then renamed into the cache.
+  const tmp = `${dest}.${process.pid}-${randomBytes(6).toString('hex')}.download`;
+  writeFileSync(tmp, buf, { flag: 'wx' });
   try {
     if (attest(tmp) === 'verified') logger.info('Verified ProcessOS build provenance (gh attestation).');
   } catch (err) {

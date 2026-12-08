@@ -5,7 +5,8 @@ import './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -91,7 +92,7 @@ for (const [name, sums] of [
         /refused/,
       );
       assert.equal(existsSync(dest), false);
-      assert.equal(existsSync(`${dest}.download`), false);
+      assert.deepEqual((existsSync(dirname(dest)) ? readdirSync(dirname(dest)) : []).filter((f) => f.endsWith('.download')), []);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -110,14 +111,14 @@ test('downloadProcessosBinary refuses when the attestation check fails', async (
       /attestation/,
     );
     assert.equal(existsSync(dest), false);
-    assert.equal(existsSync(`${dest}.download`), false);
+    assert.deepEqual((existsSync(dirname(dest)) ? readdirSync(dirname(dest)) : []).filter((f) => f.endsWith('.download')), []);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
 });
 
 test('verifyProcessosAttestation: skips without gh, verifies with gh, fails closed on failure', () => {
-  const noGh = () => ({ error: new Error('ENOENT'), status: null });
+  const noGh = () => ({ error: Object.assign(new Error('spawnSync gh ENOENT'), { code: 'ENOENT' }), status: null });
   assert.equal(verifyProcessosAttestation('/f', { run: noGh, env: {} }), 'skipped');
 
   const calls = [];
@@ -128,6 +129,17 @@ test('verifyProcessosAttestation: skips without gh, verifies with gh, fails clos
   const badGh = (cmd, args) => (args[0] === '--version' ? { status: 0 } : { status: 1, stderr: 'no attestations' });
   assert.throws(() => verifyProcessosAttestation('/f', { run: badGh, env: {} }), /no attestations/);
   assert.equal(verifyProcessosAttestation('/f', { run: badGh, env: { PROCESSOS_SKIP_ATTESTATION: '1' } }), 'skipped');
+});
+
+test('verifyProcessosAttestation: a failing gh probe other than ENOENT fails closed', () => {
+  const timeout = () => ({ error: Object.assign(new Error('spawnSync gh ETIMEDOUT'), { code: 'ETIMEDOUT' }), status: null });
+  assert.throws(() => verifyProcessosAttestation('/f', { run: timeout, env: {} }), /ETIMEDOUT/);
+  const nonzero = () => ({ status: 2, stderr: 'broken' });
+  assert.throws(() => verifyProcessosAttestation('/f', { run: nonzero, env: {} }), /exit 2/);
+  const codeless = () => ({ error: new Error('ENOENT'), status: null });
+  assert.throws(() => verifyProcessosAttestation('/f', { run: codeless, env: {} }), /provenance/);
+  assert.throws(() => verifyProcessosAttestation('/f', { run: () => null, env: {} }), /provenance/);
+  assert.equal(verifyProcessosAttestation('/f', { run: timeout, env: { PROCESSOS_SKIP_ATTESTATION: '1' } }), 'skipped');
 });
 
 test('processosReleaseBase pins latest/ to the immutable tag dir from version.json', () => {
@@ -141,4 +153,23 @@ test('processosReleaseBase pins latest/ to the immutable tag dir from version.js
   assert.equal(processosReleaseBase(latest, { tag: 'v1..2' }), 'https://b.example/processos/latest');
   // a non-latest (already pinned) base is never rewritten
   assert.equal(processosReleaseBase('https://b.example/processos/v0.17.0/', { tag: 'v0.18.0' }), 'https://b.example/processos/v0.17.0');
+});
+
+test('downloadProcessosBinary uses a unique temp file per download', async () => {
+  const { dir, dest } = tmpDest();
+  try {
+    const seen = [];
+    const routes = { [`${BASE}/${ASSET}`]: BIN, [`${BASE}/SHA256SUMS`]: `${SHA}  ${ASSET}\n` };
+    const attest = (f) => { seen.push(f); return 'skipped'; };
+    await Promise.all([
+      downloadProcessosBinary(`${BASE}/${ASSET}`, dest, { fetchImpl: fakeFetch(routes), attest }),
+      downloadProcessosBinary(`${BASE}/${ASSET}`, dest, { fetchImpl: fakeFetch(routes), attest }),
+    ]);
+    assert.equal(seen.length, 2);
+    assert.notEqual(seen[0], seen[1]);
+    assert.ok(seen.every((f) => f !== `${dest}.download` && f.endsWith('.download')));
+    assert.deepEqual((existsSync(dirname(dest)) ? readdirSync(dirname(dest)) : []).filter((f) => f.endsWith('.download')), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

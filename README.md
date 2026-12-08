@@ -2205,7 +2205,9 @@ Every download is verified before it is installed. The plugin fetches the
 that file is missing, has no entry for the asset, or the SHA-256 does not
 match (fail closed). When the `gh` CLI is on `PATH`, it also runs
 `gh attestation verify <file> --repo nanobpm/nano-bpm` to check the Sigstore
-build provenance, and refuses on a failed verification. Set
+build provenance, and refuses on a failed verification. The check is skipped
+only when `gh` is absent (`ENOENT`); a `gh --version` probe that times out or
+exits non-zero also refuses the install. Set
 `PROCESSOS_SKIP_ATTESTATION=1` to skip only the optional provenance check; the
 checksum is always enforced.
 

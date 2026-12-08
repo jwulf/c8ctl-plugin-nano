@@ -13947,11 +13947,15 @@ async function workAgent(req, flags, ctx) {
       if (buildEnvSccacheBin) logger.info(`Build env: per-run sccache servers via ${buildEnvSccacheBin} (shared cache dir, per-job UDS).`);
       else if (buildEnvConf.sccache === 'on') logger.warn('Build env: sccache=on but no sccache binary on PATH — Rust jobs build without it.');
     }
-    const sweep = () => {
+    let sweeping = false; // async sweep: never overlap two walks of the same caches
+    const sweep = async () => {
+      if (sweeping) return;
+      sweeping = true;
       try {
-        const rep = sweepSharedCaches(buildEnvConf.caches, { protectSince: liveJobsSince(buildEnvLiveDir) });
-        for (const r of rep) if (r.removed > 0) logger.info(`Build env: capped shared cache "${r.name}" ${Math.round(r.before / 1048576)}MB → ${Math.round(r.after / 1048576)}MB (${r.removed} LRU file(s) evicted).`);
+        const rep = await sweepSharedCaches(buildEnvConf.caches, { protectSince: liveJobsSince(buildEnvLiveDir) });
+        for (const r of rep) if (r.removed > 0) logger.info(`Build env: capped shared cache "${r.name}" ${Math.round(r.before / 1048576)}MB → ${Math.round(r.after / 1048576)}MB (${r.removed} LRU unit(s) evicted).`);
       } catch (e) { logger.warn(`Build env cache sweep failed: ${e?.message || e}`); }
+      finally { sweeping = false; }
     };
     buildEnvTimer = setInterval(sweep, reapIntervalMs);
     if (typeof buildEnvTimer.unref === 'function') buildEnvTimer.unref();

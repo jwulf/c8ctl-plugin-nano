@@ -20,7 +20,8 @@
 // writes wherever a client asks. A per-run daemon has neither problem.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { promises as fsp } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 
@@ -28,6 +29,13 @@ const GiB = 1024 ** 3;
 
 // toolchain → { perRun: {ENV: relative-dir under <run>/build}, shared: {name: {env, path, capBytes}},
 //               daemonEnv: {ENV: value}, sccache?: true }
+// `unitDepth` is the EVICTION UNIT: package caches (cargo src/<crate>, .m2 artifact
+// versions, nuget/<id>/<ver>, …) trust a marker and never re-extract, so evicting
+// one file inside a package corrupts it for every later build. The LRU sweep
+// therefore deletes whole units: the entry `unitDepth` levels below the cache root
+// (0 = single files — ONLY for truly content-addressed caches), or 'leafDir' = the
+// directory that directly holds the files (variable-depth layouts like Maven).
+// Unknown / unset → 1 (coarse but never corrupting).
 // `shared[*].path` is relative to $HOME unless absolute; `env` (optional) is the
 // variable that points the tool at it (unset = the tool's default already is that
 // path, we only cap + grant it). A host overrides path/cap per cache via config.
@@ -35,9 +43,9 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
   rust: {
     perRun: { CARGO_TARGET_DIR: 'cargo-target' },
     shared: {
-      'cargo-registry': { path: '.cargo/registry', capBytes: 10 * GiB },
-      'cargo-git': { path: '.cargo/git', capBytes: 5 * GiB },
-      sccache: { env: 'SCCACHE_DIR', path: '.cache/sccache', capBytes: 20 * GiB },
+      'cargo-registry': { path: '.cargo/registry', capBytes: 10 * GiB, unitDepth: 3 },
+      'cargo-git': { path: '.cargo/git', capBytes: 5 * GiB, unitDepth: 2 },
+      sccache: { env: 'SCCACHE_DIR', path: '.cache/sccache', capBytes: 20 * GiB, unitDepth: 0 },
     },
     daemonEnv: {},
     sccache: true,
@@ -45,50 +53,50 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
   node: {
     perRun: {},
     shared: {
-      npm: { env: 'npm_config_cache', path: '.npm', capBytes: 5 * GiB },
-      pnpm: { env: 'npm_config_store_dir', path: '.local/share/pnpm/store', capBytes: 10 * GiB },
+      npm: { env: 'npm_config_cache', path: '.npm', capBytes: 5 * GiB, unitDepth: 1 },
+      pnpm: { env: 'npm_config_store_dir', path: '.local/share/pnpm/store', capBytes: 10 * GiB, unitDepth: 1 },
     },
     daemonEnv: {},
   },
   go: {
     perRun: {},
     shared: {
-      gocache: { env: 'GOCACHE', path: '.cache/go-build', capBytes: 10 * GiB },
-      gomodcache: { env: 'GOMODCACHE', path: 'go/pkg/mod', capBytes: 10 * GiB },
+      gocache: { env: 'GOCACHE', path: '.cache/go-build', capBytes: 10 * GiB, unitDepth: 0 },
+      gomodcache: { env: 'GOMODCACHE', path: 'go/pkg/mod', capBytes: 10 * GiB, unitDepth: 1 },
     },
     daemonEnv: {},
   },
   java: {
     perRun: {},
     shared: {
-      maven: { path: '.m2/repository', capBytes: 20 * GiB },
-      gradle: { path: '.gradle/caches', capBytes: 10 * GiB },
+      maven: { path: '.m2/repository', capBytes: 20 * GiB, unitDepth: 'leafDir' },
+      gradle: { path: '.gradle/caches', capBytes: 10 * GiB, unitDepth: 1 },
     },
     daemonEnv: { GRADLE_OPTS: '-Dorg.gradle.daemon=false -Dkotlin.compiler.execution.strategy=in-process', KOTLIN_DAEMON_ENABLED: 'false' },
   },
   dotnet: {
     perRun: {},
-    shared: { nuget: { env: 'NUGET_PACKAGES', path: '.nuget/packages', capBytes: 10 * GiB } },
+    shared: { nuget: { env: 'NUGET_PACKAGES', path: '.nuget/packages', capBytes: 10 * GiB, unitDepth: 2 } },
     daemonEnv: { MSBUILDDISABLENODEREUSE: '1', DOTNET_CLI_USE_MSBUILD_SERVER: '0', UseSharedCompilation: 'false' },
   },
   ada: {
     perRun: {},
     shared: {
-      'alire-share': { path: '.local/share/alire', capBytes: 10 * GiB },
-      'alire-cache': { path: '.cache/alire', capBytes: 5 * GiB },
+      'alire-share': { path: '.local/share/alire', capBytes: 10 * GiB, unitDepth: 2 },
+      'alire-cache': { path: '.cache/alire', capBytes: 5 * GiB, unitDepth: 2 },
     },
     daemonEnv: {},
   },
   d: {
     perRun: {},
-    shared: { dub: { env: 'DUB_HOME', path: '.dub', capBytes: 5 * GiB } },
+    shared: { dub: { env: 'DUB_HOME', path: '.dub', capBytes: 5 * GiB, unitDepth: 2 } },
     daemonEnv: {},
   },
   python: {
     perRun: {},
     shared: {
-      uv: { env: 'UV_CACHE_DIR', path: '.cache/uv', capBytes: 10 * GiB },
-      pip: { env: 'PIP_CACHE_DIR', path: '.cache/pip', capBytes: 5 * GiB },
+      uv: { env: 'UV_CACHE_DIR', path: '.cache/uv', capBytes: 10 * GiB, unitDepth: 2 },
+      pip: { env: 'PIP_CACHE_DIR', path: '.cache/pip', capBytes: 5 * GiB, unitDepth: 0 },
     },
     daemonEnv: {},
   },
@@ -119,7 +127,7 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
       let capBytes = o.capBytes ?? (o.capGiB != null ? Number(o.capGiB) * GiB : sd.capBytes);
       const envCap = env[`NANO_BUILD_CACHE_CAP_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`];
       if (envCap != null && envCap !== '' && Number.isFinite(Number(envCap))) capBytes = Number(envCap) * GiB;
-      caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0 });
+      caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0, unitDepth: normalizeUnitDepth(o.unitDepth ?? sd.unitDepth) });
     }
   }
   return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches };
@@ -198,41 +206,66 @@ export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_
 
 // --- LRU size cap ---------------------------------------------------------
 
-function walk(root, out) {
-  let ents;
-  try { ents = readdirSync(root, { withFileTypes: true }); } catch { return; }
-  for (const e of ents) {
-    const p = join(root, e.name);
-    if (e.isDirectory()) walk(p, out);
-    else {
-      try {
-        const st = lstatSync(p);
-        out.push({ path: p, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
-      } catch { /* raced */ }
-    }
-  }
+export function normalizeUnitDepth(v) {
+  if (v === 'leafDir') return 'leafDir';
+  const n = Number(v);
+  return Number.isInteger(n) && n >= 0 ? n : 1;
 }
 
-// Size-cap each shared cache by evicting least-recently-used FILES until it is
-// under its cap. In-use protection: nothing used at or after `protectSince` (the
-// start of the oldest live job, across every worker — see liveJobsSince) is ever
-// deleted, and a path listed in `inUse` (or under it) is skipped entirely.
-export function sweepSharedCaches(caches, { protectSince = Infinity, inUse = [], rm = (p) => rmSync(p, { force: true }) } = {}) {
+// Async, yielding walk (never blocks the worker's event loop for the whole tree):
+// groups files into eviction units keyed by the unit path.
+async function collectUnits(root, unitDepth) {
+  const units = new Map();
+  const add = (key, size, used) => {
+    const u = units.get(key);
+    if (u) { u.size += size; u.used = Math.max(u.used, used); }
+    else units.set(key, { path: key, size, used });
+  };
+  const stack = [{ dir: root, depth: 0, unit: null }];
+  let n = 0;
+  while (stack.length) {
+    const { dir, depth, unit } = stack.pop();
+    let ents;
+    try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    for (const e of ents) {
+      const p = join(dir, e.name);
+      const childDepth = depth + 1;
+      const myUnit = unit ?? (typeof unitDepth === 'number' && childDepth >= unitDepth && unitDepth > 0 ? p : null);
+      if (e.isDirectory()) { stack.push({ dir: p, depth: childDepth, unit: myUnit }); continue; }
+      let st;
+      try { st = await fsp.lstat(p); } catch { continue; }
+      const used = Math.max(st.atimeMs, st.mtimeMs);
+      // unitDepth 0: each file is its own unit; leafDir: the containing dir (or the
+      // file itself at the root); a file shallower than unitDepth is its own unit.
+      const key = unitDepth === 'leafDir' ? (dir === root ? p : dir) : (myUnit ?? p);
+      add(key, st.size, used);
+      if (++n % 512 === 0) await new Promise((r) => setImmediate(r));
+    }
+  }
+  return [...units.values()];
+}
+
+// Size-cap each shared cache by evicting least-recently-used UNITS (see unitDepth)
+// until it is under its cap — never a single file inside a package unit. In-use
+// protection: no unit with any file used at or after `protectSince` (the start of
+// the oldest live job, across every worker — see liveJobsSince) is ever deleted,
+// and a unit overlapping a path in `inUse` is skipped entirely. Async: callers must
+// not run overlapping sweeps (the worker guards with an in-flight flag).
+export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse = [], rm = (p) => fsp.rm(p, { recursive: true, force: true }) } = {}) {
   const report = [];
   for (const c of caches || []) {
     if (!c?.path || !(c.capBytes > 0) || !existsSync(c.path)) continue;
-    const files = [];
-    walk(c.path, files);
-    let total = files.reduce((a, f) => a + f.size, 0);
+    const units = await collectUnits(c.path, normalizeUnitDepth(c.unitDepth));
+    let total = units.reduce((a, f) => a + f.size, 0);
     const before = total;
     let removed = 0;
     if (total > c.capBytes) {
-      files.sort((a, b) => a.used - b.used);
-      for (const f of files) {
+      units.sort((a, b) => a.used - b.used);
+      for (const u of units) {
         if (total <= c.capBytes) break;
-        if (f.used >= protectSince) break; // sorted: everything after is newer
-        if (inUse.some((u) => f.path === u || f.path.startsWith(u + '/'))) continue;
-        try { rm(f.path); total -= f.size; removed++; } catch { /* best effort */ }
+        if (u.used >= protectSince) break; // sorted: everything after is newer
+        if (inUse.some((x) => u.path === x || u.path.startsWith(x + '/') || x.startsWith(u.path + '/'))) continue;
+        try { await rm(u.path); total -= u.size; removed++; } catch { /* best effort */ }
       }
     }
     report.push({ name: c.name, path: c.path, before, after: total, removed, capBytes: c.capBytes });

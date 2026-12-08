@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary,
-  checkSharedDirs, sweepSharedCaches, liveJobsSince, stopJobSccache, findOnPath,
+  checkSharedDirs, sweepSharedCaches, normalizeUnitDepth, liveJobsSince, stopJobSccache, findOnPath,
 } from './build-env.mjs';
 
 const GiB = 1024 ** 3;
@@ -75,7 +75,7 @@ test('checkSharedDirs creates dirs and names the ones it cannot write', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('sweep evicts LRU files down to the cap and never touches files used by a live job', () => {
+test('sweep evicts LRU files down to the cap and never touches files used by a live job', async () => {
   const root = tmp();
   try {
     const now = Date.now() / 1000;
@@ -86,12 +86,55 @@ test('sweep evicts LRU files down to the cap and never touches files used by a l
     }
     // live job started before f4 was used → f4, f5 protected even though over cap
     const protectSince = (now - 1000 + 350) * 1000;
-    const [r] = sweepSharedCaches([{ name: 'x', path: root, capBytes: 50 }], { protectSince, inUse: [join(root, 'f0')] });
+    const [r] = await sweepSharedCaches([{ name: 'x', path: root, capBytes: 50, unitDepth: 0 }], { protectSince, inUse: [join(root, 'f0')] });
     assert.deepEqual(readdirSync(root).sort(), ['f0', 'f4', 'f5']);
     assert.equal(r.removed, 3);
-    const [r2] = sweepSharedCaches([{ name: 'x', path: root, capBytes: 1000 }]);
+    const [r2] = await sweepSharedCaches([{ name: 'x', path: root, capBytes: 1000, unitDepth: 0 }]);
     assert.equal(r2.removed, 0, 'under cap: nothing evicted');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+function mk(root, rel, size, t) {
+  const f = join(root, rel);
+  mkdirSync(join(f, '..'), { recursive: true });
+  writeFileSync(f, Buffer.alloc(size));
+  utimesSync(f, t, t);
+}
+
+test('sweep evicts whole package units (unitDepth), never a single file inside one', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    // cargo-registry layout: src/<host>/<crate>/... — old crate has an ancient file
+    mk(root, 'src/h/old-1.0/.cargo-ok', 1, now - 5000);
+    mk(root, 'src/h/old-1.0/src/lib.rs', 100, now - 5000);
+    mk(root, 'src/h/mixed-1.0/.cargo-ok', 1, now - 100);
+    mk(root, 'src/h/mixed-1.0/src/ancient.rs', 100, now - 9000); // oldest FILE, but unit is recent
+    const [r] = await sweepSharedCaches([{ name: 'cr', path: root, capBytes: 150, unitDepth: 3 }]);
+    assert.equal(existsSync(join(root, 'src/h/old-1.0')), false, 'old unit removed whole');
+    assert.equal(existsSync(join(root, 'src/h/mixed-1.0/src/ancient.rs')), true, 'no partial eviction of a live unit');
+    assert.equal(r.removed, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('sweep leafDir units evict a whole Maven artifact version (jar + pom together)', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    mk(root, 'org/a/x/1.0/x-1.0.jar', 100, now - 5000);
+    mk(root, 'org/a/x/1.0/x-1.0.pom', 10, now - 10);
+    mk(root, 'com/b/y/2.0/y-2.0.jar', 100, now - 3000);
+    mk(root, 'com/b/y/2.0/y-2.0.pom', 10, now - 3000);
+    await sweepSharedCaches([{ name: 'm2', path: root, capBytes: 150, unitDepth: 'leafDir' }]);
+    assert.equal(existsSync(join(root, 'com/b/y/2.0')), false);
+    assert.equal(existsSync(join(root, 'org/a/x/1.0/x-1.0.jar')), true, 'jar kept with its recently-used pom');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('every built-in shared cache declares an explicit eviction unit', () => {
+  for (const def of Object.values(BUILD_ENV_TOOLCHAINS)) for (const [n, sd] of Object.entries(def.shared)) assert.ok(sd.unitDepth !== undefined, n);
+  assert.equal(normalizeUnitDepth(undefined), 1);
+  assert.equal(normalizeUnitDepth('x'), 1);
 });
 
 test('liveJobsSince returns the oldest live marker and drops dead ones', () => {

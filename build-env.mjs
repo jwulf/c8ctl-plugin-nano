@@ -177,6 +177,7 @@ export function sccacheLifecycleEnv(jobEnv) {
   for (const k of SCCACHE_LIFECYCLE_KEYS) if (jobEnv[k] != null) out[k] = jobEnv[k];
   return out;
 }
+const INHERITED_WRAPPER_KEYS = ['RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER'];
 function isSccacheWrapper(v) {
   return typeof v === 'string' && /(^|[\\/])sccache(\.exe)?$/i.test(v.trim());
 }
@@ -194,11 +195,11 @@ export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin =
     // per-run servers sharing SCCACHE_DIR race and fail builds. Each run's server
     // gets its own local cache under the per-run build dir (reaped with it).
     env.SCCACHE_DIR = join(buildDir, 'sccache');
-  } else if (isSccacheWrapper(inheritedEnv?.RUSTC_WRAPPER)) {
-    // No isolated per-run server: an inherited sccache wrapper would use the
-    // shared/default server, defeating daemon isolation. Disable it (fail closed);
-    // explicit profile/setup env still layers on top.
-    env.RUSTC_WRAPPER = '';
+  } else {
+    // No isolated per-run server: an inherited sccache wrapper (via any of cargo's
+    // wrapper env keys) would use the shared/default server, defeating daemon
+    // isolation. Disable it (fail closed); explicit profile/setup env layers on top.
+    for (const k of INHERITED_WRAPPER_KEYS) if (isSccacheWrapper(inheritedEnv?.[k])) env[k] = '';
   }
   return env;
 }

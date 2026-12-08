@@ -370,6 +370,16 @@ test('#413: inherited sccache RUSTC_WRAPPER is disabled when no per-run server',
   assert.equal(on.RUSTC_WRAPPER, '/x/sccache');
 });
 
+test('#413: inherited sccache via cargo sibling wrapper keys is disabled when no per-run server', () => {
+  const conf = resolveBuildEnvConfig({}, {});
+  for (const k of ['CARGO_BUILD_RUSTC_WRAPPER', 'RUSTC_WORKSPACE_WRAPPER', 'CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER']) {
+    const env = buildJobEnv(conf, { buildDir: '/b', inheritedEnv: { [k]: '/usr/local/bin/sccache' } });
+    assert.equal(env[k], '', k);
+    assert.equal(env.RUSTC_WRAPPER, undefined, k);
+    assert.equal(buildJobEnv(conf, { buildDir: '/b', inheritedEnv: { [k]: '/usr/bin/other' } })[k], undefined, k);
+  }
+});
+
 test('#413: sccache lifecycle keys are locked over profile/setup overrides', () => {
   const conf = resolveBuildEnvConfig({}, {});
   const env = buildJobEnv(conf, { buildDir: '/b', sccacheSocket: '/t/s.sock', sccacheBin: '/x/sccache' });

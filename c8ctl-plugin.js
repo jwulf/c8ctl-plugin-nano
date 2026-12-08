@@ -94,7 +94,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, checkSharedDirs, stopJobSccache, killSccacheServersFor, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
+import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -15509,13 +15509,19 @@ async function workAgent(req, flags, ctx) {
           if (jobSccacheSocket) {
             const sock = jobSccacheSocket; jobSccacheSocket = null;
             if (existsSync(sock)) {
-              const r = await stopJobSccache({ bin: buildEnvSccacheBin, socket: sock });
+              // Share the force-stop deadline so the PID fallback still runs before SIGKILL.
+              const r = await stopJobSccache({ bin: buildEnvSccacheBin, socket: sock, timeoutMs: sccacheStopTimeoutMs(forceStopDeadline) });
               if (!r.stopped) {
                 // Its socket dir is about to be reaped and it has no idle timeout:
                 // kill the server owned by THIS socket so it can't be stranded.
                 const killed = killSccacheServersFor(sock);
                 logger.warn(`[${jobType}] job ${job.jobKey}: could not stop the per-run sccache server (${r.error ?? 'non-zero exit'})${killed.length ? `; killed pid ${killed.join(',')}` : ''}`);
               }
+            } else {
+              // Socket gone (harness removed TMPDIR / unlinked it) but a server may still
+              // run with no idle timeout: kill by owner env. Silent when none was started.
+              const killed = killSccacheServersFor(sock);
+              if (killed.length) logger.warn(`[${jobType}] job ${job.jobKey}: per-run sccache socket was missing; killed orphaned server pid ${killed.join(',')}`);
             }
           }
           if (jobBuildDir) { try { rmSync(jobBuildDir, { recursive: true, force: true }); } catch { /* best effort */ } jobBuildDir = null; }

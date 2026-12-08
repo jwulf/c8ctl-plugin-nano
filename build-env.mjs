@@ -206,6 +206,13 @@ export function checkSharedDirs(conf) {
   return problems;
 }
 
+// Bound the stop wait by a shared absolute deadline (force-stop recovery), so a
+// hung stop client can't consume the window the PID fallback needs. 0 = no deadline.
+export function sccacheStopTimeoutMs(deadline, { now = Date.now(), cap = 10_000, floor = 250, reserve = 1_000 } = {}) {
+  if (!deadline) return cap;
+  return Math.max(floor, Math.min(cap, deadline - now - reserve));
+}
+
 // Stop this job's sccache server (talks only to its own UDS). Async, bounded.
 export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_000, spawnFn = spawn } = {}) {
   if (!bin || !socket) return Promise.resolve({ stopped: false });

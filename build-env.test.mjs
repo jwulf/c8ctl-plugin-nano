@@ -8,6 +8,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary,
   checkSharedDirs, sweepSharedCaches, killSccacheServersFor, removeUnit, normalizeUnitDepth, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
+  sccacheStopTimeoutMs,
 } from './build-env.mjs';
 
 const GiB = 1024 ** 3;
@@ -243,12 +244,18 @@ const sccache = findOnPath('sccache');
 test('two concurrent per-run sccache servers are isolated and stop cleanly', { skip: !sccache && 'sccache not installed' }, async () => {
   const root = tmp();
   try {
-    const cacheDir = join(root, 'cache');
     const socks = [join(root, 'a.sock'), join(root, 'b.sock')];
-    for (const s of socks) {
-      const r = spawnSync(sccache, ['--start-server'], { env: { ...process.env, SCCACHE_DIR: cacheDir, SCCACHE_SERVER_UDS: s, SCCACHE_IDLE_TIMEOUT: '0' }, encoding: 'utf8', timeout: 20_000 });
+    const conf = resolveBuildEnvConfig({}, { env: {} });
+    const dirs = new Set();
+    for (const [i, s] of socks.entries()) {
+      // the REAL job env, each with its own build dir (→ private SCCACHE_DIR)
+      const jobEnv = buildJobEnv(conf, { buildDir: join(root, `build-${i}`), sccacheSocket: s, sccacheBin: sccache });
+      assert.equal(jobEnv.SCCACHE_SERVER_UDS, s);
+      dirs.add(jobEnv.SCCACHE_DIR);
+      const r = spawnSync(sccache, ['--start-server'], { env: { ...process.env, ...jobEnv }, encoding: 'utf8', timeout: 20_000 });
       assert.equal(r.status, 0, r.stderr);
     }
+    assert.equal(dirs.size, 2, 'each per-run server gets a distinct SCCACHE_DIR');
     // stopping A leaves B serving
     assert.equal((await stopJobSccache({ bin: sccache, socket: socks[0] })).stopped, true);
     const stats = spawnSync(sccache, ['--show-stats'], { env: { ...process.env, SCCACHE_SERVER_UDS: socks[1], SCCACHE_NO_DAEMON: '1' }, encoding: 'utf8', timeout: 20_000 });
@@ -305,4 +312,19 @@ test('sweep skips a directory unit whose child was used after the walk', async (
     assert.equal(rep[0].removed, 0);
     assert.ok((await unitLastUsed(pkg)) > 1_000_000);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('sccacheStopTimeoutMs is bounded by the shared force-stop deadline', () => {
+  assert.equal(sccacheStopTimeoutMs(0), 10_000);
+  assert.equal(sccacheStopTimeoutMs(100_000, { now: 0 }), 10_000);
+  assert.equal(sccacheStopTimeoutMs(5_000, { now: 0 }), 4_000);
+  assert.equal(sccacheStopTimeoutMs(500, { now: 1_000 }), 250);
+});
+
+test('worker runs the socket-owned PID fallback when the sccache socket is missing', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const body = src.slice(src.indexOf('const releaseJobBuildEnv = async'), src.indexOf('if (jobBuildDir) { try { rmSync(jobBuildDir'));
+  assert.match(body, /timeoutMs: sccacheStopTimeoutMs\(forceStopDeadline\)/);
+  assert.match(body, /\} else \{[\s\S]*killSccacheServersFor\(sock\)/);
 });

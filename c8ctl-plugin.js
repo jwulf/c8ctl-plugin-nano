@@ -15586,7 +15586,12 @@ async function workAgent(req, flags, ctx) {
                   mkdirSync(buildEnvLiveDir, { recursive: true });
                   const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`);
                   writeFileSync(m, ''); jobLiveMarker = m;
-                } catch { jobLiveMarker = null; }
+                } catch (e) {
+                  // Fail closed: without a live marker the shared caches are not
+                  // protected from eviction, so run this job WITHOUT the build env.
+                  jobLiveMarker = null; jobBuildEnv = {}; jobSccacheSocket = null;
+                  logger.warn?.(`[nano work] ${jobType} job ${job.jobKey}: build-env live marker failed (${e?.code || e?.message}); running without the per-job build environment`);
+                }
               }
             }
           }

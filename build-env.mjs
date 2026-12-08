@@ -488,7 +488,9 @@ export async function removeUnit(p) {
 export function liveJobsSince(dir, { isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } } } = {}) {
   let oldest = Infinity;
   let ents = [];
-  try { ents = readdirSync(dir); } catch { return oldest; }
+  // Fail closed: an unreadable registry (anything but "no registry yet") protects
+  // EVERYTHING (-Infinity) rather than looking like "no live jobs".
+  try { ents = readdirSync(dir); } catch (e) { return e?.code === 'ENOENT' ? oldest : -Infinity; }
   for (const n of ents) {
     const pid = Number(n.split('-')[0]);
     const p = join(dir, n);
@@ -496,7 +498,7 @@ export function liveJobsSince(dir, { isAlive = (pid) => { try { process.kill(pid
     try { const j = JSON.parse(readFileSync(p, 'utf8') || '{}'); if (Array.isArray(j?.harnessPids)) harness = j.harnessPids; } catch { /* legacy/empty */ }
     const anyHarness = harness.some((h) => { try { return Number.isInteger(h) && h > 0 && isAlive(h); } catch { return true; } });
     if (!Number.isInteger(pid) || pid <= 0 || (!isAlive(pid) && !anyHarness)) { try { rmSync(p, { force: true }); } catch { /* */ } continue; }
-    try { oldest = Math.min(oldest, statSync(p).mtimeMs); } catch { /* */ }
+    try { oldest = Math.min(oldest, statSync(p).mtimeMs); } catch (e) { if (e?.code !== 'ENOENT') return -Infinity; }
   }
   return oldest;
 }

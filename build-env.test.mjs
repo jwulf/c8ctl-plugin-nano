@@ -187,6 +187,14 @@ test('liveJobsSince returns the oldest live marker and drops dead ones', () => {
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('liveJobsSince fails closed (-Infinity) when the registry cannot be read', () => {
+  const root = tmp();
+  try {
+    const f = join(root, 'not-a-dir'); writeFileSync(f, '');
+    assert.equal(liveJobsSince(f), -Infinity); // ENOTDIR: unreadable, not "empty"
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('stopJobSccache is a no-op without a socket and bounded on a hung binary', async () => {
   assert.deepEqual(await stopJobSccache({}), { stopped: false });
   const r = await stopJobSccache({ bin: process.execPath, socket: '/x', timeoutMs: 200, spawnFn: () => spawn(process.execPath, ['-e', 'setTimeout(()=>{},5000)']) });

@@ -1,0 +1,25 @@
+# Intermittent-test watcher caller (https://github.com/jwulf/c8ctl-plugin-nano/issues/412,
+# https://github.com/nanobpm/nano-bpm/issues/2530).
+#
+# Every failed CI run, on any branch and event, is handed to the shared watcher
+# in nanobpm/nano-bpm, which opens or appends to one `intermittent-test` issue
+# per failing test, so a later green push can't hide the failure.
+# Adopted by reference — the logic lives in nanobpm/nano-bpm; never copy it here.
+name: Intermittent-test watcher
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  track:
+    if: github.event.workflow_run.conclusion == 'failure'
+    permissions: { actions: read, contents: read, issues: write }
+    uses: nanobpm/nano-bpm/.github/workflows/intermittent-test-watcher.yml@main
+    with:
+      run-id: ${{ github.event.workflow_run.id }}
+      watched-workflows: CI # the same list as workflows: above

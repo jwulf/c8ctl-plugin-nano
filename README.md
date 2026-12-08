@@ -1891,13 +1891,13 @@ the per-job `TMPDIR`. Each build cache is one of three classes:
 | Rust | `CARGO_TARGET_DIR=<build>/cargo-target` | `~/.cargo/registry` (10G), `~/.cargo/git` (5G), `SCCACHE_DIR=~/.cache/sccache` (20G) | sccache (opt-in): `RUSTC_WRAPPER`, `SCCACHE_SERVER_UDS=<job TMPDIR>/sccache.sock`, `SCCACHE_IDLE_TIMEOUT=0`; `sccache --stop-server` at job end |
 | Node | `node_modules` in workspace | `npm_config_cache=~/.npm` (5G), `npm_config_store_dir=~/.local/share/pnpm/store` (10G) | — |
 | Go | — | `GOCACHE=~/.cache/go-build` (10G), `GOMODCACHE=~/go/pkg/mod` (10G) | — |
-| Java | `target/`/`build/` in workspace | `~/.m2/repository` (20G), `~/.gradle/caches` (10G) | `GRADLE_OPTS=-Dorg.gradle.daemon=false …`, `KOTLIN_DAEMON_ENABLED=false` |
-| .NET | `obj/`/`bin/` in workspace | `NUGET_PACKAGES=~/.nuget/packages` (10G) | `MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_USE_MSBUILD_SERVER=0`, `UseSharedCompilation=false` |
+| Java | `target/`/`build/` in workspace | `~/.m2/repository` (20G), `~/.gradle/caches` (10G) | `GRADLE_OPTS=-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process` |
+| .NET | `obj/`/`bin/` in workspace | default `~/.nuget/packages` (10G; no env var exported, so nano-coder's sandbox NuGet fallback still applies) | `MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_USE_MSBUILD_SERVER=0`, `UseSharedCompilation=false` |
 | Ada | `obj/` in workspace | `~/.local/share/alire` (10G), `~/.cache/alire` (5G) | already per-run |
 | D | `.dub/` in workspace | `DUB_HOME=~/.dub` (5G) | — |
 | Python | `.venv` in workspace | `UV_CACHE_DIR=~/.cache/uv` (10G), `PIP_CACHE_DIR=~/.cache/pip` (5G) | — |
 
-The table is plain data (`BUILD_ENV_TOOLCHAINS` in `build-env.mjs`). The job env is
+The table is plain data (`BUILD_ENV_TOOLCHAINS` in `build-env.mjs`). A `buildEnv.caches.<name>.path` override is ignored, with a warning, for caches that have no redirecting env var (e.g. `maven`, `gradle`, `nuget`, `alire-*`): the tool would keep using its default location. The job env is
 layered under profile/setup env, so an operator override still wins.
 
 **Configuration** — `config.json` key `buildEnv`:

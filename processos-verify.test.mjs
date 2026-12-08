@@ -130,6 +130,10 @@ test('verifyProcessosAttestation: skips without gh, verifies with gh, fails clos
   assert.equal(verifyProcessosAttestation('/f', { run: okGh, env: {}, tag: 'v0.18.0' }), 'verified');
   assert.deepEqual(calls[1], ['gh', 'attestation', 'verify', '/f', '--repo', 'nanobpm/nano-bpm', '--signer-workflow', W, '--source-ref', 'refs/tags/v0.18.0']);
   assert.throws(() => verifyProcessosAttestation('/f', { run: okGh, env: {}, tag: '../evil' }), /unsafe release tag/);
+  // A malformed tag of any shape is rejected, never silently dropped (no --source-ref).
+  for (const bad of [42, 'latest', 'v1/../x', {}]) {
+    assert.throws(() => verifyProcessosAttestation('/f', { run: okGh, env: {}, tag: bad }), /unsafe release tag/);
+  }
 
   const badGh = (cmd, args) => (args[0] === '--version' ? { status: 0 } : { status: 1, stderr: 'no attestations' });
   assert.throws(() => verifyProcessosAttestation('/f', { run: badGh, env: {} }), /no attestations/);
@@ -179,4 +183,11 @@ test('downloadProcessosBinary uses a unique temp file per download', async () =>
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('ensureProcessosBinary threads the RAW version.json tag to the verifier (no silent drop)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  assert.match(src, /tag: meta\?\.tag,\n/);
+  assert.doesNotMatch(src, /tag: safeProcessosTag\(meta\?\.tag\) \|\| undefined/);
 });

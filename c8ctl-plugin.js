@@ -25634,7 +25634,9 @@ async function resolveProcessosBinary(req) {
       }
       // Binary + SHA256SUMS from ONE immutable release dir (see processosReleaseBase).
       await downloadProcessosBinary(processosBinaryUrl(`${processosReleaseBase(dlUrl, meta)}/`), cached, {
-        tag: safeProcessosTag(meta?.tag) || undefined,
+        // Pass the RAW tag: the verifier rejects a malformed one (fail closed)
+        // rather than silently dropping --source-ref.
+        tag: meta?.tag,
       });
       // Record what we fetched so the update notifier/status can compare later.
       try {

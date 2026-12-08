@@ -1,0 +1,264 @@
+// Per-job build environment (issue #413).
+//
+// Extends the per-job TMPDIR mechanism (#336) to build output and build caches.
+// The mechanism is generic; only BUILD_ENV_TOOLCHAINS (plain data) is per-toolchain.
+// Every cache falls into one of three classes:
+//
+//   1. per-run build output — env vars pointing under `<run>/build/...`, deleted
+//      with the job on every exit path (like TMPDIR);
+//   2. shared, content-addressed, daemon-free caches — stable shared paths so runs
+//      stay warm, size-capped by an LRU sweep (`sweepSharedCaches`) the worker
+//      runs on its reaper interval;
+//   3. daemon-backed caches / build servers — a daemon is NEVER shared across
+//      runs: either disabled by env, or (sccache) a per-run server on a per-run
+//      UDS that the job's own first compile starts inside its sandbox and the
+//      worker stops at job end.
+//
+// Security rationale: a daemon started by one sandboxed run inherits that run's
+// sandbox (Landlock) rules, so other runs' compiles fail against it; a daemon
+// started outside every sandbox runs compilers / proc macros unsandboxed and
+// writes wherever a client asks. A per-run daemon has neither problem.
+
+import { spawn, spawnSync } from 'node:child_process';
+import { accessSync, constants as fsConstants, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { delimiter, isAbsolute, join } from 'node:path';
+
+const GiB = 1024 ** 3;
+
+// toolchain → { perRun: {ENV: relative-dir under <run>/build}, shared: {name: {env, path, capBytes}},
+//               daemonEnv: {ENV: value}, sccache?: true }
+// `shared[*].path` is relative to $HOME unless absolute; `env` (optional) is the
+// variable that points the tool at it (unset = the tool's default already is that
+// path, we only cap + grant it). A host overrides path/cap per cache via config.
+export const BUILD_ENV_TOOLCHAINS = Object.freeze({
+  rust: {
+    perRun: { CARGO_TARGET_DIR: 'cargo-target' },
+    shared: {
+      'cargo-registry': { path: '.cargo/registry', capBytes: 10 * GiB },
+      'cargo-git': { path: '.cargo/git', capBytes: 5 * GiB },
+      sccache: { env: 'SCCACHE_DIR', path: '.cache/sccache', capBytes: 20 * GiB },
+    },
+    daemonEnv: {},
+    sccache: true,
+  },
+  node: {
+    perRun: {},
+    shared: {
+      npm: { env: 'npm_config_cache', path: '.npm', capBytes: 5 * GiB },
+      pnpm: { env: 'npm_config_store_dir', path: '.local/share/pnpm/store', capBytes: 10 * GiB },
+    },
+    daemonEnv: {},
+  },
+  go: {
+    perRun: {},
+    shared: {
+      gocache: { env: 'GOCACHE', path: '.cache/go-build', capBytes: 10 * GiB },
+      gomodcache: { env: 'GOMODCACHE', path: 'go/pkg/mod', capBytes: 10 * GiB },
+    },
+    daemonEnv: {},
+  },
+  java: {
+    perRun: {},
+    shared: {
+      maven: { path: '.m2/repository', capBytes: 20 * GiB },
+      gradle: { path: '.gradle/caches', capBytes: 10 * GiB },
+    },
+    daemonEnv: { GRADLE_OPTS: '-Dorg.gradle.daemon=false -Dkotlin.compiler.execution.strategy=in-process', KOTLIN_DAEMON_ENABLED: 'false' },
+  },
+  dotnet: {
+    perRun: {},
+    shared: { nuget: { env: 'NUGET_PACKAGES', path: '.nuget/packages', capBytes: 10 * GiB } },
+    daemonEnv: { MSBUILDDISABLENODEREUSE: '1', DOTNET_CLI_USE_MSBUILD_SERVER: '0', UseSharedCompilation: 'false' },
+  },
+  ada: {
+    perRun: {},
+    shared: {
+      'alire-share': { path: '.local/share/alire', capBytes: 10 * GiB },
+      'alire-cache': { path: '.cache/alire', capBytes: 5 * GiB },
+    },
+    daemonEnv: {},
+  },
+  d: {
+    perRun: {},
+    shared: { dub: { env: 'DUB_HOME', path: '.dub', capBytes: 5 * GiB } },
+    daemonEnv: {},
+  },
+  python: {
+    perRun: {},
+    shared: {
+      uv: { env: 'UV_CACHE_DIR', path: '.cache/uv', capBytes: 10 * GiB },
+      pip: { env: 'PIP_CACHE_DIR', path: '.cache/pip', capBytes: 5 * GiB },
+    },
+    daemonEnv: {},
+  },
+});
+
+// Merge the table with host config (`config.json` `buildEnv`, then NANO_BUILD_* env):
+//   { enabled?, sccache?: 'auto'|'on'|'off', caches?: { <name>: { path?, capBytes?|capGiB? } }, toolchains?: {...extra/override} }
+// NANO_BUILD_ENV=off disables the whole feature; NANO_BUILD_SCCACHE=on|off;
+// NANO_BUILD_CACHE_CAP_<NAME>=<GiB> overrides one cap (NAME upper-cased, - → _).
+export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = homedir() } = {}) {
+  const c = cfg && typeof cfg === 'object' ? cfg : {};
+  const enabled = env.NANO_BUILD_ENV != null ? !/^(0|false|off|no)$/i.test(String(env.NANO_BUILD_ENV).trim()) : c.enabled !== false;
+  const sccacheMode = String(env.NANO_BUILD_SCCACHE ?? c.sccache ?? 'off').trim().toLowerCase();
+  const toolchains = { ...BUILD_ENV_TOOLCHAINS, ...(c.toolchains || {}) };
+  const caches = [];
+  const perRun = {};
+  const daemonEnv = {};
+  let wantSccache = false;
+  for (const [tc, def] of Object.entries(toolchains)) {
+    if (!def || typeof def !== 'object') continue;
+    Object.assign(perRun, def.perRun || {});
+    Object.assign(daemonEnv, def.daemonEnv || {});
+    if (def.sccache) wantSccache = true;
+    for (const [name, sd] of Object.entries(def.shared || {})) {
+      const o = (c.caches && c.caches[name]) || {};
+      const raw = o.path ?? sd.path;
+      const path = isAbsolute(raw) ? raw : join(home, raw);
+      let capBytes = o.capBytes ?? (o.capGiB != null ? Number(o.capGiB) * GiB : sd.capBytes);
+      const envCap = env[`NANO_BUILD_CACHE_CAP_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`];
+      if (envCap != null && envCap !== '' && Number.isFinite(Number(envCap))) capBytes = Number(envCap) * GiB;
+      caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0 });
+    }
+  }
+  return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches };
+}
+
+// Class-1 dir beside the per-job TMPDIR: `<clone>/.git/nano-build`, else
+// `<cwd>/.nano-build`, else `<resultDir>/build` (mirrors jobTmpDirFor).
+export function jobBuildDirFor({ cwd = null, resultDir = null } = {}) {
+  if (cwd) {
+    try { if (statSync(join(cwd, '.git')).isDirectory()) return join(cwd, '.git', 'nano-build'); } catch { /* not a clone */ }
+    return join(cwd, '.nano-build');
+  }
+  if (resultDir) return join(resultDir, 'build');
+  return null;
+}
+
+export function findOnPath(cmd, env = process.env) {
+  for (const d of String(env.PATH || '').split(delimiter)) {
+    if (!d || !isAbsolute(d)) continue;
+    const p = join(d, cmd);
+    try { accessSync(p, fsConstants.X_OK); return p; } catch { /* next */ }
+  }
+  return null;
+}
+
+// Pure: the env a job gets. `sccacheSocket` (short path) enables the per-run server.
+export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin = null } = {}) {
+  if (!conf?.enabled || !buildDir) return {};
+  const env = {};
+  for (const [k, rel] of Object.entries(conf.perRun || {})) env[k] = join(buildDir, rel);
+  for (const c of conf.caches || []) if (c.env) env[c.env] = c.path;
+  Object.assign(env, conf.daemonEnv || {});
+  if (sccacheSocket && sccacheBin) {
+    env.RUSTC_WRAPPER = sccacheBin;
+    env.SCCACHE_SERVER_UDS = sccacheSocket;
+    env.SCCACHE_IDLE_TIMEOUT = '0';
+  }
+  return env;
+}
+
+// Decide whether sccache is used for this host: 'on' requires it, 'auto' uses it
+// when installed, 'off' never. A host without sccache is unaffected either way.
+export function sccacheBinary(conf, env = process.env) {
+  if (!conf?.enabled || conf.sccache === 'off' || !conf.sccache) return null;
+  return findOnPath('sccache', env);
+}
+
+// Ensure the shared dirs exist and are writable; returns the problems (a missing
+// grant is LOGGED by the caller, never fatal).
+export function checkSharedDirs(conf) {
+  const problems = [];
+  for (const c of conf?.caches || []) {
+    try {
+      mkdirSync(c.path, { recursive: true });
+      accessSync(c.path, fsConstants.W_OK);
+    } catch (e) { problems.push({ name: c.name, path: c.path, error: e?.code || String(e?.message || e) }); }
+  }
+  return problems;
+}
+
+// Stop this job's sccache server (talks only to its own UDS). Async, bounded.
+export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_000, spawnFn = spawn } = {}) {
+  if (!bin || !socket) return Promise.resolve({ stopped: false });
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (r) => { if (!done) { done = true; clearTimeout(t); resolve(r); } };
+    let child;
+    try {
+      child = spawnFn(bin, ['--stop-server'], { env: { ...env, SCCACHE_SERVER_UDS: socket }, stdio: 'ignore' });
+    } catch (e) { finish({ stopped: false, error: String(e?.message || e) }); return; }
+    const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } finish({ stopped: false, error: 'timeout' }); }, timeoutMs);
+    child.on('error', (e) => finish({ stopped: false, error: String(e?.message || e) }));
+    child.on('exit', (code) => finish({ stopped: code === 0 }));
+  });
+}
+
+// --- LRU size cap ---------------------------------------------------------
+
+function walk(root, out) {
+  let ents;
+  try { ents = readdirSync(root, { withFileTypes: true }); } catch { return; }
+  for (const e of ents) {
+    const p = join(root, e.name);
+    if (e.isDirectory()) walk(p, out);
+    else {
+      try {
+        const st = lstatSync(p);
+        out.push({ path: p, size: st.size, used: Math.max(st.atimeMs, st.mtimeMs) });
+      } catch { /* raced */ }
+    }
+  }
+}
+
+// Size-cap each shared cache by evicting least-recently-used FILES until it is
+// under its cap. In-use protection: nothing used at or after `protectSince` (the
+// start of the oldest live job, across every worker — see liveJobsSince) is ever
+// deleted, and a path listed in `inUse` (or under it) is skipped entirely.
+export function sweepSharedCaches(caches, { protectSince = Infinity, inUse = [], rm = (p) => rmSync(p, { force: true }) } = {}) {
+  const report = [];
+  for (const c of caches || []) {
+    if (!c?.path || !(c.capBytes > 0) || !existsSync(c.path)) continue;
+    const files = [];
+    walk(c.path, files);
+    let total = files.reduce((a, f) => a + f.size, 0);
+    const before = total;
+    let removed = 0;
+    if (total > c.capBytes) {
+      files.sort((a, b) => a.used - b.used);
+      for (const f of files) {
+        if (total <= c.capBytes) break;
+        if (f.used >= protectSince) break; // sorted: everything after is newer
+        if (inUse.some((u) => f.path === u || f.path.startsWith(u + '/'))) continue;
+        try { rm(f.path); total -= f.size; removed++; } catch { /* best effort */ }
+      }
+    }
+    report.push({ name: c.name, path: c.path, before, after: total, removed, capBytes: c.capBytes });
+  }
+  return report;
+}
+
+// Cross-worker live-job registry: each live job drops `<dir>/<pid>-<key>` (mtime
+// = job start). Entries whose pid is dead are ignored (and cleaned).
+export function liveJobsSince(dir, { isAlive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } } } = {}) {
+  let oldest = Infinity;
+  let ents = [];
+  try { ents = readdirSync(dir); } catch { return oldest; }
+  for (const n of ents) {
+    const pid = Number(n.split('-')[0]);
+    const p = join(dir, n);
+    if (!Number.isInteger(pid) || pid <= 0 || !isAlive(pid)) { try { rmSync(p, { force: true }); } catch { /* */ } continue; }
+    try { oldest = Math.min(oldest, statSync(p).mtimeMs); } catch { /* */ }
+  }
+  return oldest;
+}
+
+export function sccacheInstalled(env = process.env) {
+  const bin = findOnPath('sccache', env);
+  if (!bin) return null;
+  const r = spawnSync(bin, ['--version'], { encoding: 'utf8', timeout: 5000 });
+  return r.status === 0 ? bin : null;
+}
+

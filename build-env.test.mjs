@@ -1,0 +1,147 @@
+// Issue #413: per-job build environment.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, utimesSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn, spawnSync } from 'node:child_process';
+import {
+  BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary,
+  checkSharedDirs, sweepSharedCaches, liveJobsSince, stopJobSccache, findOnPath,
+} from './build-env.mjs';
+
+const GiB = 1024 ** 3;
+const tmp = () => mkdtempSync(join(tmpdir(), 'be-'));
+
+test('table → job env: class-1 under the run build dir, class-2 shared paths, class-3 daemons off', () => {
+  const conf = resolveBuildEnvConfig({}, { env: {}, home: '/h' });
+  const env = buildJobEnv(conf, { buildDir: '/run/build' });
+  assert.equal(env.CARGO_TARGET_DIR, '/run/build/cargo-target');
+  assert.equal(env.GOCACHE, '/h/.cache/go-build');
+  assert.equal(env.NUGET_PACKAGES, '/h/.nuget/packages');
+  assert.equal(env.SCCACHE_DIR, '/h/.cache/sccache');
+  assert.equal(env.MSBUILDDISABLENODEREUSE, '1');
+  assert.equal(env.DOTNET_CLI_USE_MSBUILD_SERVER, '0');
+  assert.equal(env.UseSharedCompilation, 'false');
+  assert.match(env.GRADLE_OPTS, /org\.gradle\.daemon=false/);
+  assert.equal(env.RUSTC_WRAPPER, undefined, 'no sccache unless opted in');
+  assert.deepEqual(buildJobEnv(conf, { buildDir: null }), {});
+  // every toolchain in the table is plain data
+  for (const def of Object.values(BUILD_ENV_TOOLCHAINS)) assert.equal(typeof def.shared, 'object');
+});
+
+test('config + env override paths and caps; NANO_BUILD_ENV=off disables', () => {
+  const conf = resolveBuildEnvConfig({ caches: { sccache: { capGiB: 60 }, gocache: { path: '/fast/go' } } }, { env: { NANO_BUILD_CACHE_CAP_NPM: '2' }, home: '/h' });
+  const by = Object.fromEntries(conf.caches.map((c) => [c.name, c]));
+  assert.equal(by.sccache.capBytes, 60 * GiB);
+  assert.equal(by.gocache.path, '/fast/go');
+  assert.equal(by.npm.capBytes, 2 * GiB);
+  assert.equal(resolveBuildEnvConfig({}, { env: { NANO_BUILD_ENV: 'off' } }).enabled, false);
+  // a new toolchain is data, not code
+  const extra = resolveBuildEnvConfig({ toolchains: { zig: { perRun: { ZIG_LOCAL_CACHE_DIR: 'zig' }, shared: { zig: { env: 'ZIG_GLOBAL_CACHE_DIR', path: '.cache/zig', capBytes: 1 } } } } }, { env: {}, home: '/h' });
+  const e = buildJobEnv(extra, { buildDir: '/b' });
+  assert.equal(e.ZIG_LOCAL_CACHE_DIR, '/b/zig');
+  assert.equal(e.ZIG_GLOBAL_CACHE_DIR, '/h/.cache/zig');
+});
+
+test('sccache: per-run UDS + no idle timeout only when opted in and installed', () => {
+  const conf = resolveBuildEnvConfig({ sccache: 'auto' }, { env: {}, home: '/h' });
+  const env = buildJobEnv(conf, { buildDir: '/b', sccacheSocket: '/t/sccache.sock', sccacheBin: '/usr/bin/sccache' });
+  assert.equal(env.SCCACHE_SERVER_UDS, '/t/sccache.sock');
+  assert.equal(env.SCCACHE_IDLE_TIMEOUT, '0');
+  assert.equal(env.RUSTC_WRAPPER, '/usr/bin/sccache');
+  assert.equal(sccacheBinary(conf, { PATH: '' }), null, 'a host without sccache is unaffected');
+  assert.equal(sccacheBinary(resolveBuildEnvConfig({}, { env: {} })), null, 'default off');
+});
+
+test('jobBuildDirFor mirrors jobTmpDirFor placement', () => {
+  const root = tmp();
+  try {
+    const clone = join(root, 'c'); mkdirSync(join(clone, '.git'), { recursive: true });
+    assert.equal(jobBuildDirFor({ cwd: clone }), join(clone, '.git', 'nano-build'));
+    assert.equal(jobBuildDirFor({ cwd: root }), join(root, '.nano-build'));
+    assert.equal(jobBuildDirFor({ resultDir: '/r' }), join('/r', 'build'));
+    assert.equal(jobBuildDirFor({}), null);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('checkSharedDirs creates dirs and names the ones it cannot write', () => {
+  const root = tmp();
+  try {
+    writeFileSync(join(root, 'file'), '');
+    const probs = checkSharedDirs({ caches: [{ name: 'ok', path: join(root, 'ok') }, { name: 'bad', path: join(root, 'file', 'sub') }] });
+    assert.ok(existsSync(join(root, 'ok')));
+    assert.deepEqual(probs.map((p) => p.name), ['bad']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('sweep evicts LRU files down to the cap and never touches files used by a live job', () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    for (let i = 0; i < 6; i++) {
+      const f = join(root, `f${i}`);
+      writeFileSync(f, Buffer.alloc(100));
+      utimesSync(f, now - 1000 + i * 100, now - 1000 + i * 100);
+    }
+    // live job started before f4 was used → f4, f5 protected even though over cap
+    const protectSince = (now - 1000 + 350) * 1000;
+    const [r] = sweepSharedCaches([{ name: 'x', path: root, capBytes: 50 }], { protectSince, inUse: [join(root, 'f0')] });
+    assert.deepEqual(readdirSync(root).sort(), ['f0', 'f4', 'f5']);
+    assert.equal(r.removed, 3);
+    const [r2] = sweepSharedCaches([{ name: 'x', path: root, capBytes: 1000 }]);
+    assert.equal(r2.removed, 0, 'under cap: nothing evicted');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('liveJobsSince returns the oldest live marker and drops dead ones', () => {
+  const root = tmp();
+  try {
+    writeFileSync(join(root, `${process.pid}-1`), '');
+    utimesSync(join(root, `${process.pid}-1`), 1000, 1000);
+    writeFileSync(join(root, '999999999-2'), '');
+    assert.equal(liveJobsSince(root, { isAlive: (p) => p === process.pid }), 1_000_000);
+    assert.deepEqual(readdirSync(root), [`${process.pid}-1`]);
+    assert.equal(liveJobsSince(join(root, 'none')), Infinity);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('stopJobSccache is a no-op without a socket and bounded on a hung binary', async () => {
+  assert.deepEqual(await stopJobSccache({}), { stopped: false });
+  const r = await stopJobSccache({ bin: process.execPath, socket: '/x', timeoutMs: 200, spawnFn: () => spawn(process.execPath, ['-e', 'setTimeout(()=>{},5000)']) });
+  assert.equal(r.error, 'timeout');
+});
+
+const sccache = findOnPath('sccache');
+test('two concurrent per-run sccache servers are isolated and stop cleanly', { skip: !sccache && 'sccache not installed' }, async () => {
+  const root = tmp();
+  try {
+    const cacheDir = join(root, 'cache');
+    const socks = [join(root, 'a.sock'), join(root, 'b.sock')];
+    for (const s of socks) {
+      const r = spawnSync(sccache, ['--start-server'], { env: { ...process.env, SCCACHE_DIR: cacheDir, SCCACHE_SERVER_UDS: s, SCCACHE_IDLE_TIMEOUT: '0' }, encoding: 'utf8', timeout: 20_000 });
+      assert.equal(r.status, 0, r.stderr);
+    }
+    // stopping A leaves B serving
+    assert.equal((await stopJobSccache({ bin: sccache, socket: socks[0] })).stopped, true);
+    const stats = spawnSync(sccache, ['--show-stats'], { env: { ...process.env, SCCACHE_SERVER_UDS: socks[1], SCCACHE_NO_DAEMON: '1' }, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(stats.status, 0, stats.stderr);
+    assert.equal((await stopJobSccache({ bin: sccache, socket: socks[1] })).stopped, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('no Gradle daemon is left behind under the job env', { skip: !findOnPath('gradle') && 'gradle not installed' }, () => {
+  const env = buildJobEnv(resolveBuildEnvConfig({}, { env: {} }), { buildDir: tmp() });
+  const r = spawnSync('gradle', ['--status'], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60_000 });
+  assert.doesNotMatch(r.stdout || '', /BUSY|IDLE/);
+});
+
+test('worker releases the build env on every exit path, before the TMPDIR (holding the sccache UDS) goes', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const calls = src.split('await releaseJobBuildEnv();').length - 1;
+  assert.ok(calls >= 2, 'finally (abort/exception) + post-run (preserved run dir) paths');
+  const fin = src.indexOf('await releaseJobBuildEnv();');
+  const tmpRm = src.indexOf('if (jobTmpDir) { try { rmSync(jobTmpDir', fin - 2000);
+  assert.ok(fin < tmpRm, 'stop sccache before deleting the TMPDIR');
+});

@@ -37,6 +37,7 @@
     "nano-fence.mjs",
     "fence-check.mjs",
     "decide.mjs",
+    "build-env.mjs",
     "supervisor.dist.js",
     "nanobpmn-binary.json",
     "README.md"

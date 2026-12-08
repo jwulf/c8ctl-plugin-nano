@@ -261,18 +261,30 @@ export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_
 export function findSccacheServersFor(socket, { procDir = '/proc' } = {}) {
   const found = [];
   if (!socket) return found;
-  const needle = `SCCACHE_SERVER_UDS=${socket}`;
+  const needleBuf = Buffer.from(`SCCACHE_SERVER_UDS=${socket}`, 'utf8');
   let pids = [];
   try { pids = readdirSync(procDir).filter((n) => /^\d+$/.test(n)); } catch { return found; }
   for (const n of pids) {
     const pid = Number(n);
     if (pid === process.pid) continue;
     let environ, comm;
-    try { environ = readFileSync(join(procDir, n, 'environ'), 'latin1'); comm = readFileSync(join(procDir, n, 'comm'), 'latin1').trim(); } catch { continue; }
+    // environ is raw bytes (UTF-8 paths): compare bytes, never a lossy decode.
+    try { environ = readFileSync(join(procDir, n, 'environ')); comm = readFileSync(join(procDir, n, 'comm'), 'latin1').trim(); } catch { continue; }
     if (!/sccache/.test(comm)) continue;
-    if (environ.split('\0').includes(needle)) found.push(pid);
+    if (environHasEntry(environ, needleBuf)) found.push(pid);
   }
   return found;
+}
+
+function environHasEntry(buf, needle) {
+  let start = 0;
+  while (start <= buf.length) {
+    let end = buf.indexOf(0, start);
+    if (end === -1) end = buf.length;
+    if (end - start === needle.length && buf.subarray(start, end).equals(needle)) return true;
+    start = end + 1;
+  }
+  return false;
 }
 
 // A successful --stop-server only ACKNOWLEDGES shutdown; the server may still drain
@@ -406,6 +418,10 @@ export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse
         // Re-validate right before deleting: the unit must still resolve inside the
         // cache root (a parent swapped for a symlink would redirect the delete), and
         // for a single-file unit, must not have been used since the walk.
+        // Sibling workers sweep the same caches: a unit already deleted by another
+        // sweeper no longer counts toward the cap, so drop it from our snapshot total
+        // instead of evicting extra units against a stale over-cap figure.
+        try { await fsp.lstat(u.path); } catch (e) { if (e?.code === 'ENOENT') total -= u.size; continue; }
         try {
           const real = await fsp.realpath(u.path);
           if (real !== rootReal && !real.startsWith(rootReal + sep)) { failed++; continue; }

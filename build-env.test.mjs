@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
   BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary,
-  checkSharedDirs, sweepSharedCaches, killSccacheServersFor, waitSccacheServersExit, removeUnit, normalizeUnitDepth, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
+  checkSharedDirs, sweepSharedCaches, killSccacheServersFor, waitSccacheServersExit, removeUnit, normalizeUnitDepth, findSccacheServersFor, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
   sccacheStopTimeoutMs,
 } from './build-env.mjs';
 
@@ -401,4 +401,34 @@ test('#413: sccache lifecycle keys are locked over profile/setup overrides', () 
   assert.deepEqual(sccacheLifecycleEnv(buildJobEnv(conf, { buildDir: '/b' })), {});
   const merged = { ...env, ...{ SCCACHE_SERVER_UDS: '/evil.sock' }, ...sccacheLifecycleEnv(env) };
   assert.equal(merged.SCCACHE_SERVER_UDS, '/t/s.sock');
+});
+
+test('findSccacheServersFor matches a non-ASCII (UTF-8) socket path byte-exactly', () => {
+  const root = tmp();
+  try {
+    const sock = '/tmp/é/sccache.sock';
+    mkdirSync(join(root, '31'));
+    writeFileSync(join(root, '31', 'environ'), Buffer.from(`A=1\0SCCACHE_SERVER_UDS=${sock}\0`, 'utf8'));
+    writeFileSync(join(root, '31', 'comm'), 'sccache\n');
+    mkdirSync(join(root, '32'));
+    writeFileSync(join(root, '32', 'environ'), Buffer.from(`SCCACHE_SERVER_UDS=${sock}x\0`, 'utf8'));
+    writeFileSync(join(root, '32', 'comm'), 'sccache\n');
+    assert.deepEqual(findSccacheServersFor(sock, { procDir: root }), [31]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('sweep: a unit already deleted by a sibling sweeper counts toward the cap (no over-eviction)', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    for (let i = 0; i < 4; i++) mk(root, `f${i}`, 100, now - 1000 + i * 100);
+    // Simulate a sibling worker deleting f0 after our walk (first cutoff sample).
+    let first = true;
+    const [r] = await sweepSharedCaches([{ name: 'x', path: root, capBytes: 250, unitDepth: 0 }], {
+      inUse: [], protectSince: () => { if (first && existsSync(join(root, 'f0'))) { first = false; rmSync(join(root, 'f0')); } return Infinity; },
+    });
+    assert.deepEqual(readdirSync(root).sort(), ['f2', 'f3'], 'only one more unit evicted after the sibling deleted f0');
+    assert.equal(r.removed, 1);
+    assert.equal(r.after, 200);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

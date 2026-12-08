@@ -168,7 +168,19 @@ export function findOnPath(cmd, env = process.env) {
 }
 
 // Pure: the env a job gets. `sccacheSocket` (short path) enables the per-run server.
-export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin = null } = {}) {
+// Keys that bind the per-run sccache server to the socket cleanup tracks; they
+// are re-applied over profile/setup env so an override can't orphan a server.
+export const SCCACHE_LIFECYCLE_KEYS = Object.freeze(['SCCACHE_SERVER_UDS', 'SCCACHE_IDLE_TIMEOUT']);
+export function sccacheLifecycleEnv(jobEnv) {
+  const out = {};
+  if (!jobEnv?.SCCACHE_SERVER_UDS) return out;
+  for (const k of SCCACHE_LIFECYCLE_KEYS) if (jobEnv[k] != null) out[k] = jobEnv[k];
+  return out;
+}
+function isSccacheWrapper(v) {
+  return typeof v === 'string' && /(^|[\\/])sccache(\.exe)?$/i.test(v.trim());
+}
+export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin = null, inheritedEnv = process.env } = {}) {
   if (!conf?.enabled || !buildDir) return {};
   const env = {};
   for (const [k, rel] of Object.entries(conf.perRun || {})) env[k] = join(buildDir, rel);
@@ -182,6 +194,11 @@ export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin =
     // per-run servers sharing SCCACHE_DIR race and fail builds. Each run's server
     // gets its own local cache under the per-run build dir (reaped with it).
     env.SCCACHE_DIR = join(buildDir, 'sccache');
+  } else if (isSccacheWrapper(inheritedEnv?.RUSTC_WRAPPER)) {
+    // No isolated per-run server: an inherited sccache wrapper would use the
+    // shared/default server, defeating daemon isolation. Disable it (fail closed);
+    // explicit profile/setup env still layers on top.
+    env.RUSTC_WRAPPER = '';
   }
   return env;
 }

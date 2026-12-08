@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import {
-  BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary,
+  BUILD_ENV_TOOLCHAINS, resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary,
   checkSharedDirs, sweepSharedCaches, killSccacheServersFor, waitSccacheServersExit, removeUnit, normalizeUnitDepth, liveJobsSince, recordLiveHarnessPid, unitLastUsed, stopJobSccache, findOnPath,
   sccacheStopTimeoutMs,
 } from './build-env.mjs';
@@ -357,4 +357,24 @@ test('per-run sccache is disabled on hosts without /proc cleanup (macOS)', async
   assert.equal(sccacheBinary(conf, { PATH: d }, { procDir: join(d, 'noproc') }), null);
   mkdirSync(join(d, 'proc', 'self'), { recursive: true }); writeFileSync(join(d, 'proc', 'self', 'environ'), '');
   assert.ok(sccacheBinary(conf, { PATH: d }, { procDir: join(d, 'proc') }));
+});
+
+test('#413: inherited sccache RUSTC_WRAPPER is disabled when no per-run server', () => {
+  const conf = resolveBuildEnvConfig({}, {});
+  for (const w of ['/usr/bin/sccache', 'sccache', 'C:\\bin\\sccache.exe']) {
+    assert.equal(buildJobEnv(conf, { buildDir: '/b', inheritedEnv: { RUSTC_WRAPPER: w } }).RUSTC_WRAPPER, '');
+  }
+  assert.equal(buildJobEnv(conf, { buildDir: '/b', inheritedEnv: { RUSTC_WRAPPER: '/usr/bin/other' } }).RUSTC_WRAPPER, undefined);
+  assert.equal(buildJobEnv(conf, { buildDir: '/b', inheritedEnv: {} }).RUSTC_WRAPPER, undefined);
+  const on = buildJobEnv(conf, { buildDir: '/b', sccacheSocket: '/t/s.sock', sccacheBin: '/x/sccache', inheritedEnv: { RUSTC_WRAPPER: '/usr/bin/sccache' } });
+  assert.equal(on.RUSTC_WRAPPER, '/x/sccache');
+});
+
+test('#413: sccache lifecycle keys are locked over profile/setup overrides', () => {
+  const conf = resolveBuildEnvConfig({}, {});
+  const env = buildJobEnv(conf, { buildDir: '/b', sccacheSocket: '/t/s.sock', sccacheBin: '/x/sccache' });
+  assert.deepEqual(sccacheLifecycleEnv(env), { SCCACHE_SERVER_UDS: '/t/s.sock', SCCACHE_IDLE_TIMEOUT: '0' });
+  assert.deepEqual(sccacheLifecycleEnv(buildJobEnv(conf, { buildDir: '/b' })), {});
+  const merged = { ...env, ...{ SCCACHE_SERVER_UDS: '/evil.sock' }, ...sccacheLifecycleEnv(env) };
+  assert.equal(merged.SCCACHE_SERVER_UDS, '/t/s.sock');
 });

@@ -527,3 +527,23 @@ test('broad redirects (root itself, ancestor, state dir) are never managed or sw
     assert.ok(sweepTargets(conf, [{ ...old, seenAt: now }], { now }).some((c) => c.path === old.path));
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('symlinked redirect escaping the cache root is unmanaged and never swept; recorded caps follow current config', () => {
+  const home = tmp();
+  const outside = tmp();
+  try {
+    symlinkSync(outside, join(home, 'cache-link'));
+    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const eff = effectiveCacheDirs(conf, { CARGO_HOME: join(home, 'cache-link', 'cargo'), GRADLE_USER_HOME: join(home, 'cache-link') });
+    assert.equal(eff.find((c) => c.name === 'cargo-registry').managed, false);
+    assert.equal(eff.find((c) => c.name === 'gradle').managed, false);
+    const now = Date.now();
+    const esc = { name: 'cargo-registry', path: join(home, 'cache-link', 'cargo', 'registry'), seenAt: now, capBytes: 1 };
+    assert.ok(!sweepTargets(conf, [esc], { now }).some((c) => c.path === esc.path), 'escaping alias revalidated at sweep');
+    const rec = { name: 'cargo-registry', path: join(home, 'alt', 'registry'), seenAt: now, capBytes: 1, unitDepth: 9 };
+    const conf2 = resolveBuildEnvConfig({}, { env: { NANO_BUILD_CACHE_CAP_CARGO_REGISTRY: '60' }, home });
+    const t = sweepTargets(conf2, [rec], { now }).find((c) => c.path === rec.path);
+    assert.equal(t.capBytes, 60 * 1024 ** 3);
+    assert.equal(t.unitDepth, conf2.caches.find((c) => c.name === 'cargo-registry').unitDepth);
+  } finally { rmSync(home, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});

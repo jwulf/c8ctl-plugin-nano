@@ -21,7 +21,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
-import { accessSync, constants as fsConstants, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, realpathSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -167,9 +167,33 @@ function within(p, root) {
 // (the plugin state / agent-runs dirs): a broad redirect must never turn the LRU
 // cap sweep into deletion of arbitrary user files.
 function strictlyBelow(p, root) { return !!root && p !== root && within(p, root); }
-function safeManaged(p, root, excludeRoots = []) {
+// Canonical form: realpath of the nearest existing ancestor + the not-yet-created
+// remainder, so a symlinked alias (GOCACHE=$HOME/link -> /elsewhere) is judged by
+// where it actually points. Unresolvable -> null (fail closed).
+export function canonicalPath(p) {
+  let cur = resolvePath(p);
+  const rest = [];
+  for (;;) {
+    try { return join(realpathSync(cur), ...rest.reverse()); } catch (e) {
+      if (e?.code !== 'ENOENT' && e?.code !== 'ENOTDIR') return null;
+    }
+    const parent = resolvePath(cur, '..');
+    if (parent === cur) return null;
+    rest.push(cur.slice(parent.length).replace(/^[\\/]+/, ''));
+    cur = parent;
+  }
+}
+function lexicalManaged(p, root, excludeRoots) {
   if (!strictlyBelow(p, root)) return false;
   return !excludeRoots.some((x) => x && (within(p, resolvePath(x)) || within(resolvePath(x), p)));
+}
+function safeManaged(p, root, excludeRoots = []) {
+  if (!lexicalManaged(p, root, excludeRoots)) return false;
+  const cp = canonicalPath(p);
+  const cr = root && canonicalPath(root);
+  if (!cp || !cr) return false;
+  const cx = excludeRoots.filter(Boolean).map((x) => canonicalPath(x) ?? resolvePath(x));
+  return lexicalManaged(cp, cr, cx);
 }
 export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [], excludeRoots = [] } = {}) {
   const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
@@ -241,7 +265,11 @@ export function sweepTargets(conf, recorded = [], { now = Date.now(), ttlMs = RE
     const p = resolvePath(c.path);
     if (!safeManaged(p, root, excludeRoots)) continue;
     if (!Number.isFinite(c.seenAt) || now - c.seenAt > ttlMs) continue;
-    if (!byPath.has(p)) byPath.set(p, { ...c, path: p });
+    // Only the observed PATH comes from the record; the cap and eviction policy are
+    // the CURRENT config's for that cache name (a config/env cap change applies at once).
+    const cur = (conf?.caches || []).find((x) => x?.name === c.name);
+    if (!cur) continue;
+    if (!byPath.has(p)) byPath.set(p, { ...cur, path: p, source: c.source ?? null, seenAt: c.seenAt });
   }
   return [...byPath.values()];
 }

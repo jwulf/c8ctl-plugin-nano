@@ -2200,6 +2200,17 @@ var wins when both are present). The plugin appends the per-platform asset name
 downloads it to `<stateHome>/bin/`, marks it executable, and runs it. The cached
 download is reused on subsequent starts.
 
+Every download is verified before it is installed. The plugin fetches the
+`SHA256SUMS` file published next to the binary and refuses to install it when
+that file is missing, has no entry for the asset, or the SHA-256 does not
+match (fail closed). When the `gh` CLI is on `PATH`, it also runs
+`gh attestation verify <file> --repo nanobpm/nano-bpm --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-processos-binaries.yml --source-ref refs/tags/<tag>` to check the Sigstore
+build provenance, and refuses on a failed verification. The check is skipped
+only when `gh` is absent (`ENOENT`); a `gh --version` probe that times out or
+exits non-zero also refuses the install. Set
+`PROCESSOS_SKIP_ATTESTATION=1` to skip only the optional provenance check; the
+checksum is always enforced.
+
 ```bash
 # Start ProcessOS against the local Nano BPM engine (http://localhost:8080)
 c8ctl processos start

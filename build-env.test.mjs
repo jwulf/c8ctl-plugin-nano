@@ -440,3 +440,12 @@ test('sweep: a unit already deleted by a sibling sweeper counts toward the cap (
     assert.equal(r.after, 200);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('#413: inherited GRADLE_OPTS is extended, not clobbered; daemon still disabled', () => {
+  const conf = resolveBuildEnvConfig({}, { env: {} });
+  const env = buildJobEnv(conf, { buildDir: '/b', inheritedEnv: { GRADLE_OPTS: '-Dhttps.proxyHost=x -Xmx2g' } });
+  assert.match(env.GRADLE_OPTS, /^-Dhttps\.proxyHost=x -Xmx2g /);
+  assert.match(env.GRADLE_OPTS, /-Dorg\.gradle\.daemon=false/);
+  const bare = buildJobEnv(conf, { buildDir: '/b', inheritedEnv: {} });
+  assert.equal(bare.GRADLE_OPTS, '-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process');
+});

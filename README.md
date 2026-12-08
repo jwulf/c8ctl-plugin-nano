@@ -1891,7 +1891,7 @@ the per-job `TMPDIR`. Each build cache is one of three classes:
 | Rust | `CARGO_TARGET_DIR=<build>/cargo-target` | `~/.cargo/registry` (10G), `~/.cargo/git` (5G), `SCCACHE_DIR=~/.cache/sccache` (20G) | sccache (opt-in): `RUSTC_WRAPPER`, `SCCACHE_SERVER_UDS=<job TMPDIR>/sccache.sock`, `SCCACHE_IDLE_TIMEOUT=600` (crash-safe bound if the worker is SIGKILLed), per-run `SCCACHE_DIR=<build>/sccache` (sccache's local backend allows one server per cache dir); `sccache --stop-server` at job end |
 | Node | `node_modules` in workspace | `npm_config_cache=~/.npm` (5G), `npm_config_store_dir=~/.local/share/pnpm/store` (10G) | — |
 | Go | — | `GOCACHE=~/.cache/go-build` (10G), `GOMODCACHE=~/go/pkg/mod` (10G) | — |
-| Java | `target/`/`build/` in workspace | `~/.m2/repository` (20G), `~/.gradle/caches` (10G) | `GRADLE_OPTS=-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process` |
+| Java | `target/`/`build/` in workspace | `~/.m2/repository` (20G), `~/.gradle/caches` (10G) | `GRADLE_OPTS` += `-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process` (appended to any inherited `GRADLE_OPTS`, so truststore/proxy/heap settings survive) |
 | .NET | `obj/`/`bin/` in workspace | default `~/.nuget/packages` (10G; no env var exported, so nano-coder's sandbox NuGet fallback still applies) | `MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_USE_MSBUILD_SERVER=0`, `UseSharedCompilation=false` |
 | Ada | `obj/` in workspace | `~/.local/share/alire` (10G), `~/.cache/alire` (5G) | already per-run |
 | D | `.dub/` in workspace | `DUB_HOME=~/.dub` (5G; only `packages/` + `cache/` evicted, settings kept) | — |
@@ -1899,6 +1899,15 @@ the per-job `TMPDIR`. Each build cache is one of three classes:
 
 The table is plain data (`BUILD_ENV_TOOLCHAINS` in `build-env.mjs`). A `buildEnv.caches.<name>.path` override is ignored, with a warning, for caches that have no redirecting env var (e.g. `maven`, `gradle`, `nuget`, `alire-*`): the tool would keep using its default location. The job env is
 layered under profile/setup env, so an operator override still wins.
+
+**Inherited env is extended, not clobbered.** Option-list variables (`GRADLE_OPTS`,
+`JAVA_TOOL_OPTIONS`, `MAVEN_OPTS`) keep the worker's inherited value and get the plugin's flags
+appended, so they win on conflict. The single-valued isolation switches are deliberately
+overridden: `.NET`'s `MSBUILDDISABLENODEREUSE`/`DOTNET_CLI_USE_MSBUILD_SERVER`/`UseSharedCompilation`
+(they leave no daemon behind), and, with a per-run sccache, `RUSTC_WRAPPER`/`SCCACHE_SERVER_UDS`/
+`SCCACHE_DIR`/`SCCACHE_IDLE_TIMEOUT` (one server per run). Without a per-run server, an inherited
+sccache wrapper is blanked. Other wrappers are left alone. Cache-location variables (`CARGO_HOME`
+paths, `GOCACHE`, …) point at the capped shared caches. Set any of them in profile/setup env to override.
 
 **Configuration** — `config.json` key `buildEnv`:
 

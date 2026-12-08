@@ -182,12 +182,22 @@ const INHERITED_WRAPPER_KEYS = ['RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'R
 function isSccacheWrapper(v) {
   return typeof v === 'string' && /(^|[\\/])sccache(\.exe)?$/i.test(v.trim());
 }
+// Option-list vars a user may already set (truststore, proxy, heap): EXTEND them
+// (inherited first, plugin flags appended so the daemon-off flag wins), never clobber.
+// Other daemonEnv keys are single-valued isolation switches and are overridden on
+// purpose (documented in README "Per-job build environment").
+export const APPEND_DAEMON_ENV_KEYS = Object.freeze(['GRADLE_OPTS', 'JAVA_TOOL_OPTIONS', 'MAVEN_OPTS']);
+export function mergeDaemonEnvValue(key, value, inherited) {
+  if (!APPEND_DAEMON_ENV_KEYS.includes(key)) return value;
+  const prev = typeof inherited === 'string' ? inherited.trim() : '';
+  return prev ? `${prev} ${value}` : value;
+}
 export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin = null, inheritedEnv = process.env } = {}) {
   if (!conf?.enabled || !buildDir) return {};
   const env = {};
   for (const [k, rel] of Object.entries(conf.perRun || {})) env[k] = join(buildDir, rel);
   for (const c of conf.caches || []) if (c.env) env[c.env] = c.path;
-  Object.assign(env, conf.daemonEnv || {});
+  for (const [k, v] of Object.entries(conf.daemonEnv || {})) env[k] = mergeDaemonEnvValue(k, v, inheritedEnv?.[k]);
   if (sccacheSocket && sccacheBin) {
     env.RUSTC_WRAPPER = sccacheBin;
     env.SCCACHE_SERVER_UDS = sccacheSocket;

@@ -10,6 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import {
+  processosReleaseBase,
   parseSha256Sums,
   verifyProcessosChecksum,
   verifyProcessosAttestation,
@@ -127,4 +128,17 @@ test('verifyProcessosAttestation: skips without gh, verifies with gh, fails clos
   const badGh = (cmd, args) => (args[0] === '--version' ? { status: 0 } : { status: 1, stderr: 'no attestations' });
   assert.throws(() => verifyProcessosAttestation('/f', { run: badGh, env: {} }), /no attestations/);
   assert.equal(verifyProcessosAttestation('/f', { run: badGh, env: { PROCESSOS_SKIP_ATTESTATION: '1' } }), 'skipped');
+});
+
+test('processosReleaseBase pins latest/ to the immutable tag dir from version.json', () => {
+  const latest = 'https://b.example/processos/latest/';
+  assert.equal(processosReleaseBase(latest, { tag: 'v0.18.0' }), 'https://b.example/processos/v0.18.0');
+  assert.equal(processosReleaseBase('https://b.example/processos/latest/processos-linux-x64', { tag: 'v1.2.3' }), 'https://b.example/processos/v1.2.3');
+  // no / unsafe tag -> unchanged base (still fail-closed verification)
+  assert.equal(processosReleaseBase(latest, null), 'https://b.example/processos/latest');
+  assert.equal(processosReleaseBase(latest, { tag: '../evil' }), 'https://b.example/processos/latest');
+  assert.equal(processosReleaseBase(latest, { tag: 'v1/../x' }), 'https://b.example/processos/latest');
+  assert.equal(processosReleaseBase(latest, { tag: 'v1..2' }), 'https://b.example/processos/latest');
+  // a non-latest (already pinned) base is never rewritten
+  assert.equal(processosReleaseBase('https://b.example/processos/v0.17.0/', { tag: 'v0.18.0' }), 'https://b.example/processos/v0.17.0');
 });

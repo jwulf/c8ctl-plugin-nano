@@ -25260,6 +25260,22 @@ function processosBinaryUrl(rawUrl) {
   return `${processosDownloadBase(rawUrl)}/${asset}`;
 }
 
+/**
+ * The immutable per-release base for a download. The rolling `.../latest/`
+ * objects are uploaded and cached separately, so a binary and SHA256SUMS
+ * fetched from `latest/` may belong to different releases mid-rollout. When
+ * the base ends in `/latest` and version.json names a safe `tag`, fetch both
+ * from the sibling `.../<tag>/` directory instead. Otherwise the base is used
+ * as-is (verification stays fail-closed either way).
+ */
+function processosReleaseBase(rawUrl, meta) {
+  const base = processosDownloadBase(rawUrl);
+  const tag = typeof meta?.tag === 'string' ? meta.tag.trim() : '';
+  if (!/^v[0-9A-Za-z][0-9A-Za-z._+-]{0,63}$/.test(tag) || tag.includes('..')) return base;
+  const m = /^(.*)\/latest$/.exec(base);
+  return m ? `${m[1]}/${encodeURIComponent(tag)}` : base;
+}
+
 function processosVersionMetaUrl(rawUrl) {
   return `${processosDownloadBase(rawUrl)}/${PROCESSOS_VERSION_META}`;
 }
@@ -25587,7 +25603,8 @@ async function resolveProcessosBinary(req) {
           );
         }
       }
-      await downloadProcessosBinary(processosBinaryUrl(dlUrl), cached);
+      // Binary + SHA256SUMS from ONE immutable release dir (see processosReleaseBase).
+      await downloadProcessosBinary(processosBinaryUrl(`${processosReleaseBase(dlUrl, meta)}/`), cached);
       // Record what we fetched so the update notifier/status can compare later.
       try {
         mkdirSync(getProcessosBinDir(), { recursive: true });
@@ -26228,6 +26245,7 @@ export { resolveBinary, findBinary, launcherEnvMarkers };
 export {
   backupReadModelsBeforeUpgrade,
   parseSha256Sums,
+  processosReleaseBase,
   verifyProcessosChecksum,
   verifyProcessosAttestation,
   downloadProcessosBinary,

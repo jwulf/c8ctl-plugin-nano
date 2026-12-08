@@ -188,8 +188,14 @@ export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin =
 
 // Decide whether sccache is used for this host: 'on' requires it, 'auto' uses it
 // when installed, 'off' never. A host without sccache is unaffected either way.
-export function sccacheBinary(conf, env = process.env) {
+// Per-run servers need a working owned-process cleanup path (/proc); on hosts
+// without one (macOS, Windows) the per-run server is disabled (fail closed).
+export function sccacheCleanupSupported({ procDir = '/proc' } = {}) {
+  try { return existsSync(join(procDir, 'self', 'environ')); } catch { return false; }
+}
+export function sccacheBinary(conf, env = process.env, { procDir = '/proc' } = {}) {
   if (!conf?.enabled || conf.sccache === 'off' || !conf.sccache) return null;
+  if (!sccacheCleanupSupported({ procDir })) return null;
   return findOnPath('sccache', env);
 }
 

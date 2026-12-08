@@ -346,3 +346,15 @@ test('live markers of overlapping activations of one job are distinct (runId in 
   assert.notEqual(liveJobsSince(dir), Infinity);
   rmSync(dir, { recursive: true, force: true });
 });
+
+test('per-run sccache is disabled on hosts without /proc cleanup (macOS)', async () => {
+  const { mkdtempSync, writeFileSync, chmodSync, mkdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const d = mkdtempSync(join(tmpdir(), 'scc-'));
+  writeFileSync(join(d, 'sccache'), '#!/bin/sh\n'); chmodSync(join(d, 'sccache'), 0o755);
+  const conf = resolveBuildEnvConfig({ sccache: 'on' }, { env: {} });
+  assert.equal(sccacheBinary(conf, { PATH: d }, { procDir: join(d, 'noproc') }), null);
+  mkdirSync(join(d, 'proc', 'self'), { recursive: true }); writeFileSync(join(d, 'proc', 'self', 'environ'), '');
+  assert.ok(sccacheBinary(conf, { PATH: d }, { procDir: join(d, 'proc') }));
+});

@@ -13935,7 +13935,9 @@ async function workAgent(req, flags, ctx) {
   // sibling's namespace or a legacy flat run-*/res- dir. A SEPARATE,
   // cross-process-safe reclamation sweep handles other incarnations' abandoned namespaces.
   // #413: per-job build environment + shared-cache LRU cap (host jobs only).
-  const buildEnvConf = resolveBuildEnvConfig(isContainer ? { enabled: false } : readConfig().buildEnv);
+  // The container disable is applied AFTER env overrides: NANO_BUILD_ENV=on must not let a
+  // container worker sweep host caches with default (not host-configured) caps.
+  const buildEnvConf = isContainer ? { ...resolveBuildEnvConfig({}), enabled: false } : resolveBuildEnvConfig(readConfig().buildEnv);
   const buildEnvSccacheBin = sccacheBinary(buildEnvConf);
   const buildEnvLiveDir = join(getStateHome(), 'build-env', 'live');
   let buildEnvTimer = null;

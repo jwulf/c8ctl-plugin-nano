@@ -138,6 +138,33 @@ test('sweep leafDir units evict a whole Maven artifact version (jar + pom togeth
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('leafDir units are disjoint: artifact-level metadata never takes a protected version dir', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    mk(root, 'org/a/x/maven-metadata-central.xml', 100, now - 9000);
+    mk(root, 'org/a/x/1.0/x-1.0.jar', 100, now - 10);
+    await sweepSharedCaches([{ name: 'm2', path: root, capBytes: 150, unitDepth: 'leafDir' }]);
+    assert.equal(existsSync(join(root, 'org/a/x/maven-metadata-central.xml')), false);
+    assert.equal(existsSync(join(root, 'org/a/x/1.0/x-1.0.jar')), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('include restricts eviction to listed subtrees (DUB settings.json survives)', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    mk(root, 'settings.json', 100, now - 9000);
+    mk(root, 'packages/p/1.0/a', 100, now - 5000);
+    mk(root, 'packages/q/1.0/a', 100, now - 10);
+    await sweepSharedCaches([{ name: 'dub', path: root, capBytes: 150, unitDepth: 2, include: ['packages', 'cache'] }]);
+    assert.equal(existsSync(join(root, 'settings.json')), true);
+    assert.equal(existsSync(join(root, 'packages/p')), false);
+    const dub = resolveBuildEnvConfig({}, { env: {}, home: '/h' }).caches.find((c) => c.name === 'dub');
+    assert.deepEqual(dub.include, ['packages', 'cache']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('every built-in shared cache declares an explicit eviction unit', () => {
   for (const def of Object.values(BUILD_ENV_TOOLCHAINS)) for (const [n, sd] of Object.entries(def.shared)) assert.ok(sd.unitDepth !== undefined, n);
   assert.equal(normalizeUnitDepth(undefined), 1);

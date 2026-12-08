@@ -1894,7 +1894,7 @@ the per-job `TMPDIR`. Each build cache is one of three classes:
 | Java | `target/`/`build/` in workspace | `~/.m2/repository` (20G), `~/.gradle/caches` (10G) | `GRADLE_OPTS=-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process` |
 | .NET | `obj/`/`bin/` in workspace | default `~/.nuget/packages` (10G; no env var exported, so nano-coder's sandbox NuGet fallback still applies) | `MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_USE_MSBUILD_SERVER=0`, `UseSharedCompilation=false` |
 | Ada | `obj/` in workspace | `~/.local/share/alire` (10G), `~/.cache/alire` (5G) | already per-run |
-| D | `.dub/` in workspace | `DUB_HOME=~/.dub` (5G) | — |
+| D | `.dub/` in workspace | `DUB_HOME=~/.dub` (5G; only `packages/` + `cache/` evicted, settings kept) | — |
 | Python | `.venv` in workspace | `UV_CACHE_DIR=~/.cache/uv` (10G), `PIP_CACHE_DIR=~/.cache/pip` (5G) | — |
 
 The table is plain data (`BUILD_ENV_TOOLCHAINS` in `build-env.mjs`). A `buildEnv.caches.<name>.path` override is ignored, with a warning, for caches that have no redirecting env var (e.g. `maven`, `gradle`, `nuget`, `alire-*`): the tool would keep using its default location. The job env is

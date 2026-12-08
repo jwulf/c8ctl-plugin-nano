@@ -93,7 +93,9 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
   },
   d: {
     perRun: {},
-    shared: { dub: { env: 'DUB_HOME', path: '.dub', capBytes: 5 * GiB, unitDepth: 2 } },
+    // Only DUB's package/cache subtrees are evictable: DUB_HOME also holds persistent
+    // user config (settings.json) that a sweep must never delete.
+    shared: { dub: { env: 'DUB_HOME', path: '.dub', capBytes: 5 * GiB, unitDepth: 2, include: ['packages', 'cache'] } },
     daemonEnv: {},
   },
   python: {
@@ -139,7 +141,7 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
       let capBytes = o.capBytes ?? (o.capGiB != null ? Number(o.capGiB) * GiB : sd.capBytes);
       const envCap = env[`NANO_BUILD_CACHE_CAP_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`];
       if (envCap != null && envCap !== '' && Number.isFinite(Number(envCap))) capBytes = Number(envCap) * GiB;
-      caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0, unitDepth: normalizeUnitDepth(o.unitDepth ?? sd.unitDepth) });
+      caches.push({ name, toolchain: tc, env: sd.env ?? null, path, capBytes: Number(capBytes) || 0, unitDepth: normalizeUnitDepth(o.unitDepth ?? sd.unitDepth), include: Array.isArray(sd.include) ? [...sd.include] : null });
     }
   }
   return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches, warnings };
@@ -249,7 +251,7 @@ export function normalizeUnitDepth(v) {
 
 // Async, yielding walk (never blocks the worker's event loop for the whole tree):
 // groups files into eviction units keyed by the unit path.
-async function collectUnits(root, unitDepth) {
+async function collectUnits(root, unitDepth, include = null) {
   const units = new Map();
   const add = (key, size, used) => {
     const u = units.get(key);
@@ -262,6 +264,12 @@ async function collectUnits(root, unitDepth) {
     const { dir, depth, unit } = stack.pop();
     let ents;
     try { ents = await fsp.readdir(dir, { withFileTypes: true }); } catch { continue; }
+    // `include`: only these top-level entries are evictable (the rest, e.g. config, is never a unit).
+    if (include && dir === root) ents = ents.filter((e) => include.includes(e.name));
+    // leafDir units must be disjoint: only a dir WITHOUT subdirs groups its files; a file
+    // beside subdirs (e.g. Maven artifact-level metadata) is its own unit, so deleting
+    // it can never take a protected child version dir with it.
+    const hasSubdir = ents.some((e) => e.isDirectory());
     for (const e of ents) {
       const p = join(dir, e.name);
       const childDepth = depth + 1;
@@ -272,7 +280,7 @@ async function collectUnits(root, unitDepth) {
       const used = Math.max(st.atimeMs, st.mtimeMs);
       // unitDepth 0: each file is its own unit; leafDir: the containing dir (or the
       // file itself at the root); a file shallower than unitDepth is its own unit.
-      const key = unitDepth === 'leafDir' ? (dir === root ? p : dir) : (myUnit ?? p);
+      const key = unitDepth === 'leafDir' ? (dir === root || hasSubdir ? p : dir) : (myUnit ?? p);
       add(key, st.size, used);
       if (++n % 512 === 0) await new Promise((r) => setImmediate(r));
     }
@@ -295,7 +303,7 @@ export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse
     if (!c?.path || !(c.capBytes > 0) || !existsSync(c.path)) continue;
     let rootReal;
     try { rootReal = await fsp.realpath(c.path); } catch { continue; }
-    const units = await collectUnits(c.path, normalizeUnitDepth(c.unitDepth));
+    const units = await collectUnits(c.path, normalizeUnitDepth(c.unitDepth), Array.isArray(c.include) ? c.include : null);
     let total = units.reduce((a, f) => a + f.size, 0);
     const before = total;
     let removed = 0;

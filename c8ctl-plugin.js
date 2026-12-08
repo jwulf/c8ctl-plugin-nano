@@ -28,6 +28,7 @@
  *   c8ctl nano restart [<nodes>] [--purge] ...
  */
 
+import { rm as rmAsync } from 'node:fs/promises';
 import { spawn, spawnSync, execFileSync, execSync } from 'node:child_process';
 import {
   existsSync,
@@ -15535,7 +15536,11 @@ async function workAgent(req, flags, ctx) {
               if (killed.length) logger.warn(`[${jobType}] job ${job.jobKey}: per-run sccache socket was missing; killed orphaned server pid ${killed.join(',')}`);
             }
           }
-          if (jobBuildDir) { try { rmSync(jobBuildDir, { recursive: true, force: true }); } catch { /* best effort */ } jobBuildDir = null; }
+          if (jobBuildDir) {
+            // Async: a large build tree must not block the event loop (lease heartbeats).
+            const dir = jobBuildDir; jobBuildDir = null;
+            try { await rmAsync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+          }
           if (jobLiveMarker) { try { rmSync(jobLiveMarker, { force: true }); } catch { /* best effort */ } jobLiveMarker = null; }
         };
         try {

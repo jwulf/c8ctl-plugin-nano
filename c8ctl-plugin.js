@@ -94,7 +94,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
+import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -13948,7 +13948,10 @@ async function workAgent(req, flags, ctx) {
     }
     if (buildEnvConf.sccache !== 'off') {
       if (buildEnvSccacheBin) logger.info(`Build env: per-run sccache servers via ${buildEnvSccacheBin} (shared cache dir, per-job UDS).`);
-      else if (buildEnvConf.sccache === 'on') logger.warn('Build env: sccache=on but no sccache binary on PATH — Rust jobs build without it.');
+      else if (buildEnvConf.sccache === 'on') {
+        if (!sccacheCleanupSupported()) logger.warn('Build env: sccache=on but per-run sccache is disabled: no /proc owned-process cleanup on this platform — Rust jobs build without it.');
+        else logger.warn('Build env: sccache=on but no sccache binary on PATH — Rust jobs build without it.');
+      }
     }
     let sweeping = false; // async sweep: never overlap two walks of the same caches
     const sweep = async () => {

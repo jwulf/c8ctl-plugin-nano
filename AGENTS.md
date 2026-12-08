@@ -142,7 +142,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `NANO_BUILD_*`): class-1 per-run output under `jobBuildDirFor` (beside the TMPDIR), class-2
   shared cache paths (LRU-capped by the async, non-overlapping `sweepSharedCaches` on the reap interval, evicting whole package units per `unitDepth`, never single files inside one; files used since
   the oldest live job — `liveJobsSince` markers under `<state>/build-env/live` — are never
-  evicted), class-3 daemons disabled by env or per-run (sccache on `<job TMPDIR>/sccache.sock`,
+  evicted), class-3 daemons disabled by env or per-run (sccache on `<job TMPDIR>/sccache.sock`, only on hosts with `/proc` — disabled on macOS/Windows,
   stopped by `releaseJobBuildEnv` BEFORE the TMPDIR is removed, on every exit path). Layered
   under profile/setup env. Tests: `build-env.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for

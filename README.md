@@ -1913,7 +1913,8 @@ layered under profile/setup env, so an operator override still wins.
 
 Env overrides: `NANO_BUILD_ENV=off` (disable), `NANO_BUILD_SCCACHE=off|auto|on`
 (default `off`; `auto`/`on` use sccache when it is on `PATH`, a host without it is
-unaffected), `NANO_BUILD_CACHE_CAP_<NAME>=<GiB>` (e.g. `NANO_BUILD_CACHE_CAP_SCCACHE=60`).
+unaffected; per-run sccache is disabled on hosts without `/proc` — macOS/Windows — since
+its owned-process cleanup needs it), `NANO_BUILD_CACHE_CAP_<NAME>=<GiB>` (e.g. `NANO_BUILD_CACHE_CAP_SCCACHE=60`).
 Relative cache paths are under `$HOME`. Shared dirs must be writable inside the agent
 sandbox; the worker logs any that are not.
 

@@ -1346,6 +1346,46 @@ export function resolveClusterSecret({ nodeCount, env = process.env, file = getC
   return { secret, source: 'generated' };
 }
 
+/**
+ * nanobpmn >= 0.19.0 (nano-bpm#2674) serves the intra-cluster `/cluster` channel
+ * on a dedicated internal listener at each node's NANOBPMN_NODES port + this
+ * offset (multi-node only); peers dial it there.
+ */
+export const CLUSTER_PORT_OFFSET = 1000;
+export const INTERNAL_ADDR_ENV = 'NANOBPMN_INTERNAL_ADDR';
+
+/**
+ * Plan the client + internal cluster ports for a cluster (issue #423). Returns
+ * `{ clientPorts, clusterPorts, error }`; `clusterPorts` is empty for a single
+ * node. `error` is set when any port is out of range or a client port collides
+ * with another node's internal cluster port (port + 1000).
+ */
+export function planClusterPorts(basePort, nodeCount) {
+  const clientPorts = Array.from({ length: nodeCount }, (_, i) => basePort + i);
+  const clusterPorts = nodeCount > 1 ? clientPorts.map((p) => p + CLUSTER_PORT_OFFSET) : [];
+  let error = null;
+  const bad = [...clientPorts, ...clusterPorts].find((p) => !Number.isInteger(p) || p < 1 || p > 65535);
+  if (bad !== undefined) {
+    error = `port ${bad} is out of range (1-65535); node ports are ${clientPorts[0]}-${clientPorts.at(-1)}` +
+      (clusterPorts.length ? ` and their internal cluster ports (+${CLUSTER_PORT_OFFSET}) ${clusterPorts[0]}-${clusterPorts.at(-1)}` : '');
+  } else {
+    const clash = clusterPorts.find((p) => clientPorts.includes(p));
+    if (clash !== undefined) {
+      error = `client port ${clash} collides with an internal cluster port (node port + ${CLUSTER_PORT_OFFSET}); use fewer than ${CLUSTER_PORT_OFFSET + 1} nodes`;
+    }
+  }
+  return { clientPorts, clusterPorts, error };
+}
+
+/** True when nothing is bound to `port` on 127.0.0.1 (we can listen on it). */
+export function isPortBindable(port, host = '127.0.0.1') {
+  return new Promise((resolve) => {
+    const srv = createServer();
+    srv.once('error', () => resolve(false));
+    srv.listen({ port, host, exclusive: true }, () => srv.close(() => resolve(true)));
+  });
+}
+
 /** Per-node env for a cluster node; every node gets the same cluster secret. */
 export function buildNodeEnv({ baseEnv = process.env, markers = {}, id, port, nodesEnv, partitions, rf, workspaceDir, consoleProfile, clusterSecret = null }) {
   const env = {
@@ -1363,6 +1403,9 @@ export function buildNodeEnv({ baseEnv = process.env, markers = {}, id, port, no
     NANOBPMN_CONSOLE: consoleProfile,
   };
   if (clusterSecret) env[CLUSTER_SECRET_ENV] = clusterSecret;
+  // A single exported NANOBPMN_INTERNAL_ADDR would give every local node the
+  // same internal listener (issue #423); each node uses its own port + 1000.
+  delete env[INTERNAL_ADDR_ENV];
   return env;
 }
 
@@ -1602,7 +1645,25 @@ async function startCluster(req) {
   // what is in the way (Camunda vs Nano vs some other HTTP server). We refuse to
   // start on top of an existing gateway — pass a different --port to coexist
   // (e.g. run Nano alongside a local Camunda on 8080).
-  const ports = Array.from({ length: nodeCount }, (_, i) => basePort + i);
+  const { clientPorts: ports, clusterPorts, error: portPlanError } = planClusterPorts(basePort, nodeCount);
+  if (portPlanError) {
+    logger.error(`Cannot start: ${portPlanError}. Choose another --port base.`);
+    process.exit(1);
+  }
+  if (process.env[INTERNAL_ADDR_ENV]) {
+    logger.warn(`Ignoring exported ${INTERNAL_ADDR_ENV}: local nodes each bind their internal cluster listener on their port + ${CLUSTER_PORT_OFFSET}.`);
+  }
+  // Multi-node (nanobpmn >= 0.19.0, nano-bpm#2674): each node also binds an
+  // internal cluster listener on port + 1000 — it must be free too.
+  for (const cport of clusterPorts) {
+    if (!(await isPortBindable(cport))) {
+      logger.error(
+        `Internal cluster port ${cport} (node port ${cport - CLUSTER_PORT_OFFSET} + ${CLUSTER_PORT_OFFSET}) is already in use.`,
+      );
+      logger.info(`Start on a free base port instead, e.g. "c8ctl nano start ${nodeCount} --port ${basePort + 100}".`);
+      process.exit(1);
+    }
+  }
   for (const port of ports) {
     const url = `http://127.0.0.1:${port}`;
     const found = await identifyEndpoint(url);
@@ -1710,8 +1771,8 @@ async function startCluster(req) {
       process.exit(1);
     }
 
-    nodes.push({ id, port, pid: child.pid, url: peers[id], dataDir: inMemory ? null : dataDir, logFile });
-    logger.info(`  node ${id}: pid ${child.pid} → ${peers[id]} (log: ${logFile})`);
+    nodes.push({ id, port, clusterPort: clusterPorts[id] ?? null, pid: child.pid, url: peers[id], dataDir: inMemory ? null : dataDir, logFile });
+    logger.info(`  node ${id}: pid ${child.pid} → ${peers[id]}${clusterPorts[id] ? ` (cluster port ${clusterPorts[id]})` : ''} (log: ${logFile})`);
   }
 
   const state = {

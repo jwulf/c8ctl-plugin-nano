@@ -1377,7 +1377,19 @@ export function planClusterPorts(basePort, nodeCount) {
   return { clientPorts, clusterPorts, error };
 }
 
-/** True when nothing is bound to `port` on 127.0.0.1 (we can listen on it). */
+/** Client listen-IP env (nanobpmn `--listen`); the internal listener binds on it too. */
+export const LISTEN_ENV = 'NANOBPM_LISTEN';
+
+/**
+ * The IP each node's internal cluster listener binds on: the inherited
+ * `NANOBPM_LISTEN` (e.g. `0.0.0.0`) when set, else nanobpmn's loopback default.
+ */
+export function clusterListenHost(env = process.env) {
+  const v = typeof env[LISTEN_ENV] === 'string' ? env[LISTEN_ENV].trim() : '';
+  return v || '127.0.0.1';
+}
+
+/** True when nothing is bound to `port` on `host` (we can listen on it). */
 export function isPortBindable(port, host = '127.0.0.1') {
   return new Promise((resolve) => {
     const srv = createServer();
@@ -1655,10 +1667,11 @@ async function startCluster(req) {
   }
   // Multi-node (nanobpmn >= 0.19.0, nano-bpm#2674): each node also binds an
   // internal cluster listener on port + 1000 — it must be free too.
+  const listenHost = clusterListenHost(process.env);
   for (const cport of clusterPorts) {
-    if (!(await isPortBindable(cport))) {
+    if (!(await isPortBindable(cport, listenHost))) {
       logger.error(
-        `Internal cluster port ${cport} (node port ${cport - CLUSTER_PORT_OFFSET} + ${CLUSTER_PORT_OFFSET}) is already in use.`,
+        `Internal cluster port ${cport} (node port ${cport - CLUSTER_PORT_OFFSET} + ${CLUSTER_PORT_OFFSET}) is already in use on ${listenHost}.`,
       );
       logger.info(`Start on a free base port instead, e.g. "c8ctl nano start ${nodeCount} --port ${basePort + 100}".`);
       process.exit(1);

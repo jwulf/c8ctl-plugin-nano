@@ -147,7 +147,10 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
   }
   const rootRaw = c.cacheRoot != null && String(c.cacheRoot).trim() ? String(c.cacheRoot).trim() : home;
   const cacheRoot = resolvePath(isAbsolute(rootRaw) ? rootRaw : join(home, rootRaw));
-  return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches, warnings, cacheRoot };
+  // Only an EXPLICITLY configured cacheRoot is a host-approved home for env-redirected caches;
+  // the $HOME fallback approves just the table/configured cache paths themselves.
+  const redirectRootApproved = rootRaw !== home;
+  return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches, warnings, cacheRoot, redirectRootApproved };
 }
 
 function within(p, root) {
@@ -212,6 +215,9 @@ function safeBuiltin(p, root, excludeRoots = []) {
 }
 export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [], excludeRoots = [] } = {}) {
   const root = conf?.cacheRoot ? resolvePath(conf.cacheRoot) : null;
+  // A redirect (task/profile/inherited env) is managed only beneath a host-approved root:
+  // being under $HOME does not make a dir disposable (NUGET_PACKAGES=$HOME/Documents).
+  const redirectRoot = conf?.redirectRootApproved === true ? root : null;
   const out = [];
   for (const c of conf?.caches || []) {
     let path = c.path;
@@ -228,7 +234,7 @@ export function effectiveCacheDirs(conf, finalEnv = {}, { ephemeralRoots = [], e
     if (ephemeralRoots.some((r) => r && within(path, resolvePath(r)))) continue;
     // sccache's dir is per-run (inside the build dir) when the per-run server is on.
     // The operator-configured path itself is always managed.
-    out.push({ ...c, path, source, managed: path === resolvePath(c.path) ? safeBuiltin(path, root, excludeRoots) : (safeManaged(path, root, excludeRoots) && (base == null || safeManaged(base, root, excludeRoots))) });
+    out.push({ ...c, path, source, managed: path === resolvePath(c.path) ? safeBuiltin(path, root, excludeRoots) : (safeManaged(path, redirectRoot, excludeRoots) && (base == null || safeManaged(base, redirectRoot, excludeRoots))) });
   }
   return out;
 }
@@ -283,7 +289,8 @@ export function sweepTargets(conf, recorded = [], { now = Date.now(), ttlMs = RE
   for (const c of recorded) {
     if (!c?.path) continue;
     const p = resolvePath(c.path);
-    if (!safeManaged(p, root, excludeRoots)) continue;
+    // Recorded redirects need a host-approved root (an older record may predate that rule).
+    if (!safeManaged(p, conf?.redirectRootApproved === true ? root : null, excludeRoots)) continue;
     if (!Number.isFinite(c.seenAt) || now - c.seenAt > ttlMs) continue;
     // Only the observed PATH comes from the record; the cap and eviction policy are
     // the CURRENT config's for that cache name (a config/env cap change applies at once).

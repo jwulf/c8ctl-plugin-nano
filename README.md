@@ -1915,7 +1915,10 @@ FINAL environment (inherited + build + profile/setup env), so an inherited or ov
 `SCCACHE_DIR`, `GOCACHE`, … is recorded under `<state>/build-env/caches` and the LRU sweep caps
 exactly those dirs (with the same live-job protection). A dir outside the managed cache root
 (`buildEnv.cacheRoot`, default `$HOME`) is never deleted in: it is logged as UNMANAGED and listed
-by `c8ctl nano status`, so it never silently escapes its cap.
+by `c8ctl nano status`, so it never silently escapes its cap. An env-REDIRECTED dir is managed
+only beneath an explicitly configured `buildEnv.cacheRoot` (host-approved); with the `$HOME` default
+only the table/configured cache paths themselves are managed, since a path under `$HOME` (e.g.
+`NUGET_PACKAGES=$HOME/Documents`) is not evidence of disposable cache data.
 
 **Configuration** — `config.json` key `buildEnv`:
 

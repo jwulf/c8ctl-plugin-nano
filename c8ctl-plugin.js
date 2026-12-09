@@ -15604,7 +15604,7 @@ async function workAgent(req, flags, ctx) {
                   // inherited + build + profile/setup), so the sweep caps exactly those.
                   const finalEnv = { ...process.env, ...jobBuildEnv, ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env), ...sccacheLifecycleEnv(jobBuildEnv) };
                   const fresh = recordEffectiveCaches(buildEnvCachesDir, effectiveCacheDirs(buildEnvConf, finalEnv, { ephemeralRoots: [jobBuildDir], excludeRoots: [getStateHome()] }));
-                  for (const u of fresh.unmanaged) logger.warn?.(`Build env: shared cache "${u.name}" resolves to ${u.path} (via ${u.source}), outside the managed cache root ${buildEnvConf.cacheRoot} — UNMANAGED: it is not size-capped or swept. Move it under the root or set buildEnv.cacheRoot.`);
+                  for (const u of fresh.unmanaged) logger.warn?.(`Build env: shared cache "${u.name}" resolves to ${u.path} (via ${u.source}), outside the host-approved cache paths (root ${buildEnvConf.cacheRoot}) — UNMANAGED: it is not size-capped or swept. Move it under the root or set buildEnv.cacheRoot.`);
                 } catch (e) {
                   // Fail closed: without a live marker the shared caches are not
                   // protected from eviction, so run this job WITHOUT the build env.

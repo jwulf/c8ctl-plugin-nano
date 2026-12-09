@@ -455,7 +455,7 @@ test('effective cache dirs follow the job final env: inherited CARGO_HOME inside
   const home = tmp();
   const state = tmp();
   try {
-    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const conf = resolveBuildEnvConfig({ cacheRoot: home }, { env: {}, home: join(home, 'unused-home') });
     const cargoHome = join(home, 'alt-cargo');
     const eff = effectiveCacheDirs(conf, { CARGO_HOME: cargoHome, GRADLE_USER_HOME: join(home, 'g'), NUGET_PACKAGES: join(home, 'nu') });
     const reg = eff.find((c) => c.name === 'cargo-registry');
@@ -470,7 +470,7 @@ test('effective cache dirs follow the job final env: inherited CARGO_HOME inside
     const targets = sweepTargets(conf, readRecordedCaches(state, 'managed'));
     const t = targets.find((c) => c.path === reg.path);
     assert.ok(t, 'inherited CARGO_HOME registry is a sweep target');
-    assert.ok(targets.some((c) => c.path === join(home, '.cargo/registry')), 'configured default still swept');
+    assert.ok(targets.some((c) => c.path === join(home, 'unused-home', '.cargo/registry')), 'configured default still swept');
     // Fill the inherited registry over its cap: old unit evicted, in-use (live job) unit kept.
     const now = Date.now() / 1000;
     mk(reg.path, 'src/idx/old-1.0/a', 100, now - 1000);
@@ -525,7 +525,9 @@ test('broad redirects (root itself, ancestor, state dir) are never managed or sw
     assert.ok(!t.some((c) => c.path === home || c.path.startsWith(state)));
     const old = { name: 'cargo-registry', path: join(home, 'p', 'registry'), seenAt: now - 8 * 24 * 3600 * 1000 };
     assert.ok(!sweepTargets(conf, [old], { now }).some((c) => c.path === old.path), 'expired record dropped');
-    assert.ok(sweepTargets(conf, [{ ...old, seenAt: now }], { now }).some((c) => c.path === old.path));
+    assert.ok(!sweepTargets(conf, [{ ...old, seenAt: now }], { now }).some((c) => c.path === old.path), 'default $HOME root does not approve redirects');
+    const confX = resolveBuildEnvConfig({ cacheRoot: home }, { env: {}, home: join(home, 'h') });
+    assert.ok(sweepTargets(confX, [{ ...old, seenAt: now }], { now }).some((c) => c.path === old.path));
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
@@ -542,7 +544,7 @@ test('symlinked redirect escaping the cache root is unmanaged and never swept; r
     const esc = { name: 'cargo-registry', path: join(home, 'cache-link', 'cargo', 'registry'), seenAt: now, capBytes: 1 };
     assert.ok(!sweepTargets(conf, [esc], { now }).some((c) => c.path === esc.path), 'escaping alias revalidated at sweep');
     const rec = { name: 'cargo-registry', path: join(home, 'alt', 'registry'), seenAt: now, capBytes: 1, unitDepth: 9 };
-    const conf2 = resolveBuildEnvConfig({}, { env: { NANO_BUILD_CACHE_CAP_CARGO_REGISTRY: '60' }, home });
+    const conf2 = resolveBuildEnvConfig({ cacheRoot: home }, { env: { NANO_BUILD_CACHE_CAP_CARGO_REGISTRY: '60' }, home: join(home, 'h') });
     const t = sweepTargets(conf2, [rec], { now }).find((c) => c.path === rec.path);
     assert.equal(t.capBytes, 60 * 1024 ** 3);
     assert.equal(t.unitDepth, conf2.caches.find((c) => c.name === 'cargo-registry').unitDepth);
@@ -580,4 +582,17 @@ test('a default cache path symlinked outside the cache root is reported unmanage
     assert.equal(e.managed, false);
     assert.ok(!sweepTargets(conf, [], {}).some((x) => x.name === c.name && x.path === e.path));
   } finally { rmSync(home, { recursive: true, force: true }); rmSync(outside, { recursive: true, force: true }); }
+});
+
+test('with the default $HOME root, task redirects under $HOME are NOT managed (not host-approved)', () => {
+  const home = tmp();
+  try {
+    const conf = resolveBuildEnvConfig({}, { env: {}, home });
+    const eff = effectiveCacheDirs(conf, { NUGET_PACKAGES: join(home, 'Documents'), CARGO_HOME: join(home, 'alt-cargo'), GRADLE_USER_HOME: join(home, 'g') });
+    for (const n of ['nuget', 'cargo-registry', 'cargo-git', 'gradle']) assert.equal(eff.find((c) => c.name === n).managed, false, n);
+    // Table defaults stay managed.
+    assert.equal(effectiveCacheDirs(conf, {}).find((c) => c.name === 'nuget').managed, true);
+    // A redirect that lands exactly on the default path is still managed.
+    assert.equal(effectiveCacheDirs(conf, { CARGO_HOME: join(home, '.cargo') }).find((c) => c.name === 'cargo-registry').managed, true);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

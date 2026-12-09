@@ -149,7 +149,7 @@ export function resolveBuildEnvConfig(cfg = {}, { env = process.env, home = home
   const cacheRoot = resolvePath(isAbsolute(rootRaw) ? rootRaw : join(home, rootRaw));
   // Only an EXPLICITLY configured cacheRoot is a host-approved home for env-redirected caches;
   // the $HOME fallback approves just the table/configured cache paths themselves.
-  const redirectRootApproved = rootRaw !== home;
+  const redirectRootApproved = c.cacheRoot != null && String(c.cacheRoot).trim() !== '';
   return { enabled, sccache: wantSccache ? sccacheMode : 'off', perRun, daemonEnv, caches, warnings, cacheRoot, redirectRootApproved };
 }
 

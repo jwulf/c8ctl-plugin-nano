@@ -596,3 +596,11 @@ test('with the default $HOME root, task redirects under $HOME are NOT managed (n
     assert.equal(effectiveCacheDirs(conf, { CARGO_HOME: join(home, '.cargo') }).find((c) => c.name === 'cargo-registry').managed, true);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('an explicit cacheRoot equal to $HOME still approves redirected caches (approval = configured, not value)', () => {
+  const home = '/tmp/nano-home-x';
+  assert.equal(resolveBuildEnvConfig({ cacheRoot: home }, { env: {}, home }).redirectRootApproved, true);
+  assert.equal(resolveBuildEnvConfig({ cacheRoot: home + '/.' }, { env: {}, home }).redirectRootApproved, true);
+  assert.equal(resolveBuildEnvConfig({}, { env: {}, home }).redirectRootApproved, false);
+  assert.equal(resolveBuildEnvConfig({ cacheRoot: '  ' }, { env: {}, home }).redirectRootApproved, false);
+});

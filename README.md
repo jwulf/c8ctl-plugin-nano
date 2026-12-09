@@ -1871,6 +1871,80 @@ and the history cap.
 > ⚠️ With `--in-memory`, restart recovers nothing, and Raft/replicated logs are
 > not persisted. Use it for stress/throughput testing, not durability testing.
 
+### Per-job build environment (build output, shared caches, build daemons)
+
+Every HOST `nano work` job gets a per-job build environment (issue #413), extending
+the per-job `TMPDIR`. Each build cache is one of three classes:
+
+1. **Per-run build output** — pointed under the run dir (`<clone>/.git/nano-build`,
+   else `<run>/.nano-build`) and deleted with the job on success, abort, exception
+   and when the run dir is preserved for recovery.
+2. **Shared, content-addressed, daemon-free caches** — kept at stable shared paths so
+   runs stay warm, created at worker start (an unwritable one is logged by name), and
+   size-capped by an LRU sweep the worker runs every `--reap-interval`. The sweep never
+   evicts a file used since the oldest live job (any worker) started.
+3. **Daemon-backed caches / build servers** — never shared across runs: disabled by
+   env, or (sccache) one server per run on a per-run Unix socket.
+
+| Toolchain | Per-run (class 1) | Shared (class 2, default cap) | Daemon (class 3) |
+|---|---|---|---|
+| Rust | `CARGO_TARGET_DIR=<build>/cargo-target` | `~/.cargo/registry` (10G), `~/.cargo/git` (5G), `SCCACHE_DIR=~/.cache/sccache` (20G) | sccache (opt-in): `RUSTC_WRAPPER`, `SCCACHE_SERVER_UDS=<job TMPDIR>/sccache.sock`, `SCCACHE_IDLE_TIMEOUT=600` (crash-safe bound if the worker is SIGKILLed), per-run `SCCACHE_DIR=<build>/sccache` (sccache's local backend allows one server per cache dir); `sccache --stop-server` at job end |
+| Node | `node_modules` in workspace | `npm_config_cache=~/.npm` (5G), `npm_config_store_dir=~/.local/share/pnpm/store` (10G) | — |
+| Go | — | `GOCACHE=~/.cache/go-build` (10G), `GOMODCACHE=~/go/pkg/mod` (10G) | — |
+| Java | `target/`/`build/` in workspace | `~/.m2/repository` (20G), `~/.gradle/caches` (10G) | `GRADLE_OPTS` += `-Dorg.gradle.daemon=false -Dorg.gradle.project.kotlin.compiler.execution.strategy=in-process` (appended to any inherited `GRADLE_OPTS`, so truststore/proxy/heap settings survive) |
+| .NET | `obj/`/`bin/` in workspace | default `~/.nuget/packages` (10G; no env var exported, so nano-coder's sandbox NuGet fallback still applies) | `MSBUILDDISABLENODEREUSE=1`, `DOTNET_CLI_USE_MSBUILD_SERVER=0`, `UseSharedCompilation=false` |
+| Ada | `obj/` in workspace | `~/.local/share/alire` (10G), `~/.cache/alire` (5G) | already per-run |
+| D | `.dub/` in workspace | `DUB_HOME=~/.dub` (5G; only `packages/` + `cache/` evicted, settings kept) | — |
+| Python | `.venv` in workspace | `UV_CACHE_DIR=~/.cache/uv` (10G), `PIP_CACHE_DIR=~/.cache/pip` (5G) | — |
+
+The table is plain data (`BUILD_ENV_TOOLCHAINS` in `build-env.mjs`). A `buildEnv.caches.<name>.path` override is ignored, with a warning, for caches that have no redirecting env var (e.g. `maven`, `gradle`, `nuget`, `alire-*`): the tool would keep using its default location. The job env is
+layered under profile/setup env, so an operator override still wins.
+
+**Inherited env is extended, not clobbered.** Option-list variables (`GRADLE_OPTS`,
+`JAVA_TOOL_OPTIONS`, `MAVEN_OPTS`) keep the worker's inherited value and get the plugin's flags
+appended, so they win on conflict. The single-valued isolation switches are deliberately
+overridden: `.NET`'s `MSBUILDDISABLENODEREUSE`/`DOTNET_CLI_USE_MSBUILD_SERVER`/`UseSharedCompilation`
+(they leave no daemon behind), and, with a per-run sccache, `RUSTC_WRAPPER`/`SCCACHE_SERVER_UDS`/
+`SCCACHE_DIR`/`SCCACHE_IDLE_TIMEOUT` (one server per run). Without a per-run server, an inherited
+sccache wrapper is blanked. Other wrappers are left alone. Cache-location variables (`CARGO_HOME`
+paths, `GOCACHE`, …) point at the capped shared caches. Set any of them in profile/setup env to override.
+
+**Caps follow the dirs jobs actually use.** Each job resolves its effective cache dirs from its
+FINAL environment (inherited + build + profile/setup env), so an inherited or overridden
+`CARGO_HOME` (`registry`/`git`), `GRADLE_USER_HOME` (`caches`), `NUGET_PACKAGES`, `npm_config_cache`,
+`SCCACHE_DIR`, `GOCACHE`, … is recorded under `<state>/build-env/caches` and the LRU sweep caps
+exactly those dirs (with the same live-job protection). A dir outside the managed cache root
+(`buildEnv.cacheRoot`, default `$HOME`) is never deleted in: it is logged as UNMANAGED and listed
+by `c8ctl nano status`, so it never silently escapes its cap. An env-REDIRECTED dir is managed
+only beneath an explicitly configured `buildEnv.cacheRoot` (host-approved); with the `$HOME` default
+only the table/configured cache paths themselves are managed, since a path under `$HOME` (e.g.
+`NUGET_PACKAGES=$HOME/Documents`) is not evidence of disposable cache data.
+
+**Configuration** — `config.json` key `buildEnv`:
+
+```json
+{ "buildEnv": {
+    "enabled": true,
+    "sccache": "auto",
+    "caches": { "sccache": { "capGiB": 60 }, "gocache": { "path": "/fast/go-build" } },
+    "toolchains": { "zig": { "perRun": { "ZIG_LOCAL_CACHE_DIR": "zig" },
+                             "shared": { "zig": { "env": "ZIG_GLOBAL_CACHE_DIR", "path": ".cache/zig", "capBytes": 5368709120 } } } } } }
+```
+
+Env overrides: `NANO_BUILD_ENV=off` (disable), `NANO_BUILD_SCCACHE=off|auto|on`
+(default `off`; `auto`/`on` use sccache when it is on `PATH`, a host without it is
+unaffected; per-run sccache is disabled on hosts without `/proc` — macOS/Windows — since
+its owned-process cleanup needs it), `NANO_BUILD_CACHE_CAP_<NAME>=<GiB>` (e.g. `NANO_BUILD_CACHE_CAP_SCCACHE=60`).
+Relative cache paths are under `$HOME`. Shared dirs must be writable inside the agent
+sandbox; the worker logs any that are not.
+
+**Security rationale.** A build daemon is never shared across runs: a daemon started by
+one sandboxed run inherits that run's sandbox rules (other runs' compiles then fail with
+`Permission denied`), and one started outside every sandbox runs compilers and proc
+macros unsandboxed and writes wherever a client asks. With a per-run sccache socket, the
+job's first compile starts the server inside its own sandbox; the cache dir (content
+addressed, safe for concurrent use) is the only thing shared.
+
 ## Console profile (`--console`)
 
 The server ships a browser console. Pick how much of it is exposed at runtime:

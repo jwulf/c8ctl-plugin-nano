@@ -28,6 +28,7 @@
  *   c8ctl nano restart [<nodes>] [--purge] ...
  */
 
+import { rm as rmAsync } from 'node:fs/promises';
 import { spawn, spawnSync, execFileSync, execSync } from 'node:child_process';
 import {
   existsSync,
@@ -94,6 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
+import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
 const requireFromHere = createRequire(import.meta.url);
@@ -1909,7 +1911,18 @@ function printTopology(topo, endpoint) {
   console.log('');
 }
 
+// #413: cache dirs jobs use that lie outside the managed cache root (never swept).
+function printUnmanagedBuildCaches() {
+  let rows = [];
+  try { rows = readRecordedCaches(join(getStateHome(), 'build-env', 'caches'), 'unmanaged'); } catch { rows = []; }
+  const live = rows.filter((r) => existsSync(r.path));
+  if (!live.length) return;
+  console.log(`Build env: ${live.length} UNMANAGED shared cache dir(s) (outside the cache root; not size-capped):`);
+  for (const r of live) console.log(`  ${r.name}: ${r.path} (via ${r.source || 'default'})`);
+}
+
 async function statusCluster(req) {
+  try { printUnmanagedBuildCaches(); } catch { /* best effort */ }
   const state = readState();
 
   // Where to look for a live topology: the recorded cluster's nodes if we have
@@ -11922,7 +11935,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 function runAgentJob(profile, job, opts = {}) {
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, profileEnv = {}, gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, profileEnv = {}, gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -12006,7 +12019,7 @@ function runAgentJob(profile, job, opts = {}) {
     // (jwulf/c8ctl-plugin-nano#151): the parent's process-wide setDefaultResultOrder
     // can't reach the child, so its own Node runtime must read the flag at startup.
     // Merges (never clobbers) any inherited/operator NODE_OPTIONS.
-    const harnessEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+    const harnessEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...(lockedEnv || {}), ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
 
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe
@@ -13933,6 +13946,42 @@ async function workAgent(req, flags, ctx) {
   // namespace, age-gated, and skipping in-flight dirs (liveRunDirs) — never a
   // sibling's namespace or a legacy flat run-*/res- dir. A SEPARATE,
   // cross-process-safe reclamation sweep handles other incarnations' abandoned namespaces.
+  // #413: per-job build environment + shared-cache LRU cap (host jobs only).
+  // The container disable is applied AFTER env overrides: NANO_BUILD_ENV=on must not let a
+  // container worker sweep host caches with default (not host-configured) caps.
+  const buildEnvConf = isContainer ? { ...resolveBuildEnvConfig({}), enabled: false } : resolveBuildEnvConfig(readConfig().buildEnv);
+  const buildEnvSccacheBin = sccacheBinary(buildEnvConf);
+  const buildEnvLiveDir = join(getStateHome(), 'build-env', 'live');
+  const buildEnvCachesDir = join(getStateHome(), 'build-env', 'caches');
+  let buildEnvTimer = null;
+  if (buildEnvConf.enabled) {
+    for (const w of buildEnvConf.warnings || []) logger.warn(`Build env: ${w}`);
+    for (const p of checkSharedDirs(buildEnvConf)) {
+      logger.warn(`Build env: shared cache "${p.name}" at ${p.path} is not writable (${p.error}) — grant it to the agent sandbox or override its path (config buildEnv.caches.${p.name}.path).`);
+    }
+    if (buildEnvConf.sccache !== 'off') {
+      if (buildEnvSccacheBin) logger.info(`Build env: per-run sccache servers via ${buildEnvSccacheBin} (shared cache dir, per-job UDS).`);
+      else if (buildEnvConf.sccache === 'on') {
+        if (!sccacheCleanupSupported()) logger.warn('Build env: sccache=on but per-run sccache is disabled: no /proc owned-process cleanup on this platform — Rust jobs build without it.');
+        else logger.warn('Build env: sccache=on but no sccache binary on PATH — Rust jobs build without it.');
+      }
+    }
+    let sweeping = false; // async sweep: never overlap two walks of the same caches
+    const sweep = async () => {
+      if (sweeping) return;
+      sweeping = true;
+      try {
+        // Cap the dirs jobs ACTUALLY use (recorded from each job's final env), not
+        // only the table defaults; unmanaged dirs are reported, never swept.
+        const rep = await sweepSharedCaches(sweepTargets(buildEnvConf, readRecordedCaches(buildEnvCachesDir, 'managed'), { excludeRoots: [getStateHome()] }), { protectSince: () => liveJobsSince(buildEnvLiveDir) });
+        for (const r of rep) if (r.failed > 0) logger.warn(`Build env: shared cache "${r.name}" still ${Math.round(r.after / 1048576)}MB (cap ${Math.round(r.capBytes / 1048576)}MB): ${r.failed} unit(s) could not be evicted.`);
+        for (const r of rep) if (r.removed > 0) logger.info(`Build env: capped shared cache "${r.name}" ${Math.round(r.before / 1048576)}MB → ${Math.round(r.after / 1048576)}MB (${r.removed} LRU unit(s) evicted).`);
+      } catch (e) { logger.warn(`Build env cache sweep failed: ${e?.message || e}`); }
+      finally { sweeping = false; }
+    };
+    buildEnvTimer = setInterval(sweep, reapIntervalMs);
+    if (typeof buildEnvTimer.unref === 'function') buildEnvTimer.unref();
+  }
   {
     const initialRuns = reapOwnedNamespace(workerNsDir, { maxAgeMs: reapAgeMs, liveRunDirs, logger, incarnation: workerIncarnation });
     if (initialRuns.reaped > 0) logger.info(`Reaped ${initialRuns.reaped} leftover job workspace(s) in this worker's namespace at startup.`);
@@ -15469,6 +15518,45 @@ async function workAgent(req, flags, ctx) {
         let jobTmpDir = null;
         let jobTmpPath = null;
         let jobTmpAlias = null;
+        let jobBuildDir = null; // #413: class-1 per-run build output
+        let jobBuildEnv = {};
+        let jobSccacheSocket = null;
+        let jobLiveMarker = null;
+        // Idempotent: every exit path (success, abort, exception, preserved run dir).
+        const releaseJobBuildEnv = async () => {
+          if (jobSccacheSocket) {
+            const sock = jobSccacheSocket; jobSccacheSocket = null;
+            if (existsSync(sock)) {
+              // Share the force-stop deadline so the PID fallback still runs before SIGKILL.
+              const r = await stopJobSccache({ bin: buildEnvSccacheBin, socket: sock, timeoutMs: sccacheStopTimeoutMs(forceStopDeadline) });
+              if (r.stopped) {
+                // Stop acknowledged, but the server may still be draining: wait for it
+                // to exit (bounded by the same deadline) before its dirs are removed.
+                const left = await waitSccacheServersExit(sock, { timeoutMs: sccacheStopTimeoutMs(forceStopDeadline) });
+                if (left.length) {
+                  const killed = killSccacheServersFor(sock);
+                  logger.warn(`[${jobType}] job ${job.jobKey}: per-run sccache server did not exit after --stop-server${killed.length ? `; killed pid ${killed.join(',')}` : ''}`);
+                }
+              } else {
+                // Its socket dir is about to be reaped and it has no idle timeout:
+                // kill the server owned by THIS socket so it can't be stranded.
+                const killed = killSccacheServersFor(sock);
+                logger.warn(`[${jobType}] job ${job.jobKey}: could not stop the per-run sccache server (${r.error ?? 'non-zero exit'})${killed.length ? `; killed pid ${killed.join(',')}` : ''}`);
+              }
+            } else {
+              // Socket gone (harness removed TMPDIR / unlinked it) but a server may still
+              // run with no idle timeout: kill by owner env. Silent when none was started.
+              const killed = killSccacheServersFor(sock);
+              if (killed.length) logger.warn(`[${jobType}] job ${job.jobKey}: per-run sccache socket was missing; killed orphaned server pid ${killed.join(',')}`);
+            }
+          }
+          if (jobBuildDir) {
+            // Async: a large build tree must not block the event loop (lease heartbeats).
+            const dir = jobBuildDir; jobBuildDir = null;
+            try { await rmAsync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
+          }
+          if (jobLiveMarker) { try { rmSync(jobLiveMarker, { force: true }); } catch { /* best effort */ } jobLiveMarker = null; }
+        };
         try {
           try {
             mkdirSync(workerNsDir, { recursive: true });
@@ -15494,6 +15582,36 @@ async function workAgent(req, flags, ctx) {
             if (dir) {
               try { mkdirSync(dir, { recursive: true, mode: 0o700 }); jobTmpDir = dir; } catch { jobTmpDir = null; }
               if (jobTmpDir) ({ path: jobTmpPath, alias: jobTmpAlias } = boundJobTmpPath(jobTmpDir));
+            }
+            // #413: per-job build environment (class-1 dirs under the run dir, shared
+            // class-2 cache paths, class-3 daemons disabled or per-run). Host only.
+            if (buildEnvConf.enabled) {
+              const bdir = jobBuildDirFor({ cwd, resultDir });
+              if (bdir) {
+                try { mkdirSync(bdir, { recursive: true, mode: 0o700 }); jobBuildDir = bdir; } catch { jobBuildDir = null; }
+              }
+              if (jobBuildDir) {
+                // The per-run sccache UDS lives in the (short, aliased) TMPDIR so it
+                // fits AF_UNIX limits; the job's first compile starts the server
+                // INSIDE its sandbox, and the finally below stops it.
+                if (buildEnvSccacheBin && jobTmpPath) jobSccacheSocket = join(jobTmpPath, 'sccache.sock');
+                jobBuildEnv = buildJobEnv(buildEnvConf, { buildDir: jobBuildDir, sccacheSocket: jobSccacheSocket, sccacheBin: buildEnvSccacheBin });
+                try {
+                  mkdirSync(buildEnvLiveDir, { recursive: true });
+                  const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`);
+                  writeFileSync(m, ''); jobLiveMarker = m;
+                  // Record the cache dirs this job will really use (its final env:
+                  // inherited + build + profile/setup), so the sweep caps exactly those.
+                  const finalEnv = { ...process.env, ...jobBuildEnv, ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env), ...sccacheLifecycleEnv(jobBuildEnv) };
+                  const fresh = recordEffectiveCaches(buildEnvCachesDir, effectiveCacheDirs(buildEnvConf, finalEnv, { ephemeralRoots: [jobBuildDir], excludeRoots: [getStateHome()] }));
+                  for (const u of fresh.unmanaged) logger.warn?.(`Build env: shared cache "${u.name}" resolves to ${u.path} (via ${u.source}), outside the host-approved cache paths (root ${buildEnvConf.cacheRoot}) — UNMANAGED: it is not size-capped or swept. Move it under the root or set buildEnv.cacheRoot.`);
+                } catch (e) {
+                  // Fail closed: without a live marker the shared caches are not
+                  // protected from eviction, so run this job WITHOUT the build env.
+                  jobLiveMarker = null; jobBuildEnv = {}; jobSccacheSocket = null;
+                  logger.warn?.(`[nano work] ${jobType} job ${job.jobKey}: build-env live marker failed (${e?.code || e?.message}); running without the per-job build environment`);
+                }
+              }
             }
           }
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
@@ -15521,7 +15639,7 @@ async function workAgent(req, flags, ctx) {
             // #205: record the spawned harness's PID (its process-group leader) in
             // the in-flight job marker so cross-process orphan reclamation can tell
             // a still-running orphaned harness from a genuinely abandoned namespace.
-            onSpawn: (pid) => recordHarnessPid(workerNsDir, job.jobKey, pid),
+            onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); },
             // #202: the supervisor fiber's interruption AbortSignal (a
             // `stop --force`/abort). runAgentJob wires it to killTree the harness
             // process group so an abort CANCELS the work instead of orphaning the
@@ -15541,7 +15659,8 @@ async function workAgent(req, flags, ctx) {
             cwd,
             extraEnv,
             fenceEnv,
-            tmpEnv: jobTmpEnv(jobTmpPath),
+            tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
+            lockedEnv: sccacheLifecycleEnv(jobBuildEnv),
             profileEnv,
             // #283: the provisioning git env — runAgentJob layers it UNDER
             // profile/setup env (minus the credential keys) so the harness's
@@ -16033,6 +16152,9 @@ async function workAgent(req, flags, ctx) {
           runCompleted = !gitFinalizeFailed;
         } finally {
           if (fenceToken) fences.unregister(fenceToken);
+          // #413: stop this job's sccache server (its UDS lives in the TMPDIR, so
+          // BEFORE the TMPDIR goes) and drop the class-1 build dir.
+          await releaseJobBuildEnv();
           // #336: always release the per-job TMPDIR — aborted returns and exceptions
           // skip the success-path cleanup, and --keep-runs retains the workspace.
           if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }
@@ -16149,6 +16271,7 @@ async function workAgent(req, flags, ctx) {
         if (resultDir) { try { rmSync(resultDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(resultDir); }
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
         if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+        await releaseJobBuildEnv();
         const resultVars = sanitizeResultVars(rawResult);
 
         const resultEnvelope = buildResultEnvelope(result, { sandbox, image, git: gitResult, result: rawResult, promptResourceKey });
@@ -16564,6 +16687,7 @@ async function workAgent(req, flags, ctx) {
         if (ghRefreshTimer) clearInterval(ghRefreshTimer);
         if (reaperTimer) clearInterval(reaperTimer);
         if (runDirTimer) clearInterval(runDirTimer);
+        if (buildEnvTimer) clearInterval(buildEnvTimer);
         if (agenticPlane) {
           try { agenticPlane.deregister(`worker stopped (${signal})`); } catch { /* best effort */ }
         }

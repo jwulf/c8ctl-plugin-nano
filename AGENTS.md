@@ -137,6 +137,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   under `<os.tmpdir()>`, falling back to `/tmp` (non-Windows) when that base is itself too
   long; if no candidate alias fits in bytes it fails open and keeps the long path. The
   alias is removed in the job finally.
+- **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the
+  data table `BUILD_ENV_TOOLCHAINS` (`resolveBuildEnvConfig` merges config.json `buildEnv` +
+  `NANO_BUILD_*`): class-1 per-run output under `jobBuildDirFor` (beside the TMPDIR), class-2
+  shared cache paths (LRU-capped by the async, non-overlapping `sweepSharedCaches` on the reap interval, evicting whole package units per `unitDepth`, never single files inside one; files used since
+  the oldest live job — `liveJobsSince` markers under `<state>/build-env/live` — are never
+  evicted), class-3 daemons disabled by env or per-run (sccache on `<job TMPDIR>/sccache.sock`, only on hosts with `/proc` — disabled on macOS/Windows,
+  stopped by `releaseJobBuildEnv` BEFORE the TMPDIR is removed, on every exit path). Layered
+  under profile/setup env. Tests: `build-env.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for
   `--auto` workers (its result is applied solely via `autoWorkerId`). Hand-rolled
   non-activation engine fetches (`withEngineAuthFetch` → reconcile reader, the

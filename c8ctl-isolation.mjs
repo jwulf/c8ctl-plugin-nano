@@ -10,7 +10,7 @@
 // are only reported, never reverted: the operator (or the worker) may change
 // them legitimately while a job runs (`c8ctl use profile`, `c8 upgrade plugin`).
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, linkSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, linkSync, rmSync, copyFileSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -30,9 +30,17 @@ export function jobC8ctlDataDirFor({ resultDir = null } = {}) {
 }
 
 /** Create the (empty) per-job dir and return its env patch; {} when unavailable. */
-export function prepareJobC8ctlDataDir(dir) {
+export function prepareJobC8ctlDataDir(dir, { hostDir = null } = {}) {
   if (!dir) return {};
   try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return {}; }
+  // Plugin discovery: c8ctl finds managed plugins via <dataDir>/plugins.json +
+  // <dataDir>/plugins/node_modules. Give the job a COPY of the registry (its
+  // edits/deletes never reach the host) and a link to the installed plugin code,
+  // so `c8 nano …` still resolves. Credentials/session stay isolated. Best effort.
+  if (hostDir && resolve(hostDir) !== resolve(dir)) {
+    try { if (existsSync(join(hostDir, 'plugins.json'))) copyFileSync(join(hostDir, 'plugins.json'), join(dir, 'plugins.json')); } catch { /* best effort */ }
+    try { if (existsSync(join(hostDir, 'plugins'))) symlinkSync(join(hostDir, 'plugins'), join(dir, 'plugins'), 'dir'); } catch { /* best effort */ }
+  }
   return { C8CTL_DATA_DIR: dir };
 }
 

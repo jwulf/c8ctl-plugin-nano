@@ -16250,6 +16250,12 @@ async function workAgent(req, flags, ctx) {
             try { await rmAsync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
           }
           if (jobLiveMarker) { try { rmSync(jobLiveMarker, { force: true }); } catch { /* best effort */ } jobLiveMarker = null; }
+          // #431: the private c8ctl dir goes on every exit path (aborts/exceptions
+          // skip the resultDir cleanup); result.json is left alone.
+          if (jobC8ctlEnv.C8CTL_DATA_DIR) {
+            const d = jobC8ctlEnv.C8CTL_DATA_DIR;
+            try { await rmAsync(d, { recursive: true, force: true }); } catch { /* best effort */ }
+          }
           // #431: tamper detector — the host's real c8ctl state must be unchanged.
           if (hostC8ctlBefore) {
             const before = hostC8ctlBefore; hostC8ctlBefore = null;
@@ -16280,15 +16286,18 @@ async function workAgent(req, flags, ctx) {
           if (!isContainer) {
             // #431: private, empty c8ctl data dir (reaped with resultDir) + a
             // pre-job fingerprint of the host's real one for the tamper check.
-            jobC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir }));
-            if (!jobC8ctlEnv.C8CTL_DATA_DIR) {
+            // A force-stop/lease-loss during `fences.register` must reach the abort
+            // gate below, never a competing settleJob.fail here.
+            if (abortSignal?.aborted) jobC8ctlEnv = {};
+            else jobC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir }), { hostDir: hostC8ctlDataDir() });
+            if (!abortSignal?.aborted && !jobC8ctlEnv.C8CTL_DATA_DIR) {
               // Fail closed: never hand the harness the host's real c8ctl state.
               const retries = Math.max(1, Number(job.retries) || 1);
               logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
               return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
             }
-            hostC8ctlDir = hostC8ctlDataDir();
-            hostC8ctlBefore = fingerprintC8ctlState(hostC8ctlDir);
+            if (jobC8ctlEnv.C8CTL_DATA_DIR) hostC8ctlDir = hostC8ctlDataDir();
+            if (hostC8ctlDir) hostC8ctlBefore = fingerprintC8ctlState(hostC8ctlDir);
             const dir = jobTmpDirFor({ cwd, resultDir });
             if (dir) {
               try { mkdirSync(dir, { recursive: true, mode: 0o700 }); jobTmpDir = dir; } catch { jobTmpDir = null; }
@@ -16767,7 +16776,8 @@ async function workAgent(req, flags, ctx) {
             try {
               gitResult = finalizeGit({
                 workspaceDir: provisioned.workspaceDir,
-                gitEnv: provisioned.gitEnv,
+                // #431: hooks run by finalization (pre-push tests) see the private dir too.
+                gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 startSha: provisioned.startSha,
                 workingBranch: provisioned.workingBranch,
                 baseBranch: provisioned.baseBranch,

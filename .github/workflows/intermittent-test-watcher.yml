@@ -18,7 +18,7 @@ permissions:
 jobs:
   track:
     if: github.event.workflow_run.conclusion == 'failure'
-    permissions: { actions: read, contents: read, issues: write }
+    permissions: { actions: read, contents: read, issues: write, pull-requests: read }
     uses: nanobpm/nano-bpm/.github/workflows/intermittent-test-watcher.yml@main
     with:
       run-id: ${{ github.event.workflow_run.id }}

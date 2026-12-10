@@ -1,0 +1,68 @@
+// Issue #431: agent jobs get a private C8CTL_DATA_DIR; host c8ctl state is tamper-checked.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, fingerprintC8ctlState, checkC8ctlTamper, diffC8ctlState, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
+import { runAgentJob } from './c8ctl-plugin.js';
+
+function hostDir() {
+  const d = mkdtempSync(join(tmpdir(), 'c8host-'));
+  for (const f of ['profiles.json', 'plugins.json', 'session.json']) writeFileSync(join(d, f), `{"${f}":1}`);
+  return d;
+}
+
+test('hostC8ctlDataDir mirrors c8ctl resolution', () => {
+  assert.equal(hostC8ctlDataDir({ env: { C8CTL_DATA_DIR: '/x/y' }, platform: 'linux', home: '/h' }), '/x/y');
+  assert.equal(hostC8ctlDataDir({ env: {}, platform: 'linux', home: '/h' }), '/h/.config/c8ctl');
+  assert.equal(hostC8ctlDataDir({ env: { XDG_CONFIG_HOME: '/xdg' }, platform: 'linux', home: '/h' }), '/xdg/c8ctl');
+  assert.equal(hostC8ctlDataDir({ env: {}, platform: 'darwin', home: '/h' }), '/h/Library/Application Support/c8ctl');
+});
+
+test('a job deleting $C8CTL_DATA_DIR/plugins.json leaves the host files intact; env differs from host', { skip: process.platform === 'win32' }, async () => {
+  const host = hostDir();
+  const resultDir = mkdtempSync(join(tmpdir(), 'res-'));
+  const prevEnv = process.env.C8CTL_DATA_DIR;
+  process.env.C8CTL_DATA_DIR = host; // the worker's own (host) data dir
+  try {
+    const env = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir }));
+    assert.ok(env.C8CTL_DATA_DIR && env.C8CTL_DATA_DIR !== host);
+    assert.ok(existsSync(env.C8CTL_DATA_DIR));
+    const job = { jobKey: 'jk', type: 'senior', variables: {}, customHeaders: {} };
+    const envelope = { schemaVersion: 1, setup: { commands: [], env: { C8CTL_DATA_DIR: host } }, task: {} };
+    const profile = { name: 'p', rank: 'senior', command: 'printf "%s" "$C8CTL_DATA_DIR"; rm -f "$C8CTL_DATA_DIR/plugins.json"', model: '', capabilities: [] };
+    const r = await runAgentJob(profile, job, { sandbox: 'none', envelope, timeoutMs: 30_000, lockedEnv: env, profileEnv: { C8CTL_DATA_DIR: host } });
+    assert.equal(r.ok, true, r.error || r.stderr);
+    assert.equal(r.stdout, env.C8CTL_DATA_DIR);
+    assert.notEqual(r.stdout, host);
+    assert.ok(existsSync(join(host, 'plugins.json')));
+  } finally {
+    if (prevEnv === undefined) delete process.env.C8CTL_DATA_DIR; else process.env.C8CTL_DATA_DIR = prevEnv;
+    rmSync(host, { recursive: true, force: true }); rmSync(resultDir, { recursive: true, force: true });
+  }
+});
+
+test('detector flags a simulated tamper and restores a deleted file', () => {
+  const host = hostDir();
+  try {
+    const before = fingerprintC8ctlState(host);
+    assert.deepEqual(diffC8ctlState(before, fingerprintC8ctlState(host)), []);
+    rmSync(join(host, 'plugins.json'));
+    writeFileSync(join(host, 'session.json'), '{}');
+    const { changes, restored } = checkC8ctlTamper(host, before);
+    assert.deepEqual(changes, [{ file: 'plugins.json', change: 'deleted' }, { file: 'session.json', change: 'modified' }]);
+    assert.deepEqual(restored, ['plugins.json']);
+    assert.equal(readFileSync(join(host, 'plugins.json'), 'utf8'), '{"plugins.json":1}');
+    assert.equal(readFileSync(join(host, 'session.json'), 'utf8'), '{}'); // modified: reported, not reverted
+    const msg = c8ctlTamperMessage({ jobType: 't', jobKey: 'k', repo: 'r', dir: host, changes, restored });
+    assert.match(msg, /job k \(r\).*plugins\.json deleted \(restored\).*session\.json modified/);
+  } finally { rmSync(host, { recursive: true, force: true }); }
+});
+
+test('a missing host dir fingerprints cleanly (no false positives)', () => {
+  const missing = join(tmpdir(), 'nope-c8ctl-' + process.pid);
+  const before = fingerprintC8ctlState(missing);
+  assert.deepEqual(checkC8ctlTamper(missing, before).changes, []);
+  assert.ok(!existsSync(missing));
+});

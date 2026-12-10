@@ -95,6 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
+import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
@@ -16190,6 +16191,9 @@ async function workAgent(req, flags, ctx) {
         let jobBuildEnv = {};
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
+        let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
+        let hostC8ctlDir = null;
+        let hostC8ctlBefore = null;
         // Idempotent: every exit path (success, abort, exception, preserved run dir).
         const releaseJobBuildEnv = async () => {
           if (jobSccacheSocket) {
@@ -16224,6 +16228,12 @@ async function workAgent(req, flags, ctx) {
             try { await rmAsync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
           }
           if (jobLiveMarker) { try { rmSync(jobLiveMarker, { force: true }); } catch { /* best effort */ } jobLiveMarker = null; }
+          // #431: tamper detector — the host's real c8ctl state must be unchanged.
+          if (hostC8ctlBefore) {
+            const before = hostC8ctlBefore; hostC8ctlBefore = null;
+            const { changes, restored } = checkC8ctlTamper(hostC8ctlDir, before);
+            if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url, dir: hostC8ctlDir, changes, restored }));
+          }
         };
         try {
           try {
@@ -16246,6 +16256,11 @@ async function workAgent(req, flags, ctx) {
           // #336: per-job TMPDIR (host only; a container has its own /tmp), deleted
           // with the job in the finally below.
           if (!isContainer) {
+            // #431: private, empty c8ctl data dir (reaped with resultDir) + a
+            // pre-job fingerprint of the host's real one for the tamper check.
+            jobC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir }));
+            hostC8ctlDir = hostC8ctlDataDir();
+            hostC8ctlBefore = fingerprintC8ctlState(hostC8ctlDir);
             const dir = jobTmpDirFor({ cwd, resultDir });
             if (dir) {
               try { mkdirSync(dir, { recursive: true, mode: 0o700 }); jobTmpDir = dir; } catch { jobTmpDir = null; }
@@ -16328,7 +16343,8 @@ async function workAgent(req, flags, ctx) {
             extraEnv,
             fenceEnv,
             tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
-            lockedEnv: sccacheLifecycleEnv(jobBuildEnv),
+            // #431: locked so a profile/setup env can't point jobs back at the host dir.
+            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv },
             profileEnv,
             // #283: the provisioning git env — runAgentJob layers it UNDER
             // profile/setup env (minus the credential keys) so the harness's

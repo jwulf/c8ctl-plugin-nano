@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
+  readConfigClusterTlsMode, clusterTlsConfigConflict,
   resolveClusterTls, applyEnvPatch, buildClusterTlsArgs, clusterTlsPaths, clusterTlsNodeName,
   parseClusterTlsMode, readCertExpiry, formatCertExpiry, clusterTlsStatusLines, tlsCommand,
   buildNodeEnv, CLUSTER_TLS_ENV, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_KEY_ENV, CLUSTER_TLS_CA_ENV,
@@ -265,3 +266,25 @@ test('lockDownTlsDir only touches managed ca/ and nodes/ subtrees', { skip: proc
     assert.equal(statSync(join(dir, 'ca')).mode & 0o777, 0o700);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+const cfg = (text, env = { NANOBPM_CONFIG: '/c.toml' }) => readConfigClusterTlsMode({ env, read: () => text, cwd: '/' });
+test('toml mtls: reads the mode from a [cluster.mtls] table', () => {
+    assert.equal(cfg('[cluster.mtls]\nmode = "off" # x\n').mode, 'off');
+  });
+test('toml mtls: reads dotted and inline-table forms', () => {
+    assert.equal(cfg('[cluster]\nmtls.mode = "files"\n').mode, 'files');
+    assert.equal(cfg('[cluster]\nmtls = { mode = "off" }\n').mode, 'off');
+  });
+test('toml mtls: ignores other tables and no config', () => {
+    assert.equal(cfg('[other]\nmode = "off"\n').mode, null);
+    assert.equal(readConfigClusterTlsMode({ env: {} }).mode, null);
+  });
+test('toml mtls: NANOBPMN_CONFIG is honoured too', () => {
+    assert.equal(cfg('[cluster.mtls]\nmode="off"', { NANOBPMN_CONFIG: 'c.toml' }).mode, 'off');
+  });
+test('toml mtls: rejects a conflicting mode, accepts a matching one', () => {
+    assert.match(clusterTlsConfigConflict('auto', cfg('[cluster.mtls]\nmode = "off"')), /prefers/);
+    assert.equal(clusterTlsConfigConflict('off', cfg('[cluster.mtls]\nmode = "off"')), null);
+    assert.equal(clusterTlsConfigConflict(null, cfg('[cluster.mtls]\nmode = "off"')), null);
+  });

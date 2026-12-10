@@ -1497,6 +1497,47 @@ export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = ge
   return fail(`cluster TLS mode "files" needs a certificate for every node under ${dir}; missing:\n  ${missing.join('\n  ')}\n${hint}`);
 }
 
+/**
+ * Read `[cluster.mtls].mode` from the server TOML named by NANOBPM_CONFIG /
+ * NANOBPMN_CONFIG. The bundled server prefers that setting over the env, so a
+ * conflicting value would silently override the mode the plugin resolved.
+ * Returns `{ file, mode }` (mode null when absent) or `{ file, error }`.
+ */
+export function readConfigClusterTlsMode({ env = process.env, read = readFileSync, cwd = process.cwd() } = {}) {
+  const raw = (env.NANOBPM_CONFIG ?? env.NANOBPMN_CONFIG ?? '').trim();
+  if (!raw) return { file: null, mode: null };
+  const file = resolvePath(cwd, raw);
+  let text;
+  try { text = String(read(file, 'utf8')); } catch (err) { return { file, error: err?.message || String(err) }; }
+  let table = '';
+  let mode = null;
+  for (const line0 of text.split(/\r?\n/)) {
+    const line = line0.replace(/\s+#.*$/, '').trim();
+    if (!line || line.startsWith('#')) continue;
+    const h = line.match(/^\[\s*([^\]]+?)\s*\]$/);
+    if (h) { table = h[1].replace(/\s+/g, '').replace(/"/g, ''); continue; }
+    const kv = line.match(/^("?[\w.-]+"?(?:\s*\.\s*"?[\w.-]+"?)*)\s*=\s*(.+)$/);
+    if (!kv) continue;
+    const key = [table, kv[1].replace(/\s+/g, '').replace(/"/g, '')].filter(Boolean).join('.');
+    if (key === 'cluster.mtls.mode') mode = kv[2].trim().replace(/^["']|["']$/g, '').toLowerCase();
+    else if (key === 'cluster.mtls') {
+      const m = kv[2].match(/mode\s*=\s*["']?([\w-]+)/);
+      if (m) mode = m[1].toLowerCase();
+    }
+  }
+  return { file, mode };
+}
+
+/** Fail when the server TOML pins a cluster mTLS mode that differs from `mode`. */
+export function clusterTlsConfigConflict(mode, cfg) {
+  if (!mode || !cfg?.file) return null;
+  if (cfg.error) return null;
+  if (cfg.mode && cfg.mode !== mode) {
+    return `cluster TLS: ${cfg.file} sets [cluster.mtls].mode = "${cfg.mode}", which the server prefers over the resolved mode "${mode}"; remove it or pass --cluster-tls ${cfg.mode}`;
+  }
+  return null;
+}
+
 /** Apply a `resolveClusterTls().nodeEnv(id)` patch to a node env (undefined deletes). */
 export function applyEnvPatch(env, patch) {
   for (const [k, v] of Object.entries(patch || {})) {
@@ -2021,6 +2062,11 @@ async function startCluster(req) {
   const clusterTls = resolveClusterTls({ flag: req.clusterTls, nodeCount });
   if (clusterTls.error) {
     logger.error(`Cannot start: ${clusterTls.error}`);
+    process.exit(1);
+  }
+  const tlsConfigConflict = clusterTlsConfigConflict(clusterTls.mode, readConfigClusterTlsMode());
+  if (tlsConfigConflict) {
+    logger.error(`Cannot start: ${tlsConfigConflict}`);
     process.exit(1);
   }
   if (nodeCount === 1 && req.clusterTls !== undefined) {

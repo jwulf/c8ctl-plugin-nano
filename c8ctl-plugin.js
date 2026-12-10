@@ -1520,7 +1520,7 @@ export function readConfigClusterTlsMode({ env = process.env, read = readFileSyn
 // cluster.mtls path throws, so the caller fails CLOSED instead of guessing "absent".
 const TOML_TARGET = ['cluster', 'mtls', 'mode'];
 function parseTomlMtlsMode(text) {
-  let pos = 0;
+  let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0; // tolerate a leading UTF-8 BOM
   let mode = null;
   let table = [];
   const ws = () => { while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos++; };
@@ -1530,9 +1530,23 @@ function parseTomlMtlsMode(text) {
     for (let i = 0; i < n; i++) if (path[i] !== TOML_TARGET[i]) return false;
     return true;
   };
-  const str = () => {
+  const str = (allowMulti = false) => {
     const q = text[pos];
-    if (text.startsWith(q.repeat(3), pos)) err('multi-line string');
+    if (text.startsWith(q.repeat(3), pos)) {
+      if (!allowMulti) err('multi-line string');
+      // Skip a multi-line string that cannot affect the target.
+      pos += 3;
+      for (;;) {
+        if (pos >= text.length) err('unterminated multi-line string');
+        if (q === '"' && text[pos] === '\\') { pos += 2; continue; }
+        if (text.startsWith(q.repeat(3), pos)) {
+          pos += 3;
+          while (text[pos] === q) pos++; // up to two quotes may precede the delimiter
+          return null;
+        }
+        pos++;
+      }
+    }
     pos++;
     let out = '';
     while (pos < text.length && text[pos] !== q) {
@@ -1568,7 +1582,7 @@ function parseTomlMtlsMode(text) {
   const value = (path) => {
     ws();
     const c = text[pos];
-    if (c === '"' || c === "'") return str();
+    if (c === '"' || c === "'") return str(!relevant(path));
     if (c === '{') {
       pos++;
       ws();
@@ -1589,7 +1603,7 @@ function parseTomlMtlsMode(text) {
       let depth = 0;
       while (pos < text.length) {
         const ch = text[pos];
-        if (ch === '"' || ch === "'") { str(); continue; }
+        if (ch === '"' || ch === "'") { str(true); continue; }
         if (ch === '#') { while (pos < text.length && text[pos] !== '\n') pos++; continue; }
         if (ch === '[') depth++;
         if (ch === ']' && --depth === 0) { pos++; return null; }

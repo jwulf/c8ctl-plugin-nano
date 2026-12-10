@@ -311,3 +311,14 @@ test('toml mtls: unparseable config fails closed', () => {
   assert.ok(cfg('[[cluster.mtls]]\nmode="off"').ambiguous);
   assert.equal(cfg('[server]\nport = 8080\n').mode, null);
 });
+
+test('toml mtls: unrelated multi-line strings and a BOM do not make the config ambiguous', () => {
+  for (const t of [
+    '[server]\nbanner = """\nhello "x" \'y\'\n[cluster.mtls]\nmode = "auto"\n"""\n[cluster.mtls]\nmode = "off"\n',
+    "[server]\nbanner = '''\nraw ''\n'''\n[cluster.mtls]\nmode = 'off'\n",
+    'x = ["""a\nb""", 1]\n[cluster.mtls]\nmode = "off"\n',
+    '\uFEFF[cluster.mtls]\nmode = "off"\n',
+  ]) { const r = cfg(t); assert.equal(r.ambiguous, undefined, t); assert.equal(r.mode, 'off', t); }
+  assert.ok(cfg('[cluster.mtls]\nmode = """off"""\n').ambiguous);
+  assert.ok(cfg('[server]\nb = """never closed\n').ambiguous);
+});

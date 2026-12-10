@@ -1425,7 +1425,7 @@ export function parseClusterTlsMode(value) {
  * value `undefined` must be deleted from the node env. `scheme` is the
  * NANOBPMN_NODES URL scheme (`https` in files mode, which refuses plaintext peers).
  */
-export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = getClusterTlsDir(), exists = existsSync } = {}) {
+export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = getClusterTlsDir(), exists = existsSync, cwd = process.cwd() } = {}) {
   const none = { mode: null, source: 'single-node', scheme: 'http', nodeEnv: () => ({}), error: null, dir };
   if (!(nodeCount > 1)) return none;
   const fail = (error) => ({ ...none, mode: undefined, source: null, error });
@@ -1459,9 +1459,9 @@ export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = ge
   const missingFor = (id) => Object.values(nodeFiles(id)).filter((f) => !exists(f));
   const pluginFilesComplete = ids.every((id) => missingFor(id).length === 0);
   const exportedPaths = {
-    cert: env[CLUSTER_TLS_CERT_ENV]?.trim() || null,
-    key: env[CLUSTER_TLS_KEY_ENV]?.trim() || null,
-    ca: env[CLUSTER_TLS_CA_ENV]?.trim() || null,
+    cert: env[CLUSTER_TLS_CERT_ENV]?.trim() ? resolvePath(cwd, env[CLUSTER_TLS_CERT_ENV].trim()) : null,
+    key: env[CLUSTER_TLS_KEY_ENV]?.trim() ? resolvePath(cwd, env[CLUSTER_TLS_KEY_ENV].trim()) : null,
+    ca: env[CLUSTER_TLS_CA_ENV]?.trim() ? resolvePath(cwd, env[CLUSTER_TLS_CA_ENV].trim()) : null,
   };
   const envFilesResult = (setMode) => ({
     ...none, mode: 'files', source: 'env-files', scheme: 'https', exported: exportedPaths,
@@ -1526,14 +1526,30 @@ export function formatCertExpiry(exp) {
   return `${when} (${exp.daysLeft} day(s) left${exp.daysLeft < 30 ? ' — re-issue soon' : ''})`;
 }
 
-/** Restrict generated TLS material: files 0600, dirs 0700 (best effort, non-Windows). */
-function lockDownTlsDir(dir) {
+/**
+ * Restrict generated TLS material: files 0600, dirs 0700 (best effort, non-Windows).
+ * Only the MANAGED subtrees (`ca/`, `nodes/`) are touched, so `tls init --dir .`
+ * never rewrites unrelated files' modes. The root itself is tightened to 0700 only
+ * when it holds nothing but managed entries (a dedicated TLS dir).
+ */
+const CLUSTER_TLS_MANAGED_ENTRIES = ['ca', 'nodes'];
+export function lockDownTlsDir(dir) {
   if (process.platform === 'win32' || !existsSync(dir)) return;
-  try { chmodSync(dir, 0o700); } catch { /* best effort */ }
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    const p = join(dir, entry.name);
-    if (entry.isDirectory()) lockDownTlsDir(p);
-    else if (entry.isFile()) { try { chmodSync(p, 0o600); } catch { /* best effort */ } }
+  const walk = (d) => {
+    try { chmodSync(d, 0o700); } catch { /* best effort */ }
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else if (entry.isFile()) { try { chmodSync(p, 0o600); } catch { /* best effort */ } }
+    }
+  };
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (CLUSTER_TLS_MANAGED_ENTRIES.includes(e.name) && e.isDirectory()) walk(join(dir, e.name));
+  }
+  if (entries.every((e) => CLUSTER_TLS_MANAGED_ENTRIES.includes(e.name))) {
+    try { chmodSync(dir, 0o700); } catch { /* best effort */ }
   }
 }
 

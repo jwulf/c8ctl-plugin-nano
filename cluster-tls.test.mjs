@@ -240,3 +240,28 @@ test('partial export of cert vars fails closed naming the missing vars (flag, en
   // off/auto clear the file vars, so a partial export is irrelevant there
   assert.equal(resolveClusterTls({ flag: 'off', nodeCount: 2, env: { [CLUSTER_TLS_CA_ENV]: '/ca' }, dir }).error, null);
 });
+
+test('exported relative cert paths are persisted absolute (resolved against startup cwd)', () => {
+  const r = resolveClusterTls({ flag: 'files', nodeCount: 2, env: { NANOBPMN_CLUSTER_TLS_CERT: './c.pem', NANOBPMN_CLUSTER_TLS_KEY: 'k.pem', NANOBPMN_CLUSTER_TLS_CA: '/abs/ca.pem' }, dir: '/none', exists: () => false, cwd: '/work/start' });
+  assert.deepEqual(r.exported, { cert: '/work/start/c.pem', key: '/work/start/k.pem', ca: '/abs/ca.pem' });
+});
+
+test('lockDownTlsDir only touches managed ca/ and nodes/ subtrees', { skip: process.platform === 'win32' }, async () => {
+  const { lockDownTlsDir } = await import('./c8ctl-plugin.js');
+  const { mkdtempSync, mkdirSync, writeFileSync, chmodSync, statSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'tls-lock-'));
+  try {
+    chmodSync(dir, 0o755);
+    writeFileSync(join(dir, 'script.sh'), ''); chmodSync(join(dir, 'script.sh'), 0o755);
+    mkdirSync(join(dir, 'other')); chmodSync(join(dir, 'other'), 0o755);
+    mkdirSync(join(dir, 'ca')); writeFileSync(join(dir, 'ca', 'ca.pem'), ''); chmodSync(join(dir, 'ca', 'ca.pem'), 0o644);
+    lockDownTlsDir(dir);
+    assert.equal(statSync(join(dir, 'script.sh')).mode & 0o777, 0o755);
+    assert.equal(statSync(join(dir, 'other')).mode & 0o777, 0o755);
+    assert.equal(statSync(dir).mode & 0o777, 0o755);
+    assert.equal(statSync(join(dir, 'ca', 'ca.pem')).mode & 0o777, 0o600);
+    assert.equal(statSync(join(dir, 'ca')).mode & 0o777, 0o700);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

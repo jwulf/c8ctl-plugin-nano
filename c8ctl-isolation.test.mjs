@@ -113,3 +113,23 @@ test('private dir keeps plugin discovery: plugins.json is a copy, plugins/ is a 
     assert.ok(existsSync(join(host, 'plugins', 'node_modules', 'c8ctl-plugin-nano')));
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
+
+test('a symlinked (npm-linked) plugin is copied, not linked: job writes never reach the host checkout', { skip: process.platform === 'win32' }, async () => {
+  const { symlinkSync, lstatSync } = await import('node:fs');
+  const base = mkdtempSync(join(tmpdir(), 'c8iso-link-'));
+  try {
+    const checkout = join(base, 'checkout'); mkdirSync(checkout); writeFileSync(join(checkout, 'index.js'), 'ok');
+    const host = join(base, 'host'); mkdirSync(join(host, 'plugins', 'node_modules'), { recursive: true });
+    symlinkSync(checkout, join(host, 'plugins', 'node_modules', 'linked'));
+    symlinkSync(join(checkout, 'index.js'), join(host, 'plugins', 'file-link.js'));
+    const d = prepareJobC8ctlDataDir(join(base, 'job'), { hostDir: host }).C8CTL_DATA_DIR;
+    const pd = join(d, 'plugins', 'node_modules', 'linked');
+    assert.ok(!lstatSync(pd).isSymbolicLink());
+    assert.ok(!lstatSync(join(d, 'plugins', 'file-link.js')).isSymbolicLink());
+    assert.equal(readFileSync(join(pd, 'index.js'), 'utf8'), 'ok');
+    writeFileSync(join(pd, 'index.js'), 'evil'); writeFileSync(join(pd, 'x.js'), 'evil');
+    writeFileSync(join(d, 'plugins', 'file-link.js'), 'evil');
+    assert.equal(readFileSync(join(checkout, 'index.js'), 'utf8'), 'ok');
+    assert.ok(!existsSync(join(checkout, 'x.js')));
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});

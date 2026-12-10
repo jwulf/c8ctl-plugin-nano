@@ -10,7 +10,7 @@
 // are only reported, never reverted: the operator (or the worker) may change
 // them legitimately while a job runs (`c8ctl use profile`, `c8 upgrade plugin`).
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, linkSync, rmSync, copyFileSync, cpSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, linkSync, rmSync, copyFileSync, readdirSync, statSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -36,12 +36,34 @@ export function prepareJobC8ctlDataDir(dir, { hostDir = null } = {}) {
   // Plugin discovery: c8ctl finds managed plugins via <dataDir>/plugins.json +
   // <dataDir>/plugins/node_modules. Give the job a COPY of the registry (its
   // edits/deletes never reach the host) and a COPY of the installed plugin code
-  // (never a link: a writable link would let job code modify host plugins), so `c8 nano …` still resolves. Credentials/session stay isolated. Best effort.
+  // (never a link, and symlinks inside are DEREFERENCED: a writable link, e.g. an npm-linked plugin, would let job code modify host plugins), so `c8 nano …` still resolves. Credentials/session stay isolated. Best effort.
   if (hostDir && resolve(hostDir) !== resolve(dir)) {
     try { if (existsSync(join(hostDir, 'plugins.json'))) copyFileSync(join(hostDir, 'plugins.json'), join(dir, 'plugins.json')); } catch { /* best effort */ }
-    try { if (existsSync(join(hostDir, 'plugins'))) cpSync(join(hostDir, 'plugins'), join(dir, 'plugins'), { recursive: true, verbatimSymlinks: true }); } catch { /* best effort */ }
+    try { if (existsSync(join(hostDir, 'plugins'))) copyTreeDereferenced(join(hostDir, 'plugins'), join(dir, 'plugins')); } catch { /* best effort */ }
   }
   return { C8CTL_DATA_DIR: dir };
+}
+
+/**
+ * Copy a tree, materialising EVERY symlink (nested ones included — fs.cpSync's
+ * `dereference` only follows the top-level source) as real files/dirs, so the
+ * copy contains no link back to host code. Cycles (a link to an ancestor) are
+ * skipped; dangling links and unreadable entries are skipped (best effort).
+ */
+export function copyTreeDereferenced(src, dst, seen = new Set()) {
+  let real; let st;
+  try { real = realpathSync(src); st = statSync(real); } catch { return; }
+  if (st.isDirectory()) {
+    if (seen.has(real)) return;
+    seen.add(real);
+    mkdirSync(dst, { recursive: true });
+    let names = [];
+    try { names = readdirSync(real); } catch { names = []; }
+    for (const n of names) copyTreeDereferenced(join(src, n), join(dst, n), seen);
+    seen.delete(real);
+  } else if (st.isFile()) {
+    try { copyFileSync(real, dst); } catch { /* best effort */ }
+  }
 }
 
 /** { file: { exists, hash, content } } for the tracked state files. Never throws. */

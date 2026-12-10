@@ -205,3 +205,26 @@ test('status lines for auto/off/single-node/legacy state', () => {
   assert.equal(formatCertExpiry({ validTo: new Date(0), daysLeft: -1 }), '1970-01-01T00:00:00.000Z (EXPIRED)');
   assert.match(readCertExpiry('/nonexistent/x.pem').error, /missing/);
 });
+
+test('files mode (flag or env) prefers exported cert vars over plugin files and sets the mode', () => {
+  const ex = { [CLUSTER_TLS_CERT_ENV]: '/c', [CLUSTER_TLS_KEY_ENV]: '/k', [CLUSTER_TLS_CA_ENV]: '/ca' };
+  // flag files, no plugin files: exported material is used (no failure)
+  const a = resolveClusterTls({ flag: 'files', nodeCount: 2, env: { ...ex, [CLUSTER_TLS_ENV]: 'off' }, dir: tmp() });
+  assert.equal(a.error, null);
+  assert.equal(a.source, 'env-files');
+  assert.deepEqual(a.nodeEnv(0), { [CLUSTER_TLS_ENV]: 'files' });
+  assert.deepEqual(a.exported, { cert: '/c', key: '/k', ca: '/ca' });
+  // env files + plugin files present: exported identity is NOT substituted
+  const dir = tmp();
+  seedFiles(dir, 2);
+  const b = resolveClusterTls({ nodeCount: 2, env: { ...ex, [CLUSTER_TLS_ENV]: 'files' }, dir });
+  assert.equal(b.source, 'env-files');
+  assert.equal(b.nodeEnv(1)[CLUSTER_TLS_CERT_ENV], undefined);
+});
+
+test('status reports expiry for exported cert/CA paths persisted in state', () => {
+  const lines = clusterTlsStatusLines({ clusterTls: { mode: 'files', source: 'env-files', dir: null, exported: { cert: '/nope/c.pem', ca: '/nope/ca.pem' } }, nodes: [{ id: 0 }, { id: 1 }] });
+  assert.match(lines[0], /exported/);
+  assert.match(lines[1], /CA .*expires unknown \(missing\)/);
+  assert.match(lines[2], /cert .*expires unknown \(missing\)/);
+});

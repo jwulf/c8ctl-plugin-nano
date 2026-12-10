@@ -1453,6 +1453,15 @@ export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = ge
   const ids = Array.from({ length: nodeCount }, (_, i) => i);
   const missingFor = (id) => Object.values(nodeFiles(id)).filter((f) => !exists(f));
   const pluginFilesComplete = ids.every((id) => missingFor(id).length === 0);
+  const exportedPaths = {
+    cert: env[CLUSTER_TLS_CERT_ENV]?.trim() || null,
+    key: env[CLUSTER_TLS_KEY_ENV]?.trim() || null,
+    ca: env[CLUSTER_TLS_CA_ENV]?.trim() || null,
+  };
+  const envFilesResult = (setMode) => ({
+    ...none, mode: 'files', source: 'env-files', scheme: 'https', exported: exportedPaths,
+    nodeEnv: () => (setMode ? { [CLUSTER_TLS_ENV]: 'files' } : {}),
+  });
   const clearFiles = { [CLUSTER_TLS_CERT_ENV]: undefined, [CLUSTER_TLS_KEY_ENV]: undefined, [CLUSTER_TLS_CA_ENV]: undefined };
 
   if (requested === 'off' || requested === 'auto') {
@@ -1461,7 +1470,7 @@ export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = ge
   if (!requested) {
     if (exportedFiles) {
       // The user's own exported files: passed through unchanged to every node.
-      return { ...none, mode: 'files', source: 'env-files', scheme: 'https', nodeEnv: () => ({}) };
+      return envFilesResult(false);
     }
     if (pluginFilesComplete) {
       return { ...none, mode: 'files', source: 'tls-dir', scheme: 'https', nodeEnv: (id) => ({ [CLUSTER_TLS_ENV]: 'files', ...nodeFiles(id) }) };
@@ -1469,12 +1478,12 @@ export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = ge
     // auto is the server default: nothing to set beyond the cluster secret.
     return { ...none, mode: 'auto', source: 'default', nodeEnv: () => ({}) };
   }
-  // requested === 'files'
+  // requested === 'files': the user's exported material wins over plugin files
+  // (never silently substitute another identity/CA), and the files mode is set
+  // explicitly so the flag overrides an inherited auto/off.
+  if (exportedFiles) return envFilesResult(true);
   if (pluginFilesComplete) {
     return { ...none, mode: 'files', source, scheme: 'https', nodeEnv: (id) => ({ [CLUSTER_TLS_ENV]: 'files', ...nodeFiles(id) }) };
-  }
-  if (exportedFiles && source === 'env') {
-    return { ...none, mode: 'files', source: 'env-files', scheme: 'https', nodeEnv: () => ({}) };
   }
   const missing = ids.flatMap((id) => missingFor(id));
   const hint = !exists(clusterTlsPaths(dir).ca)
@@ -2101,7 +2110,7 @@ async function startCluster(req) {
     basePort,
     consoleProfile,
     clusterTls: clusterTls.mode
-      ? { mode: clusterTls.mode, source: clusterTls.source, dir: clusterTls.source === 'tls-dir' || clusterTls.mode === 'files' ? clusterTls.dir : null }
+      ? { mode: clusterTls.mode, source: clusterTls.source, dir: clusterTls.mode === 'files' && clusterTls.source !== 'env-files' ? clusterTls.dir : null, ...(clusterTls.exported ? { exported: clusterTls.exported } : {}) }
       : null,
     nodes,
   };
@@ -2309,7 +2318,13 @@ export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
   if (!tls?.mode) return ['  cluster TLS: unknown (cluster started by an older plugin)'];
   if (tls.mode === 'off') return ['  cluster TLS: off (plaintext peer traffic)'];
   if (tls.mode === 'auto') return ['  cluster TLS: auto (mTLS from the cluster secret; in-memory 7-day node certificates, rotated by the server)'];
-  if (!tls.dir || tls.source === 'env-files') return [`  cluster TLS: files (exported ${CLUSTER_TLS_CERT_ENV}/KEY/CA)`];
+  if (tls.source === 'env-files' || !tls.dir) {
+    const lines = [`  cluster TLS: files (exported ${CLUSTER_TLS_CERT_ENV}/KEY/CA)`];
+    const ex = tls.exported || {};
+    if (ex.ca) lines.push(`    CA        expires ${formatCertExpiry(readCertExpiry(ex.ca, { now }))}`);
+    if (ex.cert) lines.push(`    cert      expires ${formatCertExpiry(readCertExpiry(ex.cert, { now }))}`);
+    return lines;
+  }
   const lines = [`  cluster TLS: files (${tls.dir})`];
   const ca = clusterTlsPaths(tls.dir).ca;
   lines.push(`    CA        expires ${formatCertExpiry(readCertExpiry(ca, { now }))}`);

@@ -73,14 +73,13 @@ test('restore never clobbers a file recreated after the fingerprint', () => {
     writeFileSync(join(host, 'profiles.json'), 'old');
     const before = fingerprintC8ctlState(host);
     rmSync(join(host, 'profiles.json'));
-    const realExists = before['profiles.json'];
-    // Simulate a concurrent recreate between the post-job read and the publish.
-    const after = { ...before, 'profiles.json': { exists: false, hash: null, content: null } };
-    writeFileSync(join(host, 'profiles.json'), 'newer');
-    const changes = diffC8ctlState(before, after);
-    assert.equal(changes[0].change, 'deleted');
-    assert.ok(realExists.exists);
-    const { restored } = checkC8ctlTamper(host, before);
+    // Recreate INSIDE the window between the post-job fingerprint and the publish.
+    let hooked = 0;
+    const { changes, restored } = checkC8ctlTamper(host, before, {
+      _beforePublish: (f) => { hooked++; writeFileSync(join(host, f), 'newer'); },
+    });
+    assert.equal(hooked, 1);
+    assert.deepEqual(changes, [{ file: 'profiles.json', change: 'deleted' }]);
     assert.deepEqual(restored, []);
     assert.equal(readFileSync(join(host, 'profiles.json'), 'utf8'), 'newer');
   } finally { rmSync(host, { recursive: true, force: true }); }

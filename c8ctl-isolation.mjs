@@ -67,7 +67,7 @@ export function diffC8ctlState(before, after) {
  * Compare the host dir against a pre-job snapshot; restore deleted files and
  * return { changes, restored }. Best effort, never throws.
  */
-export function checkC8ctlTamper(dir, before, { restore = true } = {}) {
+export function checkC8ctlTamper(dir, before, { restore = true, _beforePublish } = {}) {
   if (!dir || !before) return { changes: [], restored: [] };
   const changes = diffC8ctlState(before, fingerprintC8ctlState(dir, { files: Object.keys(before) }));
   const restored = [];
@@ -80,6 +80,7 @@ export function checkC8ctlTamper(dir, before, { restore = true } = {}) {
         writeFileSync(tmp, before[c.file].content, { mode: 0o600 });
         // Publish only if still absent: link() fails with EEXIST rather than
         // clobbering a file recreated concurrently after the fingerprint.
+        if (_beforePublish) _beforePublish(c.file); // test seam: race window
         try { linkSync(tmp, p); restored.push(c.file); } finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
       } catch { /* reported as not restored */ }
     }

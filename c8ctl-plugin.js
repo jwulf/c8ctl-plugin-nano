@@ -1375,7 +1375,8 @@ const CLUSTER_TLS_NODE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 
 /** The cluster TLS material dir: explicit > config `clusterTlsDir` > `<stateHome>/cluster-tls`. */
 export function getClusterTlsDir(explicit = null, cfg = null) {
-  const pick = explicit || (cfg ?? safeReadConfig()).clusterTlsDir;
+  const raw = explicit || (cfg ?? safeReadConfig()).clusterTlsDir;
+  const pick = typeof raw === 'string' ? raw.trim() : raw;
   if (pick) {
     const p = expandHome(String(pick));
     return isAbsolute(p) ? p : resolvePath(process.cwd(), p);
@@ -1513,7 +1514,15 @@ export function readConfigClusterTlsMode({ env = process.env, read = readFileSyn
   try { text = String(read(file, 'utf8')); } catch (err) { return { file, error: err?.message || String(err) }; }
   let parsed;
   try { parsed = parseTomlMtlsMode(text); } catch (err) { return { file, mode: null, ambiguous: err?.message || String(err) }; }
-  return { file, mode: parsed };
+  // The server takes `[cluster.mtls] cert/key/ca` over the NANOBPMN_CLUSTER_TLS_* env
+  // whenever the section selects files mode (`mode = "files"` or `enabled = true`)
+  // and names any path; record them so `nano status` reads the certificate in use.
+  const p = parsed.paths;
+  const pathsApply = parsed.mode === 'files' && (parsed.explicitFiles) && (p.cert || p.key || p.ca);
+  const paths = pathsApply
+    ? { cert: p.cert ? resolvePath(cwd, p.cert) : null, key: p.key ? resolvePath(cwd, p.key) : null, ca: p.ca ? resolvePath(cwd, p.ca) : null }
+    : null;
+  return { file, mode: parsed.mode, ...(paths ? { paths } : {}) };
 }
 
 // Minimal structural TOML reader for `cluster.mtls.mode`: quoted/bare dotted keys,
@@ -1525,6 +1534,7 @@ function parseTomlMtlsMode(text) {
   let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0; // tolerate a leading UTF-8 BOM
   let mode = null;
   let enabled = false;
+  const paths = {};
   let table = [];
   const ws = () => { while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos++; };
   const err = (m) => { throw new Error(`unsupported TOML near offset ${pos}: ${m}`); };
@@ -1638,6 +1648,11 @@ function parseTomlMtlsMode(text) {
       if (!(v instanceof String)) err('cluster.mtls.mode is not a string');
       mode = String(v).trim().toLowerCase();
     }
+    if (path.length === 3 && path[0] === 'cluster' && path[1] === 'mtls' && ['cert', 'key', 'ca'].includes(path[2])) {
+      if (!(v instanceof String)) err(`cluster.mtls.${path[2]} is not a string`);
+      const t = String(v).trim();
+      if (t) paths[path[2]] = t;
+    }
     if (path.length === 3 && path[0] === 'cluster' && path[1] === 'mtls' && path[2] === 'enabled') {
       if (typeof v === 'string' && v === 'true') enabled = true;
       else if (!(typeof v === 'string' && v === 'false')) err('cluster.mtls.enabled is not a boolean');
@@ -1667,9 +1682,28 @@ function parseTomlMtlsMode(text) {
   // The server treats `enabled = true` as mode "files" and refuses it next to auto/off.
   if (enabled) {
     if (mode && mode !== 'files') err(`cluster.mtls.enabled = true conflicts with mode "${mode}"`);
-    return 'files';
+    return { mode: 'files', explicitFiles: true, paths };
   }
-  return mode;
+  return { mode, explicitFiles: mode === 'files', paths };
+}
+
+/**
+ * The certificate files the server actually loads for local node `id`, with the
+ * server's startup precedence: `[cluster.mtls] cert/key/ca` from the TOML (when it
+ * selects files mode) > exported NANOBPMN_CLUSTER_TLS_CERT/KEY/CA > plugin files.
+ * `tls` is a `resolveClusterTls()` result or the recorded state; `cfg` a
+ * `readConfigClusterTlsMode()` result (or the recorded `tls.toml`).
+ * Returns `{ source, cert, key, ca }` or null outside files mode.
+ */
+export function effectiveClusterTlsPaths(tls, id, cfg = tls?.toml ?? null) {
+  if (tls?.mode !== 'files') return null;
+  if (cfg?.paths) return { source: 'toml', file: cfg.file ?? null, ...cfg.paths };
+  if (tls.source === 'env-files' || !tls.dir) {
+    const ex = tls.exported || {};
+    return { source: 'env-files', cert: ex.cert ?? null, key: ex.key ?? null, ca: ex.ca ?? null };
+  }
+  const p = clusterTlsPaths(tls.dir, clusterTlsNodeName(id));
+  return { source: 'tls-dir', cert: p.cert, key: p.key, ca: p.ca };
 }
 
 /** Fail when the server TOML pins a cluster mTLS mode that differs from `mode`. */
@@ -1746,6 +1780,7 @@ export function lockDownTlsDir(dir) {
  * Throws on bad input. Pure (paths only), so it is unit-tested.
  */
 export function buildClusterTlsArgs(action, { dir, node, san, days } = {}) {
+  if (typeof node === 'string') node = node.trim();
   const p = clusterTlsPaths(dir, action === 'issue' ? node : null);
   if (action === 'init') return { args: ['cluster-tls', 'init', '--out', p.caDir], outDir: p.caDir };
   if (action !== 'issue') throw new Error(`unknown tls subcommand "${action}" (expected init|issue)`);
@@ -2211,7 +2246,8 @@ async function startCluster(req) {
     logger.error(`Cannot start: ${clusterTls.error}`);
     process.exit(1);
   }
-  const tlsConfigConflict = clusterTlsConfigConflict(clusterTls.mode, readConfigClusterTlsMode());
+  const tlsConfig = readConfigClusterTlsMode();
+  const tlsConfigConflict = clusterTlsConfigConflict(clusterTls.mode, tlsConfig);
   if (tlsConfigConflict) {
     logger.error(`Cannot start: ${tlsConfigConflict}`);
     process.exit(1);
@@ -2324,7 +2360,7 @@ async function startCluster(req) {
     basePort,
     consoleProfile,
     clusterTls: clusterTls.mode
-      ? { mode: clusterTls.mode, source: clusterTls.source, dir: clusterTls.mode === 'files' && clusterTls.source !== 'env-files' ? clusterTls.dir : null, ...(clusterTls.exported ? { exported: clusterTls.exported } : {}) }
+      ? { mode: clusterTls.mode, source: clusterTls.source, dir: clusterTls.mode === 'files' && clusterTls.source !== 'env-files' ? clusterTls.dir : null, ...(clusterTls.exported ? { exported: clusterTls.exported } : {}), ...(clusterTls.mode === 'files' && tlsConfig.paths ? { toml: { file: tlsConfig.file, paths: tlsConfig.paths } } : {}) }
       : null,
     nodes,
   };
@@ -2532,11 +2568,14 @@ export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
   if (!tls?.mode) return ['  cluster TLS: unknown (cluster started by an older plugin)'];
   if (tls.mode === 'off') return ['  cluster TLS: off (plaintext peer traffic)'];
   if (tls.mode === 'auto') return ['  cluster TLS: auto (mTLS from the cluster secret; in-memory 7-day node certificates, rotated by the server)'];
-  if (tls.source === 'env-files' || !tls.dir) {
-    const lines = [`  cluster TLS: files (exported ${CLUSTER_TLS_CERT_ENV}/KEY/CA)`];
-    const ex = tls.exported || {};
-    if (ex.ca) lines.push(`    CA        expires ${formatCertExpiry(readCertExpiry(ex.ca, { now }))}`);
-    if (ex.cert) lines.push(`    cert      expires ${formatCertExpiry(readCertExpiry(ex.cert, { now }))}`);
+  const shared = effectiveClusterTlsPaths(tls, state.nodes[0]?.id ?? 0);
+  if (shared && shared.source !== 'tls-dir') {
+    // One certificate for every node (TOML or exported env): report it once.
+    const lines = [shared.source === 'toml'
+      ? `  cluster TLS: files ([cluster.mtls] in ${shared.file})`
+      : `  cluster TLS: files (exported ${CLUSTER_TLS_CERT_ENV}/KEY/CA)`];
+    if (shared.ca) lines.push(`    CA        expires ${formatCertExpiry(readCertExpiry(shared.ca, { now }))}`);
+    if (shared.cert) lines.push(`    cert      expires ${formatCertExpiry(readCertExpiry(shared.cert, { now }))}`);
     return lines;
   }
   const lines = [`  cluster TLS: files (${tls.dir})`];
@@ -2544,7 +2583,7 @@ export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
   lines.push(`    CA        expires ${formatCertExpiry(readCertExpiry(ca, { now }))}`);
   for (const n of state.nodes) {
     const name = clusterTlsNodeName(n.id);
-    lines.push(`    ${name.padEnd(8)}  expires ${formatCertExpiry(readCertExpiry(clusterTlsPaths(tls.dir, name).cert, { now }))}`);
+    lines.push(`    ${name.padEnd(8)}  expires ${formatCertExpiry(readCertExpiry(effectiveClusterTlsPaths(tls, n.id).cert, { now }))}`);
   }
   return lines;
 }

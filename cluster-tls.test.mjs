@@ -2,12 +2,12 @@
 // the `nano status` cluster TLS line.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  readConfigClusterTlsMode, clusterTlsConfigConflict,
+  readConfigClusterTlsMode, clusterTlsConfigConflict, effectiveClusterTlsPaths,
   resolveClusterTls, applyEnvPatch, buildClusterTlsArgs, clusterTlsPaths, clusterTlsNodeName,
   parseClusterTlsMode, readCertExpiry, formatCertExpiry, clusterTlsStatusLines, tlsCommand,
   buildNodeEnv, CLUSTER_TLS_ENV, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_KEY_ENV, CLUSTER_TLS_CA_ENV,
@@ -347,4 +347,40 @@ test('toml mtls: enabled = true means files mode', () => {
   assert.ok(cfg('[cluster.mtls]\nmode = files').ambiguous);
   assert.match(clusterTlsConfigConflict('auto', cfg('[cluster.mtls]\nenabled = true')), /prefers/);
   assert.equal(clusterTlsConfigConflict('files', cfg('[cluster.mtls]\nenabled = true')), null);
+});
+
+test('status reports the TOML [cluster.mtls] certificate the server uses, not the plugin files', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tls-toml-'));
+  try {
+    const mk = (file, days) => {
+      mkdirSync(join(file, '..'), { recursive: true });
+      const r = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes',
+        '-keyout', `${file}.k`, '-out', file, '-days', String(days), '-subj', '/CN=t'], { encoding: 'utf-8' });
+      assert.equal(r.status, 0, r.stderr);
+    };
+    mk(clusterTlsPaths(dir, 'node-0').cert, 3000);
+    mk(join(dir, 'other', 'node.pem'), 5);
+    const toml = '[cluster.mtls]\nmode = "files "\ncert = " other/node.pem\\n"\nkey = "other/node.pem.k"\nca = "other/node.pem"\n';
+    const c = readConfigClusterTlsMode({ env: { NANOBPM_CONFIG: ' /c.toml\n' }, read: () => toml, cwd: dir });
+    assert.equal(c.mode, 'files');
+    assert.equal(c.paths.cert, join(dir, 'other', 'node.pem'));
+    const tls = { mode: 'files', source: 'tls-dir', dir, toml: { file: c.file, paths: c.paths } };
+    assert.equal(effectiveClusterTlsPaths(tls, 0).cert, join(dir, 'other', 'node.pem'));
+    assert.equal(effectiveClusterTlsPaths({ ...tls, toml: undefined }, 0).cert, clusterTlsPaths(dir, 'node-0').cert);
+    const lines = clusterTlsStatusLines({ clusterTls: tls, nodes: [{ id: 0 }, { id: 1 }] });
+    assert.match(lines[0], /\[cluster\.mtls\]/);
+    assert.match(lines.join('\n'), /cert .*re-issue soon/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('toml paths are ignored unless the section selects files mode', () => {
+  assert.equal(cfg('[cluster.mtls]\ncert = "a.pem"\n').paths, undefined);
+  assert.equal(cfg('[cluster.mtls]\nenabled = true\ncert = "/a.pem"\nkey = "/k"\nca = "/c"\n').paths.cert, '/a.pem');
+  assert.throws(() => { const r = cfg('[cluster.mtls]\nmode = "files"\ncert = 1\n'); if (r.ambiguous) throw new Error(r.ambiguous); });
+});
+
+test('surrounding whitespace never rejects a valid value', () => {
+  assert.equal(cfg('[cluster.mtls]\nmode = " Off\\t"\n').mode, 'off');
+  assert.equal(buildClusterTlsArgs('issue', { dir: '/d', node: ' node-1\n' }).outDir, join('/d', 'nodes', 'node-1'));
+  assert.equal(resolveClusterTls({ nodeCount: 2, env: { NANOBPMN_CLUSTER_TLS: ' off\n' }, dir: '/x', exists: () => false }).mode, 'off');
 });

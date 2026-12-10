@@ -1445,7 +1445,12 @@ export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = ge
       source = 'env';
     }
   }
-  const exportedFiles = CLUSTER_TLS_FILE_ENVS.some((k) => typeof env[k] === 'string' && env[k].trim());
+  const setFileEnvs = CLUSTER_TLS_FILE_ENVS.filter((k) => typeof env[k] === 'string' && env[k].trim());
+  const exportedFiles = setFileEnvs.length === CLUSTER_TLS_FILE_ENVS.length;
+  if (setFileEnvs.length > 0 && !exportedFiles && requested !== 'off' && requested !== 'auto') {
+    const unset = CLUSTER_TLS_FILE_ENVS.filter((k) => !setFileEnvs.includes(k));
+    return fail(`cluster TLS: ${setFileEnvs.join(', ')} exported but ${unset.join(', ')} not; export all of ${CLUSTER_TLS_FILE_ENVS.join(', ')} or none`);
+  }
   const nodeFiles = (id) => {
     const p = clusterTlsPaths(dir, clusterTlsNodeName(id));
     return { [CLUSTER_TLS_CERT_ENV]: p.cert, [CLUSTER_TLS_KEY_ENV]: p.key, [CLUSTER_TLS_CA_ENV]: p.ca };

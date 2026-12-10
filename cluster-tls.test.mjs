@@ -99,7 +99,7 @@ test('exported NANOBPMN_CLUSTER_TLS is honoured; an unknown value is an error', 
 });
 
 test('exported cert vars are passed through as files mode with https peers', () => {
-  const r = resolveClusterTls({ nodeCount: 2, env: { [CLUSTER_TLS_CERT_ENV]: '/c', [CLUSTER_TLS_KEY_ENV]: '/k' }, dir: tmp() });
+  const r = resolveClusterTls({ nodeCount: 2, env: { [CLUSTER_TLS_CERT_ENV]: '/c', [CLUSTER_TLS_KEY_ENV]: '/k', [CLUSTER_TLS_CA_ENV]: '/ca' }, dir: tmp() });
   assert.equal(r.mode, 'files');
   assert.equal(r.source, 'env-files');
   assert.equal(r.scheme, 'https');
@@ -227,4 +227,16 @@ test('status reports expiry for exported cert/CA paths persisted in state', () =
   assert.match(lines[0], /exported/);
   assert.match(lines[1], /CA .*expires unknown \(missing\)/);
   assert.match(lines[2], /cert .*expires unknown \(missing\)/);
+});
+
+test('partial export of cert vars fails closed naming the missing vars (flag, env and unrequested)', () => {
+  const dir = tmp();
+  seedFiles(dir, 2);
+  for (const extra of [{ flag: 'files' }, { env: { [CLUSTER_TLS_ENV]: 'files' } }, {}]) {
+    const env = { [CLUSTER_TLS_CA_ENV]: '/ca', ...(extra.env || {}) };
+    const r = resolveClusterTls({ flag: extra.flag, nodeCount: 2, env, dir });
+    assert.match(r.error, new RegExp(`${CLUSTER_TLS_CERT_ENV}, ${CLUSTER_TLS_KEY_ENV} not`));
+  }
+  // off/auto clear the file vars, so a partial export is irrelevant there
+  assert.equal(resolveClusterTls({ flag: 'off', nodeCount: 2, env: { [CLUSTER_TLS_CA_ENV]: '/ca' }, dir }).error, null);
 });

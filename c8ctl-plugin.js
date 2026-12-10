@@ -15719,7 +15719,22 @@ async function workAgent(req, flags, ctx) {
         // answers the job; no workspace, git, AgentInstance, result nudge or
         // empty-job guard. The task prompt is the decision document.
         if (roleProtocol === 'decide') {
-          const settlement = await runDecideJob(profile, job, {
+          // #431: decision runs are host subprocesses too — same private
+          // C8CTL_DATA_DIR + tamper check, failing closed when it can't be made.
+          let decideDir = null;
+          try { mkdirSync(workerNsDir, { recursive: true }); decideDir = mkdtempSync(join(workerNsDir, 'res-')); liveRunDirs.add(decideDir); } catch { decideDir = null; }
+          const decideC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir: decideDir }));
+          if (!decideC8ctlEnv.C8CTL_DATA_DIR) {
+            if (decideDir) { try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(decideDir); }
+            const retries = Math.max(1, Number(job.retries) || 1);
+            logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
+            return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+          }
+          const decideHostDir = hostC8ctlDataDir();
+          const decideHostBefore = fingerprintC8ctlState(decideHostDir);
+          let settlement;
+          try {
+          settlement = await runDecideJob(profile, job, {
             envelope,
             args: effectiveArgs,
             env: {
@@ -15727,6 +15742,7 @@ async function workAgent(req, flags, ctx) {
               ...normalizeEnvMap(profileEnv),
               ...normalizeEnvMap(envelope?.setup?.env),
               ...resolved,
+              ...decideC8ctlEnv,
             },
             timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
             idleTimeoutMs: effectiveIdleTimeoutMs,
@@ -15735,6 +15751,12 @@ async function workAgent(req, flags, ctx) {
             logger,
             logPrefix: `[${jobType}] job ${job.jobKey}`,
           });
+          } finally {
+            const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
+            if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
+            try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ }
+            liveRunDirs.delete(decideDir);
+          }
           if (settlement.kind === 'aborted') return;
           if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
           return settleJob.fail(settlement.fail);
@@ -16232,7 +16254,7 @@ async function workAgent(req, flags, ctx) {
           if (hostC8ctlBefore) {
             const before = hostC8ctlBefore; hostC8ctlBefore = null;
             const { changes, restored } = checkC8ctlTamper(hostC8ctlDir, before);
-            if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url, dir: hostC8ctlDir, changes, restored }));
+            if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: hostC8ctlDir, changes, restored }));
           }
         };
         try {
@@ -16259,6 +16281,12 @@ async function workAgent(req, flags, ctx) {
             // #431: private, empty c8ctl data dir (reaped with resultDir) + a
             // pre-job fingerprint of the host's real one for the tamper check.
             jobC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir }));
+            if (!jobC8ctlEnv.C8CTL_DATA_DIR) {
+              // Fail closed: never hand the harness the host's real c8ctl state.
+              const retries = Math.max(1, Number(job.retries) || 1);
+              logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
+              return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+            }
             hostC8ctlDir = hostC8ctlDataDir();
             hostC8ctlBefore = fingerprintC8ctlState(hostC8ctlDir);
             const dir = jobTmpDirFor({ cwd, resultDir });
@@ -16337,7 +16365,8 @@ async function workAgent(req, flags, ctx) {
             sandbox,
             image,
             runId,
-            secretEnv: resolved,
+            // #431: a secretRef named C8CTL_DATA_DIR must not undo isolation.
+            secretEnv: { ...resolved, ...jobC8ctlEnv },
             passThroughSecretNames: names,
             cwd,
             extraEnv,

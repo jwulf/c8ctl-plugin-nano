@@ -10,7 +10,7 @@
 // are only reported, never reverted: the operator (or the worker) may change
 // them legitimately while a job runs (`c8ctl use profile`, `c8 upgrade plugin`).
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync, linkSync, rmSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -78,8 +78,9 @@ export function checkC8ctlTamper(dir, before, { restore = true } = {}) {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
         const p = join(dir, c.file); const tmp = `${p}.nano-restore-${process.pid}`;
         writeFileSync(tmp, before[c.file].content, { mode: 0o600 });
-        renameSync(tmp, p);
-        restored.push(c.file);
+        // Publish only if still absent: link() fails with EEXIST rather than
+        // clobbering a file recreated concurrently after the fingerprint.
+        try { linkSync(tmp, p); restored.push(c.file); } finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
       } catch { /* reported as not restored */ }
     }
   }

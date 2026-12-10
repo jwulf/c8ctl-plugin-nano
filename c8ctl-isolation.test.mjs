@@ -66,3 +66,30 @@ test('a missing host dir fingerprints cleanly (no false positives)', () => {
   assert.deepEqual(checkC8ctlTamper(missing, before).changes, []);
   assert.ok(!existsSync(missing));
 });
+
+test('restore never clobbers a file recreated after the fingerprint', () => {
+  const host = mkdtempSync(join(tmpdir(), 'c8iso-race-'));
+  try {
+    writeFileSync(join(host, 'profiles.json'), 'old');
+    const before = fingerprintC8ctlState(host);
+    rmSync(join(host, 'profiles.json'));
+    const realExists = before['profiles.json'];
+    // Simulate a concurrent recreate between the post-job read and the publish.
+    const after = { ...before, 'profiles.json': { exists: false, hash: null, content: null } };
+    writeFileSync(join(host, 'profiles.json'), 'newer');
+    const changes = diffC8ctlState(before, after);
+    assert.equal(changes[0].change, 'deleted');
+    assert.ok(realExists.exists);
+    const { restored } = checkC8ctlTamper(host, before);
+    assert.deepEqual(restored, []);
+    assert.equal(readFileSync(join(host, 'profiles.json'), 'utf8'), 'newer');
+  } finally { rmSync(host, { recursive: true, force: true }); }
+});
+
+test('prepareJobC8ctlDataDir returns no patch when the dir cannot be created (caller sheds)', () => {
+  const base = mkdtempSync(join(tmpdir(), 'c8iso-ro-'));
+  try {
+    writeFileSync(join(base, 'file'), 'x');
+    assert.deepEqual(prepareJobC8ctlDataDir(join(base, 'file', 'c8ctl-data')), {});
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});

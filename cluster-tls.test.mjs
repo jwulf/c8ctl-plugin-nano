@@ -280,8 +280,11 @@ test('toml mtls: ignores other tables and no config', () => {
     assert.equal(cfg('[other]\nmode = "off"\n').mode, null);
     assert.equal(readConfigClusterTlsMode({ env: {} }).mode, null);
   });
-test('toml mtls: NANOBPMN_CONFIG is honoured too', () => {
-    assert.equal(cfg('[cluster.mtls]\nmode="off"', { NANOBPMN_CONFIG: 'c.toml' }).mode, 'off');
+test('toml mtls: NANOBPMN_CONFIG (YAML runtime config) is not read as TOML', () => {
+    const r = cfg('server:\n  port: 8080\n', { NANOBPMN_CONFIG: 'c.yaml' });
+    assert.equal(r.file, null);
+    assert.equal(r.mode, null);
+    assert.equal(clusterTlsConfigConflict('auto', r), null);
   });
 test('toml mtls: rejects a conflicting mode, accepts a matching one', () => {
     assert.match(clusterTlsConfigConflict('auto', cfg('[cluster.mtls]\nmode = "off"')), /prefers/);
@@ -321,4 +324,23 @@ test('toml mtls: unrelated multi-line strings and a BOM do not make the config a
   ]) { const r = cfg(t); assert.equal(r.ambiguous, undefined, t); assert.equal(r.mode, 'off', t); }
   assert.ok(cfg('[cluster.mtls]\nmode = """off"""\n').ambiguous);
   assert.ok(cfg('[server]\nb = """never closed\n').ambiguous);
+});
+
+test('toml mtls: basic-string escapes in table names and keys are decoded', () => {
+  assert.equal(cfg('["cl\\u0075ster".mtls]\nmode = "off"').mode, 'off');
+  assert.equal(cfg('[cluster."\\U0000006dtls"]\n"mo\\u0064e" = "off"').mode, 'off');
+  assert.equal(cfg('[cluster.mtls]\nmode = "o\\u0066f"').mode, 'off');
+  assert.ok(cfg('["cl\\q"]\nx = 1').ambiguous);
+});
+
+test('toml mtls: enabled = true means files mode', () => {
+  assert.equal(cfg('[cluster.mtls]\nenabled = true\ncert="a"\nkey="b"\nca="c"').mode, 'files');
+  assert.equal(cfg('cluster.mtls.enabled = true').mode, 'files');
+  assert.equal(cfg('[cluster]\nmtls = { enabled = true }').mode, 'files');
+  assert.equal(cfg('[cluster.mtls]\nenabled = false').mode, null);
+  assert.equal(cfg('[cluster.mtls]\nenabled = true\nmode = "files"').mode, 'files');
+  assert.ok(cfg('[cluster.mtls]\nenabled = true\nmode = "off"').ambiguous);
+  assert.ok(cfg('[cluster.mtls]\nenabled = "yes"').ambiguous);
+  assert.match(clusterTlsConfigConflict('auto', cfg('[cluster.mtls]\nenabled = true')), /prefers/);
+  assert.equal(clusterTlsConfigConflict('files', cfg('[cluster.mtls]\nenabled = true')), null);
 });

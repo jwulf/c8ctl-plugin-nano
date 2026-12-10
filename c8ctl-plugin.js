@@ -1498,13 +1498,15 @@ export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = ge
 }
 
 /**
- * Read `[cluster.mtls].mode` from the server TOML named by NANOBPM_CONFIG /
- * NANOBPMN_CONFIG. The bundled server prefers that setting over the env, so a
+ * Read the effective `[cluster.mtls]` mode (`mode`, or `enabled = true` → files)
+ * from the server TOML named by NANOBPM_CONFIG. The bundled server prefers that setting over the env, so a
  * conflicting value would silently override the mode the plugin resolved.
  * Returns `{ file, mode }` (mode null when absent) or `{ file, error }`.
  */
 export function readConfigClusterTlsMode({ env = process.env, read = readFileSync, cwd = process.cwd() } = {}) {
-  const raw = (env.NANOBPM_CONFIG ?? env.NANOBPMN_CONFIG ?? '').trim();
+  // Only NANOBPM_CONFIG names the TOML security config; NANOBPMN_CONFIG is the
+  // server's YAML runtime config and must not be parsed as TOML.
+  const raw = (env.NANOBPM_CONFIG ?? '').trim();
   if (!raw) return { file: null, mode: null };
   const file = resolvePath(cwd, raw);
   let text;
@@ -1522,6 +1524,7 @@ const TOML_TARGET = ['cluster', 'mtls', 'mode'];
 function parseTomlMtlsMode(text) {
   let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0; // tolerate a leading UTF-8 BOM
   let mode = null;
+  let enabled = false;
   let table = [];
   const ws = () => { while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos++; };
   const err = (m) => { throw new Error(`unsupported TOML near offset ${pos}: ${m}`); };
@@ -1551,7 +1554,19 @@ function parseTomlMtlsMode(text) {
     let out = '';
     while (pos < text.length && text[pos] !== q) {
       if (text[pos] === '\n') err('unterminated string');
-      if (q === '"' && text[pos] === '\\') { out += text[pos + 1]; pos += 2; continue; }
+      if (q === '"' && text[pos] === '\\') {
+        const e = text[pos + 1];
+        const simple = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', e: '\x1b', '"': '"', '\\': '\\' };
+        if (e in simple) { out += simple[e]; pos += 2; continue; }
+        const len = e === 'u' ? 4 : e === 'U' ? 8 : e === 'x' ? 2 : 0;
+        const hex = len ? text.slice(pos + 2, pos + 2 + len) : '';
+        if (!len || !new RegExp(`^[0-9A-Fa-f]{${len}}$`).test(hex)) err('bad string escape');
+        const cp = parseInt(hex, 16);
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) err('bad unicode escape');
+        out += String.fromCodePoint(cp);
+        pos += 2 + len;
+        continue;
+      }
       out += text[pos++];
     }
     if (text[pos] !== q) err('unterminated string');
@@ -1621,6 +1636,10 @@ function parseTomlMtlsMode(text) {
       if (typeof v !== 'string') err('cluster.mtls.mode is not a string');
       mode = v.trim().toLowerCase();
     }
+    if (path.length === 3 && path[0] === 'cluster' && path[1] === 'mtls' && path[2] === 'enabled') {
+      if (v === 'true') enabled = true;
+      else if (v !== 'false') err('cluster.mtls.enabled is not a boolean');
+    }
   }
   while (pos < text.length) {
     ws();
@@ -1642,6 +1661,11 @@ function parseTomlMtlsMode(text) {
     ws(); if (text[pos] !== '=') err('expected ='); pos++;
     assign(k, value(k));
     skipLineEnd();
+  }
+  // The server treats `enabled = true` as mode "files" and refuses it next to auto/off.
+  if (enabled) {
+    if (mode && mode !== 'files') err(`cluster.mtls.enabled = true conflicts with mode "${mode}"`);
+    return 'files';
   }
   return mode;
 }

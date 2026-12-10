@@ -94,33 +94,42 @@ const ALLOWED = {
 };
 const ALWAYS_DENIED = new Set(['auth', 'secret', 'variable', 'ssh-key', 'gpg-key', 'release', 'workflow', 'extension', 'ext', 'alias', 'config', 'codespace', 'cs', 'gist', 'attestation', 'cache', 'ruleset', 'org', 'project', 'label', 'repo', 'browse', 'status', 'copilot', 'agent-task']);
 
-/** Split argv into { flags: [{name, value, raw[]}], positionals, unknownValue } using a value-flag table. */
+/**
+ * Split argv into { flags: [{name, value, raw[]}], positionals, items } using a value-flag table.
+ * `items` keeps the original order ({flag} | {pos, raw}) so argv can be rebuilt value-aware.
+ * Short clusters are walked like gh/pflag does: boolean shorts until the first value-taking
+ * one, which consumes the rest of the token (or the next token) as its value.
+ */
 export function parseArgs(tokens, valueFlags) {
   const vf = new Set(valueFlags);
-  const flags = []; const positionals = [];
+  const flags = []; const positionals = []; const items = [];
+  const addFlag = (f) => { flags.push(f); items.push({ flag: f, raw: f.raw }); };
   for (let i = 0; i < tokens.length; i++) {
     const t = tokens[i];
-    if (t === '--') { positionals.push(...tokens.slice(i + 1)); break; }
+    if (t === '--') { const rest = tokens.slice(i + 1); positionals.push(...rest); items.push({ pos: true, raw: tokens.slice(i) }); break; }
     if (t.startsWith('--')) {
       const eq = t.indexOf('=');
-      if (eq > 0) { flags.push({ name: t.slice(0, eq), value: t.slice(eq + 1), raw: [t] }); continue; }
-      if (vf.has(t)) { flags.push({ name: t, value: tokens[i + 1], raw: [t, tokens[i + 1]] }); i++; continue; }
-      flags.push({ name: t, value: true, raw: [t] }); continue;
+      if (eq > 0) { addFlag({ name: t.slice(0, eq), value: t.slice(eq + 1), raw: [t] }); continue; }
+      if (vf.has(t)) { addFlag({ name: t, value: tokens[i + 1], raw: tokens.slice(i, i + 2) }); i++; continue; }
+      addFlag({ name: t, value: true, raw: [t] }); continue;
     }
     if (t.startsWith('-') && t.length > 1) {
-      const short = t.slice(0, 2);
-      if (vf.has(short)) {
-        if (t.length > 2) flags.push({ name: short, value: t.slice(2).replace(/^=/, ''), raw: [t] });
-        else { flags.push({ name: short, value: tokens[i + 1], raw: [t, tokens[i + 1]] }); i++; }
-        continue;
+      const chars = t.slice(1);
+      for (let j = 0; j < chars.length; j++) {
+        const name = `-${chars[j]}`;
+        if (vf.has(name)) {
+          const attached = chars.slice(j + 1);
+          if (attached.length) addFlag({ name, value: attached.replace(/^=/, ''), raw: [`${name}${attached}`] });
+          else { addFlag({ name, value: tokens[i + 1], raw: tokens.slice(i + 1, i + 2).length ? [name, tokens[i + 1]] : [name] }); i++; }
+          break;
+        }
+        addFlag({ name, value: true, raw: [name] });
       }
-      // combined boolean shorts (-ab) — expand to names
-      for (const c of t.slice(1)) flags.push({ name: `-${c}`, value: true, raw: [t] });
       continue;
     }
-    positionals.push(t);
+    positionals.push(t); items.push({ pos: true, raw: [t] });
   }
-  return { flags, positionals };
+  return { flags, positionals, items };
 }
 
 const flagValues = (flags, ...names) => flags.filter((f) => names.includes(f.name)).map((f) => f.value);
@@ -160,9 +169,10 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   const kind = typeof sub === 'string' ? table[sub] : undefined;
   if (!kind) return deny(`gh ${cmd} ${sub ?? ''}`.trim() + `: not in the broker allowlist${cmd === 'pr' || cmd === 'issue' ? ` (${SUPERVISOR_OWNS})` : ''}`);
   const key = `${cmd} ${sub}`;
-  const { flags, positionals } = parseArgs(rest0, [...VALUE_FLAGS.common, ...(VALUE_FLAGS[key] || [])]);
+  const { flags, positionals, items } = parseArgs(rest0, [...VALUE_FLAGS.common, ...(VALUE_FLAGS[key] || [])]);
   for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
-  if (hasFlag(flags, '-w', '--web', '-e', '--editor')) return deny('interactive/browser flags (--web/--editor) are not available through the broker');
+  // -w/-e are --web/--editor only where they are boolean (run list: --workflow/--event take values).
+  if (hasFlag(flags, '--web', '--editor') || flags.some((f) => (f.name === '-w' || f.name === '-e') && f.value === true)) return deny('interactive/browser flags (--web/--editor) are not available through the broker');
   const fileRef = hostFileRefs(flags);
   if (fileRef) return deny(`${fileRef}: file arguments must be piped on stdin ('-'); the shim inlines readable files automatically`);
 
@@ -189,15 +199,26 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     if (bad) return deny(`the current directory has a remote outside this job's scope (${bad}); pass -R <owner/repo> explicitly`);
     repo = remotes[0];
   }
-  // Always execute with an explicit -R (strip the agent's own repo flags) so the
-  // real gh can never resolve a different repo than the one we checked.
-  const stripped = stripRepoFlags(rest0);
-  let out = [cmd, sub, ...stripped, '-R', repo];
+  // Always execute with an explicit -R (strip the agent's own repo flags, value-aware) so
+  // the real gh can never resolve a different repo than the one we checked. URL selectors
+  // carry their own repo (gh gives it precedence over -R): validate + rewrite to a number.
+  const rewritten = [];
+  for (const it of items) {
+    if (it.flag) { if (it.flag.name === '-R' || it.flag.name === '--repo') continue; rewritten.push(...it.raw); continue; }
+    const conv = it.raw.map((p) => (p === '--' ? p : urlSelector(p)));
+    const bad = conv.find((c) => c && c.error);
+    if (bad) return deny(bad.error);
+    const badRepo = conv.find((c) => c && typeof c === 'object' && c.repo !== repo);
+    if (badRepo) return deny(`selector ${badRepo.raw} names a repository outside the checked one (${repo})`);
+    rewritten.push(...conv.map((c, k) => (c && typeof c === 'object' ? c.number : it.raw[k])));
+  }
+  const selPositionals = positionals.map((p) => { const c = urlSelector(p); return c && typeof c === 'object' ? c.number : p; });
+  let out = [cmd, sub, ...rewritten, '-R', repo];
   const selectorCmds = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment', 'pr review', 'pr edit']);
   if (selectorCmds.has(key) && positionals.length === 0) {
     // `-R` makes gh require an explicit selector; default to the agent's branch.
     if (!ctx.cwdBranch) return deny(`gh ${key}: pass a PR number/branch (cannot infer it from the current directory)`);
-    out = [cmd, sub, ctx.cwdBranch, ...stripped, '-R', repo];
+    out = [cmd, sub, ctx.cwdBranch, ...rewritten, '-R', repo];
   }
   if (key === 'pr review') {
     if (hasFlag(flags, '-a', '--approve', '-r', '--request-changes')) return deny(`gh pr review --approve/--request-changes: ${SUPERVISOR_OWNS}; use --comment`);
@@ -207,16 +228,16 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     if (scope.branches.length === 0) return deny(`gh pr create: this job has no known working branch; ${SUPERVISOR_OWNS}`);
     const heads = flagValues(flags, '-H', '--head');
     let head = heads.length ? String(heads[heads.length - 1]) : ctx.cwdBranch;
-    if (head && head.includes(':')) head = head.split(':').pop();
+    if (head && head.includes(':')) return deny(`gh pr create: owner-qualified head '${head}' is not brokered (its fork/owner cannot be verified); use the bare branch name`);
     if (!head || !scope.branches.includes(head)) return deny(`gh pr create: head '${head || '(unknown)'}' is not this job's branch (${scope.branches.join(', ')})`);
     if (!heads.length) out = [...out, '--head', head];
   }
   if (key === 'pr edit') {
     if (scope.branches.length === 0) return deny(`gh pr edit: this job has no known working branch; ${SUPERVISOR_OWNS}`);
-    const sel = positionals[0] ?? ctx.cwdBranch;
+    const sel = selPositionals[0] ?? ctx.cwdBranch;
     if (sel && scope.branches.includes(sel)) return { allow: true, kind, reason: 'pr edit on own branch', repo, argv: out };
-    if (sel && /^#?\d+$|\/pull\/\d+/.test(sel)) {
-      const num = /(\d+)$/.exec(sel.replace(/\/$/, ''))?.[1];
+    if (sel && /^#?\d+$/.test(sel)) {
+      const num = /(\d+)$/.exec(sel)?.[1];
       return { allow: true, kind, reason: 'pr edit (head verified by broker)', repo, argv: out, needsPrHeadCheck: { number: num, branches: scope.branches } };
     }
     return deny(`gh pr edit: '${sel ?? '(none)'}' is not this job's PR/branch (${scope.branches.join(', ')})`);
@@ -224,16 +245,19 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   return { allow: true, kind, reason: `${key} in scope`, repo, argv: out };
 }
 
-function stripRepoFlags(tokens) {
-  const out = [];
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i];
-    if (t === '--') { out.push(...tokens.slice(i)); break; }
-    if (t === '-R' || t === '--repo') { i++; continue; }
-    if (t.startsWith('--repo=') || (t.startsWith('-R') && t.length > 2)) continue;
-    out.push(t);
-  }
-  return out;
+/**
+ * A positional that is a URL selector → { repo, number, raw } (gh resolves the repo from it,
+ * ignoring -R), { error } for any other URL shape, null for non-URL positionals.
+ */
+function urlSelector(p) {
+  if (typeof p !== 'string' || !/^[a-z][a-z0-9+.-]*:\/\/|^(www\.)?github\.com\//i.test(p)) return null;
+  let u; try { u = new URL(/:\/\//.test(p) ? p : `https://${p}`); } catch { return { error: `selector ${p}: unparseable URL` }; }
+  if (!/^https?:$/.test(u.protocol) || !/^(www\.)?github\.com$/i.test(u.hostname)) return { error: `selector ${p}: only github.com URLs are brokered` };
+  const m = /^\/([^/]+)\/([^/]+)\/(?:issues|pull)\/(\d+)(?:\/.*)?$/.exec(u.pathname);
+  if (!m) return { error: `selector ${p}: only .../issues/<n> or .../pull/<n> URLs are brokered; pass the number` };
+  const repo = normalizeRepo(`${m[1]}/${m[2]}`);
+  if (!repo) return { error: `selector ${p}: unparseable repository` };
+  return { repo, number: m[3], raw: p };
 }
 
 const API_WRITE_ALLOW = [
@@ -280,8 +304,10 @@ function evaluateApi(tokens, scope, ctx) {
     if (q.length !== 1) return deny('gh api graphql: exactly one inline query= field is required');
     if (q[0].typed && /^query=@/.test(q[0].v)) return deny('gh api graphql: the query must be inline (no @file)');
     if (hasFlag(flags, '--input')) return deny('gh api graphql: --input is not allowed (mutations cannot be verified)');
-    const body = q[0].v.slice('query='.length).replace(/#[^\n]*/g, '');
-    if (/\bmutation\b|\bsubscription\b/i.test(body)) return deny(`gh api graphql mutations: ${SUPERVISOR_OWNS}`);
+    // Conservative: scan the ORIGINAL document (no comment stripping, which a string or
+    // CR-terminated comment could defeat). Any occurrence of the keywords is refused.
+    const body = q[0].v.slice('query='.length);
+    if (/mutation|subscription/i.test(body)) return deny(`gh api graphql mutations: ${SUPERVISOR_OWNS}`);
     return { allow: true, kind: 'read', reason: 'graphql query', repo: null, argv: ['api', ...rest] };
   }
   const m = /^repos\/([^/]+)\/([^/]+)(\/|$)/.exec(path);
@@ -291,8 +317,10 @@ function evaluateApi(tokens, scope, ctx) {
   if (method === 'GET' || method === 'HEAD') return { allow: true, kind: 'read', reason: 'api GET in scope', repo: repo || ctxRepo, argv: ['api', ...rest] };
   if (method === 'POST' && API_WRITE_ALLOW.some((re) => re.test(path))) {
     if (/\/reviews$/.test(path)) {
-      const ev = fields.find((f) => /^event=/.test(f.v));
-      if (!ev || ev.v !== 'event=COMMENT') return deny(`gh api reviews: only event=COMMENT reviews are brokered (${SUPERVISOR_OWNS})`);
+      // --input would replace the request body (fields then go to the query string).
+      if (hasFlag(flags, '--input')) return deny(`gh api reviews: --input is not allowed (the review event cannot be verified; ${SUPERVISOR_OWNS})`);
+      const ev = fields.filter((f) => /^event=/.test(f.v));
+      if (ev.length !== 1 || ev[0].v !== 'event=COMMENT') return deny(`gh api reviews: only event=COMMENT reviews are brokered (${SUPERVISOR_OWNS})`);
     }
     return { allow: true, kind: 'write', reason: 'api allowlisted write', repo, argv: ['api', ...rest] };
   }
@@ -337,13 +365,19 @@ const redactArgv = (argv) => argv.map((a) => (a.length > 120 ? `${a.slice(0, 117
 export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, _spawn = spawn, _cwdContext = cwdContext }) {
   try { rmSync(socketPath, { force: true }); } catch { /* fresh */ }
   const children = new Set();
+  const sockets = new Set();
+  let closing = false;
   const tag = `[gh-broker] job ${audit.jobKey ?? '-'} (eik ${audit.elementInstanceKey ?? '-'})`;
   const server = createServer((sock) => {
+    if (closing) { sock.destroy(); return; }
+    sockets.add(sock);
+    sock.on('close', () => sockets.delete(sock));
     let buf = ''; let started = false;
     const send = (o) => { try { sock.write(`${JSON.stringify(o)}\n`); } catch { /* gone */ } };
     const finish = (code, err) => { if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
     sock.on('error', () => {});
-    sock.on('data', async (chunk) => {
+    sock.on('data', (chunk) => { handle(chunk).catch((e) => { try { finish(2, `gh broker: internal error (${e?.message})`); } catch { /* gone */ } }); });
+    const handle = async (chunk) => {
       if (started) return;
       buf += chunk.toString('utf8');
       if (buf.length > 8 * 1024 * 1024) { started = true; return finish(2, 'gh broker: request too large'); }
@@ -351,11 +385,17 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if (nl < 0) return;
       started = true;
       let req; try { req = JSON.parse(buf.slice(0, nl)); } catch { return finish(2, 'gh broker: malformed request'); }
-      const argv = Array.isArray(req.argv) ? req.argv.map(String) : [];
-      const ctx = { env: { GH_REPO: req.env?.GH_REPO || undefined, GH_HOST: req.env?.GH_HOST || undefined }, ..._cwdContext(req.cwd, roots) };
+      if (!req || typeof req !== 'object' || Array.isArray(req)) return finish(2, 'gh broker: malformed request');
+      if (!Array.isArray(req.argv) || req.argv.some((a) => typeof a !== 'string')) return finish(2, 'gh broker: malformed request (argv must be an array of strings)');
+      const reqEnv = req.env && typeof req.env === 'object' && !Array.isArray(req.env) ? req.env : {};
+      const envStr = (v) => (typeof v === 'string' && v ? v : undefined);
+      if ((req.cwd != null && typeof req.cwd !== 'string') || (req.stdin != null && typeof req.stdin !== 'string')) return finish(2, 'gh broker: malformed request');
+      const argv = req.argv;
+      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ..._cwdContext(req.cwd, roots) };
       const decision = evaluateGhPolicy(argv, scope, ctx);
       if (decision.allow && decision.needsPrHeadCheck) {
-        const head = await ghPrHead(_spawn, ghBin, env, decision.repo, decision.needsPrHeadCheck.number);
+        const head = await ghPrHead(_spawn, ghBin, env, decision.repo, decision.needsPrHeadCheck.number, { children, timeoutMs: Math.min(timeoutMs, 30_000) });
+        if (closing) return finish(1, 'gh (nano broker): the job has ended');
         if (!head || !decision.needsPrHeadCheck.branches.includes(head)) Object.assign(decision, { allow: false, reason: `gh pr edit: PR #${decision.needsPrHeadCheck.number} head '${head || '?'}' is not this job's branch` });
       }
       if (!decision.allow) {
@@ -365,6 +405,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv)}`);
       const runEnv = { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: env.NO_COLOR ?? '1' };
       delete runEnv.GH_REPO; delete runEnv.GH_HOST; delete runEnv[GH_BROKER_SOCKET_ENV];
+      if (closing) return finish(1, 'gh (nano broker): the job has ended');
       let child;
       try { child = _spawn(ghBin, decision.argv, { cwd: ctx.cwd || defaultCwd || undefined, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
       children.add(child);
@@ -374,14 +415,16 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       child.on('error', (e) => { clearTimeout(timer); children.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); });
       child.on('close', (code, signal) => { clearTimeout(timer); children.delete(child); finish(code ?? (signal ? 128 : 1)); });
       child.stdin.on('error', () => {});
-      try { child.stdin.end(req.stdin ? Buffer.from(String(req.stdin), 'base64') : undefined); } catch { /* closed */ }
-    });
+      try { child.stdin.end(req.stdin ? Buffer.from(req.stdin, 'base64') : undefined); } catch { /* closed */ }
+    };
   });
   await new Promise((res, rej) => { server.once('error', rej); server.listen(socketPath, () => { server.off('error', rej); res(); }); });
   try { chmodSync(socketPath, 0o600); } catch { /* best effort */ }
   return {
     socketPath,
     close: () => new Promise((res) => {
+      closing = true;
+      for (const so of sockets) { try { so.destroy(); } catch { /* gone */ } }
       for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
       server.close(() => res());
       try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
@@ -390,13 +433,16 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   };
 }
 
-function ghPrHead(_spawn, ghBin, env, repo, number) {
+function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), timeoutMs = 30_000 } = {}) {
   return new Promise((res) => {
     let out = '';
     let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'headRefName', '-q', '.headRefName'], { env: { ...env, GH_PROMPT_DISABLED: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
+    children.add(c);
+    const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
+    const done = (v) => { clearTimeout(timer); children.delete(c); res(v); };
     c.stdout.on('data', (d) => { out += d; });
-    c.on('error', () => res(null));
-    c.on('close', (code) => res(code === 0 ? out.trim() : null));
+    c.on('error', () => done(null));
+    c.on('close', (code) => done(code === 0 ? out.trim() : null));
   });
 }
 

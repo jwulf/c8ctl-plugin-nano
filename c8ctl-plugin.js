@@ -5195,6 +5195,8 @@ function normalizeTaskEnvelope(customHeaders, variables, opts = {}) {
     recoveryWindowMs: coerceInt(task.recoveryWindowMs, undefined),
     allowPr: coerceBool(task.allowPr, false),
     prBase: str(task.prBase),
+    // #433: extra repositories in the job's gh broker scope (strings only).
+    repos: Array.isArray(task.repos) ? task.repos.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim()) : undefined,
   };
 
   return env;
@@ -16330,6 +16332,9 @@ async function workAgent(req, flags, ctx) {
                   const socketPath = join(jobTmpPath, 'ghb.sock');
                   ghBroker = await startGhBroker({
                     socketPath, scope, roots: [cwd, jobTmpDir, resultDir].filter(Boolean), defaultCwd: cwd, logger,
+                    // The worker-only gh env carries the job's resolved repo credential
+                    // (secrets/authRef/gh cache) so the broker acts as the same identity.
+                    env: repoToken ? { ...process.env, GH_TOKEN: repoToken } : process.env,
                     audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';

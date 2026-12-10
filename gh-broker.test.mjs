@@ -36,6 +36,10 @@ const ALLOW = [
   [['pr', 'edit', 'feat/x', '--title', 't']],
   [['run', 'view', '99', '--log-failed']],
   [['run', 'list', '-b', 'feat/x']],
+  [['run', 'list', '-w', 'ci.yml']],
+  [['run', 'list', '-e', 'push']],
+  [['issue', 'view', 'https://github.com/acme/app/issues/3']],
+  [['pr', 'edit', 'https://github.com/acme/app/pull/3', '-t', 'x']],
   [['api', 'repos/acme/app/issues/433/comments', '--paginate', '--jq', '.[]']],
   [['api', '/repos/{owner}/{repo}/pulls/1']],
   [['api', 'https://api.github.com/repos/acme/app/pulls']],
@@ -67,7 +71,25 @@ const DENY = [
   [['pr', 'review', '12', '--approve'], /comment/],
   [['pr', 'review', '12', '-a'], /comment/],
   [['pr', 'create', '--head', 'main', '-t', 't', '-b', 'b'], /not this job's branch/],
-  [['pr', 'create', '--head', 'acme:other', '-t', 't', '-b', 'b'], /not this job's branch/],
+  [['pr', 'create', '--head', 'acme:other', '-t', 't', '-b', 'b'], /owner-qualified/],
+  [['pr', 'create', '--head', 'other-user:feat/x', '-t', 't', '-b', 'b'], /owner-qualified/],
+  // review round 1 (#434): value-taking shorts inside clusters
+  [['api', 'repos/acme/app/issues/1/comments', '-iFbody=@/etc/passwd'], /@file/],
+  [['api', 'repos/acme/app/issues/1/comments', '-iF', 'body=@/etc/passwd'], /@file/],
+  [['issue', 'comment', '1', '-xF/etc/passwd'], /stdin/],
+  // URL selectors carry their own repo
+  [['issue', 'comment', 'https://github.com/other/repo/issues/1', '-b', 'x'], /outside the checked/],
+  [['pr', 'view', 'https://github.com/other/repo/pull/1'], /outside the checked/],
+  [['pr', 'edit', 'https://github.com/other/repo/pull/1', '-t', 'x'], /outside the checked/],
+  [['pr', 'view', 'https://evil.com/acme/app/pull/1'], /only github.com/],
+  [['pr', 'view', 'https://github.com/acme/app/commit/abc'], /only \.\.\./],
+  // GraphQL keyword hidden behind '#' in a string / CR-terminated comment
+  [['api', 'graphql', '-f', 'query=query { a(x:"#") } mutation M { deleteRepository(input:{}) { clientMutationId } }'], /mutation/],
+  [['api', 'graphql', '-f', 'query=# c\rmutation M { x }'], /mutation/],
+  // --input body could carry APPROVE
+  [['api', 'repos/acme/app/pulls/3/reviews', '-f', 'event=COMMENT', '--input', '-'], /--input/],
+  [['api', 'repos/acme/app/pulls/3/reviews', '-f', 'event=COMMENT', '-f', 'event=APPROVE'], /COMMENT/],
+  [['pr', 'view', '1', '-w'], /web/],
   [['pr', 'edit', 'other-branch', '-t', 'x'], /not this job's/],
   [['issue', 'view', '1', '-R', 'other/repo'], /outside this job's scope/],
   [['issue', 'view', '1', '--repo=other/repo'], /outside this job's scope/],
@@ -130,6 +152,22 @@ test('pr edit by number needs a broker head check', () => {
   const d = pol(['pr', 'edit', '12', '-t', 'x']);
   assert.equal(d.allow, true);
   assert.deepEqual(d.needsPrHeadCheck, { number: '12', branches: ['feat/x'] });
+});
+
+test('value-aware repo stripping keeps body values verbatim', () => {
+  const d = pol(['issue', 'comment', '1', '--body', '--repo=notes', '-R', 'acme/app']);
+  assert.equal(d.allow, true, d.reason);
+  assert.deepEqual(d.argv, ['issue', 'comment', '1', '--body', '--repo=notes', '-R', 'acme/app']);
+  const c = pol(['issue', 'comment', '1', '-b', '-R']);
+  assert.deepEqual(c.argv, ['issue', 'comment', '1', '-b', '-R', '-R', 'acme/app']);
+});
+
+test('URL selectors are rewritten to numbers; pr edit by URL needs a head check', () => {
+  const d = pol(['issue', 'view', 'https://github.com/acme/app/issues/3']);
+  assert.deepEqual(d.argv, ['issue', 'view', '3', '-R', 'acme/app']);
+  const e = pol(['pr', 'edit', 'https://github.com/acme/app/pull/3', '-t', 'x']);
+  assert.equal(e.needsPrHeadCheck?.number, '3');
+  assert.deepEqual(e.argv, ['pr', 'edit', '3', '-t', 'x', '-R', 'acme/app']);
 });
 
 test('pr create with no known job branch is refused', () => {
@@ -208,4 +246,18 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     await broker.close();
     rmSync(sockDir, { recursive: true, force: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('broker answers malformed frames (null / non-string argv) instead of crashing; close() drops open sockets', { skip: !posix }, async () => {
+  const { connect } = await import('node:net');
+  const dir = mkdtempSync(join(tmpdir(), 'ghb-'));
+  const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, logger: { info() {}, warn() {} }, _spawn: () => { throw new Error('must not spawn'); } });
+  const raw = (line) => new Promise((res) => { const s = connect(b.socketPath); let o = ''; s.on('data', (d) => { o += d; }); s.on('close', () => res(o)); s.on('connect', () => s.write(line)); });
+  for (const frame of ['null\n', '{"argv":[1]}\n', '[]\n', '{"argv":["issue"],"env":null,"cwd":5}\n']) assert.match(await raw(frame), /"code":2/);
+  const idle = connect(b.socketPath);
+  await new Promise((r) => idle.on('connect', r));
+  const closed = new Promise((r) => idle.on('close', r));
+  await b.close();
+  await closed;
+  rmSync(dir, { recursive: true, force: true });
 });

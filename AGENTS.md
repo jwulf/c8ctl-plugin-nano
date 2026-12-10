@@ -159,6 +159,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   evicted), class-3 daemons disabled by env or per-run (sccache on `<job TMPDIR>/sccache.sock`, only on hosts with `/proc` — disabled on macOS/Windows,
   stopped by `releaseJobBuildEnv` BEFORE the TMPDIR is removed, on every exit path). Layered
   under profile/setup env. Tests: `build-env.test.mjs`.
+- **Host c8ctl state isolation (issue #431, `c8ctl-isolation.mjs`).** Every HOST job's
+  harness gets a private, empty `C8CTL_DATA_DIR` (`<res-*>/c8ctl-data`, reaped with the
+  result dir) via `lockedEnv`, so profile/setup env cannot point it back at the host; the
+  worker keeps its real dir. The host dir (`hostC8ctlDataDir`) `profiles.json`/`plugins.json`/
+  `session.json` are fingerprinted before the job and re-checked in `releaseJobBuildEnv`
+  (every exit path): any change is logged loudly naming job + repo; a DELETED file is
+  restored from the snapshot, a modified one only reported (may be a legit concurrent
+  operator change). `C8CTL_NANO_HOME` is deliberately NOT redirected (agents may need to
+  inspect the fleet; a redirect would also orphan fence/state paths). Tests:
+  `c8ctl-isolation.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for
   `--auto` workers (its result is applied solely via `autoWorkerId`). Hand-rolled
   non-activation engine fetches (`withEngineAuthFetch` → reconcile reader, the

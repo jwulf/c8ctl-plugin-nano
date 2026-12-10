@@ -95,6 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
+import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
@@ -9155,7 +9156,7 @@ function shouldPreserveRunDir(gitResult) {
 // #264: WIP checkpoint wiring for one host-provisioned job (see agent-checkpoint.mjs).
 // Returns null when disabled/ineligible/unavailable, else `{ checkpointer,
 // restored, flushTimeoutMs, discard(), close() }`. Never throws — best-effort.
-async function setupWorkspaceCheckpoints({ provisioned, envelope = null, token = null, secretValues = [], job, jobType, runId, camunda, logger, corr = '', env = process.env, deps = {}, abortSignal = null }) {
+async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, envelope = null, token = null, secretValues = [], job, jobType, runId, camunda, logger, corr = '', env = process.env, deps = {}, abortSignal = null }) {
   const cfg = checkpointConfig(env);
   const prefix = `[${jobType}] job ${job?.jobKey}`;
   // Cancellation contract: if the runner was already interrupted (lock loss /
@@ -9188,11 +9189,13 @@ async function setupWorkspaceCheckpoints({ provisioned, envelope = null, token =
   };
   try {
     const committer = provisioned.committer || {};
-    const gitEnv = {
+    // #431: when the caller passes `liveEnv`, the runners use THAT object (createGitRunner
+    // spreads it at each spawn) so env added after setup (private C8CTL_DATA_DIR) applies.
+    const gitEnv = Object.assign(liveEnv || {}, {
       ...(provisioned.gitEnv || process.env),
       ...(committer.name ? { GIT_AUTHOR_NAME: committer.name, GIT_COMMITTER_NAME: committer.name } : {}),
       ...(committer.email ? { GIT_AUTHOR_EMAIL: committer.email, GIT_COMMITTER_EMAIL: committer.email } : {}),
-    };
+    });
     // #296 (F9): the checkpoint-path git runner must stay USABLE after the harness
     // abort. The force-stop RECOVERY path (flush + preserveRecovery, promoting the
     // durable recovery ref #295) runs only once `result.aborted` is observed — i.e.
@@ -15718,7 +15721,22 @@ async function workAgent(req, flags, ctx) {
         // answers the job; no workspace, git, AgentInstance, result nudge or
         // empty-job guard. The task prompt is the decision document.
         if (roleProtocol === 'decide') {
-          const settlement = await runDecideJob(profile, job, {
+          // #431: decision runs are host subprocesses too — same private
+          // C8CTL_DATA_DIR + tamper check, failing closed when it can't be made.
+          let decideDir = null;
+          try { mkdirSync(workerNsDir, { recursive: true }); decideDir = mkdtempSync(join(workerNsDir, 'res-')); liveRunDirs.add(decideDir); } catch { decideDir = null; }
+          const decideC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir: decideDir }));
+          if (!decideC8ctlEnv.C8CTL_DATA_DIR) {
+            if (decideDir) { try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(decideDir); }
+            const retries = Math.max(1, Number(job.retries) || 1);
+            logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
+            return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+          }
+          const decideHostDir = hostC8ctlDataDir();
+          const decideHostBefore = fingerprintC8ctlState(decideHostDir);
+          let settlement;
+          try {
+          settlement = await runDecideJob(profile, job, {
             envelope,
             args: effectiveArgs,
             env: {
@@ -15726,6 +15744,7 @@ async function workAgent(req, flags, ctx) {
               ...normalizeEnvMap(profileEnv),
               ...normalizeEnvMap(envelope?.setup?.env),
               ...resolved,
+              ...decideC8ctlEnv,
             },
             timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
             idleTimeoutMs: effectiveIdleTimeoutMs,
@@ -15734,6 +15753,12 @@ async function workAgent(req, flags, ctx) {
             logger,
             logPrefix: `[${jobType}] job ${job.jobKey}`,
           });
+          } finally {
+            const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
+            if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
+            try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ }
+            liveRunDirs.delete(decideDir);
+          }
           if (settlement.kind === 'aborted') return;
           if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
           return settleJob.fail(settlement.fail);
@@ -16145,7 +16170,10 @@ async function workAgent(req, flags, ctx) {
         // attempt's snapshot into the fresh clone, then snapshot the workspace to
         // `refs/nano/wip/<elementInstanceKey>` as the run progresses. Best-effort:
         // any failure logs and degrades to the transcript-only resume.
-        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: Object.values(resolved || {}), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal });
+        // #431: live env shared with the checkpoint git runners (read at each spawn), so
+        // the private C8CTL_DATA_DIR prepared below reaches checkpoint `git add -A`.
+        const checkpointGitEnv = {};
+        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: Object.values(resolved || {}), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
         // #264 cancellation contract: setup does cancellable git work (fetch/restore)
         // and may start a background GC + live checkpointer. If a lock-loss/force-stop
         // won during that await, stop here before opening the relay/harness so a
@@ -16190,6 +16218,9 @@ async function workAgent(req, flags, ctx) {
         let jobBuildEnv = {};
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
+        let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
+        let hostC8ctlDir = null;
+        let hostC8ctlBefore = null;
         // Idempotent: every exit path (success, abort, exception, preserved run dir).
         const releaseJobBuildEnv = async () => {
           if (jobSccacheSocket) {
@@ -16224,6 +16255,18 @@ async function workAgent(req, flags, ctx) {
             try { await rmAsync(dir, { recursive: true, force: true }); } catch { /* best effort */ }
           }
           if (jobLiveMarker) { try { rmSync(jobLiveMarker, { force: true }); } catch { /* best effort */ } jobLiveMarker = null; }
+          // #431: the private c8ctl dir goes on every exit path (aborts/exceptions
+          // skip the resultDir cleanup); result.json is left alone.
+          if (jobC8ctlEnv.C8CTL_DATA_DIR) {
+            const d = jobC8ctlEnv.C8CTL_DATA_DIR;
+            try { await rmAsync(d, { recursive: true, force: true }); } catch { /* best effort */ }
+          }
+          // #431: tamper detector — the host's real c8ctl state must be unchanged.
+          if (hostC8ctlBefore) {
+            const before = hostC8ctlBefore; hostC8ctlBefore = null;
+            const { changes, restored } = checkC8ctlTamper(hostC8ctlDir, before);
+            if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: hostC8ctlDir, changes, restored }));
+          }
         };
         try {
           try {
@@ -16246,6 +16289,25 @@ async function workAgent(req, flags, ctx) {
           // #336: per-job TMPDIR (host only; a container has its own /tmp), deleted
           // with the job in the finally below.
           if (!isContainer) {
+            // #431: private, empty c8ctl data dir (reaped with resultDir) + a
+            // pre-job fingerprint of the host's real one for the tamper check.
+            // A force-stop/lease-loss during `fences.register` must reach the abort
+            // gate below, never a competing settleJob.fail here.
+            // Async + abortable: copying the plugin tree must not block heartbeats.
+            if (abortSignal?.aborted) jobC8ctlEnv = {};
+            else jobC8ctlEnv = await prepareJobC8ctlDataDirAsync(jobC8ctlDataDirFor({ resultDir }), { hostDir: hostC8ctlDataDir(), signal: abortSignal });
+            if (jobC8ctlEnv.aborted) jobC8ctlEnv = {};
+            // Checkpoint git runs (`git add -A` may run job-installed filters) must
+            // use the private dir too: the runners share this live env object.
+            if (jobC8ctlEnv.C8CTL_DATA_DIR) Object.assign(checkpointGitEnv, jobC8ctlEnv);
+            if (!abortSignal?.aborted && !jobC8ctlEnv.C8CTL_DATA_DIR) {
+              // Fail closed: never hand the harness the host's real c8ctl state.
+              const retries = Math.max(1, Number(job.retries) || 1);
+              logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
+              return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+            }
+            if (jobC8ctlEnv.C8CTL_DATA_DIR) hostC8ctlDir = hostC8ctlDataDir();
+            if (hostC8ctlDir) hostC8ctlBefore = fingerprintC8ctlState(hostC8ctlDir);
             const dir = jobTmpDirFor({ cwd, resultDir });
             if (dir) {
               try { mkdirSync(dir, { recursive: true, mode: 0o700 }); jobTmpDir = dir; } catch { jobTmpDir = null; }
@@ -16322,13 +16384,15 @@ async function workAgent(req, flags, ctx) {
             sandbox,
             image,
             runId,
-            secretEnv: resolved,
+            // #431: a secretRef named C8CTL_DATA_DIR must not undo isolation.
+            secretEnv: { ...resolved, ...jobC8ctlEnv },
             passThroughSecretNames: names,
             cwd,
             extraEnv,
             fenceEnv,
             tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
-            lockedEnv: sccacheLifecycleEnv(jobBuildEnv),
+            // #431: locked so a profile/setup env can't point jobs back at the host dir.
+            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv },
             profileEnv,
             // #283: the provisioning git env — runAgentJob layers it UNDER
             // profile/setup env (minus the credential keys) so the harness's
@@ -16722,7 +16786,8 @@ async function workAgent(req, flags, ctx) {
             try {
               gitResult = finalizeGit({
                 workspaceDir: provisioned.workspaceDir,
-                gitEnv: provisioned.gitEnv,
+                // #431: hooks run by finalization (pre-push tests) see the private dir too.
+                gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 startSha: provisioned.startSha,
                 workingBranch: provisioned.workingBranch,
                 baseBranch: provisioned.baseBranch,
@@ -16820,13 +16885,8 @@ async function workAgent(req, flags, ctx) {
           runCompleted = !gitFinalizeFailed;
         } finally {
           if (fenceToken) fences.unregister(fenceToken);
-          // #413: stop this job's sccache server (its UDS lives in the TMPDIR, so
-          // BEFORE the TMPDIR goes) and drop the class-1 build dir.
-          await releaseJobBuildEnv();
-          // #336: always release the per-job TMPDIR — aborted returns and exceptions
-          // skip the success-path cleanup, and --keep-runs retains the workspace.
-          if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }
-          if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
+          // #431: drain checkpoint git FIRST — its runners use the private
+          // C8CTL_DATA_DIR, which releaseJobBuildEnv removes (and then tamper-checks).
           if (checkpointing) {
             // #264: exception path — if the run threw before any terminal checkpoint
             // decision was taken (abort/failed flush or the success-path stop), take a
@@ -16853,6 +16913,13 @@ async function workAgent(req, flags, ctx) {
               : undefined;
             try { await checkpointing.close(closeOpts); } catch { /* best effort */ }
           }
+          // #413: stop this job's sccache server (its UDS lives in the TMPDIR, so
+          // BEFORE the TMPDIR goes) and drop the class-1 build dir.
+          await releaseJobBuildEnv();
+          // #336: always release the per-job TMPDIR — aborted returns and exceptions
+          // skip the success-path cleanup, and --keep-runs retains the workspace.
+          if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }
+          if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
           if (checkpointing?.checkpointer) liveCheckpointers.delete(checkpointing.checkpointer);
           if (isContainer) liveRunIds.delete(runId);
           // #205: clear the in-flight job marker now the harness has stopped — the

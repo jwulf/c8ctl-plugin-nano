@@ -1597,7 +1597,9 @@ function parseTomlMtlsMode(text) {
   const value = (path) => {
     ws();
     const c = text[pos];
-    if (c === '"' || c === "'") return str(!relevant(path));
+    // Quoted scalars come back boxed (String object) so a boolean check can tell
+    // `enabled = "true"` (a TOML string the server rejects) from a bare `true`.
+    if (c === '"' || c === "'") return new String(str(!relevant(path)));
     if (c === '{') {
       pos++;
       ws();
@@ -1633,12 +1635,12 @@ function parseTomlMtlsMode(text) {
   };
   function assign(path, v) {
     if (path.length === TOML_TARGET.length && relevant(path)) {
-      if (typeof v !== 'string') err('cluster.mtls.mode is not a string');
-      mode = v.trim().toLowerCase();
+      if (!(v instanceof String)) err('cluster.mtls.mode is not a string');
+      mode = String(v).trim().toLowerCase();
     }
     if (path.length === 3 && path[0] === 'cluster' && path[1] === 'mtls' && path[2] === 'enabled') {
-      if (v === 'true') enabled = true;
-      else if (v !== 'false') err('cluster.mtls.enabled is not a boolean');
+      if (typeof v === 'string' && v === 'true') enabled = true;
+      else if (!(typeof v === 'string' && v === 'false')) err('cluster.mtls.enabled is not a boolean');
     }
   }
   while (pos < text.length) {

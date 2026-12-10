@@ -341,6 +341,10 @@ test('toml mtls: enabled = true means files mode', () => {
   assert.equal(cfg('[cluster.mtls]\nenabled = true\nmode = "files"').mode, 'files');
   assert.ok(cfg('[cluster.mtls]\nenabled = true\nmode = "off"').ambiguous);
   assert.ok(cfg('[cluster.mtls]\nenabled = "yes"').ambiguous);
+  assert.ok(cfg('[cluster.mtls]\nenabled = "true"').ambiguous);
+  assert.ok(cfg("[cluster.mtls]\nenabled = 'false'").ambiguous);
+  assert.ok(cfg('[cluster]\nmtls = { enabled = "true" }').ambiguous);
+  assert.ok(cfg('[cluster.mtls]\nmode = files').ambiguous);
   assert.match(clusterTlsConfigConflict('auto', cfg('[cluster.mtls]\nenabled = true')), /prefers/);
   assert.equal(clusterTlsConfigConflict('files', cfg('[cluster.mtls]\nenabled = true')), null);
 });

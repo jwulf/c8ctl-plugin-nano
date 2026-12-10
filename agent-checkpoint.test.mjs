@@ -1967,7 +1967,7 @@ test('job handler wires checkpoints: notify on ACP updates, flush on abort/failu
   // #264 (review thread 4100... previously-missed): setup does cancellable git work
   // and may start GC + a checkpointer, so it takes the runner's abortSignal and is
   // followed by an abort gate before the relay/harness opens.
-  assert.ok(src.slice(setup, setup + 400).includes('abortSignal }'), 'setup receives the runner abortSignal');
+  assert.ok(/\babortSignal(\s*}|,)/.test(src.slice(setup, setup + 400)), 'setup receives the runner abortSignal');
   const cancelGate = src.indexOf("checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'relay-open', logger }))", setup);
   assert.ok(cancelGate > setup, 'an abort gate runs after checkpoint setup, before the relay/harness');
   const note = i('effectiveEnvelope = withCheckpointNote(effectiveEnvelope, checkpointing.restored)');

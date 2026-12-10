@@ -95,7 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
+import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
@@ -9156,7 +9156,7 @@ function shouldPreserveRunDir(gitResult) {
 // #264: WIP checkpoint wiring for one host-provisioned job (see agent-checkpoint.mjs).
 // Returns null when disabled/ineligible/unavailable, else `{ checkpointer,
 // restored, flushTimeoutMs, discard(), close() }`. Never throws — best-effort.
-async function setupWorkspaceCheckpoints({ provisioned, envelope = null, token = null, secretValues = [], job, jobType, runId, camunda, logger, corr = '', env = process.env, deps = {}, abortSignal = null }) {
+async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, envelope = null, token = null, secretValues = [], job, jobType, runId, camunda, logger, corr = '', env = process.env, deps = {}, abortSignal = null }) {
   const cfg = checkpointConfig(env);
   const prefix = `[${jobType}] job ${job?.jobKey}`;
   // Cancellation contract: if the runner was already interrupted (lock loss /
@@ -9189,11 +9189,13 @@ async function setupWorkspaceCheckpoints({ provisioned, envelope = null, token =
   };
   try {
     const committer = provisioned.committer || {};
-    const gitEnv = {
+    // #431: when the caller passes `liveEnv`, the runners use THAT object (createGitRunner
+    // spreads it at each spawn) so env added after setup (private C8CTL_DATA_DIR) applies.
+    const gitEnv = Object.assign(liveEnv || {}, {
       ...(provisioned.gitEnv || process.env),
       ...(committer.name ? { GIT_AUTHOR_NAME: committer.name, GIT_COMMITTER_NAME: committer.name } : {}),
       ...(committer.email ? { GIT_AUTHOR_EMAIL: committer.email, GIT_COMMITTER_EMAIL: committer.email } : {}),
-    };
+    });
     // #296 (F9): the checkpoint-path git runner must stay USABLE after the harness
     // abort. The force-stop RECOVERY path (flush + preserveRecovery, promoting the
     // durable recovery ref #295) runs only once `result.aborted` is observed — i.e.
@@ -16168,7 +16170,10 @@ async function workAgent(req, flags, ctx) {
         // attempt's snapshot into the fresh clone, then snapshot the workspace to
         // `refs/nano/wip/<elementInstanceKey>` as the run progresses. Best-effort:
         // any failure logs and degrades to the transcript-only resume.
-        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: Object.values(resolved || {}), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal });
+        // #431: live env shared with the checkpoint git runners (read at each spawn), so
+        // the private C8CTL_DATA_DIR prepared below reaches checkpoint `git add -A`.
+        const checkpointGitEnv = {};
+        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: Object.values(resolved || {}), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
         // #264 cancellation contract: setup does cancellable git work (fetch/restore)
         // and may start a background GC + live checkpointer. If a lock-loss/force-stop
         // won during that await, stop here before opening the relay/harness so a
@@ -16288,8 +16293,13 @@ async function workAgent(req, flags, ctx) {
             // pre-job fingerprint of the host's real one for the tamper check.
             // A force-stop/lease-loss during `fences.register` must reach the abort
             // gate below, never a competing settleJob.fail here.
+            // Async + abortable: copying the plugin tree must not block heartbeats.
             if (abortSignal?.aborted) jobC8ctlEnv = {};
-            else jobC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir }), { hostDir: hostC8ctlDataDir() });
+            else jobC8ctlEnv = await prepareJobC8ctlDataDirAsync(jobC8ctlDataDirFor({ resultDir }), { hostDir: hostC8ctlDataDir(), signal: abortSignal });
+            if (jobC8ctlEnv.aborted) jobC8ctlEnv = {};
+            // Checkpoint git runs (`git add -A` may run job-installed filters) must
+            // use the private dir too: the runners share this live env object.
+            if (jobC8ctlEnv.C8CTL_DATA_DIR) Object.assign(checkpointGitEnv, jobC8ctlEnv);
             if (!abortSignal?.aborted && !jobC8ctlEnv.C8CTL_DATA_DIR) {
               // Fail closed: never hand the harness the host's real c8ctl state.
               const retries = Math.max(1, Number(job.retries) || 1);
@@ -16875,13 +16885,8 @@ async function workAgent(req, flags, ctx) {
           runCompleted = !gitFinalizeFailed;
         } finally {
           if (fenceToken) fences.unregister(fenceToken);
-          // #413: stop this job's sccache server (its UDS lives in the TMPDIR, so
-          // BEFORE the TMPDIR goes) and drop the class-1 build dir.
-          await releaseJobBuildEnv();
-          // #336: always release the per-job TMPDIR — aborted returns and exceptions
-          // skip the success-path cleanup, and --keep-runs retains the workspace.
-          if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }
-          if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
+          // #431: drain checkpoint git FIRST — its runners use the private
+          // C8CTL_DATA_DIR, which releaseJobBuildEnv removes (and then tamper-checks).
           if (checkpointing) {
             // #264: exception path — if the run threw before any terminal checkpoint
             // decision was taken (abort/failed flush or the success-path stop), take a
@@ -16908,6 +16913,13 @@ async function workAgent(req, flags, ctx) {
               : undefined;
             try { await checkpointing.close(closeOpts); } catch { /* best effort */ }
           }
+          // #413: stop this job's sccache server (its UDS lives in the TMPDIR, so
+          // BEFORE the TMPDIR goes) and drop the class-1 build dir.
+          await releaseJobBuildEnv();
+          // #336: always release the per-job TMPDIR — aborted returns and exceptions
+          // skip the success-path cleanup, and --keep-runs retains the workspace.
+          if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }
+          if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
           if (checkpointing?.checkpointer) liveCheckpointers.delete(checkpointing.checkpointer);
           if (isContainer) liveRunIds.delete(runId);
           // #205: clear the in-flight job marker now the harness has stopped — the

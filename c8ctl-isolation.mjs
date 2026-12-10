@@ -11,6 +11,7 @@
 // them legitimately while a job runs (`c8ctl use profile`, `c8 upgrade plugin`).
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, linkSync, rmSync, copyFileSync, readdirSync, statSync, realpathSync } from 'node:fs';
+import { mkdir as mkdirAsync, copyFile as copyFileAsync, readdir as readdirAsync, stat as statAsync, realpath as realpathAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 
@@ -63,6 +64,45 @@ export function copyTreeDereferenced(src, dst, seen = new Set()) {
     seen.delete(real);
   } else if (st.isFile()) {
     try { copyFileSync(real, dst); } catch { /* best effort */ }
+  }
+}
+
+/**
+ * Async, cancellable variant of prepareJobC8ctlDataDir used by the worker: the
+ * plugin-tree copy can be large (native binaries, npm-linked checkouts), so it
+ * must never block the event loop (lease heartbeats, abort handling). On abort
+ * the copy stops early and `{ aborted: true }` is returned (no env patch); the
+ * caller's abort gate then handles the job. Each job still gets its own copy.
+ */
+export async function prepareJobC8ctlDataDirAsync(dir, { hostDir = null, signal = null } = {}) {
+  if (!dir) return {};
+  try { await mkdirAsync(dir, { recursive: true, mode: 0o700 }); } catch { return {}; }
+  if (hostDir && resolve(hostDir) !== resolve(dir)) {
+    try { if (existsSync(join(hostDir, 'plugins.json'))) await copyFileAsync(join(hostDir, 'plugins.json'), join(dir, 'plugins.json')); } catch { /* best effort */ }
+    try { if (existsSync(join(hostDir, 'plugins'))) await copyTreeDereferencedAsync(join(hostDir, 'plugins'), join(dir, 'plugins'), { signal }); } catch { /* best effort */ }
+  }
+  if (signal?.aborted) return { aborted: true };
+  return { C8CTL_DATA_DIR: dir };
+}
+
+/** Async, abortable copyTreeDereferenced (same semantics: every symlink materialised). */
+export async function copyTreeDereferencedAsync(src, dst, { signal = null, seen = new Set() } = {}) {
+  if (signal?.aborted) return;
+  let real; let st;
+  try { real = await realpathAsync(src); st = await statAsync(real); } catch { return; }
+  if (st.isDirectory()) {
+    if (seen.has(real)) return;
+    seen.add(real);
+    await mkdirAsync(dst, { recursive: true });
+    let names = [];
+    try { names = await readdirAsync(real); } catch { names = []; }
+    for (const n of names) {
+      if (signal?.aborted) break;
+      await copyTreeDereferencedAsync(join(src, n), join(dst, n), { signal, seen });
+    }
+    seen.delete(real);
+  } else if (st.isFile()) {
+    try { await copyFileAsync(real, dst); } catch { /* best effort */ }
   }
 }
 

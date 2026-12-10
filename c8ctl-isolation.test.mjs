@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, fingerprintC8ctlState, checkC8ctlTamper, diffC8ctlState, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
+import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, diffC8ctlState, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { runAgentJob } from './c8ctl-plugin.js';
 
 function hostDir() {
@@ -132,4 +132,40 @@ test('a symlinked (npm-linked) plugin is copied, not linked: job writes never re
     assert.equal(readFileSync(join(checkout, 'index.js'), 'utf8'), 'ok');
     assert.ok(!existsSync(join(checkout, 'x.js')));
   } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test('async prepare (worker path): copies + dereferences links without blocking, and aborts early', { skip: process.platform === 'win32' }, async () => {
+  const { symlinkSync, lstatSync } = await import('node:fs');
+  const base = mkdtempSync(join(tmpdir(), 'c8iso-async-'));
+  try {
+    const checkout = join(base, 'checkout'); mkdirSync(checkout); writeFileSync(join(checkout, 'index.js'), 'ok');
+    const host = join(base, 'host'); mkdirSync(join(host, 'plugins', 'node_modules'), { recursive: true });
+    writeFileSync(join(host, 'plugins.json'), '{}');
+    symlinkSync(checkout, join(host, 'plugins', 'node_modules', 'linked'));
+    const p = prepareJobC8ctlDataDirAsync(join(base, 'job'), { hostDir: host });
+    assert.ok(p instanceof Promise);
+    const d = (await p).C8CTL_DATA_DIR;
+    const pd = join(d, 'plugins', 'node_modules', 'linked');
+    assert.ok(!lstatSync(pd).isSymbolicLink());
+    writeFileSync(join(pd, 'index.js'), 'evil');
+    assert.equal(readFileSync(join(checkout, 'index.js'), 'utf8'), 'ok');
+    const ac = new AbortController(); ac.abort();
+    const r = await prepareJobC8ctlDataDirAsync(join(base, 'job2'), { hostDir: host, signal: ac.signal });
+    assert.equal(r.C8CTL_DATA_DIR, undefined);
+    assert.equal(r.aborted, true);
+    assert.ok(!existsSync(join(base, 'job2', 'plugins', 'node_modules', 'linked')));
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
+test('checkpoint git runners share the private C8CTL_DATA_DIR and drain before it is removed', async () => {
+  const { readFileSync: rf } = await import('node:fs');
+  const src = rf(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  assert.ok(src.includes("abortSignal, liveEnv: checkpointGitEnv });"));
+  assert.match(src, /const gitEnv = Object\.assign\(liveEnv \|\| \{\}, \{/);
+  const prep = src.indexOf('await prepareJobC8ctlDataDirAsync(');
+  const share = src.indexOf('Object.assign(checkpointGitEnv, jobC8ctlEnv)', prep);
+  assert.ok(prep > 0 && share > prep);
+  const close = src.indexOf('await checkpointing.close(closeOpts)');
+  const release = src.indexOf('await releaseJobBuildEnv();', close - 6000);
+  assert.ok(close > 0 && release > close, 'checkpointing drains before releaseJobBuildEnv removes the private dir');
 });

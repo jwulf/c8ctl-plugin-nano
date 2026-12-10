@@ -2142,6 +2142,15 @@ Additionally every node gets:
   once, stores it at `<state home>/cluster-secret` (mode 0600) and passes the same
   value to every node, so restarts reuse it. Export your own
   `NANOBPMN_CLUSTER_SECRET` before `nano start` to override it.
+- Internal cluster port — nanobpmn >= 0.19.0 serves the intra-cluster `/cluster`
+  channel on a dedicated listener at each node's `NANOBPMN_NODES` port **+ 1000**
+  (multi-node only). `nano start <n>` (n > 1) checks those ports (e.g. 9080-9082
+  for `--port 8080` with 3 nodes) are free before starting and refuses a layout
+  where a client port would collide with another node's internal port. An
+  exported `NANOBPMN_INTERNAL_ADDR` is not passed to local nodes (they would all
+  share one address). For nodes on separate hosts, open both the client port and
+  its port + 1000 between hosts; `NANOBPMN_INTERNAL_ADDR` may override the bind
+  IP, but its port must equal the node port + 1000.
 - `NANOBPMN_DURABILITY=async` — set by default for throughput; override by
   exporting `NANOBPMN_DURABILITY` (e.g. `sync`) before `nano start`
 - `NANOBPMN_REPLICATE_ACTIVATION=digest` — set by default so activated-job

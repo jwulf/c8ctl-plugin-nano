@@ -2151,6 +2151,8 @@ Additionally every node gets:
   share one address). For nodes on separate hosts, open both the client port and
   its port + 1000 between hosts; `NANOBPMN_INTERNAL_ADDR` may override the bind
   IP, but its port must equal the node port + 1000.
+- Cluster transport TLS (`NANOBPMN_CLUSTER_TLS*`, multi-node only) — see
+  [Cluster TLS](#cluster-tls) below.
 - `NANOBPMN_DURABILITY=async` — set by default for throughput; override by
   exporting `NANOBPMN_DURABILITY` (e.g. `sync`) before `nano start`
 - `NANOBPMN_REPLICATE_ACTIVATION=digest` — set by default so activated-job
@@ -2165,6 +2167,56 @@ Partition ownership is deterministic (`partition_id % num_nodes`), so the nodes
 agree on the cluster map with no coordinator. With `RF=1` each partition lives on
 one node and the others forward to it; with `RF>1` partitions are Raft-replicated
 across nodes.
+
+## Cluster TLS
+
+nanobpmn >= 0.19.0 encrypts the intra-cluster `/cluster` channel with mutual TLS.
+`nano start <n> --cluster-tls auto|files|off` picks the mode (multi-node only; a
+single node has no cluster channel):
+
+| Mode | What the plugin does |
+|------|----------------------|
+| `auto` (default) | Nothing beyond the shared cluster secret: every node derives the same P-384 CA from it and issues itself short-lived in-memory certificates. |
+| `files` | Passes each node `NANOBPMN_CLUSTER_TLS_CERT`/`_KEY`/`_CA` from the files made by `nano tls`, and lists peers as `https://` URLs in `NANOBPMN_NODES` (files mode refuses plaintext peer URLs). |
+| `off` | Sets `NANOBPMN_CLUSTER_TLS=off`: plaintext peer traffic (the secret travels in the clear). Trusted networks only. |
+
+Without `--cluster-tls`, an exported `NANOBPMN_CLUSTER_TLS` (or exported
+`NANOBPMN_CLUSTER_TLS_CERT/KEY/CA` files) is honoured; otherwise the plugin uses
+`files` when `nano tls issue` has made a certificate for **every** node, else
+`auto`. `--cluster-tls files` with a missing certificate refuses to start and
+names the missing files.
+
+Files-mode material comes from the bundled server's `cluster-tls` tool (ECDSA
+P-384), wrapped by `nano tls`:
+
+```sh
+c8ctl nano tls init                    # private CA: <state home>/cluster-tls/ca/{ca,ca-key}.pem
+c8ctl nano tls issue --node node-0     # node i of a local cluster is node-<i>
+c8ctl nano tls issue --node node-1
+c8ctl nano tls issue --node node-2 --days 90
+c8ctl nano start 3                     # files mode: certificates exist for every node
+c8ctl nano tls status                  # list the CA and node certificates with expiry
+```
+
+- `tls init [--dir <dir>]` stores the CA under `<dir>/ca` (default
+  `<state home>/cluster-tls`); a custom `--dir` is remembered in `config.json`
+  (`clusterTlsDir`) so `tls issue` and `start` find it. The server refuses to
+  overwrite an existing CA.
+- `tls issue --node <name> [--san <dns-or-ip>[,...]] [--days <n>]` writes
+  `<dir>/nodes/<name>/<name>.pem` and `<name>-key.pem`. `--san` defaults to
+  `127.0.0.1,localhost` (what local peers dial); `--days` to the server's 365.
+  Re-running it renews the certificate (the old one is kept if issuing fails);
+  restart the cluster to load it.
+- All files are mode 0600 and the directories 0700.
+- `nano status` shows the cluster TLS mode and, in files mode, the expiry of the
+  CA and of every node certificate (flagging those within 30 days).
+
+**Rolling upgrades.** Nodes in different modes cannot talk to each other, and a
+node on an older release speaks plaintext. During a mixed-version roll, start
+every node with `--cluster-tls off` (or export `NANOBPMN_CLUSTER_TLS=off`), then
+restart without it once every node runs the new release. v0.19.0 itself cannot
+be rolled in any mode (it also moved `/cluster` to the port + 1000 listener):
+stop all nodes, upgrade, start all.
 
 ## Locating the binary
 

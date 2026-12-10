@@ -59,7 +59,7 @@ import { createConnection, createServer } from 'node:net';
 import * as nodeNet from 'node:net';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import * as nodeDns from 'node:dns';
-import { randomUUID, createHash, randomBytes } from 'node:crypto';
+import { randomUUID, createHash, randomBytes, X509Certificate } from 'node:crypto';
 import { homedir, platform as osPlatform, devNull, tmpdir, hostname } from 'node:os';
 import { join, isAbsolute, resolve as resolvePath, dirname, basename, sep, delimiter } from 'node:path';
 import { createRequire } from 'node:module';
@@ -1242,7 +1242,7 @@ function launcherEnvMarkers(resolved) {
 // Argument parsing
 // ---------------------------------------------------------------------------
 
-const VALID_SUBCOMMANDS = ['start', 'stop', 'status', 'logs', 'log', 'restart', 'pause', 'resume', 'clean', 'set', 'unset', 'config', 'update', 'hire', 'assign', 'work', 'supervisor', 'workforce', 'fence-check'];
+const VALID_SUBCOMMANDS = ['start', 'stop', 'status', 'logs', 'log', 'restart', 'pause', 'resume', 'clean', 'set', 'unset', 'config', 'update', 'hire', 'assign', 'work', 'supervisor', 'workforce', 'fence-check', 'tls'];
 
 /**
  * Parse positional args + flags into a normalized request.
@@ -1278,6 +1278,7 @@ function parseRequest(args, flags) {
     workspace: Boolean(flags?.workspace),
     check: Boolean(flags?.check),
     binary: flags?.binary,
+    clusterTls: flags?.['cluster-tls'],
   };
 }
 
@@ -1344,6 +1345,540 @@ export function resolveClusterSecret({ nodeCount, env = process.env, file = getC
   writeFileSync(file, `${secret}\n`, { mode: 0o600 });
   try { chmodSync(file, 0o600); } catch { /* best effort */ }
   return { secret, source: 'generated' };
+}
+
+/**
+ * Cluster transport TLS (issue #426, nanobpmn >= 0.19.0 / nano-bpm#2575).
+ *
+ * The server has three modes for the `/cluster` channel: `auto` (its default
+ * with peers: a CA derived from the shared cluster secret, in-memory node
+ * certificates), `files` (an operator CA + per-node PEM files) and `off`
+ * (plaintext, for trusted networks / mixed-version rolls). `c8 nano tls
+ * init|issue` wraps the bundled server's `cluster-tls init|issue` and keeps
+ * the material under `<stateHome>/cluster-tls` (or `nano tls init --dir`, which
+ * is remembered in config.json as `clusterTlsDir`):
+ *
+ *   <dir>/ca/ca.pem, ca-key.pem                    (cluster-tls init)
+ *   <dir>/nodes/<node>/<node>.pem, <node>-key.pem  (cluster-tls issue)
+ *
+ * Local node `i` uses the files of node name `node-<i>`.
+ */
+export const CLUSTER_TLS_ENV = 'NANOBPMN_CLUSTER_TLS';
+export const CLUSTER_TLS_CERT_ENV = 'NANOBPMN_CLUSTER_TLS_CERT';
+export const CLUSTER_TLS_KEY_ENV = 'NANOBPMN_CLUSTER_TLS_KEY';
+export const CLUSTER_TLS_CA_ENV = 'NANOBPMN_CLUSTER_TLS_CA';
+export const CLUSTER_TLS_MODES = ['auto', 'files', 'off'];
+const CLUSTER_TLS_FILE_ENVS = [CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_KEY_ENV, CLUSTER_TLS_CA_ENV];
+/** Default SANs for a local node certificate: peers dial 127.0.0.1. */
+export const CLUSTER_TLS_DEFAULT_SANS = '127.0.0.1,localhost';
+const CLUSTER_TLS_NODE_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+/** The cluster TLS material dir: explicit > config `clusterTlsDir` > `<stateHome>/cluster-tls`. */
+export function getClusterTlsDir(explicit = null, cfg = null) {
+  const raw = explicit || (cfg ?? safeReadConfig()).clusterTlsDir;
+  const pick = typeof raw === 'string' ? raw.trim() : raw;
+  if (pick) {
+    const p = expandHome(String(pick));
+    return isAbsolute(p) ? p : resolvePath(process.cwd(), p);
+  }
+  return join(getStateHome(), 'cluster-tls');
+}
+
+function safeReadConfig() {
+  try { return readConfig() ?? {}; } catch { return {}; }
+}
+
+/** Name of local node `id`'s certificate (`node-<id>`). */
+export function clusterTlsNodeName(id) {
+  return `node-${id}`;
+}
+
+/** Paths of the CA and a node's certificate/key under `dir`. */
+export function clusterTlsPaths(dir, node = null) {
+  const caDir = join(dir, 'ca');
+  const out = { caDir, ca: join(caDir, 'ca.pem'), caKey: join(caDir, 'ca-key.pem') };
+  if (node) {
+    out.nodeDir = join(dir, 'nodes', node);
+    out.cert = join(out.nodeDir, `${node}.pem`);
+    out.key = join(out.nodeDir, `${node}-key.pem`);
+  }
+  return out;
+}
+
+/** Validate a `--cluster-tls` value; returns the normalized mode or undefined. */
+export function parseClusterTlsMode(value) {
+  if (value === undefined || value === null || value === '' || value === true) return undefined;
+  const v = String(value).trim().toLowerCase();
+  if (!CLUSTER_TLS_MODES.includes(v)) {
+    throw new Error(`--cluster-tls must be one of ${CLUSTER_TLS_MODES.join('|')} (got "${value}")`);
+  }
+  return v;
+}
+
+/**
+ * Decide the cluster TLS mode for a local cluster and the per-node env.
+ * Precedence: `--cluster-tls` > exported NANOBPMN_CLUSTER_TLS > exported
+ * NANOBPMN_CLUSTER_TLS_* files (`files`) > plugin files present for every node
+ * (`files`) > `auto` (server default; nothing beyond the cluster secret).
+ *
+ * Returns `{ mode, source, scheme, nodeEnv(id), error }`. `mode` is null for a
+ * single node (no cluster channel). `nodeEnv(id)` is an env PATCH: keys with
+ * value `undefined` must be deleted from the node env. `scheme` is the
+ * NANOBPMN_NODES URL scheme (`https` in files mode, which refuses plaintext peers).
+ */
+export function resolveClusterTls({ flag, nodeCount, env = process.env, dir = getClusterTlsDir(), exists = existsSync, cwd = process.cwd() } = {}) {
+  const none = { mode: null, source: 'single-node', scheme: 'http', nodeEnv: () => ({}), error: null, dir };
+  if (!(nodeCount > 1)) return none;
+  const fail = (error) => ({ ...none, mode: undefined, source: null, error });
+  let requested;
+  let source;
+  try {
+    requested = parseClusterTlsMode(flag);
+  } catch (err) {
+    return fail(err.message);
+  }
+  if (requested) source = 'flag';
+  else {
+    const exported = typeof env[CLUSTER_TLS_ENV] === 'string' ? env[CLUSTER_TLS_ENV].trim().toLowerCase() : '';
+    if (exported) {
+      if (!CLUSTER_TLS_MODES.includes(exported)) return fail(`exported ${CLUSTER_TLS_ENV}="${env[CLUSTER_TLS_ENV]}" is not one of ${CLUSTER_TLS_MODES.join('|')}`);
+      requested = exported;
+      source = 'env';
+    }
+  }
+  const setFileEnvs = CLUSTER_TLS_FILE_ENVS.filter((k) => typeof env[k] === 'string' && env[k].trim());
+  const exportedFiles = setFileEnvs.length === CLUSTER_TLS_FILE_ENVS.length;
+  if (setFileEnvs.length > 0 && !exportedFiles && requested !== 'off' && requested !== 'auto') {
+    const unset = CLUSTER_TLS_FILE_ENVS.filter((k) => !setFileEnvs.includes(k));
+    return fail(`cluster TLS: ${setFileEnvs.join(', ')} exported but ${unset.join(', ')} not; export all of ${CLUSTER_TLS_FILE_ENVS.join(', ')} or none`);
+  }
+  const nodeFiles = (id) => {
+    const p = clusterTlsPaths(dir, clusterTlsNodeName(id));
+    return { [CLUSTER_TLS_CERT_ENV]: p.cert, [CLUSTER_TLS_KEY_ENV]: p.key, [CLUSTER_TLS_CA_ENV]: p.ca };
+  };
+  const ids = Array.from({ length: nodeCount }, (_, i) => i);
+  const missingFor = (id) => Object.values(nodeFiles(id)).filter((f) => !exists(f));
+  const pluginFilesComplete = ids.every((id) => missingFor(id).length === 0);
+  const exportedPaths = {
+    cert: env[CLUSTER_TLS_CERT_ENV]?.trim() ? resolvePath(cwd, env[CLUSTER_TLS_CERT_ENV].trim()) : null,
+    key: env[CLUSTER_TLS_KEY_ENV]?.trim() ? resolvePath(cwd, env[CLUSTER_TLS_KEY_ENV].trim()) : null,
+    ca: env[CLUSTER_TLS_CA_ENV]?.trim() ? resolvePath(cwd, env[CLUSTER_TLS_CA_ENV].trim()) : null,
+  };
+  const envFilesResult = (setMode) => ({
+    ...none, mode: 'files', source: 'env-files', scheme: 'https', exported: exportedPaths,
+    nodeEnv: () => (setMode ? { [CLUSTER_TLS_ENV]: 'files' } : {}),
+  });
+  const clearFiles = { [CLUSTER_TLS_CERT_ENV]: undefined, [CLUSTER_TLS_KEY_ENV]: undefined, [CLUSTER_TLS_CA_ENV]: undefined };
+
+  if (requested === 'off' || requested === 'auto') {
+    return { ...none, mode: requested, source, nodeEnv: () => ({ [CLUSTER_TLS_ENV]: requested, ...clearFiles }) };
+  }
+  if (!requested) {
+    if (exportedFiles) {
+      // The user's own exported files: passed through unchanged to every node.
+      return envFilesResult(false);
+    }
+    if (pluginFilesComplete) {
+      return { ...none, mode: 'files', source: 'tls-dir', scheme: 'https', nodeEnv: (id) => ({ [CLUSTER_TLS_ENV]: 'files', ...nodeFiles(id) }) };
+    }
+    // auto is the server default: nothing to set beyond the cluster secret.
+    return { ...none, mode: 'auto', source: 'default', nodeEnv: () => ({}) };
+  }
+  // requested === 'files': the user's exported material wins over plugin files
+  // (never silently substitute another identity/CA), and the files mode is set
+  // explicitly so the flag overrides an inherited auto/off.
+  if (exportedFiles) return envFilesResult(true);
+  if (pluginFilesComplete) {
+    return { ...none, mode: 'files', source, scheme: 'https', nodeEnv: (id) => ({ [CLUSTER_TLS_ENV]: 'files', ...nodeFiles(id) }) };
+  }
+  const missing = ids.flatMap((id) => missingFor(id));
+  const hint = !exists(clusterTlsPaths(dir).ca)
+    ? `run "c8ctl nano tls init" and then "c8ctl nano tls issue --node node-<i>" for each node`
+    : `run "c8ctl nano tls issue --node node-<i>" for each missing node`;
+  return fail(`cluster TLS mode "files" needs a certificate for every node under ${dir}; missing:\n  ${missing.join('\n  ')}\n${hint}`);
+}
+
+/**
+ * Read the effective `[cluster.mtls]` mode (`mode`, or `enabled = true` → files)
+ * from the server TOML named by NANOBPM_CONFIG. The bundled server prefers that setting over the env, so a
+ * conflicting value would silently override the mode the plugin resolved.
+ * Returns `{ file, mode }` (mode null when absent) or `{ file, error }`.
+ */
+export function readConfigClusterTlsMode({ env = process.env, read = readFileSync, cwd = process.cwd() } = {}) {
+  // Only NANOBPM_CONFIG names the TOML security config; NANOBPMN_CONFIG is the
+  // server's YAML runtime config and must not be parsed as TOML.
+  const raw = (env.NANOBPM_CONFIG ?? '').trim();
+  if (!raw) return { file: null, mode: null };
+  const file = resolvePath(cwd, raw);
+  let text;
+  try { text = String(read(file, 'utf8')); } catch (err) { return { file, error: err?.message || String(err) }; }
+  let parsed;
+  try { parsed = parseTomlMtlsMode(text); } catch (err) { return { file, mode: null, ambiguous: err?.message || String(err) }; }
+  // The server takes `[cluster.mtls] cert/key/ca` over the NANOBPMN_CLUSTER_TLS_* env
+  // whenever the section selects files mode (`mode = "files"` or `enabled = true`)
+  // and names any path; record them so `nano status` reads the certificate in use.
+  const p = parsed.paths;
+  const pathsApply = parsed.mode === 'files' && (parsed.explicitFiles) && (p.cert || p.key || p.ca);
+  const paths = pathsApply
+    ? { cert: p.cert ? resolvePath(cwd, p.cert) : null, key: p.key ? resolvePath(cwd, p.key) : null, ca: p.ca ? resolvePath(cwd, p.ca) : null }
+    : null;
+  return { file, mode: parsed.mode, ...(paths ? { paths } : {}) };
+}
+
+// Minimal structural TOML reader for `cluster.mtls.mode`: quoted/bare dotted keys,
+// [table] / [[array]] headers, inline tables, and comments (with or without leading
+// whitespace, never inside strings). Anything it cannot read that touches the
+// cluster.mtls path throws, so the caller fails CLOSED instead of guessing "absent".
+const TOML_TARGET = ['cluster', 'mtls', 'mode'];
+function parseTomlMtlsMode(text) {
+  let pos = text.charCodeAt(0) === 0xfeff ? 1 : 0; // tolerate a leading UTF-8 BOM
+  let mode = null;
+  let enabled = false;
+  const paths = {};
+  let table = [];
+  const ws = () => { while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos++; };
+  const err = (m) => { throw new Error(`unsupported TOML near offset ${pos}: ${m}`); };
+  const relevant = (path) => {
+    const n = Math.min(path.length, TOML_TARGET.length);
+    for (let i = 0; i < n; i++) if (path[i] !== TOML_TARGET[i]) return false;
+    return true;
+  };
+  const str = (allowMulti = false) => {
+    const q = text[pos];
+    if (text.startsWith(q.repeat(3), pos)) {
+      if (!allowMulti) err('multi-line string');
+      // Skip a multi-line string that cannot affect the target.
+      pos += 3;
+      for (;;) {
+        if (pos >= text.length) err('unterminated multi-line string');
+        if (q === '"' && text[pos] === '\\') { pos += 2; continue; }
+        if (text.startsWith(q.repeat(3), pos)) {
+          pos += 3;
+          while (text[pos] === q) pos++; // up to two quotes may precede the delimiter
+          return null;
+        }
+        pos++;
+      }
+    }
+    pos++;
+    let out = '';
+    while (pos < text.length && text[pos] !== q) {
+      if (text[pos] === '\n') err('unterminated string');
+      if (q === '"' && text[pos] === '\\') {
+        const e = text[pos + 1];
+        const simple = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', e: '\x1b', '"': '"', '\\': '\\' };
+        if (e in simple) { out += simple[e]; pos += 2; continue; }
+        const len = e === 'u' ? 4 : e === 'U' ? 8 : e === 'x' ? 2 : 0;
+        const hex = len ? text.slice(pos + 2, pos + 2 + len) : '';
+        if (!len || !new RegExp(`^[0-9A-Fa-f]{${len}}$`).test(hex)) err('bad string escape');
+        const cp = parseInt(hex, 16);
+        if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) err('bad unicode escape');
+        out += String.fromCodePoint(cp);
+        pos += 2 + len;
+        continue;
+      }
+      out += text[pos++];
+    }
+    if (text[pos] !== q) err('unterminated string');
+    pos++;
+    return out;
+  };
+  const keyPart = () => {
+    ws();
+    if (text[pos] === '"' || text[pos] === "'") return str();
+    const m = /^[A-Za-z0-9_-]+/.exec(text.slice(pos));
+    if (!m) err('bad key');
+    pos += m[0].length;
+    return m[0];
+  };
+  const key = () => {
+    const parts = [keyPart()];
+    for (;;) { ws(); if (text[pos] !== '.') break; pos++; parts.push(keyPart()); }
+    return parts;
+  };
+  const skipLineEnd = () => {
+    ws();
+    if (text[pos] === '#') while (pos < text.length && text[pos] !== '\n') pos++;
+    if (text[pos] === '\r') pos++;
+    if (pos < text.length && text[pos] !== '\n') err('trailing content');
+    pos++;
+  };
+  // Returns a string for scalars, an object for inline tables; `track` = path is relevant.
+  const value = (path) => {
+    ws();
+    const c = text[pos];
+    // Quoted scalars come back boxed (String object) so a boolean check can tell
+    // `enabled = "true"` (a TOML string the server rejects) from a bare `true`.
+    if (c === '"' || c === "'") return new String(str(!relevant(path)));
+    if (c === '{') {
+      pos++;
+      ws();
+      if (text[pos] === '}') { pos++; return {}; }
+      for (;;) {
+        const k = key();
+        ws(); if (text[pos] !== '=') err('expected ='); pos++;
+        assign(path.concat(k), value(path.concat(k)));
+        ws();
+        if (text[pos] === ',') { pos++; continue; }
+        if (text[pos] === '}') { pos++; return {}; }
+        err('bad inline table');
+      }
+    }
+    if (c === '[') {
+      if (relevant(path)) err('array on cluster.mtls path');
+      // Skip an array that cannot affect the target (track nesting + strings).
+      let depth = 0;
+      while (pos < text.length) {
+        const ch = text[pos];
+        if (ch === '"' || ch === "'") { str(true); continue; }
+        if (ch === '#') { while (pos < text.length && text[pos] !== '\n') pos++; continue; }
+        if (ch === '[') depth++;
+        if (ch === ']' && --depth === 0) { pos++; return null; }
+        pos++;
+      }
+      err('unterminated array');
+    }
+    const m = /^[^\s,}#]+/.exec(text.slice(pos));
+    if (!m) err('bad value');
+    pos += m[0].length;
+    return m[0];
+  };
+  function assign(path, v) {
+    if (path.length === TOML_TARGET.length && relevant(path)) {
+      if (!(v instanceof String)) err('cluster.mtls.mode is not a string');
+      mode = String(v).trim().toLowerCase();
+    }
+    if (path.length === 3 && path[0] === 'cluster' && path[1] === 'mtls' && ['cert', 'key', 'ca'].includes(path[2])) {
+      if (!(v instanceof String)) err(`cluster.mtls.${path[2]} is not a string`);
+      const t = String(v).trim();
+      if (t) paths[path[2]] = t;
+    }
+    if (path.length === 3 && path[0] === 'cluster' && path[1] === 'mtls' && path[2] === 'enabled') {
+      if (typeof v === 'string' && v === 'true') enabled = true;
+      else if (!(typeof v === 'string' && v === 'false')) err('cluster.mtls.enabled is not a boolean');
+    }
+  }
+  while (pos < text.length) {
+    ws();
+    const c = text[pos];
+    if (c === '\n' || c === '\r' || c === '#') { skipLineEnd(); continue; }
+    if (c === '[') {
+      const arr = text[pos + 1] === '[';
+      pos += arr ? 2 : 1;
+      const k = key();
+      ws();
+      if (text[pos] !== ']' || (arr && text[pos + 1] !== ']')) err('bad table header');
+      pos += arr ? 2 : 1;
+      if (arr && relevant(k)) err('array of tables on cluster.mtls path');
+      table = k;
+      skipLineEnd();
+      continue;
+    }
+    const k = table.concat(key());
+    ws(); if (text[pos] !== '=') err('expected ='); pos++;
+    assign(k, value(k));
+    skipLineEnd();
+  }
+  // The server treats `enabled = true` as mode "files" and refuses it next to auto/off.
+  if (enabled) {
+    if (mode && mode !== 'files') err(`cluster.mtls.enabled = true conflicts with mode "${mode}"`);
+    return { mode: 'files', explicitFiles: true, paths };
+  }
+  return { mode, explicitFiles: mode === 'files', paths };
+}
+
+/**
+ * The certificate files the server actually loads for local node `id`, with the
+ * server's startup precedence: `[cluster.mtls] cert/key/ca` from the TOML (when it
+ * selects files mode) > exported NANOBPMN_CLUSTER_TLS_CERT/KEY/CA > plugin files.
+ * `tls` is a `resolveClusterTls()` result or the recorded state; `cfg` a
+ * `readConfigClusterTlsMode()` result (or the recorded `tls.toml`).
+ * Returns `{ source, cert, key, ca }` or null outside files mode.
+ */
+export function effectiveClusterTlsPaths(tls, id, cfg = tls?.toml ?? null) {
+  if (tls?.mode !== 'files') return null;
+  if (cfg?.paths) return { source: 'toml', file: cfg.file ?? null, ...cfg.paths };
+  if (tls.source === 'env-files' || !tls.dir) {
+    const ex = tls.exported || {};
+    return { source: 'env-files', cert: ex.cert ?? null, key: ex.key ?? null, ca: ex.ca ?? null };
+  }
+  const p = clusterTlsPaths(tls.dir, clusterTlsNodeName(id));
+  return { source: 'tls-dir', cert: p.cert, key: p.key, ca: p.ca };
+}
+
+/** Fail when the server TOML pins a cluster mTLS mode that differs from `mode`. */
+export function clusterTlsConfigConflict(mode, cfg) {
+  if (!mode || !cfg?.file) return null;
+  if (cfg.error) return null;
+  if (cfg.ambiguous) {
+    return `cluster TLS: cannot verify [cluster.mtls].mode in ${cfg.file} (${cfg.ambiguous}); the server prefers that setting over the resolved mode "${mode}", so refusing to start — simplify the TOML or set it to "${mode}"`;
+  }
+  if (cfg.mode && cfg.mode !== mode) {
+    return `cluster TLS: ${cfg.file} sets [cluster.mtls].mode = "${cfg.mode}", which the server prefers over the resolved mode "${mode}"; remove it or pass --cluster-tls ${cfg.mode}`;
+  }
+  return null;
+}
+
+/** Apply a `resolveClusterTls().nodeEnv(id)` patch to a node env (undefined deletes). */
+export function applyEnvPatch(env, patch) {
+  for (const [k, v] of Object.entries(patch || {})) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  return env;
+}
+
+/** Expiry of a PEM certificate file: `{ validTo: Date, daysLeft }`, or `{ error }`. */
+export function readCertExpiry(file, { now = Date.now(), read = readFileSync } = {}) {
+  try {
+    const cert = new X509Certificate(read(file));
+    const validTo = new Date(cert.validTo);
+    if (Number.isNaN(validTo.getTime())) return { error: `unparseable expiry "${cert.validTo}"` };
+    return { validTo, daysLeft: Math.floor((validTo.getTime() - now) / 86_400_000) };
+  } catch (err) {
+    return { error: err?.code === 'ENOENT' ? 'missing' : (err?.message || String(err)) };
+  }
+}
+
+/** One-line `validTo (N days left)` / `EXPIRED` / error rendering of a cert expiry. */
+export function formatCertExpiry(exp) {
+  if (!exp || exp.error) return `unknown (${exp?.error ?? 'no certificate'})`;
+  const when = exp.validTo.toISOString();
+  if (exp.daysLeft < 0) return `${when} (EXPIRED)`;
+  return `${when} (${exp.daysLeft} day(s) left${exp.daysLeft < 30 ? ' — re-issue soon' : ''})`;
+}
+
+/**
+ * Restrict generated TLS material: files 0600, dirs 0700 (best effort, non-Windows).
+ * Only the MANAGED subtrees (`ca/`, `nodes/`) are touched, so `tls init --dir .`
+ * never rewrites unrelated files' modes. The root itself is tightened to 0700 only
+ * when it holds nothing but managed entries (a dedicated TLS dir).
+ */
+const CLUSTER_TLS_MANAGED_ENTRIES = ['ca', 'nodes'];
+export function lockDownTlsDir(dir) {
+  if (process.platform === 'win32' || !existsSync(dir)) return;
+  const walk = (d) => {
+    try { chmodSync(d, 0o700); } catch { /* best effort */ }
+    for (const entry of readdirSync(d, { withFileTypes: true })) {
+      const p = join(d, entry.name);
+      if (entry.isDirectory()) walk(p);
+      else if (entry.isFile()) { try { chmodSync(p, 0o600); } catch { /* best effort */ } }
+    }
+  };
+  let entries;
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+  for (const e of entries) {
+    if (CLUSTER_TLS_MANAGED_ENTRIES.includes(e.name) && e.isDirectory()) walk(join(dir, e.name));
+  }
+  if (entries.every((e) => CLUSTER_TLS_MANAGED_ENTRIES.includes(e.name))) {
+    try { chmodSync(dir, 0o700); } catch { /* best effort */ }
+  }
+}
+
+/**
+ * Build the bundled server's `cluster-tls` argv for `nano tls init|issue`.
+ * Throws on bad input. Pure (paths only), so it is unit-tested.
+ */
+export function buildClusterTlsArgs(action, { dir, node, san, days } = {}) {
+  if (typeof node === 'string') node = node.trim();
+  const p = clusterTlsPaths(dir, action === 'issue' ? node : null);
+  if (action === 'init') return { args: ['cluster-tls', 'init', '--out', p.caDir], outDir: p.caDir };
+  if (action !== 'issue') throw new Error(`unknown tls subcommand "${action}" (expected init|issue)`);
+  if (!node || typeof node !== 'string') throw new Error('tls issue needs --node <name> (local node i uses node-<i>)');
+  if (!CLUSTER_TLS_NODE_NAME_RE.test(node)) throw new Error(`invalid --node "${node}" (letters, digits, . _ -)`);
+  const sans = (san === undefined || san === null || san === '' ? CLUSTER_TLS_DEFAULT_SANS : String(san))
+    .split(',').map((s) => s.trim()).filter(Boolean);
+  if (!sans.length) throw new Error('tls issue needs at least one --san <dns-or-ip>');
+  const args = ['cluster-tls', 'issue', '--ca', p.caDir, '--node', node, '--san', sans.join(',')];
+  if (days !== undefined && days !== null && days !== '') {
+    const d = Number(days);
+    if (!Number.isInteger(d) || d < 1 || d > 3650) throw new Error('--days must be a whole number between 1 and 3650');
+    args.push('--days', String(d));
+  }
+  args.push('--out', p.nodeDir);
+  return { args, outDir: p.nodeDir, paths: p };
+}
+
+/** `c8ctl nano tls init|issue|status` (issue #426). `run` is a spawnSync seam. */
+export async function tlsCommand(req, flags, { run = spawnSync, binary = null, cfgWrite = null } = {}) {
+  const logger = getLogger();
+  const action = req.positional[0];
+  if (!action || !['init', 'issue', 'status'].includes(action)) {
+    console.log('Usage:');
+    console.log('  c8ctl nano tls init [--dir <dir>]');
+    console.log(`  c8ctl nano tls issue --node <name> [--san <dns-or-ip>[,...]] [--days <n>] [--dir <dir>]   (default --san ${CLUSTER_TLS_DEFAULT_SANS})`);
+    console.log('  c8ctl nano tls status [--dir <dir>]');
+    console.log('Local node i uses the certificate issued for --node node-<i>.');
+    return;
+  }
+  const dir = getClusterTlsDir(flags?.dir);
+  if (action === 'status') {
+    printClusterTlsMaterial(dir);
+    return;
+  }
+  const { args, outDir } = buildClusterTlsArgs(action, { dir, node: flags?.node, san: flags?.san, days: flags?.days });
+  if (action === 'issue' && !existsSync(clusterTlsPaths(dir).ca)) {
+    throw new Error(`no cluster CA under ${dir} — run "c8ctl nano tls init${flags?.dir ? ` --dir ${flags.dir}` : ''}" first`);
+  }
+  const bin = binary ?? findBinary(req);
+  mkdirSync(dirname(outDir), { recursive: true });
+  lockDownTlsDir(dir);
+  // The server never overwrites; re-issuing (renewal) writes to a staging dir
+  // and swaps it in only on success, so a failed renewal keeps the old cert.
+  const staging = action === 'issue' ? `${outDir}.staging-${process.pid}` : null;
+  if (staging) {
+    rmSync(staging, { recursive: true, force: true });
+    args[args.length - 1] = staging;
+  }
+  const res = run(bin, args, { encoding: 'utf-8' });
+  if (staging) {
+    if (res.status === 0 && !res.error) {
+      rmSync(outDir, { recursive: true, force: true });
+      renameSync(staging, outDir);
+    } else {
+      rmSync(staging, { recursive: true, force: true });
+    }
+    args[args.length - 1] = outDir;
+  }
+  if (res.error) throw new Error(`could not run ${bin} cluster-tls: ${res.error.message}`);
+  if (res.status !== 0) {
+    const msg = String(res.stderr || res.stdout || '').trim();
+    throw new Error(`cluster-tls ${action} failed${msg ? `: ${msg}` : ` (exit ${res.status})`}` +
+      (/unknown|usage/i.test(msg) ? ' — the server binary may predate nanobpmn 0.19.0 (cluster-tls)' : ''));
+  }
+  lockDownTlsDir(dir);
+  if (action === 'init') {
+    // Remember a custom --dir so `tls issue` and `nano start` find the material.
+    if (flags?.dir) {
+      const write = cfgWrite ?? ((patch) => { const cfg = readConfig(); writeConfig({ ...cfg, ...patch }); });
+      write({ clusterTlsDir: dir });
+    }
+    logger.info(`Cluster CA created in ${clusterTlsPaths(dir).caDir} (mode 0600). Keep ca-key.pem private.`);
+    logger.info('Next: "c8ctl nano tls issue --node node-<i>" for each local node, then "c8ctl nano start <n>".');
+  } else {
+    const p = clusterTlsPaths(dir, flags.node);
+    logger.info(`Issued ${p.cert} (key ${p.key}, mode 0600), expires ${formatCertExpiry(readCertExpiry(p.cert))}.`);
+    logger.info('"c8ctl nano start" uses it (files mode) once every node has a certificate; restart the cluster to load it.');
+  }
+  return { args, dir };
+}
+
+/** Print the CA + node certificates under `dir` with their expiry. */
+function printClusterTlsMaterial(dir) {
+  const p = clusterTlsPaths(dir);
+  console.log(`Cluster TLS material: ${dir}`);
+  if (!existsSync(p.ca)) {
+    console.log('  CA:   none (run "c8ctl nano tls init")');
+    return;
+  }
+  console.log(`  CA:   ${p.ca}  expires ${formatCertExpiry(readCertExpiry(p.ca))}`);
+  const nodesDir = join(dir, 'nodes');
+  const names = existsSync(nodesDir) ? readdirSync(nodesDir).sort() : [];
+  if (!names.length) console.log('  nodes: none (run "c8ctl nano tls issue --node node-<i>")');
+  for (const n of names) {
+    const np = clusterTlsPaths(dir, n);
+    console.log(`  ${n.padEnd(10)} ${np.cert}  expires ${formatCertExpiry(readCertExpiry(np.cert))}`);
+  }
 }
 
 /**
@@ -1703,7 +2238,24 @@ async function startCluster(req) {
   }
 
   const peers = ports.map((p) => `http://127.0.0.1:${p}`);
-  const nodesEnv = peers.join(',');
+  // Cluster transport TLS (issue #426). Files mode refuses plaintext peer URLs,
+  // so NANOBPMN_NODES uses https:// there (peers dial the internal port + 1000;
+  // the public client listener stays plain http, which our probes use).
+  const clusterTls = resolveClusterTls({ flag: req.clusterTls, nodeCount });
+  if (clusterTls.error) {
+    logger.error(`Cannot start: ${clusterTls.error}`);
+    process.exit(1);
+  }
+  const tlsConfig = readConfigClusterTlsMode();
+  const tlsConfigConflict = clusterTlsConfigConflict(clusterTls.mode, tlsConfig);
+  if (tlsConfigConflict) {
+    logger.error(`Cannot start: ${tlsConfigConflict}`);
+    process.exit(1);
+  }
+  if (nodeCount === 1 && req.clusterTls !== undefined) {
+    logger.warn('--cluster-tls has no effect on a single node (no cluster channel).');
+  }
+  const nodesEnv = ports.map((p) => `${clusterTls.scheme}://127.0.0.1:${p}`).join(',');
 
   mkdirSync(getDataDir(), { recursive: true });
   mkdirSync(getLogDir(), { recursive: true });
@@ -1724,6 +2276,11 @@ async function startCluster(req) {
   if (secretSource === 'generated') logger.info(`Cluster secret: generated (${getClusterSecretFile()}, mode 0600)`);
   else if (secretSource === 'persisted') logger.info(`Cluster secret: ${getClusterSecretFile()}`);
   else if (secretSource === 'env') logger.info('Cluster secret: from exported NANOBPMN_CLUSTER_SECRET');
+  if (clusterTls.mode) {
+    const why = { flag: '--cluster-tls', env: `exported ${CLUSTER_TLS_ENV}`, 'env-files': `exported ${CLUSTER_TLS_CERT_ENV}/KEY/CA`, 'tls-dir': `certificates in ${clusterTls.dir}`, default: 'server default' }[clusterTls.source] ?? clusterTls.source;
+    logger.info(`Cluster TLS: ${clusterTls.mode} (${why})`);
+    if (clusterTls.mode === 'off') logger.warn('Cluster TLS is off: peer traffic and the cluster secret travel in plaintext. Use only on a trusted network or during a mixed-version roll.');
+  }
 
   const nodes = [];
   for (let id = 0; id < nodeCount; id++) {
@@ -1738,6 +2295,7 @@ async function startCluster(req) {
       markers: launcherMarkers, id, port, nodesEnv, partitions, rf,
       workspaceDir, consoleProfile, clusterSecret,
     });
+    applyEnvPatch(env, clusterTls.nodeEnv(id));
     // Storage axis: an on-disk journal + read-model under the per-node data dir
     // (default), or a fully in-memory engine (in-memory journal + :memory: read
     // store) when --in-memory is set. In in-memory mode, scrub any inherited
@@ -1801,6 +2359,9 @@ async function startCluster(req) {
     historyMax: historyMax ?? null,
     basePort,
     consoleProfile,
+    clusterTls: clusterTls.mode
+      ? { mode: clusterTls.mode, source: clusterTls.source, dir: clusterTls.mode === 'files' && clusterTls.source !== 'env-files' ? clusterTls.dir : null, ...(clusterTls.exported ? { exported: clusterTls.exported } : {}), ...(clusterTls.mode === 'files' && tlsConfig.paths ? { toml: { file: tlsConfig.file, paths: tlsConfig.paths } } : {}) }
+      : null,
     nodes,
   };
   writeState(state);
@@ -1995,6 +2556,38 @@ function printUnmanagedBuildCaches() {
   for (const r of live) console.log(`  ${r.name}: ${r.path} (via ${r.source || 'default'})`);
 }
 
+/**
+ * `nano status` lines for the cluster TLS mode + certificate expiry (issue #426).
+ * Files mode reads each node's certificate; auto mode certificates live in the
+ * server's memory (7-day, rotated by the server), so there is no file to read.
+ */
+export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
+  const tls = state?.clusterTls;
+  const nodeCount = Array.isArray(state?.nodes) ? state.nodes.length : 0;
+  if (nodeCount <= 1) return [];
+  if (!tls?.mode) return ['  cluster TLS: unknown (cluster started by an older plugin)'];
+  if (tls.mode === 'off') return ['  cluster TLS: off (plaintext peer traffic)'];
+  if (tls.mode === 'auto') return ['  cluster TLS: auto (mTLS from the cluster secret; in-memory 7-day node certificates, rotated by the server)'];
+  const shared = effectiveClusterTlsPaths(tls, state.nodes[0]?.id ?? 0);
+  if (shared && shared.source !== 'tls-dir') {
+    // One certificate for every node (TOML or exported env): report it once.
+    const lines = [shared.source === 'toml'
+      ? `  cluster TLS: files ([cluster.mtls] in ${shared.file})`
+      : `  cluster TLS: files (exported ${CLUSTER_TLS_CERT_ENV}/KEY/CA)`];
+    if (shared.ca) lines.push(`    CA        expires ${formatCertExpiry(readCertExpiry(shared.ca, { now }))}`);
+    if (shared.cert) lines.push(`    cert      expires ${formatCertExpiry(readCertExpiry(shared.cert, { now }))}`);
+    return lines;
+  }
+  const lines = [`  cluster TLS: files (${tls.dir})`];
+  const ca = clusterTlsPaths(tls.dir).ca;
+  lines.push(`    CA        expires ${formatCertExpiry(readCertExpiry(ca, { now }))}`);
+  for (const n of state.nodes) {
+    const name = clusterTlsNodeName(n.id);
+    lines.push(`    ${name.padEnd(8)}  expires ${formatCertExpiry(readCertExpiry(effectiveClusterTlsPaths(tls, n.id).cert, { now }))}`);
+  }
+  return lines;
+}
+
 async function statusCluster(req) {
   try { printUnmanagedBuildCaches(); } catch { /* best effort */ }
   const state = readState();
@@ -2071,6 +2664,7 @@ async function statusCluster(req) {
     console.log(`  storage:   on-disk${historyNote}`);
     console.log(`  data:      ${getDataDir()}`);
   }
+  for (const line of clusterTlsStatusLines(state)) console.log(line);
   console.log('');
   console.log('  NODE  PORT   PID       PROCESS   HEALTH    URL');
   for (const c of checks) {
@@ -26859,6 +27453,9 @@ export const metadata = {
         { command: 'c8ctl nano start --capture', description: 'Start with trace capture for historical replay/analysis' },
         { command: 'c8ctl nano start --in-memory --history-max 50000', description: 'Stress mode: no disk journal, cap retained instances in RAM' },
         { command: 'c8ctl nano status', description: 'Show cluster status and per-node health' },
+        { command: 'c8ctl nano tls init', description: 'Create a private cluster CA (P-384) for files-mode cluster TLS' },
+        { command: 'c8ctl nano tls issue --node node-0', description: 'Issue node 0\'s cluster certificate (default SANs 127.0.0.1,localhost); start uses files mode once every node has one' },
+        { command: 'c8ctl nano start 3 --cluster-tls off', description: 'Start 3 nodes with plaintext cluster traffic (trusted network / mixed-version roll only)' },
         { command: 'c8ctl nano pause 1', description: 'Freeze node 1 (SIGSTOP) to simulate a node failure' },
         { command: 'c8ctl nano resume 1', description: 'Resume node 1 (SIGCONT) to bring it back online' },
         { command: 'c8ctl nano logs 1 --follow', description: "Stream node 1's log" },
@@ -26950,6 +27547,11 @@ export const commands = {
       workspace: { type: 'boolean', description: 'clean: also delete the workspace (models + workers)' },
       check: { type: 'boolean', description: 'update: report whether a new release is available (with the changelog since the installed version); do not install' },
       binary: { type: 'string', description: 'Path to the nanobpmn server binary' },
+      'cluster-tls': { type: 'string', description: 'start/restart (multi-node): cluster transport TLS auto|files|off (default: files when `nano tls issue` made a certificate for every node, else auto). Use off only on a trusted network or during a mixed-version roll' },
+      dir: { type: 'string', description: 'tls: directory for the cluster CA and node certificates (default <stateHome>/cluster-tls; tls init --dir is remembered)' },
+      node: { type: 'string', description: 'tls issue: node name to issue a certificate for (local node i = node-<i>)' },
+      san: { type: 'string', description: `tls issue: comma-separated DNS names / IPs for the certificate (default ${CLUSTER_TLS_DEFAULT_SANS})` },
+      days: { type: 'string', description: 'tls issue: certificate validity in days (1-3650, server default 365)' },
       name: { type: 'string', description: 'work/supervisor add: worker name (auto ‹host›-‹profile›-‹random› if omitted); hire/assign: agent profile name' },
       rank: { type: 'string', description: 'hire: agent rank (principal|senior|junior|decider)' },
       command: { type: 'string', description: 'hire: CLI command that runs the agent harness (e.g. copilot, claude, pi)' },
@@ -27051,6 +27653,9 @@ export const commands = {
           case 'workforce':
             await workforceCommand(req, flags, ctx);
             break;
+          case 'tls':
+            await tlsCommand(req, flags);
+            break;
           case 'fence-check': {
             // Issue #320: the agent-side lease check. Exit 0 held, 1 lost (fence
             // written), 75 unknown/transient — so it bypasses the generic failure path.
@@ -27138,6 +27743,7 @@ function printUsage() {
   console.log('Usage:');
   console.log('  c8ctl nano start [<nodes>] [--port <basePort>] [--partitions <n>] [--rf <n>] [--raft] [--capture] [--in-memory] [--history-max <n>] [--console <profile>] [--binary <path>]');
   console.log('  c8ctl nano status [--port <port>]');
+  console.log('  c8ctl nano tls init [--dir <dir>] | tls issue --node <name> [--san <a,b>] [--days <n>] | tls status');
   console.log('  c8ctl nano stop [--purge]');
   console.log('  c8ctl nano logs [<nodeId>] [--follow]');
   console.log('  c8ctl nano pause <nodeId>');
@@ -27162,6 +27768,7 @@ function printUsage() {
   console.log('  pause    Freeze a node (SIGSTOP) to simulate it failing');
   console.log('  resume   Resume a frozen node (SIGCONT) to bring it back online');
   console.log('  restart  Stop then start');
+  console.log('  tls      Cluster transport TLS material: init a CA, issue node certificates (used by start in files mode)');
   console.log('  clean    Wipe journal/data + logs on disk (keeps models/workers)');
   console.log('  set      Persist a setting: "bin <path>" or "model-dir <path>"');
   console.log('  unset    Clear a setting ("bin" or "model-dir") back to its default');

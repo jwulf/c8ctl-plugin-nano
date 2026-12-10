@@ -1,0 +1,207 @@
+// #426: `nano tls init|issue`, `--cluster-tls auto|files|off` start wiring and
+// the `nano status` cluster TLS line.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  resolveClusterTls, applyEnvPatch, buildClusterTlsArgs, clusterTlsPaths, clusterTlsNodeName,
+  parseClusterTlsMode, readCertExpiry, formatCertExpiry, clusterTlsStatusLines, tlsCommand,
+  buildNodeEnv, CLUSTER_TLS_ENV, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_KEY_ENV, CLUSTER_TLS_CA_ENV,
+} from './c8ctl-plugin.js';
+
+const tmp = () => mkdtempSync(join(tmpdir(), 'nano-tls-'));
+const hasOpenssl = spawnSync('openssl', ['version']).status === 0;
+
+/** Lay down plugin TLS files for nodes 0..n-1 (content irrelevant to resolve). */
+function seedFiles(dir, n) {
+  const ca = clusterTlsPaths(dir);
+  mkdirSync(ca.caDir, { recursive: true });
+  writeFileSync(ca.ca, 'ca');
+  for (let i = 0; i < n; i++) {
+    const p = clusterTlsPaths(dir, clusterTlsNodeName(i));
+    mkdirSync(p.nodeDir, { recursive: true });
+    writeFileSync(p.cert, 'c');
+    writeFileSync(p.key, 'k');
+  }
+}
+
+test('parseClusterTlsMode accepts auto|files|off and rejects others', () => {
+  assert.equal(parseClusterTlsMode(undefined), undefined);
+  assert.equal(parseClusterTlsMode('OFF'), 'off');
+  assert.equal(parseClusterTlsMode('files'), 'files');
+  assert.throws(() => parseClusterTlsMode('on'), /auto\|files\|off/);
+});
+
+test('single node: no cluster channel, nothing set', () => {
+  const r = resolveClusterTls({ flag: 'files', nodeCount: 1, env: {}, dir: tmp() });
+  assert.equal(r.mode, null);
+  assert.equal(r.error, null);
+  assert.deepEqual(r.nodeEnv(0), {});
+});
+
+test('multi-node default is auto and sets nothing beyond the secret', () => {
+  const r = resolveClusterTls({ nodeCount: 3, env: {}, dir: tmp() });
+  assert.equal(r.mode, 'auto');
+  assert.equal(r.source, 'default');
+  assert.equal(r.scheme, 'http');
+  assert.deepEqual(r.nodeEnv(1), {});
+});
+
+test('--cluster-tls off sets NANOBPMN_CLUSTER_TLS=off and strips file vars', () => {
+  const r = resolveClusterTls({ flag: 'off', nodeCount: 2, env: {}, dir: tmp() });
+  assert.equal(r.mode, 'off');
+  const env = applyEnvPatch({ [CLUSTER_TLS_CERT_ENV]: '/x', [CLUSTER_TLS_KEY_ENV]: '/y', [CLUSTER_TLS_CA_ENV]: '/z' }, r.nodeEnv(0));
+  assert.deepEqual(env, { [CLUSTER_TLS_ENV]: 'off' });
+});
+
+test('--cluster-tls auto overrides certificates found in the tls dir', () => {
+  const dir = tmp();
+  seedFiles(dir, 2);
+  const r = resolveClusterTls({ flag: 'auto', nodeCount: 2, env: {}, dir });
+  assert.equal(r.mode, 'auto');
+  assert.equal(r.nodeEnv(0)[CLUSTER_TLS_ENV], 'auto');
+  assert.equal(r.scheme, 'http');
+});
+
+test('files from `nano tls issue` for every node select files mode with per-node paths', () => {
+  const dir = tmp();
+  seedFiles(dir, 3);
+  const r = resolveClusterTls({ nodeCount: 3, env: {}, dir });
+  assert.equal(r.mode, 'files');
+  assert.equal(r.source, 'tls-dir');
+  assert.equal(r.scheme, 'https');
+  const e1 = r.nodeEnv(1);
+  assert.equal(e1[CLUSTER_TLS_ENV], 'files');
+  assert.equal(e1[CLUSTER_TLS_CERT_ENV], join(dir, 'nodes', 'node-1', 'node-1.pem'));
+  assert.equal(e1[CLUSTER_TLS_KEY_ENV], join(dir, 'nodes', 'node-1', 'node-1-key.pem'));
+  assert.equal(e1[CLUSTER_TLS_CA_ENV], join(dir, 'ca', 'ca.pem'));
+});
+
+test('partial files fall back to auto by default but --cluster-tls files refuses, naming what is missing', () => {
+  const dir = tmp();
+  seedFiles(dir, 2);
+  assert.equal(resolveClusterTls({ nodeCount: 3, env: {}, dir }).mode, 'auto');
+  const r = resolveClusterTls({ flag: 'files', nodeCount: 3, env: {}, dir });
+  assert.match(r.error, /node-2\.pem/);
+  assert.match(r.error, /tls issue --node node-<i>/);
+  const empty = resolveClusterTls({ flag: 'files', nodeCount: 2, env: {}, dir: tmp() });
+  assert.match(empty.error, /tls init/);
+});
+
+test('exported NANOBPMN_CLUSTER_TLS is honoured; an unknown value is an error', () => {
+  assert.equal(resolveClusterTls({ nodeCount: 2, env: { [CLUSTER_TLS_ENV]: 'off' }, dir: tmp() }).source, 'env');
+  assert.match(resolveClusterTls({ nodeCount: 2, env: { [CLUSTER_TLS_ENV]: 'bogus' }, dir: tmp() }).error, /bogus/);
+  // flag wins over env
+  assert.equal(resolveClusterTls({ flag: 'auto', nodeCount: 2, env: { [CLUSTER_TLS_ENV]: 'off' }, dir: tmp() }).mode, 'auto');
+});
+
+test('exported cert vars are passed through as files mode with https peers', () => {
+  const r = resolveClusterTls({ nodeCount: 2, env: { [CLUSTER_TLS_CERT_ENV]: '/c', [CLUSTER_TLS_KEY_ENV]: '/k' }, dir: tmp() });
+  assert.equal(r.mode, 'files');
+  assert.equal(r.source, 'env-files');
+  assert.equal(r.scheme, 'https');
+  assert.deepEqual(r.nodeEnv(0), {});
+});
+
+test('start wiring: patch applied on top of buildNodeEnv keeps the secret and sets the files', () => {
+  const dir = tmp();
+  seedFiles(dir, 2);
+  const r = resolveClusterTls({ nodeCount: 2, env: {}, dir });
+  const env = applyEnvPatch(buildNodeEnv({
+    baseEnv: {}, id: 1, port: 8081, nodesEnv: 'https://127.0.0.1:8080,https://127.0.0.1:8081', partitions: 2, rf: 1,
+    workspaceDir: '/ws', consoleProfile: 'studio', clusterSecret: 's',
+  }), r.nodeEnv(1));
+  assert.equal(env.NANOBPMN_CLUSTER_SECRET, 's');
+  assert.equal(env[CLUSTER_TLS_CERT_ENV], clusterTlsPaths(dir, 'node-1').cert);
+});
+
+test('buildClusterTlsArgs maps init/issue onto the server cluster-tls CLI', () => {
+  const dir = '/d';
+  assert.deepEqual(buildClusterTlsArgs('init', { dir }).args, ['cluster-tls', 'init', '--out', join(dir, 'ca')]);
+  const { args } = buildClusterTlsArgs('issue', { dir, node: 'node-0', san: 'a, 10.0.0.1', days: '30' });
+  assert.deepEqual(args, ['cluster-tls', 'issue', '--ca', join(dir, 'ca'), '--node', 'node-0', '--san', 'a,10.0.0.1', '--days', '30', '--out', join(dir, 'nodes', 'node-0')]);
+  assert.ok(buildClusterTlsArgs('issue', { dir, node: 'node-1' }).args.includes('127.0.0.1,localhost'));
+  assert.throws(() => buildClusterTlsArgs('issue', { dir }), /--node/);
+  assert.throws(() => buildClusterTlsArgs('issue', { dir, node: '../x' }), /invalid --node/);
+  assert.throws(() => buildClusterTlsArgs('issue', { dir, node: 'n', days: '0' }), /--days/);
+});
+
+/** A fake server binary implementing `cluster-tls init|issue` well enough for the wrapper. */
+function fakeRun(calls) {
+  return (bin, args) => {
+    calls.push([...args]);
+    const out = args[args.indexOf('--out') + 1];
+    mkdirSync(out, { recursive: true });
+    if (args[1] === 'init') {
+      writeFileSync(join(out, 'ca.pem'), 'ca');
+      writeFileSync(join(out, 'ca-key.pem'), 'cakey', { mode: 0o644 });
+    } else {
+      const node = args[args.indexOf('--node') + 1];
+      writeFileSync(join(out, `${node}.pem`), `cert-${calls.length}`, { mode: 0o644 });
+      writeFileSync(join(out, `${node}-key.pem`), 'key', { mode: 0o644 });
+    }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+}
+
+test('tls init/issue run the binary and store material 0600 under --dir; re-issue replaces', async () => {
+  const dir = join(tmp(), 'tls');
+  const calls = [];
+  const written = [];
+  await tlsCommand({ positional: ['init'] }, { dir }, { run: fakeRun(calls), binary: '/bin/fake', cfgWrite: (p) => written.push(p) });
+  assert.deepEqual(written, [{ clusterTlsDir: dir }]);
+  await tlsCommand({ positional: ['issue'] }, { dir, node: 'node-0' }, { run: fakeRun(calls), binary: '/bin/fake' });
+  const p = clusterTlsPaths(dir, 'node-0');
+  assert.ok(existsSync(p.cert));
+  if (process.platform !== 'win32') {
+    for (const f of [p.ca, p.caKey, p.cert, p.key]) assert.equal(statSync(f).mode & 0o777, 0o600, f);
+    assert.equal(statSync(dir).mode & 0o777, 0o700);
+  }
+  // Renewal: the server refuses to overwrite, so the wrapper stages and swaps.
+  await tlsCommand({ positional: ['issue'] }, { dir, node: 'node-0' }, { run: fakeRun(calls), binary: '/bin/fake' });
+  assert.equal(readFileSync(p.cert, 'utf-8'), 'cert-3');
+  assert.equal(calls[2].at(-1), `${p.nodeDir}.staging-${process.pid}`);
+  assert.ok(!existsSync(`${p.nodeDir}.staging-${process.pid}`));
+});
+
+test('tls issue without a CA fails with a hint; a failing binary keeps the old cert', async () => {
+  const dir = tmp();
+  await assert.rejects(tlsCommand({ positional: ['issue'] }, { dir, node: 'node-0' }, { run: fakeRun([]), binary: '/bin/f' }), /tls init/);
+  seedFiles(dir, 1);
+  const fail = () => ({ status: 2, stdout: '', stderr: 'error: boom' });
+  await assert.rejects(tlsCommand({ positional: ['issue'] }, { dir, node: 'node-0' }, { run: fail, binary: '/bin/f' }), /boom/);
+  assert.equal(readFileSync(clusterTlsPaths(dir, 'node-0').cert, 'utf-8'), 'c');
+});
+
+test('certificate expiry is read from the PEM and rendered in status', { skip: !hasOpenssl && 'openssl not available' }, () => {
+  const dir = tmp();
+  seedFiles(dir, 2);
+  const mk = (file, days) => {
+    const r = spawnSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-384', '-nodes',
+      '-keyout', `${file}.k`, '-out', file, '-days', String(days), '-subj', '/CN=t'], { encoding: 'utf-8' });
+    assert.equal(r.status, 0, r.stderr);
+  };
+  mk(clusterTlsPaths(dir).ca, 3650);
+  mk(clusterTlsPaths(dir, 'node-0').cert, 10);
+  const exp = readCertExpiry(clusterTlsPaths(dir, 'node-0').cert);
+  assert.ok(exp.daysLeft >= 9 && exp.daysLeft <= 10, JSON.stringify(exp));
+  assert.match(formatCertExpiry(exp), /re-issue soon/);
+  const lines = clusterTlsStatusLines({ clusterTls: { mode: 'files', source: 'tls-dir', dir }, nodes: [{ id: 0 }, { id: 1 }] });
+  assert.match(lines[0], /cluster TLS: files/);
+  assert.match(lines[1], /CA .*day\(s\) left/);
+  assert.match(lines[2], /node-0 .*re-issue soon/);
+  assert.match(lines[3], /node-1 .*unknown/); // seeded with junk
+});
+
+test('status lines for auto/off/single-node/legacy state', () => {
+  const nodes = [{ id: 0 }, { id: 1 }];
+  assert.deepEqual(clusterTlsStatusLines({ nodes: [{ id: 0 }] }), []);
+  assert.match(clusterTlsStatusLines({ clusterTls: { mode: 'auto' }, nodes })[0], /auto .*7-day/);
+  assert.match(clusterTlsStatusLines({ clusterTls: { mode: 'off' }, nodes })[0], /off/);
+  assert.match(clusterTlsStatusLines({ nodes })[0], /unknown/);
+  assert.equal(formatCertExpiry({ validTo: new Date(0), daysLeft: -1 }), '1970-01-01T00:00:00.000Z (EXPIRED)');
+  assert.match(readCertExpiry('/nonexistent/x.pem').error, /missing/);
+});

@@ -24,6 +24,20 @@ command (includes `start|status|stop|logs|restart|hire|work`).
 - The command name is `nano`; do not rename it to a built-in (`list`, `get`,
   `create`, `deploy`, …) — built-ins always win.
 
+## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)
+
+`nano tls init|issue|status` wraps the bundled server's `cluster-tls init|issue`
+(`buildClusterTlsArgs`/`tlsCommand`), storing material 0600/0700 under
+`getClusterTlsDir()` (`<stateHome>/cluster-tls`, or config `clusterTlsDir` from
+`tls init --dir`): `ca/ca.pem`, `nodes/<node>/<node>.pem` (local node i =
+`node-<i>`). Re-issue stages into a temp dir and swaps on success (the server
+never overwrites). `resolveClusterTls` picks the multi-node mode (flag > exported
+`NANOBPMN_CLUSTER_TLS` > exported cert vars > plugin files for every node >
+`auto`) and returns a per-node env patch (`applyEnvPatch`) plus the
+`NANOBPMN_NODES` scheme (`https` in files mode). The mode is recorded in the state
+file and `nano status` prints it with cert expiry (`clusterTlsStatusLines`).
+Tests: `cluster-tls.test.mjs`.
+
 ## Runtime APIs
 
 At runtime c8ctl injects `globalThis.c8ctl`. This plugin uses

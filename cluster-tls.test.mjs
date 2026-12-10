@@ -349,7 +349,7 @@ test('toml mtls: enabled = true means files mode', () => {
   assert.equal(clusterTlsConfigConflict('files', cfg('[cluster.mtls]\nenabled = true')), null);
 });
 
-test('status reports the TOML [cluster.mtls] certificate the server uses, not the plugin files', () => {
+test('status reports the TOML [cluster.mtls] certificate the server uses, not the plugin files', { skip: !hasOpenssl && 'openssl not available' }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'tls-toml-'));
   try {
     const mk = (file, days) => {

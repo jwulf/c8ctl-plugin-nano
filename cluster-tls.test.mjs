@@ -288,3 +288,26 @@ test('toml mtls: rejects a conflicting mode, accepts a matching one', () => {
     assert.equal(clusterTlsConfigConflict('off', cfg('[cluster.mtls]\nmode = "off"')), null);
     assert.equal(clusterTlsConfigConflict(null, cfg('[cluster.mtls]\nmode = "off"')), null);
   });
+
+test('toml mtls: equivalent syntaxes are all detected (round 4)', () => {
+  for (const t of [
+    'cluster = { mtls = { mode = "off" } }',
+    "['cluster'.'mtls']\nmode = 'off'",
+    '[ "cluster" . mtls ]\nmode="off"#c',
+    '[cluster]\nmtls.mode = "off"',
+    '[cluster]\nmtls = { mode = "OFF" }',
+    'cluster.mtls = {mode="off"}',
+  ]) assert.equal(cfg(t).mode, 'off', t);
+});
+test('toml mtls: comments without whitespace and # inside strings', () => {
+  assert.equal(cfg('[cluster.mtls]\nmode = "off"#x').mode, 'off');
+  assert.equal(cfg('[other]\nname = "a#b"\n[cluster.mtls]\nmode = "auto"').mode, 'auto');
+  assert.equal(cfg('[x]\nlist = [1, "]", [2]] # c\n[cluster.mtls]\nmode="off"').mode, 'off');
+});
+test('toml mtls: unparseable config fails closed', () => {
+  const c = cfg('[cluster.mtls]\nmode = """off"""');
+  assert.ok(c.ambiguous);
+  assert.match(clusterTlsConfigConflict('auto', c), /cannot verify/);
+  assert.ok(cfg('[[cluster.mtls]]\nmode="off"').ambiguous);
+  assert.equal(cfg('[server]\nport = 8080\n').mode, null);
+});

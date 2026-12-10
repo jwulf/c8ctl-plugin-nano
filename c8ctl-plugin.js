@@ -1509,29 +1509,136 @@ export function readConfigClusterTlsMode({ env = process.env, read = readFileSyn
   const file = resolvePath(cwd, raw);
   let text;
   try { text = String(read(file, 'utf8')); } catch (err) { return { file, error: err?.message || String(err) }; }
-  let table = '';
+  let parsed;
+  try { parsed = parseTomlMtlsMode(text); } catch (err) { return { file, mode: null, ambiguous: err?.message || String(err) }; }
+  return { file, mode: parsed };
+}
+
+// Minimal structural TOML reader for `cluster.mtls.mode`: quoted/bare dotted keys,
+// [table] / [[array]] headers, inline tables, and comments (with or without leading
+// whitespace, never inside strings). Anything it cannot read that touches the
+// cluster.mtls path throws, so the caller fails CLOSED instead of guessing "absent".
+const TOML_TARGET = ['cluster', 'mtls', 'mode'];
+function parseTomlMtlsMode(text) {
+  let pos = 0;
   let mode = null;
-  for (const line0 of text.split(/\r?\n/)) {
-    const line = line0.replace(/\s+#.*$/, '').trim();
-    if (!line || line.startsWith('#')) continue;
-    const h = line.match(/^\[\s*([^\]]+?)\s*\]$/);
-    if (h) { table = h[1].replace(/\s+/g, '').replace(/"/g, ''); continue; }
-    const kv = line.match(/^("?[\w.-]+"?(?:\s*\.\s*"?[\w.-]+"?)*)\s*=\s*(.+)$/);
-    if (!kv) continue;
-    const key = [table, kv[1].replace(/\s+/g, '').replace(/"/g, '')].filter(Boolean).join('.');
-    if (key === 'cluster.mtls.mode') mode = kv[2].trim().replace(/^["']|["']$/g, '').toLowerCase();
-    else if (key === 'cluster.mtls') {
-      const m = kv[2].match(/mode\s*=\s*["']?([\w-]+)/);
-      if (m) mode = m[1].toLowerCase();
+  let table = [];
+  const ws = () => { while (pos < text.length && (text[pos] === ' ' || text[pos] === '\t')) pos++; };
+  const err = (m) => { throw new Error(`unsupported TOML near offset ${pos}: ${m}`); };
+  const relevant = (path) => {
+    const n = Math.min(path.length, TOML_TARGET.length);
+    for (let i = 0; i < n; i++) if (path[i] !== TOML_TARGET[i]) return false;
+    return true;
+  };
+  const str = () => {
+    const q = text[pos];
+    if (text.startsWith(q.repeat(3), pos)) err('multi-line string');
+    pos++;
+    let out = '';
+    while (pos < text.length && text[pos] !== q) {
+      if (text[pos] === '\n') err('unterminated string');
+      if (q === '"' && text[pos] === '\\') { out += text[pos + 1]; pos += 2; continue; }
+      out += text[pos++];
+    }
+    if (text[pos] !== q) err('unterminated string');
+    pos++;
+    return out;
+  };
+  const keyPart = () => {
+    ws();
+    if (text[pos] === '"' || text[pos] === "'") return str();
+    const m = /^[A-Za-z0-9_-]+/.exec(text.slice(pos));
+    if (!m) err('bad key');
+    pos += m[0].length;
+    return m[0];
+  };
+  const key = () => {
+    const parts = [keyPart()];
+    for (;;) { ws(); if (text[pos] !== '.') break; pos++; parts.push(keyPart()); }
+    return parts;
+  };
+  const skipLineEnd = () => {
+    ws();
+    if (text[pos] === '#') while (pos < text.length && text[pos] !== '\n') pos++;
+    if (text[pos] === '\r') pos++;
+    if (pos < text.length && text[pos] !== '\n') err('trailing content');
+    pos++;
+  };
+  // Returns a string for scalars, an object for inline tables; `track` = path is relevant.
+  const value = (path) => {
+    ws();
+    const c = text[pos];
+    if (c === '"' || c === "'") return str();
+    if (c === '{') {
+      pos++;
+      ws();
+      if (text[pos] === '}') { pos++; return {}; }
+      for (;;) {
+        const k = key();
+        ws(); if (text[pos] !== '=') err('expected ='); pos++;
+        assign(path.concat(k), value(path.concat(k)));
+        ws();
+        if (text[pos] === ',') { pos++; continue; }
+        if (text[pos] === '}') { pos++; return {}; }
+        err('bad inline table');
+      }
+    }
+    if (c === '[') {
+      if (relevant(path)) err('array on cluster.mtls path');
+      // Skip an array that cannot affect the target (track nesting + strings).
+      let depth = 0;
+      while (pos < text.length) {
+        const ch = text[pos];
+        if (ch === '"' || ch === "'") { str(); continue; }
+        if (ch === '#') { while (pos < text.length && text[pos] !== '\n') pos++; continue; }
+        if (ch === '[') depth++;
+        if (ch === ']' && --depth === 0) { pos++; return null; }
+        pos++;
+      }
+      err('unterminated array');
+    }
+    const m = /^[^\s,}#]+/.exec(text.slice(pos));
+    if (!m) err('bad value');
+    pos += m[0].length;
+    return m[0];
+  };
+  function assign(path, v) {
+    if (path.length === TOML_TARGET.length && relevant(path)) {
+      if (typeof v !== 'string') err('cluster.mtls.mode is not a string');
+      mode = v.trim().toLowerCase();
     }
   }
-  return { file, mode };
+  while (pos < text.length) {
+    ws();
+    const c = text[pos];
+    if (c === '\n' || c === '\r' || c === '#') { skipLineEnd(); continue; }
+    if (c === '[') {
+      const arr = text[pos + 1] === '[';
+      pos += arr ? 2 : 1;
+      const k = key();
+      ws();
+      if (text[pos] !== ']' || (arr && text[pos + 1] !== ']')) err('bad table header');
+      pos += arr ? 2 : 1;
+      if (arr && relevant(k)) err('array of tables on cluster.mtls path');
+      table = k;
+      skipLineEnd();
+      continue;
+    }
+    const k = table.concat(key());
+    ws(); if (text[pos] !== '=') err('expected ='); pos++;
+    assign(k, value(k));
+    skipLineEnd();
+  }
+  return mode;
 }
 
 /** Fail when the server TOML pins a cluster mTLS mode that differs from `mode`. */
 export function clusterTlsConfigConflict(mode, cfg) {
   if (!mode || !cfg?.file) return null;
   if (cfg.error) return null;
+  if (cfg.ambiguous) {
+    return `cluster TLS: cannot verify [cluster.mtls].mode in ${cfg.file} (${cfg.ambiguous}); the server prefers that setting over the resolved mode "${mode}", so refusing to start — simplify the TOML or set it to "${mode}"`;
+  }
   if (cfg.mode && cfg.mode !== mode) {
     return `cluster TLS: ${cfg.file} sets [cluster.mtls].mode = "${cfg.mode}", which the server prefers over the resolved mode "${mode}"; remove it or pass --cluster-tls ${cfg.mode}`;
   }

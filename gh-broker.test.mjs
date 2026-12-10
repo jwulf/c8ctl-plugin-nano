@@ -1,0 +1,211 @@
+// Issue #433: gh broker — policy kernel table tests + end-to-end shim/socket tests.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, chmodSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import { evaluateGhPolicy, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+
+const scope = buildGhScope({ repoUrls: ['https://github.com/acme/app.git', 'acme/lib'], branches: ['feat/x'] });
+const ctx = { cwdRepos: ['acme/app'], cwdBranch: 'feat/x', env: {} };
+const pol = (argv, c = ctx) => evaluateGhPolicy(argv, scope, c);
+
+test('normalizeRepo', () => {
+  assert.equal(normalizeRepo('https://github.com/Acme/App.git'), 'acme/app');
+  assert.equal(normalizeRepo('git@github.com:acme/app.git'), 'acme/app');
+  assert.equal(normalizeRepo('github.com/acme/app'), 'acme/app');
+  assert.equal(normalizeRepo('ghe.corp.com/acme/app'), null);
+  assert.equal(normalizeRepo('https://evil.com/acme/app'), null);
+  assert.equal(normalizeRepo('acme/../x'), null);
+});
+
+const ALLOW = [
+  [['issue', 'view', '433', '--comments']],
+  [['issue', 'view', '1', '-R', 'acme/lib']],
+  [['issue', 'list', '--state', 'open']],
+  [['issue', 'comment', '5', '--body-file', '-']],
+  [['pr', 'view']],
+  [['pr', 'diff', '12']],
+  [['pr', 'checks', '12']],
+  [['pr', 'list', '--head', 'feat/x']],
+  [['pr', 'comment', '12', '-b', 'hi']],
+  [['pr', 'review', '12', '--comment', '-b', 'nit']],
+  [['pr', 'create', '--base', 'main', '--title', 't', '--body', 'b']],
+  [['pr', 'create', '--head', 'feat/x', '-t', 't', '-b', 'b']],
+  [['pr', 'edit', 'feat/x', '--title', 't']],
+  [['run', 'view', '99', '--log-failed']],
+  [['run', 'list', '-b', 'feat/x']],
+  [['api', 'repos/acme/app/issues/433/comments', '--paginate', '--jq', '.[]']],
+  [['api', '/repos/{owner}/{repo}/pulls/1']],
+  [['api', 'https://api.github.com/repos/acme/app/pulls']],
+  [['api', '-X', 'POST', 'repos/acme/app/issues/3/comments', '-f', 'body=x']],
+  [['api', 'repos/acme/app/pulls/3/comments/77/replies', '-f', 'body=x']],
+  [['api', 'repos/acme/app/pulls/3/reviews', '-f', 'event=COMMENT', '-f', 'body=x']],
+  [['api', 'graphql', '-f', 'query=query { viewer { login } }']],
+  [['search', 'issues', 'flaky', '--repo', 'acme/app']],
+  [['--version']],
+];
+for (const [argv] of ALLOW) {
+  test(`allow: gh ${argv.join(' ')}`, () => { const d = pol(argv); assert.equal(d.allow, true, d.reason); });
+}
+
+const DENY = [
+  [['auth', 'token'], /supervisor owns/],
+  [['auth', 'status', '--show-token'], /supervisor owns/],
+  [['secret', 'list'], /supervisor owns/],
+  [['variable', 'set', 'X'], /supervisor owns/],
+  [['ssh-key', 'list'], /supervisor owns/],
+  [['gpg-key', 'list'], /supervisor owns/],
+  [['repo', 'delete', 'acme/app'], /supervisor owns/],
+  [['repo', 'edit'], /supervisor owns/],
+  [['release', 'create', 'v1'], /supervisor owns/],
+  [['workflow', 'run', 'ci.yml'], /supervisor owns/],
+  [['pr', 'merge', '12'], /PR gate/],
+  [['pr', 'checkout', '12'], /allowlist/],
+  [['pr', 'close', '12'], /allowlist/],
+  [['pr', 'review', '12', '--approve'], /comment/],
+  [['pr', 'review', '12', '-a'], /comment/],
+  [['pr', 'create', '--head', 'main', '-t', 't', '-b', 'b'], /not this job's branch/],
+  [['pr', 'create', '--head', 'acme:other', '-t', 't', '-b', 'b'], /not this job's branch/],
+  [['pr', 'edit', 'other-branch', '-t', 'x'], /not this job's/],
+  [['issue', 'view', '1', '-R', 'other/repo'], /outside this job's scope/],
+  [['issue', 'view', '1', '--repo=other/repo'], /outside this job's scope/],
+  [['issue', 'view', '1', '-Rother/repo'], /outside this job's scope/],
+  [['issue', 'view', '1', '-R', 'ghe.corp/acme/app'], /outside/],
+  [['issue', 'view', '1', '--hostname', 'evil.com'], /only github.com/],
+  [['issue', 'comment', '1', '--body-file', '/Users/x/.config/gh/hosts.yml'], /stdin/],
+  [['issue', 'comment', '1', '-F', '/etc/passwd'], /stdin/],
+  [['issue', 'view', '1', '--web'], /web/],
+  [['api', '-X', 'POST', 'repos/acme/app/issues'], /supervisor owns/],
+  [['api', '--method=DELETE', 'repos/acme/app/git/refs/heads/main'], /supervisor owns/],
+  [['api', 'repos/acme/app/pulls/1/merge', '-X', 'PUT'], /supervisor owns/],
+  [['api', 'repos/acme/app/labels', '-f', 'name=x'], /supervisor owns/],
+  [['api', 'repos/other/repo/issues'], /outside this job's scope/],
+  [['api', '/repos/other/repo/contents/x'], /outside this job's scope/],
+  [['api', 'repos/acme/app/../../other/repo/issues'], /traversal|outside/],
+  [['api', 'repos/acme/app/%2e%2e/x'], /traversal/],
+  [['api', 'user'], /only repos/],
+  [['api', 'https://evil.com/repos/acme/app'], /not brokered/],
+  [['api', '-H', 'X-HTTP-Method-Override: DELETE', 'repos/acme/app'], /Override/],
+  [['api', 'repos/acme/app/issues/1/comments', '-F', 'body=@/etc/passwd'], /@file/],
+  [['api', 'repos/acme/app/issues/1/comments', '--input', '/etc/passwd'], /--input/],
+  [['api', 'repos/acme/app/pulls/3/reviews', '-f', 'event=APPROVE'], /COMMENT/],
+  [['api', 'graphql', '-f', 'query=mutation { deleteRepository(input:{}) { clientMutationId } }'], /mutation/],
+  [['api', 'graphql', '-f', 'query=  MUTATION X { a }'], /mutation/],
+  [['api', 'graphql', '-F', 'query=@q.graphql'], /inline/],
+  [['api', 'graphql', '--input', '-'], /query=|--input/],
+  [['search', 'issues', 'x'], /--repo/],
+  [['search', 'issues', 'x', '--repo', 'other/repo'], /outside/],
+  [['search', 'code', 'repo:other/x', '--repo', 'acme/app'], /qualifiers/],
+  [['co', '12'], /allowlist/], // an alias
+  [['my-ext'], /allowlist/],
+  [['extension', 'install', 'x/y'], /supervisor owns/],
+  [['-R', 'acme/app', 'issue', 'view', '1'], /global flag/],
+];
+for (const [argv, re] of DENY) {
+  test(`deny: gh ${argv.join(' ')}`, () => { const d = pol(argv); assert.equal(d.allow, false, `allowed: ${JSON.stringify(d)}`); assert.match(d.reason, re); });
+}
+
+test('GH_REPO env is checked like -R; GH_HOST foreign is refused', () => {
+  assert.equal(pol(['issue', 'view', '1'], { ...ctx, env: { GH_REPO: 'other/repo' } }).allow, false);
+  assert.equal(pol(['issue', 'view', '1'], { ...ctx, env: { GH_REPO: 'acme/lib' } }).repo, 'acme/lib');
+  assert.match(pol(['issue', 'view', '1'], { ...ctx, env: { GH_HOST: 'ghe.corp' } }).reason, /GH_HOST/);
+  assert.equal(pol(['api', 'repos/{owner}/{repo}/issues'], { ...ctx, env: { GH_REPO: 'other/x' } }).allow, false);
+});
+
+test('cwd remote outside scope requires explicit -R; no cwd repo denies', () => {
+  assert.equal(pol(['issue', 'view', '1'], { cwdRepos: ['acme/app', 'evil/fork'] }).allow, false);
+  assert.equal(pol(['issue', 'view', '1'], { cwdRepos: [] }).allow, false);
+  assert.equal(pol(['issue', 'view', '1', '-R', 'acme/app'], { cwdRepos: ['evil/fork'] }).allow, true);
+});
+
+test('executed argv always pins -R to the checked repo and the selector', () => {
+  assert.deepEqual(pol(['issue', 'view', '7', '--repo', 'acme/lib']).argv, ['issue', 'view', '7', '-R', 'acme/lib']);
+  assert.deepEqual(pol(['pr', 'view', '--json', 'url']).argv, ['pr', 'view', 'feat/x', '--json', 'url', '-R', 'acme/app']);
+  assert.deepEqual(pol(['pr', 'create', '-t', 't', '-b', 'b']).argv, ['pr', 'create', '-t', 't', '-b', 'b', '-R', 'acme/app', '--head', 'feat/x']);
+});
+
+test('pr edit by number needs a broker head check', () => {
+  const d = pol(['pr', 'edit', '12', '-t', 'x']);
+  assert.equal(d.allow, true);
+  assert.deepEqual(d.needsPrHeadCheck, { number: '12', branches: ['feat/x'] });
+});
+
+test('pr create with no known job branch is refused', () => {
+  const s = buildGhScope({ repoUrls: ['acme/app'] });
+  assert.equal(evaluateGhPolicy(['pr', 'create', '-t', 't', '-b', 'b'], s, ctx).allow, false);
+});
+
+test('ghBrokerEnabled honours NANO_GH_BROKER=off', () => {
+  assert.equal(ghBrokerEnabled({}, 'darwin'), true);
+  assert.equal(ghBrokerEnabled({ NANO_GH_BROKER: 'off' }, 'linux'), false);
+  assert.equal(ghBrokerEnabled({}, 'win32'), false);
+});
+
+// ── end to end: real shim → socket → fake gh ───────────────────────────────
+const posix = process.platform !== 'win32';
+test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied verbs, holds no token', { skip: !posix }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ghb-')));
+  try {
+    // A fake "real gh" that echoes argv/stdin and proves it got the HOST token.
+    const fake = join(root, 'fake-gh');
+    writeFileSync(fake, '#!/bin/sh\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\nif [ "$3" = "boom" ]; then echo bad >&2; exit 3; fi\ncat\n');
+    chmodSync(fake, 0o755);
+    const ws = join(root, 'ws');
+    execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', 'https://github.com/acme/app.git']);
+    // AF_UNIX paths are short-capped; production uses the aliased short job TMPDIR.
+    const sockDir = mkdtempSync(join(root.length > 60 && process.platform !== 'win32' ? '/tmp' : root, 'gb-'));
+    const sock = join(sockDir, 's.sock');
+    const lines = [];
+    const logger = { info: (l) => lines.push(l), warn: (l) => lines.push(l) };
+    const broker = await startGhBroker({ socketPath: sock, scope, roots: [ws], defaultCwd: ws, ghBin: fake, env: { ...process.env, GH_TOKEN: 'host-secret' }, logger, audit: { jobKey: 'J1', elementInstanceKey: 'E1' } });
+    const envPatch = installGhShim(join(root, 'bin'), { socketPath: sock, basePath: process.env.PATH });
+    assert.equal(envPatch[GH_BROKER_SOCKET_ENV], sock);
+    // Job env: no GH_TOKEN, shim first on PATH.
+    const jobEnv = { ...process.env, ...envPatch };
+    delete jobEnv.GH_TOKEN; delete jobEnv.GITHUB_TOKEN;
+    // Async: the broker lives in this process, so a sync spawn would deadlock.
+    const run = (args, input) => new Promise((res) => {
+      const c = spawn('gh', args, { cwd: ws, env: jobEnv });
+      let stdout = ''; let stderr = '';
+      c.stdout.on('data', (d) => { stdout += d; }); c.stderr.on('data', (d) => { stderr += d; });
+      c.on('close', (status) => res({ status, stdout, stderr }));
+      c.stdin.end(input ?? '');
+    });
+
+    const ok = await run(['issue', 'view', '433', '--comments']);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /argv:issue view 433 --comments -R acme\/app/);
+    assert.match(ok.stdout, /token:host-secret/); // the REAL gh (worker side) has the credential
+
+    const body = join(ws, 'body.md'); writeFileSync(body, 'hello from file');
+    const c = await run(['issue', 'comment', '1', '--body-file', body]);
+    assert.equal(c.status, 0, c.stderr);
+    assert.match(c.stdout, /--body-file -/);
+    assert.match(c.stdout, /hello from file/);
+
+    const piped = await run(['pr', 'comment', '2', '--body-file', '-'], 'piped body');
+    assert.match(piped.stdout, /piped body/);
+
+    const fail = await run(['issue', 'view', 'boom']);
+    assert.equal(fail.status, 3);
+    assert.match(fail.stderr, /bad/);
+
+    const tok = await run(['auth', 'token']);
+    assert.equal(tok.status, 1);
+    assert.match(tok.stderr, /refused — .*supervisor owns/);
+    assert.doesNotMatch(tok.stdout + tok.stderr, /host-secret/);
+
+    const other = await run(['issue', 'view', '1', '-R', 'other/repo']);
+    assert.equal(other.status, 1);
+
+    // The shim itself carries no credential.
+    assert.doesNotMatch(readFileSync(join(root, 'bin', 'gh'), 'utf8'), /host-secret/);
+    assert.ok(lines.some((l) => /ALLOW\(read acme\/app\) gh issue view 433/.test(l) && /job J1 \(eik E1\)/.test(l)));
+    assert.ok(lines.some((l) => /DENY gh auth token/.test(l)));
+    await broker.close();
+    rmSync(sockDir, { recursive: true, force: true });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

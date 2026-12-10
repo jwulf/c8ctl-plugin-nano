@@ -169,6 +169,27 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   operator change). `C8CTL_NANO_HOME` is deliberately NOT redirected (agents may need to
   inspect the fleet; a redirect would also orphan fence/state paths). Tests:
   `c8ctl-isolation.test.mjs`.
+- **`gh` broker (issue #433, `gh-broker.mjs` + `gh-broker-shim.mjs`).** The job sandbox
+  can't read `~/.config/gh` (nano-coder read confinement — keep it), so every HOST job
+  with a GitHub repo gets a credential-less `gh` shim at `<res-*>/bin/gh`, prepended to
+  `PATH` via `lockedEnv` (all runners: nano-coder, copilot, claude, goose). The shim sends
+  argv + stdin + cwd over a per-job unix socket (`<job TMPDIR>/ghb.sock`, the short aliased
+  TMPDIR every sandbox may already use) to the WORKER, which runs the real `gh` with the
+  host credentials only if `evaluateGhPolicy` (pure, table-tested) allows it, streaming
+  stdout/stderr/exit back. Policy: repo scope = `repository.url` + `variables.repo` +
+  `task.repos` (a `-R`/`--repo`/`GH_REPO`, else ALL cwd remotes, must be in scope; the
+  executed argv is always pinned with `-R`); allowlist `issue view/list/comment`,
+  `pr view/diff/checks/list/comment`, `pr review --comment`, `pr create/edit` for the
+  job's branch only (`provisioned.workingBranch`/`branch.create`), `run view/list/watch`,
+  `search` with an in-scope `--repo`, `api` GET on `repos/<in-scope>/…`, a few POST
+  comment/reply/`event=COMMENT` review endpoints, and `api graphql` queries (no
+  mutations). Everything else (`auth`, `secret`, `variable`, keys, `repo`, `release`,
+  `workflow`, `pr merge`, aliases/extensions, foreign `--hostname`/`GH_HOST`, method
+  overrides, host `@file`/`--input`/`--body-file` paths — the shim inlines readable files
+  as stdin instead) is refused with a "the nano supervisor owns this action" message.
+  Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` stays
+  `finalizeGit`'s: no push proxy / credential helper (decision recorded in PR).
+  `NANO_GH_BROKER=off` disables it; not on Windows or containers. Tests: `gh-broker.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for
   `--auto` workers (its result is applied solely via `autoWorkerId`). Hand-rolled
   non-activation engine fetches (`withEngineAuthFetch` → reconcile reader, the

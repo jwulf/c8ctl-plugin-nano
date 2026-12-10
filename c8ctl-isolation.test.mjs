@@ -93,7 +93,7 @@ test('prepareJobC8ctlDataDir returns no patch when the dir cannot be created (ca
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('private dir keeps plugin discovery: plugins.json is a copy, plugins/ resolves the host code', { skip: process.platform === 'win32' }, async () => {
+test('private dir keeps plugin discovery: plugins.json is a copy, plugins/ is a private copy of the host code', { skip: process.platform === 'win32' }, async () => {
   const { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } = await import('node:fs');
   const { tmpdir } = await import('node:os');
   const base = mkdtempSync(join(tmpdir(), 'c8iso-plug-'));
@@ -105,6 +105,9 @@ test('private dir keeps plugin discovery: plugins.json is a copy, plugins/ resol
     assert.equal(readFileSync(join(d, 'plugins.json'), 'utf8'), '{"p":1}');
     assert.ok(existsSync(join(d, 'plugins', 'node_modules', 'c8ctl-plugin-nano')));
     assert.ok(!existsSync(join(d, 'profiles.json')));
+    // a job writing through the private plugins/ must not reach the host plugin code
+    writeFileSync(join(d, 'plugins', 'node_modules', 'c8ctl-plugin-nano', 'x.js'), 'evil');
+    assert.ok(!existsSync(join(host, 'plugins', 'node_modules', 'c8ctl-plugin-nano', 'x.js')));
     rmSync(join(d, 'plugins.json')); rmSync(d, { recursive: true, force: true });
     assert.ok(existsSync(join(host, 'plugins.json')));
     assert.ok(existsSync(join(host, 'plugins', 'node_modules', 'c8ctl-plugin-nano')));

@@ -390,7 +390,15 @@ function evaluateApi(tokens, scope, ctx) {
     // Conservative: scan the ORIGINAL document (no comment stripping, which a string or
     // CR-terminated comment could defeat). Any occurrence of the keywords is refused.
     const body = q[0].v.slice('query='.length);
-    if (/mutation|subscription/i.test(body)) return deny(`gh api graphql mutations: ${SUPERVISOR_OWNS}`);
+    if (/mutation|subscription/i.test(body)) {
+      // Issue #441: the one mutation agents may run is resolving a review thread on their
+      // own PR. The document must match the strict shape below; the broker then checks the
+      // thread's PR (repository, head repository and branch) before running it.
+      const threadId = parseResolveReviewThread(body, fields);
+      if (!threadId) return deny(`gh api graphql mutations: ${SUPERVISOR_OWNS} (only \`mutation { resolveReviewThread(input: {threadId: "PRRT_…"}) { thread { isResolved } } }\` on this job's PR is brokered)`);
+      if (!scope.primary || scope.branches.length === 0) return deny(`gh api graphql resolveReviewThread: this job has no known working branch; ${SUPERVISOR_OWNS}`);
+      return { allow: true, kind: 'write', reason: 'resolveReviewThread (thread PR verified by broker)', repo: scope.primary, argv: ['api', ...rest], needsThreadCheck: { threadId, branches: scope.branches } };
+    }
     return { allow: true, kind: 'read', reason: 'graphql query', repo: null, argv: ['api', ...rest] };
   }
   const m = /^repos\/([^/]+)\/([^/]+)(\/|$)/.exec(path);
@@ -408,6 +416,43 @@ function evaluateApi(tokens, scope, ctx) {
     return { allow: true, kind: 'write', reason: 'api allowlisted write', repo, argv: ['api', ...rest] };
   }
   return deny(`gh api ${method} ${path}: ${SUPERVISOR_OWNS}`);
+}
+
+// Issue #441: `resolveReviewThread` is the only brokered GraphQL mutation. The document is
+// matched whole: one optional operation name, at most one `$var: ID!`, a single top-level
+// `resolveReviewThread(input: {threadId: …})` field, and a selection of plain field names and
+// braces only (no arguments, aliases, fragments, directives, strings or comments), so no
+// second top-level mutation can hide in it.
+const RESOLVE_THREAD_RE = /^\s*mutation(?:\s+[A-Za-z_]\w*)?(?:\s*\(\s*\$([A-Za-z_]\w*)\s*:\s*ID!\s*\))?\s*\{\s*resolveReviewThread\s*\(\s*input\s*:\s*\{\s*threadId\s*:\s*(?:"([^"\\]*)"|\$([A-Za-z_]\w*))\s*\}\s*\)\s*(\{[\sA-Za-z0-9_{}]*\})\s*\}\s*$/;
+const RESOLVE_THREAD_MAX_CHARS = 4096;
+const THREAD_ID_RE = /^PRRT_[A-Za-z0-9_-]{1,200}$/;
+
+/** The thread id of a brokerable `resolveReviewThread` mutation (issue #441), or null. `fields` are the -f/-F values. */
+export function parseResolveReviewThread(body, fields) {
+  // Bound the input: a legitimate resolve mutation is tiny, and capping it keeps any
+  // residual regex backtracking on a hostile body bounded (the parse runs synchronously).
+  const text = String(body);
+  if (text.length > RESOLVE_THREAD_MAX_CHARS) return null;
+  const m = RESOLVE_THREAD_RE.exec(text);
+  if (!m) return null;
+  const [, declared, literal, used, selection] = m;
+  // The selection's braces must balance and only close at its end.
+  let depth = 0;
+  for (let i = 0; i < selection.length; i++) {
+    if (selection[i] === '{') depth++;
+    else if (selection[i] === '}' && --depth === 0 && i !== selection.length - 1) return null;
+  }
+  if (depth !== 0 || !/[A-Za-z_]/.test(selection)) return null;
+  const others = fields.filter((f) => !/^query=/.test(f.v));
+  if (literal !== undefined) {
+    if (declared || others.length) return null;
+    return THREAD_ID_RE.test(literal) ? literal : null;
+  }
+  if (!declared || used !== declared || others.length !== 1) return null;
+  const eq = others[0].v.indexOf('=');
+  if (others[0].v.slice(0, eq) !== declared) return null;
+  const id = others[0].v.slice(eq + 1);
+  return THREAD_ID_RE.test(id) ? id : null;
 }
 
 function stripApiFlagsForExec(tokens, rawEndpoint, endpoint) {
@@ -568,6 +613,14 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         if (verdict) Object.assign(decision, { allow: false, reason: `gh pr edit: PR ${chk.number}: ${verdict}` });
         else { decision.argv = [...decision.argv]; decision.argv[chk.selIndex] = String(head.number); }
       }
+      if (decision.allow && decision.needsThreadCheck) {
+        const chk = decision.needsThreadCheck;
+        const out = await ghJson(_spawn, ghBin, runEnv, ['api', 'graphql', '-f', `query=${THREAD_PR_QUERY}`, '-f', `id=${chk.threadId}`], { children, own: mine, timeoutMs: Math.min(timeoutMs, 30_000) });
+        if (closing) return finish(1, 'gh (nano broker): the job has ended');
+        if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
+        const verdict = verifyThreadPr(out?.data?.node?.pullRequest, decision.repo, chk.branches);
+        if (verdict) Object.assign(decision, { allow: false, reason: `gh api graphql resolveReviewThread ${chk.threadId}: ${verdict}` });
+      }
       if (!decision.allow) {
         // The reason can echo caller values (a -R/GH_HOST/selector): redact it for BOTH sinks.
         const reason = redactText(decision.reason, secretVals);
@@ -635,10 +688,26 @@ export function verifyPrHead(head, repo, branches) {
   return null;
 }
 
-function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), own = new Set(), timeoutMs = 30_000 } = {}) {
+/** null when a review thread's PR is in `repo` with this job's head repository and branch; else a reason. */
+export function verifyThreadPr(pr, repo, branches) {
+  if (!pr || typeof pr !== 'object') return 'could not find the thread\'s pull request';
+  const prRepo = typeof pr.repository?.nameWithOwner === 'string' ? normalizeRepo(pr.repository.nameWithOwner) : null;
+  if (prRepo !== repo) return `the thread is on ${prRepo || 'an unknown repository'}, not this job's repository ${repo}`;
+  const v = verifyPrHead(pr, repo, branches);
+  return v ? `PR ${Number.isInteger(pr.number) ? pr.number : '?'}: ${v}` : null;
+}
+
+const THREAD_PR_QUERY = 'query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { pullRequest { number headRefName isCrossRepository headRepository { name } headRepositoryOwner { login } repository { nameWithOwner } } } } }';
+
+function ghPrHead(_spawn, ghBin, env, repo, number, opts = {}) {
+  return ghJson(_spawn, ghBin, env, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], opts);
+}
+
+/** Run a credentialed gh lookup and parse its JSON stdout; null on any failure or timeout. */
+function ghJson(_spawn, ghBin, env, args, { children = new Set(), own = new Set(), timeoutMs = 30_000 } = {}) {
   return new Promise((res) => {
     const chunks = [];
-    let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
+    let c; try { c = _spawn(ghBin, args, { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
     children.add(c); own.add(c);
     const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
     const done = (v) => { clearTimeout(timer); children.delete(c); own.delete(c); res(v); };

@@ -633,3 +633,123 @@ test('search --comments/--project/--reactions take values (missing operand refus
     assert.equal(pol(['search', k, f, '--repo', 'acme/app']).allow, false, `${k} ${f} swallow`);
   }
 });
+
+// ── issue #441: agents resolve review threads on their own PR ───────────────
+import { parseResolveReviewThread, verifyThreadPr } from './gh-broker.mjs';
+
+const RESOLVE_PROMPT_FORM = 'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}';
+
+test('issue #441: resolveReviewThread is brokered (the review-round prompt form and inline ids) with a thread check', () => {
+  const d = pol(['api', 'graphql', '-f', RESOLVE_PROMPT_FORM, '-F', 'id=PRRT_kwDOAbc-1_x']);
+  assert.equal(d.allow, true, d.reason);
+  assert.equal(d.kind, 'write');
+  assert.equal(d.repo, 'acme/app');
+  assert.deepEqual(d.needsThreadCheck, { threadId: 'PRRT_kwDOAbc-1_x', branches: ['feat/x'] });
+  const inline = pol(['api', 'graphql', '-f', 'query=mutation Resolve { resolveReviewThread(input: { threadId: "PRRT_abc" }) { thread { id isResolved } } }']);
+  assert.equal(inline.allow, true, inline.reason);
+  assert.equal(inline.needsThreadCheck.threadId, 'PRRT_abc');
+});
+
+test('issue #441: every other mutation shape is still refused', () => {
+  const q = (s) => ['query=' + s];
+  const bad = [
+    // a second top-level mutation, inside or after the selection
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } deleteRepository { clientMutationId } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }  mutation B { x }', []],
+    ['mutation { a: resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { ...F } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread @include(if: true) { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { } }', []],
+    ['mutation { unresolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PR_notathread"}) { thread { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a", extra: 1}) { thread { id } } }', []],
+    // variables: undeclared, mismatched, extra, or not a thread id
+    ['mutation { resolveReviewThread(input:{threadId:$id}){thread{id}} }', ['id=PRRT_a']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$other}){thread{id}}}', ['id=PRRT_a']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', ['id=PRRT_a', 'x=1']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', ['id=PRRT_a b']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }', ['id=PRRT_a']],
+  ];
+  for (const [doc, extra] of bad) {
+    const argv = ['api', 'graphql', '-f', ...q(doc), ...extra.flatMap((f) => ['-f', f])];
+    const d = pol(argv);
+    assert.equal(d.allow, false, `allowed: ${doc} ${extra.join(' ')}`);
+    assert.match(d.reason, /supervisor owns/);
+    assert.equal(parseResolveReviewThread(doc, [{ v: q(doc)[0] }, ...extra.map((v) => ({ v }))]), null, doc);
+  }
+  const noBranch = evaluateGhPolicy(['api', 'graphql', '-f', RESOLVE_PROMPT_FORM, '-F', 'id=PRRT_a'], buildGhScope({ primaryUrl: 'acme/app' }), ctx);
+  assert.equal(noBranch.allow, false);
+  assert.match(noBranch.reason, /no known working branch/);
+});
+
+test('issue #441: whitespace-heavy malformed mutations are rejected in linear time', () => {
+  const ws = ' '.repeat(200000);
+  const docs = [`mutation${ws}!`, `mutation A${ws}!`, `mutation${ws}(${ws}!`, `mutation($id:ID!)${ws}!`, `${ws}mutation${ws}{${ws}!`];
+  for (const doc of docs) {
+    const t = Date.now();
+    assert.equal(parseResolveReviewThread(doc, [{ v: 'query=' + doc }]), null);
+    assert.ok(Date.now() - t < 100, `slow parse (${Date.now() - t}ms)`);
+  }
+  // Below the size cap the regex itself must stay fast too.
+  const small = ' '.repeat(4000);
+  for (const doc of [`mutation${small}!`, `mutation A${small}(${small}!`]) {
+    const t = Date.now();
+    assert.equal(parseResolveReviewThread(doc, []), null);
+    assert.ok(Date.now() - t < 50, `slow parse (${Date.now() - t}ms)`);
+  }
+});
+
+test('issue #441: verifyThreadPr requires the job repository, head repository and branch', () => {
+  const pr = { number: 7, headRefName: 'feat/x', isCrossRepository: false, headRepository: { name: 'app' }, headRepositoryOwner: { login: 'acme' }, repository: { nameWithOwner: 'Acme/App' } };
+  assert.equal(verifyThreadPr(pr, 'acme/app', ['feat/x']), null);
+  assert.match(verifyThreadPr(null, 'acme/app', ['feat/x']), /could not find/);
+  assert.match(verifyThreadPr({ ...pr, repository: { nameWithOwner: 'acme/lib' } }, 'acme/app', ['feat/x']), /acme\/lib, not this job's repository/);
+  assert.match(verifyThreadPr({ ...pr, headRefName: 'main' }, 'acme/app', ['feat/x']), /PR 7: head 'main'/);
+  assert.match(verifyThreadPr({ ...pr, isCrossRepository: true }, 'acme/app', ['feat/x']), /head repository/);
+});
+
+test('issue #441: broker resolves a thread only after its PR checks out', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join('/tmp', 'gb441-'));
+  let threadPr;
+  const calls = [];
+  const fakeSpawn = (bin, args, opts) => {
+    calls.push({ args, opts });
+    const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.stdin = Object.assign(new EventEmitter(), { end() {} }); c.kill = () => {};
+    setImmediate(() => {
+      if (args.some((a) => a.startsWith('query=query('))) c.stdout.emit('data', JSON.stringify({ data: { node: threadPr === undefined ? null : { pullRequest: threadPr } } }));
+      else c.stdout.emit('data', '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}');
+      c.emit('close', 0);
+    });
+    return c;
+  };
+  const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, env: { GH_TOKEN: 't' }, logger: { info() {}, warn() {} }, _spawn: fakeSpawn, _cwdContext: () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
+  const run = async () => {
+    let out = ''; let err = '';
+    const code = await ghBrokerRequest(join(dir, 's.sock'), { argv: ['api', 'graphql', '-f', RESOLVE_PROMPT_FORM, '-F', 'id=PRRT_t1'], cwd: '/agent/ws' }, { onOut: (d) => { out += d; }, onErr: (d) => { err += d; } });
+    return { code, out, err };
+  };
+  try {
+    threadPr = { number: 7, headRefName: 'feat/x', isCrossRepository: false, headRepository: { name: 'app' }, headRepositoryOwner: { login: 'acme' }, repository: { nameWithOwner: 'acme/app' } };
+    const ok = await run();
+    assert.equal(ok.code, 0, ok.err);
+    assert.equal(calls.length, 2, 'thread lookup, then the mutation');
+    assert.deepEqual(calls[0].args.slice(-2), ['-f', 'id=PRRT_t1']);
+    assert.ok(calls[1].args.includes(RESOLVE_PROMPT_FORM));
+    for (const c of calls) assert.equal(c.opts.cwd, BROKER_EXEC_CWD);
+
+    calls.length = 0;
+    threadPr = { ...threadPr, headRefName: 'someone-else' };
+    const other = await run();
+    assert.notEqual(other.code, 0);
+    assert.match(other.err, /refused .*PR 7: head 'someone-else'/);
+    assert.equal(calls.length, 1, 'only the lookup ran');
+
+    calls.length = 0;
+    threadPr = undefined;
+    const missing = await run();
+    assert.notEqual(missing.code, 0);
+    assert.match(missing.err, /could not find the thread's pull request/);
+    assert.equal(calls.length, 1);
+  } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
+});

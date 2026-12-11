@@ -60,6 +60,7 @@ const DENY = [
   [['push', 'origin', 'HEAD:refs/heads/master'], /protected\/base branch/],
   [['push', 'origin', 'HEAD:other'], /not this job's branch/],
   [['push', '--force-with-lease=main', 'origin', 'feat/x'], /--force-with-lease may only name/],
+  [['push', '--force-with-lease', '--force-if-includes', 'origin', 'feat/x'], /.+/],
   [['push', '-o', 'ci.skip', 'origin', 'feat/x'], /push options/],
   [['push', '--push-option=ci.skip', 'origin', 'feat/x'], /push options/],
   [['push', '--receive-pack=evil', 'origin', 'feat/x'], /--receive-pack/],
@@ -504,7 +505,8 @@ test('brokeredAgentPush refuses a remote named exactly like the ssh push URL', {
 test('finalization drains the push broker first (finalizeGit is the last writer)', () => {
   const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
   const i = src.indexOf('gitResult = finalizeGit({');
-  const pre = src.slice(i - 600, i);
+  const pre = src.slice(i - 1200, i);
   assert.match(pre, /await ghBroker\.close\(\)/);
   assert.match(pre, /brokerPushQueues\.get\(provisioned\.workspaceDir\)/);
+  assert.match(pre, /abortSignal\?\.aborted === true\) \{[^}]*return;/);
 });

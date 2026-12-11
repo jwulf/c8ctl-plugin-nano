@@ -17011,6 +17011,12 @@ async function workAgent(req, flags, ctx) {
           // tracking-ref updates) BEFORE finalization, so finalizeGit is the last writer.
           if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
           if (provisioned?.workspaceDir) { try { await brokerPushQueues.get(provisioned.workspaceDir); } catch { /* drained */ } }
+          // The drain awaits above can span a lease loss / force-stop: re-check before
+          // publishing so a lost activation never runs finalizeGit or settles the job.
+          if (abortSignal?.aborted === true) {
+            logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired while draining the push broker — yielding WITHOUT finalizeGit/settle (lease lost or force-stopped).`);
+            return;
+          }
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({

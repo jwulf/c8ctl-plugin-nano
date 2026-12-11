@@ -817,7 +817,7 @@ export function brokerSetupBlocked({ scope, jobTmpPath, resultDir } = {}) {
 // fresh-token retry) — the token never enters the sandbox.
 
 export const GIT_PUSH_REQUEST = 'git-push';
-const PUSH_BOOL_OK = new Set(['-u', '--set-upstream', '-q', '--quiet', '-v', '--verbose', '--progress', '--no-progress', '-n', '--dry-run', '--porcelain', '--atomic', '--no-atomic', '--force-if-includes', '--no-force-if-includes', '--no-verify', '--verify', '--no-signed', '--no-follow-tags', '--no-tags', '--ipv4', '--ipv6', '-4', '-6', '--force-with-lease']);
+const PUSH_BOOL_OK = new Set(['-u', '--set-upstream', '-q', '--quiet', '-v', '--verbose', '--progress', '--no-progress', '-n', '--dry-run', '--porcelain', '--atomic', '--no-atomic', '--no-force-if-includes', '--no-verify', '--verify', '--no-signed', '--no-follow-tags', '--no-tags', '--ipv4', '--ipv6', '-4', '-6', '--force-with-lease']);
 const PUSH_DENY = {
   '-f': 'plain --force is not allowed (use --force-with-lease on your own branch)',
   '--force': 'plain --force is not allowed (use --force-with-lease on your own branch)',

@@ -544,6 +544,8 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   const children = new Set();
   const sockets = new Set();
   let closing = false;
+  const activePushes = new Set();
+  const pushAborts = new Set();
   const secretVals = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'].map((k) => env?.[k]).filter(Boolean);
   const tag = `[gh-broker] job ${audit.jobKey ?? '-'} (eik ${audit.elementInstanceKey ?? '-'})`;
   const server = createServer((sock) => {
@@ -585,9 +587,12 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if (sock.destroyed || callerGone) ac.abort();
       const timer = setTimeout(kill, timeoutMs);
       let r;
-      try { r = await gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, repo: scope.primary, signal: ac.signal }); }
+      pushAborts.add(kill);
+      const p = Promise.resolve().then(() => gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, repo: scope.primary, signal: ac.signal }));
+      activePushes.add(p);
+      try { r = await p; }
       catch (e) { r = { status: 1, stdout: '', stderr: `git push failed (${e?.message})` }; }
-      finally { clearTimeout(timer); sock.off('close', kill); }
+      finally { clearTimeout(timer); sock.off('close', kill); activePushes.delete(p); pushAborts.delete(kill); }
       if (r?.stdout) send({ t: 'out', d: Buffer.from(redactText(r.stdout, secretVals)).toString('base64') });
       if (r?.stderr) send({ t: 'err', d: Buffer.from(redactText(r.stderr, secretVals)).toString('base64') });
       if (r?.timedOut) send({ t: 'err', d: Buffer.from('git (nano broker): push timed out\n').toString('base64') });
@@ -649,14 +654,17 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   await new Promise((res, rej) => { server.once('error', rej); server.listen(socketPath, () => { server.off('error', rej); res(); }); });
   try { chmodSync(socketPath, 0o600); } catch { /* best effort */ }
   let closeP = null;
+  // close() aborts in-flight brokered pushes and waits for them to drain (incl. the SIGTERM→SIGKILL
+  // grace), so the caller never reaps the workspace/TMPDIR under a still-running credentialed git.
   const close = () => closeP ??= new Promise((res) => {
       closing = true;
+      for (const k of pushAborts) { try { k(); } catch { /* gone */ } }
       for (const so of sockets) { try { so.destroy(); } catch { /* gone */ } }
       for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
       server.close(() => res());
       try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
       setTimeout(res, 1000).unref?.();
-  });
+  }).then(() => Promise.allSettled([...activePushes]));
   // Job abort: stop serving and kill credentialed children now, not at delayed cleanup.
   if (signal) {
     if (signal.aborted) close();
@@ -877,7 +885,7 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   let specs = pos.slice(1);
   if (!specs.length) {
     if (!ctx.cwdBranch) return deny('no refspec given and HEAD is detached; push explicitly: git push origin HEAD:refs/heads/<branch>');
-    specs = [ctx.cwdBranch];
+    specs = [`refs/heads/${ctx.cwdBranch}`];
   }
   const out = []; const dsts = [];
   for (const spec of specs) {
@@ -959,7 +967,7 @@ export function shimGitArgv(argv, cwd) {
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).
-export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'], ['remote.origin.receivepack', 'git-receive-pack'],
+export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'], ['remote.origin.receivepack', 'git-receive-pack'],
   // No submodule pushes (they'd run from other repos to unchecked remotes/branches), no signing
   // program, no git:// proxy command (the transport itself is pinned per URL in brokerPushUrlConfig).
   ['push.recurseSubmodules', 'no'], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
@@ -1026,7 +1034,8 @@ export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
 
 /** The credentialed host env for a brokered push: GIT_* redirections removed, safe config pinned. */
 export function brokerPushEnv(env, extraConfig = []) {
-  const out = { ...env, GIT_TERMINAL_PROMPT: '0' };
+  // GIT_NO_LAZY_FETCH: never let a missing object trigger a promisor fetch from an agent-chosen remote.
+  const out = { ...env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' };
   for (const k of [GH_BROKER_SOCKET_ENV, 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_SYSTEM', 'GIT_EXEC_PATH', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_PROXY_COMMAND', 'GIT_NAMESPACE']) delete out[k];
   for (const k of Object.keys(out)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k)) delete out[k];
   const pins = [...GIT_PUSH_SAFE_CONFIG, ...extraConfig];

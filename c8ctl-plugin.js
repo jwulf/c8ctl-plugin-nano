@@ -10034,7 +10034,19 @@ function hostGitHttp(url, env) {
   const hostProxy = read('http.proxy') || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || null;
   return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath'), hostProxy };
 }
-async function brokeredAgentPush({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+// Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
+// time, so an older push that returns late can never overwrite a newer recorded remote tip.
+const brokerPushQueues = new Map();
+function brokeredAgentPush(opts) {
+  const key = opts?.workspaceDir || '';
+  const prev = brokerPushQueues.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => brokeredAgentPushOnce(opts));
+  const tail = run.catch(() => {});
+  brokerPushQueues.set(key, tail);
+  tail.then(() => { if (brokerPushQueues.get(key) === tail) brokerPushQueues.delete(key); });
+  return run;
+}
+async function brokeredAgentPushOnce({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   // Local helper git (rev-parse / update-ref / config) runs credential-free with hooks and
@@ -10057,7 +10069,15 @@ async function brokeredAgentPush({ pushArgs, signal, workspaceDir, gitEnv, token
   const shaSpecs = [];
   const tracking = {};
   for (const sp of srcSpecs) {
-    const src = sp.slice(0, sp.indexOf(':')); const dst = sp.slice(sp.indexOf(':') + 1);
+    let src = sp.slice(0, sp.indexOf(':')); const dst = sp.slice(sp.indexOf(':') + 1);
+    // Resolve a short source the way `git push` does (refs/<x>, tags, heads, remotes) and refuse
+    // an ambiguous one, instead of letting rev-parse silently pick (e.g.) a same-named tag.
+    if (!/^(HEAD|@)$/.test(src) && !src.startsWith('refs/') && !/^[0-9a-f]{40,64}$/i.test(src)) {
+      const hits = [`refs/${src}`, `refs/tags/${src}`, `refs/heads/${src}`, `refs/remotes/${src}`]
+        .filter((ref) => localGit(['show-ref', '--verify', '-q', ref]).status === 0);
+      if (hits.length > 1) return { status: 1, stdout: '', stderr: `git (nano broker): refused — source '${src}' is ambiguous (${hits.join(', ')}); qualify it, e.g. refs/heads/${src}\n` };
+      if (hits.length === 1) src = hits[0];
+    }
     const r = localGit(['rev-parse', '--verify', '-q', `${src}^{commit}`]);
     if (r.status !== 0) return { status: 1, stdout: '', stderr: `git (nano broker): refused — cannot resolve '${src}' to a commit\n` };
     shaSpecs.push({ src, sha: String(r.stdout).trim(), dst, b: dst.replace(/^refs\/heads\//, '') });

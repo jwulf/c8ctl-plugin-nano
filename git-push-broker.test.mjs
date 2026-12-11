@@ -17,8 +17,8 @@ const ctx = { cwd: '/ws', cwdBranch: 'feat/x', originRepo: 'acme/app' };
 const pol = (argv, c = ctx, s = scope) => evaluatePushPolicy(argv, s, c);
 
 const ALLOW = [
-  [['push'], ['origin', 'feat/x:refs/heads/feat/x']],
-  [['push', 'origin'], ['origin', 'feat/x:refs/heads/feat/x']],
+  [['push'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x']],
+  [['push', 'origin'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x']],
   [['push', 'origin', 'feat/x'], ['origin', 'feat/x:refs/heads/feat/x']],
   [['push', 'origin', 'HEAD'], ['origin', 'HEAD:refs/heads/feat/x']],
   [['push', 'origin', 'HEAD:refs/heads/feat/x'], ['origin', 'HEAD:refs/heads/feat/x']],
@@ -376,4 +376,60 @@ test('runGitAsyncForPush settles only after the process group exits on abort', {
   assert.ok(Date.now() - t0 < 5000);
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /aborted/);
+});
+
+test('implicit push source is the qualified working branch (never a same-named tag)', () => {
+  const d = evaluatePushPolicy(['push'], scope, ctx);
+  assert.equal(d.allow, true, d.reason);
+  assert.deepEqual(d.pushArgs, ['origin', 'refs/heads/feat/x:refs/heads/feat/x']);
+});
+
+test('brokerPushEnv disables lazy promisor fetches and repo-configured askpass', () => {
+  const e = brokerPushEnv({});
+  assert.equal(e.GIT_NO_LAZY_FETCH, '1');
+  const pins = Object.fromEntries(Array.from({ length: Number(e.GIT_CONFIG_COUNT) }, (_, i) => [e[`GIT_CONFIG_KEY_${i}`], e[`GIT_CONFIG_VALUE_${i}`]]));
+  assert.equal(pins['core.askPass'], '');
+});
+
+test('brokeredAgentPush refuses an ambiguous short source (tag + branch of the same name)', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    git(f.ws, 'tag', 'feat/x', 'main');
+    const r = await brokeredAgentPush({ pushArgs: ['origin', 'feat/x:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /ambiguous/);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('brokeredAgentPush serializes concurrent pushes per workspace', async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    let active = 0; let maxActive = 0;
+    const runner = async () => { active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 30)); active--; return { status: 1 }; };
+    const one = () => brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, gitEnv: process.env, token: null, _runner: runner });
+    await Promise.all([one(), one(), one()]);
+    assert.equal(maxActive, 1);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('broker close() aborts and waits for in-flight pushes to drain', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  let settled = false; let aborted = false;
+  const broker = await startGhBroker({
+    socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger: { info() {}, warn() {} },
+    gitPush: ({ signal }) => new Promise((res) => { signal.addEventListener('abort', () => { aborted = true; setTimeout(() => { settled = true; res({ status: 1 }); }, 1500); }); }),
+  });
+  try {
+    const { connect } = await import('node:net');
+    const s = connect(f.sock);
+    await new Promise((r) => s.once('connect', r));
+    s.write(`${JSON.stringify({ kind: GIT_PUSH_REQUEST, argv: ['push', 'origin', 'HEAD:refs/heads/feat/x'], cwd: f.ws })}\n`);
+    s.on('error', () => {});
+    await new Promise((r) => setTimeout(r, 500));
+    await broker.close();
+    assert.equal(aborted, true);
+    assert.equal(settled, true, 'close() returned before the push drained');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

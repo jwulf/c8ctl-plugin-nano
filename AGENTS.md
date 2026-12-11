@@ -189,6 +189,10 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   as stdin instead) is refused with a "the nano supervisor owns this action" message.
   Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` stays
   `finalizeGit`'s: no push proxy / credential helper (decision recorded in PR).
+  When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise
+  variants and the resolved `authRef` secret are stripped from the harness env
+  (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
+  harnesses that need the token for model auth (e.g. the github-copilot provider).
   `NANO_GH_BROKER=off` disables it; not on Windows or containers. Tests: `gh-broker.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for
   `--auto` workers (its result is applied solely via `autoWorkerId`). Hand-rolled

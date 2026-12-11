@@ -468,6 +468,23 @@ export function ghBrokerEnabled(env = process.env, platform = process.platform) 
   return !/^(off|0|false|no)$/i.test(String(env[GH_BROKER_ENABLE_ENV] ?? '').trim());
 }
 
+/** Opt-out: keep the GitHub token in a brokered harness env (e.g. github-copilot model auth). */
+export const GH_BROKER_KEEP_TOKEN_ENV = 'NANO_GH_BROKER_KEEP_TOKEN';
+const GH_TOKEN_ENV_NAMES = ['GITHUB_TOKEN', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+
+/**
+ * Env names to strip from the harness when the broker is the gh boundary.
+ * Empty when the broker is inactive, the job is allowPr (it owns its PR by
+ * design), or NANO_GH_BROKER_KEEP_TOKEN opts out (default off).
+ */
+export function brokerTokenStripNames({ brokerActive, allowPr = false, authRefName = null, env = process.env } = {}) {
+  if (!brokerActive || allowPr) return [];
+  if (/^(1|on|true|yes)$/i.test(String(env?.[GH_BROKER_KEEP_TOKEN_ENV] ?? '').trim())) return [];
+  const names = new Set(GH_TOKEN_ENV_NAMES);
+  if (typeof authRefName === 'string' && authRefName.trim()) names.add(authRefName.trim());
+  return [...names];
+}
+
 /** Tiny client used by tests and the shim. */
 export function ghBrokerRequest(socketPath, req, { onOut = () => {}, onErr = () => {} } = {}) {
   return new Promise((res, rej) => {

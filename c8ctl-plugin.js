@@ -95,7 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl, agentUrlRewritesFor } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -10061,6 +10061,13 @@ async function brokeredAgentPushOnce({ pushArgs, signal, workspaceDir, gitEnv, t
     // SSH-provisioned clones (no token) keep their approved SSH transport; otherwise HTTPS with a
     // per-push nonce username (the target of the per-URL config pins).
     url = transport === 'ssh' ? `git@github.com:${repo}.git` : `https://nano-${randomBytes(8).toString('hex')}@github.com/${repo}.git`;
+  }
+  // Refuse when agent-writable config carries a rewrite matching the push URL (equal-length
+  // rewrites keep the first one read, i.e. the repo's, over our identity pin).
+  {
+    const lr = localGit(['config', '--show-scope', '--get-regexp', '^url\\..*\\.(push)?insteadof$']);
+    const bad = agentUrlRewritesFor(url, lr.stdout);
+    if (bad.length) return { status: 1, stdout: '', stderr: `git (nano broker): refused — repository config rewrites the push URL (${bad.join(', ')}); remove it\n` };
   }
   // Pin each refspec SOURCE to the commit it names NOW, so the tracking ref we record afterwards
   // is exactly what was sent (an agent commit/rebase during the push can't skew it).

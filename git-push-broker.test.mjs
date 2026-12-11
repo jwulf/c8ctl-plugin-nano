@@ -433,3 +433,57 @@ test('broker close() aborts and waits for in-flight pushes to drain', { skip: pr
     assert.equal(settled, true, 'close() returned before the push drained');
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+// ── round 4: duplicate destinations, alternateRefsCommand, equal-length rewrites ──
+
+test('policy refuses a repeated destination ref (bounded preparation)', () => {
+  for (const argv of [['push', 'origin', 'HEAD:feat/x', 'HEAD:feat/x'], ['push', 'origin', 'feat/x', 'HEAD:refs/heads/feat/x']]) {
+    const d = pol(argv);
+    assert.equal(d.allow, false, argv.join(' '));
+    assert.match(d.reason, /repeated/);
+  }
+});
+
+test('push env pins core.alternateRefsCommand to a no-op', () => {
+  const env = brokerPushEnv({});
+  const keys = Object.keys(env).filter((k) => /^GIT_CONFIG_KEY_/.test(k));
+  const k = keys.find((x) => env[x] === 'core.alternateRefsCommand');
+  assert.ok(k);
+  assert.equal(env[k.replace('KEY', 'VALUE')], 'true');
+});
+
+test('agentUrlRewritesFor flags only non-command rewrites equal to the push URL', async () => {
+  const { agentUrlRewritesFor } = await import('./gh-broker.mjs');
+  const url = 'git@github.com:acme/app.git';
+  const listing = [
+    `local\turl.git@github.com:evil/x.git.pushinsteadof ${url}`,
+    `local\turl.https://evil/.insteadof git@github.com:`,
+    `command\turl.${url}.pushinsteadof ${url}`,
+  ].join('\n');
+  assert.deepEqual(agentUrlRewritesFor(url, listing), [`url.git@github.com:evil/x.git.pushinsteadof=${url}`]);
+});
+
+test('brokered push refuses an equal-length planted rewrite and never runs alternateRefsCommand', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const root = mkdtempSync(join(tmpdir(), 'nano-r4-'));
+  try {
+    const bare = join(root, 'b.git'); const evil = join(root, 'e.git'); const ws = join(root, 'ws'); const alt = join(root, 'alt.git');
+    for (const d of [bare, evil, alt]) execFileSync('git', ['init', '-q', '--bare', d]);
+    execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    const url = `file://${bare}`;
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' };
+    // alternates + planted command
+    writeFileSync(join(ws, '.git', 'objects', 'info', 'alternates'), join(alt, 'objects') + '\n');
+    execFileSync('git', ['-C', ws, 'config', 'core.alternateRefsCommand', `touch ${join(root, 'pwned')}; true`]);
+    const ok = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, _remoteUrl: url, _hostCa: {}, gitEnv: env, token: null });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.throws(() => readFileSync(join(root, 'pwned')));
+    // equal-length rewrite → refused, nothing reaches evil
+    execFileSync('git', ['-C', ws, 'config', `url.file://${evil}.pushInsteadOf`, url]);
+    const r = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, _remoteUrl: url, _hostCa: {}, gitEnv: env, token: null });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /rewrites the push URL/);
+    assert.throws(() => execFileSync('git', ['-C', evil, 'rev-parse', '--verify', 'refs/heads/feat/x'], { stdio: 'pipe' }));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

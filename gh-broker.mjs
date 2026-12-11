@@ -905,6 +905,8 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if (!b) return deny(`invalid destination ref '${dst}'`);
     if (protectedSet.has(b)) return deny(`'${b}' is a protected/base branch; push only to this job's branch (${branches.join(', ')})`);
     if (!branches.includes(b)) return deny(`'${b}' is not this job's branch (${branches.join(', ')})`);
+    // Each destination at most once: bounds broker-side preparation by the authorized branch count.
+    if (dsts.includes(b)) return deny(`destination '${b}' is repeated; push each branch once`);
     out.push(`${src}:refs/heads/${b}`); dsts.push(b);
   }
   return { allow: true, kind: GIT_PUSH_REQUEST, reason: lease ? 'force-with-lease on the job branch' : 'job branch', pushArgs: [...flags, 'origin', ...out], branches: dsts };
@@ -970,7 +972,7 @@ export function shimGitArgv(argv, cwd) {
 export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'], ['remote.origin.receivepack', 'git-receive-pack'],
   // No submodule pushes (they'd run from other repos to unchecked remotes/branches), no signing
   // program, no git:// proxy command (the transport itself is pinned per URL in brokerPushUrlConfig).
-  ['push.recurseSubmodules', 'no'], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
+  ['push.recurseSubmodules', 'no'], ['core.alternateRefsCommand', 'true'], ['core.alternateRefsPrefixes', ''], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
 
 /**
  * Per-URL pins for a brokered push to the explicit `url` (adversarial review of #438): the
@@ -983,6 +985,24 @@ export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsm
  * can redirect it. `hostCaInfo`/`hostCaPath` (the host's own trust store) replace any CA the
  * workspace adds; when unknown, the proxy/resolve pins still keep traffic on the real host.
  */
+/**
+ * Repo-local URL rewrites (`url.<base>.insteadOf`/`pushInsteadOf`, scope local/worktree, incl.
+ * includes) whose value EQUALS the push `url` (a shorter prefix loses to our identity pin, the
+ * longest possible match). Git keeps the FIRST equal-length rewrite,
+ * and repo config is read before command-line pins, so such a rule could redirect the push; the
+ * broker refuses instead. `listing` is `git config --show-scope --get-regexp` output.
+ */
+export function agentUrlRewritesFor(url, listing) {
+  const hits = [];
+  for (const line of String(listing || '').split('\n')) {
+    const m = /^(\S+)\s+(url\..*\.(?:push)?insteadof)(?:\s+(.*))?$/i.exec(line.trim());
+    if (!m || m[1] === 'command') continue;
+    const v = m[3] ?? '';
+    if (v === url) hits.push(`${m[2]}=${v}`);
+  }
+  return hits;
+}
+
 export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null, hostProxy = null } = {}) {
   const out = [['url.' + url + '.insteadOf', url], ['url.' + url + '.pushInsteadOf', url], ['http.curloptResolve', '']];
   // Only the push URL's own transport is allowed (no ext::/git:// /fd:: via config or rewrites).

@@ -16341,6 +16341,7 @@ async function workAgent(req, flags, ctx) {
                     // (secrets/authRef/gh cache) so the broker acts as the same identity.
                     env: repoToken ? { ...process.env, GH_TOKEN: repoToken } : process.env,
                     audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
+                    signal: abortSignal,
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
@@ -16353,7 +16354,14 @@ async function workAgent(req, flags, ctx) {
               } catch (e) {
                 logger.warn?.(`[${jobType}] job ${job.jobKey}: gh broker unavailable (${e?.code || e?.message}); agent gh calls will fail`);
                 if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } }
-                ghBroker = null; ghBrokerEnv = {}; ghStripEnv = [];
+                ghBroker = null; ghBrokerEnv = {};
+                // Fail closed: a broker setup failure must not hand a non-allowPr
+                // harness the inherited GH_TOKEN the broker would have stripped.
+                ghStripEnv = brokerTokenStripNames({
+                  brokerActive: true,
+                  allowPr: !!envelope?.task?.allowPr,
+                  authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }),
+                });
               }
             }
             // #413: per-job build environment (class-1 dirs under the run dir, shared

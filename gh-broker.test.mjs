@@ -470,7 +470,7 @@ test('review round 6: broker-added flags are inserted before a `--` terminator (
   if (c2.allow) assert.ok(c2.argv.indexOf('--head') < c2.argv.lastIndexOf('--') && c2.argv.indexOf('-R') < c2.argv.lastIndexOf('--'));
 });
 
-test('review round 6: denial reasons are redacted in both the audit log and the caller message', async () => {
+test('review round 6: denial reasons are redacted in both the audit log and the caller message', { skip: process.platform === 'win32' }, async () => {
   const dir = mkdtempSync(join(process.platform !== 'win32' ? '/tmp' : tmpdir(), 'gb6-'));
   const warns = [];
   const tok = 'host-token-value-123';
@@ -504,4 +504,27 @@ test('review round 6: cwdContext is async, reads all remotes in one call, fails 
     assert.deepEqual(timedOut.cwdRepos, []);
     assert.deepEqual(await _cwdCtx('/', [root]), { cwdRepos: [], cwdBranch: null, cwd: null });
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('review round 7: a disconnecting caller kills its gh child; job abort closes the broker', { skip: process.platform === 'win32' }, async () => {
+  const { EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  const dir = mkdtempSync(join('/tmp', 'gb7-'));
+  const kills = [];
+  const mk = () => { const c = new EventEmitter(); c.stdout = new PassThrough(); c.stderr = new PassThrough(); c.stdin = new PassThrough(); c.kill = (s) => { kills.push(s); setImmediate(() => c.emit('close', null, s)); }; return c; };
+  const ac = new AbortController();
+  const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, signal: ac.signal, logger: { info() {}, warn() {} }, _spawn: () => mk(), _cwdContext: async () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
+  try {
+    const { connect } = await import('node:net');
+    const s = connect(join(dir, 's.sock'));
+    await new Promise((r) => s.once('connect', r));
+    s.write(`${JSON.stringify({ argv: ['issue', 'view', '1', '-R', 'acme/app'], cwd: '/agent/ws' })}\n`);
+    await new Promise((r) => setTimeout(r, 100));
+    s.destroy();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.deepEqual(kills, ['SIGKILL']);
+    ac.abort();
+    await new Promise((r) => setTimeout(r, 50));
+    await assert.rejects(ghBrokerRequest(join(dir, 's.sock'), { argv: ['issue', 'view', '1', '-R', 'acme/app'], cwd: '/agent/ws' }));
+  } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
 });

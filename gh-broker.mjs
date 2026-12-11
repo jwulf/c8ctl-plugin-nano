@@ -501,7 +501,7 @@ export function redactText(text, secrets = []) {
  * Start the per-job broker. Returns { socketPath, close() }.
  * opts: { socketPath, scope, roots (dirs the agent cwd may be in), defaultCwd, ghBin='gh', env (host env for the real gh), logger, audit: { jobKey, elementInstanceKey, jobType }, timeoutMs }
  */
-export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, _spawn = spawn, _cwdContext = cwdContext }) {
+export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, _spawn = spawn, _cwdContext = cwdContext }) {
   try { rmSync(socketPath, { force: true }); } catch { /* fresh */ }
   const children = new Set();
   const sockets = new Set();
@@ -513,7 +513,9 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     sockets.add(sock);
     sock.on('close', () => sockets.delete(sock));
     let buf = ''; let started = false; let callerGone = false;
-    sock.on('close', () => { callerGone = true; });
+    // The request's own credentialed children: killed when the caller disconnects.
+    const mine = new Set();
+    sock.on('close', () => { callerGone = true; for (const c of mine) { try { c.kill('SIGKILL'); } catch { /* gone */ } } });
     const send = (o) => { try { sock.write(`${JSON.stringify(o)}\n`); } catch { /* gone */ } };
     const finish = (code, err) => { if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
     sock.on('error', () => {});
@@ -541,7 +543,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const runEnv = brokerExecEnv(env);
       if (decision.allow && decision.needsPrHeadCheck) {
         const chk = decision.needsPrHeadCheck;
-        const head = await ghPrHead(_spawn, ghBin, runEnv, decision.repo, chk.number, { children, timeoutMs: Math.min(timeoutMs, 30_000) });
+        const head = await ghPrHead(_spawn, ghBin, runEnv, decision.repo, chk.number, { children, own: mine, timeoutMs: Math.min(timeoutMs, 30_000) });
         if (closing) return finish(1, 'gh (nano broker): the job has ended');
         if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
         const verdict = verifyPrHead(head, decision.repo, chk.branches);
@@ -559,29 +561,34 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
       let child;
       try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
-      children.add(child);
+      children.add(child); mine.add(child);
+      if (callerGone) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
       const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
       child.stdout.on('data', (d) => send({ t: 'out', d: d.toString('base64') }));
       child.stderr.on('data', (d) => send({ t: 'err', d: d.toString('base64') }));
-      child.on('error', (e) => { clearTimeout(timer); children.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); });
-      child.on('close', (code, signal) => { clearTimeout(timer); children.delete(child); finish(code ?? (signal ? 128 : 1)); });
+      child.on('error', (e) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); });
+      child.on('close', (code, signal) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(code ?? (signal ? 128 : 1)); });
       child.stdin.on('error', () => {});
       try { child.stdin.end(req.stdin ? Buffer.from(req.stdin, 'base64') : undefined); } catch { /* closed */ }
     };
   });
   await new Promise((res, rej) => { server.once('error', rej); server.listen(socketPath, () => { server.off('error', rej); res(); }); });
   try { chmodSync(socketPath, 0o600); } catch { /* best effort */ }
-  return {
-    socketPath,
-    close: () => new Promise((res) => {
+  let closeP = null;
+  const close = () => closeP ??= new Promise((res) => {
       closing = true;
       for (const so of sockets) { try { so.destroy(); } catch { /* gone */ } }
       for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
       server.close(() => res());
       try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
       setTimeout(res, 1000).unref?.();
-    }),
-  };
+  });
+  // Job abort: stop serving and kill credentialed children now, not at delayed cleanup.
+  if (signal) {
+    if (signal.aborted) close();
+    else signal.addEventListener('abort', () => { close(); }, { once: true });
+  }
+  return { socketPath, close };
 }
 
 // gh runs from here (never the agent's workspace); every call is pinned with -R.
@@ -610,13 +617,13 @@ export function verifyPrHead(head, repo, branches) {
   return null;
 }
 
-function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), timeoutMs = 30_000 } = {}) {
+function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), own = new Set(), timeoutMs = 30_000 } = {}) {
   return new Promise((res) => {
     let out = '';
     let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
-    children.add(c);
+    children.add(c); own.add(c);
     const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
-    const done = (v) => { clearTimeout(timer); children.delete(c); res(v); };
+    const done = (v) => { clearTimeout(timer); children.delete(c); own.delete(c); res(v); };
     c.stdout.on('data', (d) => { out += d; });
     c.on('error', () => done(null));
     c.on('close', (code) => { if (code !== 0) return done(null); try { done(JSON.parse(out)); } catch { done(null); } });

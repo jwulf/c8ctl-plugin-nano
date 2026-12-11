@@ -975,17 +975,6 @@ export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsm
   ['push.recurseSubmodules', 'no'], ['core.alternateRefsCommand', 'true'], ['core.alternateRefsPrefixes', ''], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
 
 /**
- * Per-URL pins for a brokered push to the explicit `url` (adversarial review of #438): the
- * credentialed push runs in the agent-writable workspace, whose `.git/config` can set a proxy,
- * a curl `--resolve`, a CA, client certs, extra headers or an `insteadOf` rewrite. Command-line
- * config is read last, so a plain key pinned here wins; URL-matched keys (`http.<url>.*`) are
- * pinned at the push URL itself — the most specific match, which an agent cannot out-specify
- * because the URL carries a per-push nonce username it never sees. The identity
- * `url.<url>.(push)insteadOf=<url>` is the longest possible prefix match, so no agent rewrite
- * can redirect it. `hostCaInfo`/`hostCaPath` (the host's own trust store) replace any CA the
- * workspace adds; when unknown, the proxy/resolve pins still keep traffic on the real host.
- */
-/**
  * Repo-local URL rewrites (`url.<base>.insteadOf`/`pushInsteadOf`, scope local/worktree, incl.
  * includes) whose value EQUALS the push `url` (a shorter prefix loses to our identity pin, the
  * longest possible match). Git keeps the FIRST equal-length rewrite,
@@ -1003,6 +992,17 @@ export function agentUrlRewritesFor(url, listing) {
   return hits;
 }
 
+/**
+ * Per-URL pins for a brokered push to the explicit `url` (adversarial review of #438): the
+ * credentialed push runs in the agent-writable workspace, whose `.git/config` can set a proxy,
+ * a curl `--resolve`, a CA, client certs, extra headers or an `insteadOf` rewrite. Command-line
+ * config is read last, so a plain key pinned here wins; URL-matched keys (`http.<url>.*`) are
+ * pinned at the push URL itself — the most specific match, which an agent cannot out-specify
+ * because the URL carries a per-push nonce username it never sees. The identity
+ * `url.<url>.(push)insteadOf=<url>` is the longest possible prefix match, so no agent rewrite
+ * can redirect it. `hostCaInfo`/`hostCaPath` (the host's own trust store) replace any CA the
+ * workspace adds; when unknown, the proxy/resolve pins still keep traffic on the real host.
+ */
 export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null, hostProxy = null } = {}) {
   const out = [['url.' + url + '.insteadOf', url], ['url.' + url + '.pushInsteadOf', url], ['http.curloptResolve', '']];
   // Only the push URL's own transport is allowed (no ext::/git:// /fd:: via config or rewrites).

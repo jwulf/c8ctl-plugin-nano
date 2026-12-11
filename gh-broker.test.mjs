@@ -528,3 +528,41 @@ test('review round 7: a disconnecting caller kills its gh child; job abort close
     await assert.rejects(ghBrokerRequest(join(dir, 's.sock'), { argv: ['issue', 'view', '1', '-R', 'acme/app'], cwd: '/agent/ws' }));
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ── review round 8 ──
+import { brokerGhEnv, brokerSetupBlocked, parseArgs as _parseArgs } from './gh-broker.mjs';
+test('review round 8: a value flag missing its operand is refused (it would swallow the broker --repo/-R)', () => {
+  const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] });
+  const ctx = { cwdRepos: ['acme/app'] };
+  for (const argv of [
+    ['search', 'issues', '--repo', 'acme/app', '--label'],
+    ['search', 'prs', '--repo', 'acme/app', '-L'],
+    ['issue', 'list', '-R', 'acme/app', '--label'],
+    ['pr', 'list', '--search'],
+    ['pr', 'comment', '12', '-b'],
+    ['api', 'repos/acme/app/pulls', '-H'],
+  ]) {
+    const d = evaluateGhPolicy(argv, scope, ctx);
+    assert.equal(d.allow, false, `allowed: ${argv.join(' ')} → ${JSON.stringify(d.argv)}`);
+    assert.match(d.reason, /needs an argument/);
+  }
+  assert.equal(_parseArgs(['--label'], ['--label']).missingOperand, '--label');
+  assert.equal(_parseArgs(['--label', 'bug'], ['--label']).missingOperand, null);
+});
+test('review round 8: the clone token is only handed to the broker for a github.com primary', () => {
+  const base = { PATH: '/bin', GH_TOKEN: 'worker' };
+  const gh = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', repoUrls: ['acme/lib'] });
+  const gl = buildGhScope({ primaryUrl: 'https://gitlab.com/acme/app.git', repoUrls: ['acme/lib'] });
+  assert.equal(brokerGhEnv({ repoToken: 'clone', scope: gh, baseEnv: base }).GH_TOKEN, 'clone');
+  assert.equal(brokerGhEnv({ repoToken: 'gitlab', scope: gl, baseEnv: base }).GH_TOKEN, 'worker');
+  assert.equal(brokerGhEnv({ repoToken: null, scope: gh, baseEnv: base }).GH_TOKEN, 'worker');
+});
+test('review round 8: broker setup without a TMPDIR/result dir fails closed for GitHub-scoped jobs', () => {
+  const gh = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git' });
+  const none = buildGhScope({ primaryUrl: 'https://gitlab.com/acme/app.git' });
+  assert.equal(brokerSetupBlocked({ scope: gh, jobTmpPath: null, resultDir: '/r' }), true);
+  assert.equal(brokerSetupBlocked({ scope: gh, jobTmpPath: '/t', resultDir: null }), true);
+  assert.equal(brokerSetupBlocked({ scope: gh, jobTmpPath: '/t', resultDir: '/r' }), false);
+  assert.equal(brokerSetupBlocked({ scope: none, jobTmpPath: null, resultDir: null }), false);
+  assert.equal(brokerSetupBlocked({ scope: null }), true);
+});

@@ -131,8 +131,13 @@ export function parseArgs(tokens, valueFlags) {
     }
     positionals.push(t); items.push({ pos: true, raw: [t] });
   }
-  return { flags, positionals, items };
+  // A value flag with no operand (end of argv) is a parse error in gh, and rebuilding argv
+  // around it would let gh consume a broker-inserted flag (e.g. `--repo`) as its value.
+  const missingOperand = flags.find((f) => f.value === undefined)?.name ?? null;
+  return { flags, positionals, items, missingOperand };
 }
+
+const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
 
 const flagValues = (flags, ...names) => flags.filter((f) => names.includes(f.name)).map((f) => f.value);
 const hasFlag = (flags, ...names) => flags.some((f) => names.includes(f.name));
@@ -184,7 +189,8 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   const kind = typeof sub === 'string' ? table[sub] : undefined;
   if (!kind) return deny(`gh ${cmd} ${sub ?? ''}`.trim() + `: not in the broker allowlist${cmd === 'pr' || cmd === 'issue' ? ` (${SUPERVISOR_OWNS})` : ''}`);
   const key = `${cmd} ${sub}`;
-  const { flags, positionals, items } = parseArgs(rest0, [...VALUE_FLAGS.common, ...(VALUE_FLAGS[key] || [])]);
+  const { flags, positionals, items, missingOperand } = parseArgs(rest0, [...VALUE_FLAGS.common, ...(VALUE_FLAGS[key] || [])]);
+  if (missingOperand) return deny(MISSING_OPERAND_DENY(missingOperand));
   for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
   // -w/-e are --web/--editor only where they are boolean (run list: --workflow/--event take values).
   if (hasFlag(flags, '--web', '--editor') || flags.some((f) => (f.name === '-w' || f.name === '-e') && f.value === true)) return deny('interactive/browser flags (--web/--editor) are not available through the broker');
@@ -337,7 +343,8 @@ const API_WRITE_ALLOW = [
 ];
 
 function evaluateApi(tokens, scope, ctx) {
-  const { flags, positionals } = parseArgs(tokens, [...VALUE_FLAGS.common, ...VALUE_FLAGS.api]);
+  const { flags, positionals, missingOperand } = parseArgs(tokens, [...VALUE_FLAGS.common, ...VALUE_FLAGS.api]);
+  if (missingOperand) return deny(MISSING_OPERAND_DENY(missingOperand));
   for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
   if (positionals.length !== 1) return deny('gh api: exactly one endpoint is required');
   const apiRef = hostFileRefs(flags.filter((f) => f.name !== '-F'));
@@ -692,3 +699,22 @@ export function ghBrokerRequest(socketPath, req, { onOut = () => {}, onErr = () 
   });
 }
 
+
+/**
+ * The worker-only env the broker runs the real gh with: the job's resolved clone token
+ * becomes GH_TOKEN ONLY when the primary clone is on github.com (`scope.primary`) — a
+ * GitLab/other clone token must never be sent to api.github.com.
+ */
+export function brokerGhEnv({ repoToken, scope, baseEnv = process.env } = {}) {
+  return repoToken && scope?.primary ? { ...baseEnv, GH_TOKEN: repoToken } : baseEnv;
+}
+
+/**
+ * Fail-closed predicate: the broker is enabled but cannot start for a job that has (or may
+ * have) GitHub scope — no scope could be computed, or no per-job TMPDIR (socket) / result dir
+ * (shim). The caller must then strip the inherited GitHub credentials.
+ */
+export function brokerSetupBlocked({ scope, jobTmpPath, resultDir } = {}) {
+  if (!scope || !(scope.repos instanceof Set)) return true;
+  return scope.repos.size > 0 && !(jobTmpPath && resultDir);
+}

@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync, chmodSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { evaluateGhPolicy, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
 
 const scope = buildGhScope({ repoUrls: ['https://github.com/acme/app.git', 'acme/lib'], branches: ['feat/x'] });
 const ctx = { cwdRepos: ['acme/app'], cwdBranch: 'feat/x', env: {} };
@@ -40,7 +40,7 @@ const ALLOW = [
   [['run', 'list', '-e', 'push']],
   [['issue', 'view', 'https://github.com/acme/app/issues/3']],
   [['pr', 'edit', 'https://github.com/acme/app/pull/3', '-t', 'x']],
-  [['api', 'repos/acme/app/issues/433/comments', '--paginate', '--jq', '.[]']],
+  [['api', 'repos/acme/app/issues/433/comments', '--paginate']],
   [['api', '/repos/{owner}/{repo}/pulls/1']],
   [['api', 'https://api.github.com/repos/acme/app/pulls']],
   [['api', '-X', 'POST', 'repos/acme/app/issues/3/comments', '-f', 'body=x']],
@@ -151,7 +151,7 @@ test('executed argv always pins -R to the checked repo and the selector', () => 
 test('pr edit by number needs a broker head check', () => {
   const d = pol(['pr', 'edit', '12', '-t', 'x']);
   assert.equal(d.allow, true);
-  assert.deepEqual(d.needsPrHeadCheck, { number: '12', branches: ['feat/x'] });
+  assert.deepEqual(d.needsPrHeadCheck, { number: '12', branches: ['feat/x'], selIndex: 2 });
 });
 
 test('value-aware repo stripping keeps body values verbatim', () => {
@@ -291,3 +291,51 @@ for (const keep of [false, true]) {
     }
   });
 }
+
+// ── review round 2 ──
+test('caller-supplied jq is refused on every route (gh jq exposes env.GH_TOKEN)', () => {
+  for (const a of [
+    ['api', 'repos/acme/app', '--jq', 'env.GH_TOKEN'],
+    ['api', 'repos/acme/app', '-q', 'env.GH_TOKEN'],
+    ['api', 'repos/acme/app', '--jq=env.GH_TOKEN'],
+    ['pr', 'view', '1', '--json', 'url', '-q', 'env'],
+    ['issue', 'list', '--json', 'title', '--jq=env'],
+  ]) assert.equal(pol(a).allow, false, a.join(' '));
+});
+
+test('attachments are refused (host gh would open a sandbox symlink)', () => {
+  for (const a of [
+    ['issue', 'comment', '1', '-b', 'x', '--attach=/job/leak.png'],
+    ['pr', 'comment', '1', '-b', 'x', '--attach', '/job/leak.png'],
+  ]) assert.equal(pol(a).allow, false, a.join(' '));
+});
+
+test('pr edit by branch is also head-verified and pinned', () => {
+  const d = pol(['pr', 'edit', 'feat/x', '-t', 'x']);
+  assert.deepEqual(d.needsPrHeadCheck, { number: 'feat/x', branches: ['feat/x'], selIndex: 2 });
+  const e = pol(['pr', 'edit', '-t', 'x']);
+  assert.equal(e.needsPrHeadCheck?.selIndex, 2);
+  assert.equal(e.argv[2], 'feat/x');
+});
+
+test('verifyPrHead requires the same repository and branch', () => {
+  const ok = { number: 5, headRefName: 'feat/x', isCrossRepository: false, headRepository: { name: 'app' }, headRepositoryOwner: { login: 'Acme' } };
+  assert.equal(verifyPrHead(ok, 'acme/app', ['feat/x']), null);
+  assert.match(verifyPrHead({ ...ok, isCrossRepository: true, headRepositoryOwner: { login: 'evil' } }, 'acme/app', ['feat/x']), /head repository/);
+  assert.match(verifyPrHead({ ...ok, headRepositoryOwner: { login: 'evil' } }, 'acme/app', ['feat/x']), /head repository/);
+  assert.match(verifyPrHead({ ...ok, headRefName: 'main' }, 'acme/app', ['feat/x']), /not this job/);
+  assert.ok(verifyPrHead(null, 'acme/app', ['feat/x']));
+  assert.ok(verifyPrHead({ ...ok, number: undefined }, 'acme/app', ['feat/x']));
+});
+
+test('shim file rewrite is value-aware and handles attached shorthand', () => {
+  assert.deepEqual(shimRewriteFiles(['issue', 'comment', '1', '--body', '--body-file', '-R', 'acme/app']),
+    { argv: ['issue', 'comment', '1', '--body', '--body-file', '-R', 'acme/app'], file: null });
+  assert.deepEqual(shimRewriteFiles(['issue', 'comment', '1', '-Fcomment.md']), { argv: ['issue', 'comment', '1', '-F', '-'], file: 'comment.md' });
+  assert.deepEqual(shimRewriteFiles(['pr', 'comment', '1', '--body-file=c.md']), { argv: ['pr', 'comment', '1', '--body-file', '-'], file: 'c.md' });
+  assert.deepEqual(shimRewriteFiles(['api', 'repos/a/b/issues/1/comments', '-F', 'body=x', '--input', 'b.json']),
+    { argv: ['api', 'repos/a/b/issues/1/comments', '-F', 'body=x', '--input', '-'], file: 'b.json' });
+  assert.ok(shimRewriteFiles(['pr', 'comment', '1', '-F', 'a', '--body-file', 'b']).error);
+  const rewritten = shimRewriteFiles(['issue', 'comment', '1', '-Fcomment.md']).argv;
+  assert.equal(pol(rewritten).allow, true);
+});

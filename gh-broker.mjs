@@ -135,11 +135,17 @@ export function parseArgs(tokens, valueFlags) {
 const flagValues = (flags, ...names) => flags.filter((f) => names.includes(f.name)).map((f) => f.value);
 const hasFlag = (flags, ...names) => flags.some((f) => names.includes(f.name));
 
+const JQ_DENY = '-q/--jq is not available through the broker (gh jq can read the credentialed environment); pipe the output to jq instead';
+const ATTACH_DENY = 'attachments are not available through the broker (the file would be opened on the host)';
 const deny = (reason, extra = {}) => ({ allow: false, reason, ...extra });
 
 /** File references the WORKER would resolve on the host (sandbox bypass) — only stdin (`-`) is allowed; the shim inlines real files first. */
 function hostFileRefs(flags) {
   for (const f of flags) {
+    // gh's jq evaluator exposes the process env (`env.GH_TOKEN`): never on a credentialed route.
+    if (f.name === '-q' || f.name === '--jq') return `JQ:${f.name}`;
+    // Attachments are opened by the host gh (a sandbox symlink could point at host credentials).
+    if (/attach/i.test(f.name)) return `ATTACH:${f.name}`;
     if (['-F', '--body-file', '--input'].includes(f.name) && f.value !== '-') return `${f.name} ${f.value}`;
   }
   return null;
@@ -174,6 +180,8 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   // -w/-e are --web/--editor only where they are boolean (run list: --workflow/--event take values).
   if (hasFlag(flags, '--web', '--editor') || flags.some((f) => (f.name === '-w' || f.name === '-e') && f.value === true)) return deny('interactive/browser flags (--web/--editor) are not available through the broker');
   const fileRef = hostFileRefs(flags);
+  if (fileRef && fileRef.startsWith('JQ:')) return deny(JQ_DENY);
+  if (fileRef && fileRef.startsWith('ATTACH:')) return deny(ATTACH_DENY);
   if (fileRef) return deny(`${fileRef}: file arguments must be piped on stdin ('-'); the shim inlines readable files automatically`);
 
   // ── repo resolution ──
@@ -203,8 +211,11 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   // the real gh can never resolve a different repo than the one we checked. URL selectors
   // carry their own repo (gh gives it precedence over -R): validate + rewrite to a number.
   const rewritten = [];
+  let selIndex = -1;
   for (const it of items) {
     if (it.flag) { if (it.flag.name === '-R' || it.flag.name === '--repo') continue; rewritten.push(...it.raw); continue; }
+    if (selIndex < 0 && it.raw[0] !== '--') selIndex = 2 + rewritten.length;
+    else if (selIndex < 0 && it.raw.length > 1) selIndex = 2 + rewritten.length + 1;
     const conv = it.raw.map((p) => (p === '--' ? p : urlSelector(p)));
     const bad = conv.find((c) => c && c.error);
     if (bad) return deny(bad.error);
@@ -219,6 +230,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     // `-R` makes gh require an explicit selector; default to the agent's branch.
     if (!ctx.cwdBranch) return deny(`gh ${key}: pass a PR number/branch (cannot infer it from the current directory)`);
     out = [cmd, sub, ctx.cwdBranch, ...rewritten, '-R', repo];
+    selIndex = 2;
   }
   if (key === 'pr review') {
     if (hasFlag(flags, '-a', '--approve', '-r', '--request-changes')) return deny(`gh pr review --approve/--request-changes: ${SUPERVISOR_OWNS}; use --comment`);
@@ -235,10 +247,12 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (key === 'pr edit') {
     if (scope.branches.length === 0) return deny(`gh pr edit: this job has no known working branch; ${SUPERVISOR_OWNS}`);
     const sel = selPositionals[0] ?? ctx.cwdBranch;
-    if (sel && scope.branches.includes(sel)) return { allow: true, kind, reason: 'pr edit on own branch', repo, argv: out };
-    if (sel && /^#?\d+$/.test(sel)) {
-      const num = /(\d+)$/.exec(sel)?.[1];
-      return { allow: true, kind, reason: 'pr edit (head verified by broker)', repo, argv: out, needsPrHeadCheck: { number: num, branches: scope.branches } };
+    // Both a branch and a number selector are resolved by the broker, which checks the PR's
+    // head repository AND branch (a fork PR can share the branch name) and then pins the
+    // executed argv to the verified PR number.
+    if (sel && (scope.branches.includes(sel) || /^#?\d+$/.test(sel)) && selIndex >= 2) {
+      const selector = /^#?\d+$/.test(sel) ? /(\d+)$/.exec(sel)[1] : sel;
+      return { allow: true, kind, reason: 'pr edit (head verified by broker)', repo, argv: out, needsPrHeadCheck: { number: selector, branches: scope.branches, selIndex } };
     }
     return deny(`gh pr edit: '${sel ?? '(none)'}' is not this job's PR/branch (${scope.branches.join(', ')})`);
   }
@@ -271,6 +285,9 @@ function evaluateApi(tokens, scope, ctx) {
   const { flags, positionals } = parseArgs(tokens, [...VALUE_FLAGS.common, ...VALUE_FLAGS.api]);
   for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
   if (positionals.length !== 1) return deny('gh api: exactly one endpoint is required');
+  const apiRef = hostFileRefs(flags.filter((f) => f.name !== '-F'));
+  if (apiRef && apiRef.startsWith('JQ:')) return deny(JQ_DENY);
+  if (apiRef && apiRef.startsWith('ATTACH:')) return deny(ATTACH_DENY);
   for (const h of flagValues(flags, '-H', '--header')) if (/^\s*x-http-method-override\s*:/i.test(String(h))) return deny('gh api: X-HTTP-Method-Override is not allowed');
   if (hasFlag(flags, '--input') && flagValues(flags, '--input').some((v) => v !== '-')) return deny('gh api --input: pipe the body on stdin (--input -)');
   const fields = [...flagValues(flags, '-f', '--raw-field').map((v) => ({ v: String(v), typed: false })), ...flagValues(flags, '-F', '--field').map((v) => ({ v: String(v), typed: true }))];
@@ -334,6 +351,33 @@ function stripApiFlagsForExec(tokens, rawEndpoint, endpoint) {
   return out;
 }
 
+/**
+ * Shim-side rewrite (value-aware, shared parser): file flags (`issue`/`pr` -F/--body-file,
+ * `api --input`) become `-` and the named file is returned so the shim reads it in the sandbox.
+ */
+export function shimRewriteFiles(argv) {
+  const cmd = argv[0];
+  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : [];
+  if (!fileFlags.length) return { argv: [...argv], file: null };
+  const head = cmd === 'api' ? 1 : 2;
+  const key = cmd === 'api' ? 'api' : `${cmd} ${argv[1]}`;
+  const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(VALUE_FLAGS[key] || [])]);
+  const out = argv.slice(0, head);
+  let file = null;
+  for (const it of items) {
+    if (it.flag && fileFlags.includes(it.flag.name) && typeof it.flag.value === 'string') {
+      if (it.flag.value !== '-') {
+        if (file !== null) return { error: 'only one file/stdin argument is supported' };
+        file = it.flag.value;
+      }
+      out.push(it.flag.name, '-');
+      continue;
+    }
+    out.push(...it.raw);
+  }
+  return { argv: out, file };
+}
+
 // ── broker server ───────────────────────────────────────────────────────────
 
 function gitOut(cwd, args) {
@@ -394,9 +438,12 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ..._cwdContext(req.cwd, roots) };
       const decision = evaluateGhPolicy(argv, scope, ctx);
       if (decision.allow && decision.needsPrHeadCheck) {
-        const head = await ghPrHead(_spawn, ghBin, env, decision.repo, decision.needsPrHeadCheck.number, { children, timeoutMs: Math.min(timeoutMs, 30_000) });
+        const chk = decision.needsPrHeadCheck;
+        const head = await ghPrHead(_spawn, ghBin, env, decision.repo, chk.number, { children, timeoutMs: Math.min(timeoutMs, 30_000) });
         if (closing) return finish(1, 'gh (nano broker): the job has ended');
-        if (!head || !decision.needsPrHeadCheck.branches.includes(head)) Object.assign(decision, { allow: false, reason: `gh pr edit: PR #${decision.needsPrHeadCheck.number} head '${head || '?'}' is not this job's branch` });
+        const verdict = verifyPrHead(head, decision.repo, chk.branches);
+        if (verdict) Object.assign(decision, { allow: false, reason: `gh pr edit: PR ${chk.number}: ${verdict}` });
+        else { decision.argv = [...decision.argv]; decision.argv[chk.selIndex] = String(head.number); }
       }
       if (!decision.allow) {
         logger.warn?.(`${tag} DENY gh ${redactArgv(argv)} — ${decision.reason}`);
@@ -433,16 +480,26 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   };
 }
 
+/** null when the PR head is this job's branch in the checked repo; else a reason. */
+export function verifyPrHead(head, repo, branches) {
+  if (!head || typeof head !== 'object' || !Number.isInteger(head.number)) return 'could not verify its head';
+  const headRepo = head.headRepository && head.headRepositoryOwner
+    ? normalizeRepo(`${head.headRepositoryOwner.login}/${head.headRepository.name}`) : null;
+  if (head.isCrossRepository !== false || headRepo !== repo) return `head repository '${headRepo || '?'}' is not ${repo}`;
+  if (!branches.includes(head.headRefName)) return `head '${head.headRefName || '?'}' is not this job's branch`;
+  return null;
+}
+
 function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), timeoutMs = 30_000 } = {}) {
   return new Promise((res) => {
     let out = '';
-    let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'headRefName', '-q', '.headRefName'], { env: { ...env, GH_PROMPT_DISABLED: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
+    let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], { env: { ...env, GH_PROMPT_DISABLED: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
     children.add(c);
     const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
     const done = (v) => { clearTimeout(timer); children.delete(c); res(v); };
     c.stdout.on('data', (d) => { out += d; });
     c.on('error', () => done(null));
-    c.on('close', (code) => done(code === 0 ? out.trim() : null));
+    c.on('close', (code) => { if (code !== 0) return done(null); try { done(JSON.parse(out)); } catch { done(null); } });
   });
 }
 
@@ -455,6 +512,7 @@ export function installGhShim(binDir, { socketPath, nodePath = process.execPath,
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const client = join(binDir, 'gh-broker-shim.mjs');
   copyFileSync(SHIM_CLIENT_SOURCE, client);
+  copyFileSync(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
   const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   const gh = join(binDir, 'gh');
   writeFileSync(gh, `#!/bin/sh\n# nano gh broker shim (issue #433): no credentials here; calls are brokered by the supervisor.\n${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} exec ${q(nodePath)} ${q(client)} "$@"\n`, { mode: 0o755 });

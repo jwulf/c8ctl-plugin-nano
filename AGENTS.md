@@ -181,7 +181,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   executed argv is always pinned with `-R`); allowlist `issue view/list/comment`,
   `pr view/diff/checks/list/comment`, `pr review --comment`, `pr create/edit` for the
   job's branch only (`provisioned.workingBranch`/`branch.create`), `run view/list/watch`,
-  `search` with an in-scope `--repo`, `api` GET on `repos/<in-scope>/…`, a few POST
+  `search` with an in-scope `--repo` (caller `-q/--jq` and attachments are refused everywhere: gh's jq reads the credentialed env, and the host gh would open an attachment path; `pr edit` is resolved by the broker and must have the job's head repo AND branch, then is pinned to the PR number; once provisioned only `provisioned.workingBranch` is authorized), `api` GET on `repos/<in-scope>/…`, a few POST
   comment/reply/`event=COMMENT` review endpoints, and `api graphql` queries (no
   mutations). Everything else (`auth`, `secret`, `variable`, keys, `repo`, `release`,
   `workflow`, `pr merge`, aliases/extensions, foreign `--hostname`/`GH_HOST`, method

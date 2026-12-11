@@ -6,30 +6,19 @@
 // supervisor never reads a host path on the agent's behalf.
 import { connect } from 'node:net';
 import { readFileSync } from 'node:fs';
+import { shimRewriteFiles } from './gh-broker.mjs';
 
 const sock = process.env.NANO_GH_BROKER_SOCK;
 const argv = process.argv.slice(2);
 if (!sock) { process.stderr.write('gh (nano broker): NANO_GH_BROKER_SOCK is unset; GitHub access is brokered by the nano supervisor\n'); process.exit(1); }
 
-const fileFlags = argv[0] === 'api' ? ['--input'] : (argv[0] === 'issue' || argv[0] === 'pr') ? ['-F', '--body-file'] : [];
+const rw = shimRewriteFiles(argv);
+if (rw.error) { process.stderr.write(`gh (nano broker): ${rw.error}\n`); process.exit(1); }
 let stdinData = null;
-const out = [];
-for (let i = 0; i < argv.length; i++) {
-  const t = argv[i];
-  const eq = t.startsWith('--') ? t.indexOf('=') : -1;
-  const name = eq > 0 ? t.slice(0, eq) : t;
-  if (fileFlags.includes(name)) {
-    const val = eq > 0 ? t.slice(eq + 1) : argv[i + 1];
-    if (eq < 0) i++;
-    if (val !== undefined && val !== '-') {
-      if (stdinData !== null) { process.stderr.write('gh (nano broker): only one file/stdin argument is supported\n'); process.exit(1); }
-      try { stdinData = readFileSync(val); } catch (e) { process.stderr.write(`gh (nano broker): cannot read ${val}: ${e.message}\n`); process.exit(1); }
-    }
-    out.push(name, '-');
-    continue;
-  }
-  out.push(t);
+if (rw.file !== null) {
+  try { stdinData = readFileSync(rw.file); } catch (e) { process.stderr.write(`gh (nano broker): cannot read ${rw.file}: ${e.message}\n`); process.exit(1); }
 }
+const out = rw.argv;
 const wantsStdin = stdinData === null && out.some((a, i) => (a === '-' && i > 0) || /=@-$/.test(a));
 if (wantsStdin) { try { stdinData = readFileSync(0); } catch { stdinData = Buffer.alloc(0); } }
 

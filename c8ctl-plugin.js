@@ -95,7 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -4843,10 +4843,9 @@ function buildResultNudgePrompt(priorStdout, { hasResultFile = true, stopReason 
         'You did NOT emit a machine-readable result, and the task may be INCOMPLETE.',
         '',
         'Do not start new work. If you have uncommitted changes that belong to the task,',
-        'commit them LOCALLY (`git commit -s`) so they are not lost — do NOT push:',
-        'this turn runs without the task\'s branch/push policy, and the harness pushes',
-        'for you afterwards when the task allows it (a push here could bypass that',
-        'policy and publish to the wrong branch).',
+        'commit them (`git commit -s`) so they are not lost. You may `git push` your own',
+        'branch (pushes are brokered by the supervisor and limited to the task\'s branch);',
+        'the harness also pushes whatever is left afterwards when the task allows it.',
         'Then report your TRUE status as a single flat JSON object of result variables.',
         'Use "blocked" (with a "summary" and a "question" explaining what remains) unless',
         'you actually delivered the full task (e.g. the PR is open). Never claim',
@@ -9910,6 +9909,89 @@ function computeRelayCloseReason(result, runCompleted, gitResult) {
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
 // failure is reported (pushError) rather than thrown — the process model decides
 // what to do next, and re-running the agent would be non-idempotent.
+// Issue #438: the SINGLE push implementation shared by finalizeGit (post-job safety
+// net) and the git-push broker (agent's mid-job `git push`). A generator that YIELDS
+// each git invocation `{ args, opts }` and receives its runGit-shaped result, so the
+// same logic is driven synchronously (finalizeGit: `runPushSync`) and asynchronously
+// (the broker: `runPushAsync`, never blocking the event loop on the push itself).
+// Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
+// and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
+// Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
+function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push' }) {
+  // The full rationale for the retry lives in the #293 notes: only a gh-cache
+  // credential may be swapped; only a DIFFERENT fresh token retries; the
+  // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
+  // inside the worktree) and restores global config; the env is rebound to the
+  // fresh credential whenever the retry ran; a failed retry is the reported one.
+  const pushTimeout = timeoutMs();
+  let push = yield { args: [...credArgs(), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
+  let pushFailureToken = token;
+  let pushFailureTimeout = pushTimeout;
+  if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
+    const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: timeoutMs() });
+    if (fresh) {
+      log?.info?.(`${label}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
+      const retryEnv = { ...gitEnv, GIT_TOKEN: fresh };
+      if (!retryEnv.GIT_ASKPASS) {
+        const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
+        if (retryAskpass) {
+          retryEnv.GIT_ASKPASS = retryAskpass;
+          delete retryEnv.GIT_CONFIG_GLOBAL;
+        }
+      }
+      const retryTimeout = timeoutMs();
+      const retry = yield { args: [...credArgs(), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
+      gitEnv = retryEnv;
+      token = fresh;
+      push = retry;
+      if (retry.status !== 0) {
+        pushFailureToken = fresh;
+        pushFailureTimeout = retryTimeout;
+        log?.warn?.(`${label}: push still failed with the fresh gh token — ${oneLineLog(describeGitFailure('git push', retry, { token: fresh, timeoutMs: retryTimeout }))}`);
+      }
+    }
+  }
+  return { push, gitEnv, token, pushFailureToken, pushFailureTimeout };
+}
+
+function runPushSync(gen, runner = runGit) {
+  let step = gen.next();
+  while (!step.done) step = gen.next(runner(step.value.args, step.value.opts));
+  return step.value;
+}
+
+async function runPushAsync(gen, runner = runGitAsyncForPush) {
+  let step = gen.next();
+  while (!step.done) step = gen.next(await runner(step.value.args, step.value.opts));
+  return step.value;
+}
+
+// Async runGit-shaped runner (same result shape as runGit) for the broker path.
+function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal } = {}) {
+  return new Promise((resolveRun) => {
+    let child;
+    try { child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], signal }); } catch (e) { return resolveRun({ status: null, stdout: '', stderr: e.message, signal: null, timedOut: false, timeoutMs }); }
+    let stdout = ''; let stderr = ''; let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGTERM'); } catch { /* gone */ } }, timeoutMs);
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', (e) => { clearTimeout(timer); resolveRun({ status: null, stdout, stderr: [stderr.trim(), [e.code, e.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs }); });
+    child.on('close', (code, sig) => { clearTimeout(timer); resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr, signal: sig || null, timedOut, timeoutMs }); });
+  });
+}
+
+// #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
+// (pushWithAuthRecovery), driven asynchronously; runs in the job worktree with the
+// host credential and the repo-local code-running/redirecting git config pinned off.
+async function brokeredAgentPush({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null }) {
+  const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
+  const outcome = await runPushAsync(pushWithAuthRecovery({
+    pushArgs, workspaceDir, gitEnv: brokerPushEnv(gitEnv || process.env), token, credentialSource,
+    timeoutMs: () => timeoutMs, log: logger, label,
+  }), runner);
+  return outcome.push;
+}
+
 function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
@@ -10322,101 +10404,19 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
     // one" and misreports the work as unpublished (threads 4767/4777). The fully
     // qualified heads ref resolves unambiguously; --set-upstream still tracks the
     // local branch.
-    const pushTimeout = netTimeoutMs();
-    let push = pushGit([...credArgs(), 'push', '--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout });
-    // #293: an AUTH rejection (401/403, or the OAuth `workflow`-scope refusal)
-    // usually means the cached gh token went stale mid-run. Force a fresh
-    // re-read and retry the push ONCE with it before stranding the commits — a
-    // rotated credential self-heals instead of a `pushFailed`. Only when the
-    // re-read yields a token DIFFERENT from the one that failed (a same-token
-    // retry can't fix a genuine permission denial), and the retry runs with the
-    // fresh token in GIT_TOKEN so the askpass hands it to git. The recovery is
-    // NON-DESTRUCTIVE (see recoverGhTokenAfterAuthFailure): it never invalidates
-    // the cache first, so a transiently-failing re-read can't erase a still-valid
-    // — possibly newer — cached credential (Copilot review on #294).
-    // GATED on the credential's SOURCE (Copilot review on #293): only a token
-    // that CAME from the gh cache ('gh-cache') may be replaced by a fresh
-    // `gh auth token` read — an explicit GITHUB_TOKEN ('env') or custom authRef
-    // ('custom') is a deliberately configured identity that must fail as
-    // configured, never be silently swapped for the operator's gh login.
-    // The `token` guard is deliberately ABSENT (Copilot review on #293): a
-    // default gh-cache MISS (token null, source 'gh-cache') is eligible too, so
-    // a worker that cached "logged out" recovers null → fresh token after the
-    // operator runs `gh auth login` instead of stranding the commits. That
-    // recovery must REBUILD the credential plumbing the anonymous gitEnv lacked
-    // (the askpass helper + GIT_ASKPASS, and global git config) — a bare
-    // GIT_TOKEN swap leaves the push unauthenticated.
-    // The credential that PRODUCED the ORIGINAL `push` — preserved separately so
-    // the failure report below redacts the value that actually appeared in that
-    // push's output, even once `token` is swapped to the fresh credential for
-    // subsequent authenticated operations after a retry (Copilot review on #293).
-    let pushFailureToken = token;
-    // The timeout that bounded the reported `push` — promoted alongside
-    // pushFailureToken when a failed retry is promoted to the reported result, so
-    // describeGitFailure attributes the RETRY's timeout, not the original push's
-    // (Copilot review on #293).
-    let pushFailureTimeout = pushTimeout;
-    if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
-      const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: netTimeoutMs() });
-      if (fresh) {
-        log.info?.(`finalizeGit${cs}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
-        const retryEnv = { ...gitEnv, GIT_TOKEN: fresh };
-        // Reuse the clone-time askpass helper when gitEnv already carries one
-        // (the token-backed path): the helper emits GIT_TOKEN at runtime, so
-        // pointing GIT_TOKEN at the fresh credential is enough — no rewrite.
-        // On the null→fresh recovery the original gitEnv was the ANONYMOUS one
-        // (no askpass helper, GIT_CONFIG_GLOBAL neutralized), so mint one and
-        // restore global config. Mint it in the PARENT run directory
-        // (dirname(workspaceDir) === runDir), NEVER inside workspaceDir: writing
-        // askpass.js/.sh into the checked-out repo after the final commits leaves
-        // untracked files that make hasUncommittedChanges() retain the WIP
-        // checkpoint and pollute a preserved workspace (Copilot review on #294).
-        if (!retryEnv.GIT_ASKPASS) {
-          const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
-          if (retryAskpass) {
-            retryEnv.GIT_ASKPASS = retryAskpass;
-            delete retryEnv.GIT_CONFIG_GLOBAL;
-          }
-        }
-        const retryTimeout = netTimeoutMs();
-        const retry = pushGit([...credArgs(), 'push', '--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout });
-        // Rebind the git env to the FRESH credential whenever the retry ran —
-        // regardless of its exit code — so the post-push remote-tip verification
-        // below (`ls-remote`/`fetch`, all `env: gitEnv`) queries origin with the
-        // credential the retry used, not the REJECTED old token. A retry that
-        // exits nonzero because the server accepted the ref before a client-side
-        // timeout would otherwise be verified with the stale token, ls-remote
-        // would fail to authenticate, and a landed push would be misreported as
-        // pushFailed/stranded (Copilot review on #293).
-        gitEnv = retryEnv;
-        if (retry.status === 0) {
-          // Adopt the fresh token for the rest of finalization (the PR reconcile
-          // + attribution below read `token`) and record the success.
-          token = fresh;
-          push = retry;
-        } else {
-          // The retry ALSO exited nonzero. It may still have LANDED the ref before
-          // a client-side timeout (the transport-hiccup case verified below); if it
-          // did, `landed` flips on and pushError is never reported. But if it did
-          // NOT land, the RETRY — not the original stale-token rejection — is the
-          // failure that actually stranded the commits: the original failure is
-          // already RECOVERED (we re-read the token and retried), so reporting it
-          // would point at a resolved cause instead of the real one. Promote `retry`
-          // to the reported push result and carry ITS redaction credential (`fresh`,
-          // which appeared in the retry's output) and ITS timeout into the final
-          // error. The ORIGINAL rejected token must NOT be carried into the
-          // subsequent authenticated operations (PR reconcile + attribution read
-          // `token`): a landed retry would otherwise reconcile/attribute with the
-          // rejected old token and fail despite the push. Adopt `fresh` for all
-          // later ops; `gitEnv` is already rebound above (Copilot review on #293).
-          push = retry;
-          pushFailureToken = fresh;
-          pushFailureTimeout = retryTimeout;
-          token = fresh;
-          log.warn?.(`finalizeGit${cs}: push still failed with the fresh gh token — ${oneLineLog(describeGitFailure('git push', retry, { token: fresh, timeoutMs: retryTimeout }))}`);
-        }
-      }
-    }
+    // ONE push implementation (issue #438): finalizeGit's safety-net push and the
+    // agent's brokered mid-job `git push` both run `pushWithAuthRecovery` (askpass +
+    // token, credential helpers disabled, the #293 fresh-token retry). finalizeGit
+    // drives it synchronously; the broker drives the same generator asynchronously.
+    const pushOutcome = runPushSync(pushWithAuthRecovery({
+      pushArgs: ['--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`],
+      workspaceDir, gitEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
+    }), pushGit);
+    let push = pushOutcome.push;
+    gitEnv = pushOutcome.gitEnv;
+    token = pushOutcome.token;
+    const pushFailureToken = pushOutcome.pushFailureToken;
+    const pushFailureTimeout = pushOutcome.pushFailureTimeout;
     if (push.status === 0) out.pushed = true;
     else {
       // A nonzero `git push` does NOT prove the ref was not updated: a timeout or
@@ -16350,6 +16350,19 @@ async function workAgent(req, flags, ctx) {
             }
             if (ghScope && ghScope.repos.size > 0 && jobTmpPath && resultDir && !abortSignal?.aborted) {
               const scope = ghScope;
+              // #438: broker the agent's `git push` over the same socket — only for a
+              // provisioned workspace whose task allows pushing, through the SAME push
+              // implementation finalizeGit uses (credentials stay on the host).
+              const pushBrokered = !!(provisioned?.workspaceDir && provisioned.workingBranch && gitPushBrokerEnabled());
+              scope.pushAllowed = envelope?.branch?.push !== false;
+              scope.protectedBranches = [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
+                .filter((b) => typeof b === 'string' && b.trim() && b !== provisioned?.workingBranch).map((b) => b.trim()))];
+              if (provisioned?.baseBranch && provisioned.baseBranch === provisioned.workingBranch) scope.protectedBranches.push(provisioned.baseBranch);
+              const gitPush = pushBrokered ? ({ pushArgs, signal }) => brokeredAgentPush({
+                pushArgs, signal, workspaceDir: provisioned.workspaceDir,
+                gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
+                logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
+              }) : null;
               try {
                 {
                   const socketPath = join(jobTmpPath, 'ghb.sock');
@@ -16362,9 +16375,15 @@ async function workAgent(req, flags, ctx) {
                     env: brokerGhEnv({ repoToken, scope }),
                     audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
                     signal: abortSignal,
+                    gitPush,
+                    pushRoots: provisioned?.workspaceDir ? [provisioned.workspaceDir] : [],
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
+                  // Every runner gets the git shim (only `push` is brokered; the rest is the real git).
+                  if (gitPush && !installGitShim(join(resultDir, 'bin'), { socketPath, basePath })) {
+                    logger.warn?.(`[${jobType}] job ${job.jobKey}: git push broker unavailable (no real git on PATH); the supervisor still pushes after the job`);
+                  }
                   ghStripEnv = brokerTokenStripNames({
                     brokerActive: true,
                     allowPr: !!envelope?.task?.allowPr,
@@ -27366,6 +27385,10 @@ export {
   ghTokenScopes,
   ghTokenScopesAsync,
   isGitAuthFailure,
+  pushWithAuthRecovery,
+  runPushSync,
+  runPushAsync,
+  brokeredAgentPush,
   startGhAuthTokenRefresh,
   GH_AUTH_TOKEN_TTL_MS,
   ghAuthEnv,

@@ -1,0 +1,256 @@
+// Issue #438: brokered `git push` — policy table, shim round trip, end-to-end push to a
+// local bare remote with no credentials in the job env, and the single shared push path.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { join, delimiter } from 'node:path';
+import { spawn, execFileSync } from 'node:child_process';
+import {
+  evaluatePushPolicy, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
+  brokerPushEnv, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
+} from './gh-broker.mjs';
+
+const scope = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), { protectedBranches: ['main', 'master'], pushAllowed: true });
+const ctx = { cwd: '/ws', cwdBranch: 'feat/x', originRepo: 'acme/app' };
+const pol = (argv, c = ctx, s = scope) => evaluatePushPolicy(argv, s, c);
+
+const ALLOW = [
+  [['push'], ['origin', 'feat/x:refs/heads/feat/x']],
+  [['push', 'origin'], ['origin', 'feat/x:refs/heads/feat/x']],
+  [['push', 'origin', 'feat/x'], ['origin', 'feat/x:refs/heads/feat/x']],
+  [['push', 'origin', 'HEAD'], ['origin', 'HEAD:refs/heads/feat/x']],
+  [['push', 'origin', 'HEAD:refs/heads/feat/x'], ['origin', 'HEAD:refs/heads/feat/x']],
+  [['push', 'origin', 'HEAD:feat/x'], ['origin', 'HEAD:refs/heads/feat/x']],
+  [['push', '-u', 'origin', 'feat/x'], ['-u', 'origin', 'feat/x:refs/heads/feat/x']],
+  [['push', '--set-upstream', 'origin', 'feat/x'], ['--set-upstream', 'origin', 'feat/x:refs/heads/feat/x']],
+  [['push', '--force-with-lease', 'origin', 'feat/x'], ['--force-with-lease', 'origin', 'feat/x:refs/heads/feat/x']],
+  [['push', '--force-with-lease=feat/x', 'origin', 'feat/x'], ['--force-with-lease=feat/x', 'origin', 'feat/x:refs/heads/feat/x']],
+  [['push', '--force-with-lease=refs/heads/feat/x:abc123', 'origin', 'HEAD:feat/x'], ['--force-with-lease=refs/heads/feat/x:abc123', 'origin', 'HEAD:refs/heads/feat/x']],
+  [['push', '-uq', 'origin', 'feat/x'], ['-uq', 'origin', 'feat/x:refs/heads/feat/x']],
+];
+for (const [argv, pushArgs] of ALLOW) {
+  test(`push policy ALLOW: git ${argv.join(' ')}`, () => {
+    const d = pol(argv);
+    assert.equal(d.allow, true, d.reason);
+    assert.deepEqual(d.pushArgs, pushArgs);
+    assert.deepEqual(d.branches, ['feat/x']);
+  });
+}
+
+const DENY = [
+  [['push', '--force', 'origin', 'feat/x'], /plain --force/],
+  [['push', '-f', 'origin', 'feat/x'], /plain --force/],
+  [['push', '-uf', 'origin', 'feat/x'], /plain --force/],
+  [['push', 'origin', '+feat/x'], /forced refspec/],
+  [['push', '--delete', 'origin', 'feat/x'], /delet/],
+  [['push', '-d', 'origin', 'feat/x'], /delet/],
+  [['push', 'origin', ':feat/x'], /delet/],
+  [['push', '--mirror', 'origin'], /--mirror/],
+  [['push', '--all', 'origin'], /--all/],
+  [['push', '--tags', 'origin'], /tags/],
+  [['push', '--follow-tags', 'origin', 'feat/x'], /tags/],
+  [['push', 'origin', 'v1:refs/tags/v1'], /only branches/],
+  [['push', 'upstream', 'feat/x'], /only the 'origin' remote/],
+  [['push', 'https://github.com/acme/app.git', 'feat/x'], /only the 'origin' remote/],
+  [['push', 'git@github.com:acme/app.git', 'feat/x'], /only the 'origin' remote/],
+  [['push', 'origin', 'HEAD:main'], /protected\/base branch/],
+  [['push', 'origin', 'main'], /protected\/base branch/],
+  [['push', 'origin', 'HEAD:refs/heads/master'], /protected\/base branch/],
+  [['push', 'origin', 'HEAD:other'], /not this job's branch/],
+  [['push', '--force-with-lease=main', 'origin', 'feat/x'], /--force-with-lease may only name/],
+  [['push', '-o', 'ci.skip', 'origin', 'feat/x'], /push options/],
+  [['push', '--push-option=ci.skip', 'origin', 'feat/x'], /push options/],
+  [['push', '--receive-pack=evil', 'origin', 'feat/x'], /--receive-pack/],
+  [['push', '--exec=evil', 'origin', 'feat/x'], /--exec/],
+  [['push', '--repo=x', 'origin', 'feat/x'], /--repo/],
+  [['push', 'origin', 'refs/heads/*:refs/heads/*'], /wildcard/],
+  [['push', '--weird', 'origin', 'feat/x'], /not available/],
+  [['-c', 'x=y', 'push', 'origin', 'feat/x'], /global options/],
+  [['status'], /only `git push`/],
+];
+for (const [argv, re] of DENY) {
+  test(`push policy DENY: git ${argv.join(' ')}`, () => {
+    const d = pol(argv);
+    assert.equal(d.allow, false);
+    assert.match(d.reason, re);
+  });
+}
+
+test('push policy DENY: cwd outside the job workspace', () => {
+  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, cwd: null }).reason, /outside the job workspace/);
+});
+test('push policy DENY: origin is not the job working repo', () => {
+  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, originRepo: 'evil/app' }).reason, /not this job's working repository/);
+  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, originRepo: null }).reason, /not this job's working repository/);
+});
+test('push policy DENY: branch.push=false and no job branch', () => {
+  assert.match(pol(['push'], ctx, { ...scope, pushAllowed: false }).reason, /branch\.push=false/);
+  assert.match(pol(['push'], ctx, { ...scope, branches: [] }).reason, /no working branch/);
+});
+test('push policy DENY: implicit refspec on a detached HEAD', () => {
+  assert.match(pol(['push'], { ...ctx, cwdBranch: null }).reason, /detached/);
+  assert.match(pol(['push', 'origin', 'HEAD'], { ...ctx, cwdBranch: null }).reason, /detached/);
+});
+test('push policy DENY: a protected branch even when it is also listed as the job branch', () => {
+  assert.match(pol(['push', 'origin', 'main'], ctx, { ...scope, branches: ['main'], protectedBranches: ['main'] }).reason, /protected/);
+});
+
+test('shimGitArgv resolves -C and leaves other globals for the policy', () => {
+  assert.deepEqual(shimGitArgv(['-C', 'sub', '-C', 'deeper', 'push'], '/a'), { argv: ['push'], cwd: '/a/sub/deeper' });
+  assert.deepEqual(shimGitArgv(['-c', 'k=v', 'push'], '/a'), { argv: ['-c', 'k=v', 'push'], cwd: '/a' });
+});
+
+test('brokerPushEnv pins hooks/ssh/tls off and drops GIT_* redirections', () => {
+  const e = brokerPushEnv({ GIT_DIR: '/x', GIT_SSH_COMMAND: 'evil', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/evil', GIT_TOKEN: 't' });
+  assert.equal(e.GIT_DIR, undefined);
+  assert.equal(e.GIT_SSH_COMMAND, undefined);
+  assert.equal(e.GIT_TOKEN, 't');
+  const pairs = Object.fromEntries(Array.from({ length: Number(e.GIT_CONFIG_COUNT) }, (_, i) => [e[`GIT_CONFIG_KEY_${i}`], e[`GIT_CONFIG_VALUE_${i}`]]));
+  assert.equal(pairs['core.hooksPath'], '/dev/null');
+  assert.equal(pairs['credential.helper'], '');
+});
+
+test('gitPushBrokerEnabled honours both off switches', () => {
+  assert.equal(gitPushBrokerEnabled({}, 'linux'), true);
+  assert.equal(gitPushBrokerEnabled({ NANO_GIT_PUSH_BROKER: 'off' }, 'linux'), false);
+  assert.equal(gitPushBrokerEnabled({ NANO_GH_BROKER: 'off' }, 'linux'), false);
+  assert.equal(gitPushBrokerEnabled({}, 'win32'), false);
+});
+
+// ── shim / broker integration ───────────────────────────────────────────────
+
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).trim();
+
+function run(cmd, args, { cwd, env }) {
+  return new Promise((res) => {
+    const c = spawn(cmd, args, { cwd, env });
+    let out = ''; let err = '';
+    c.stdout.on('data', (d) => { out += d; });
+    c.stderr.on('data', (d) => { err += d; });
+    c.on('close', (code) => res({ code, out, err }));
+  });
+}
+
+function fixture() {
+  // Short base so the AF_UNIX socket path fits.
+  const root = realpathSync(mkdtempSync(join(process.platform === 'win32' ? process.env.TEMP : '/tmp', 'ngp-')));
+  const bare = join(root, 'remote.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  const ws = join(root, 'ws');
+  mkdirSync(ws);
+  git(ws, 'init', '-q', '-b', 'main');
+  writeFileSync(join(ws, 'a.txt'), 'a\n');
+  git(ws, 'add', '.');
+  git(ws, 'commit', '-q', '-m', 'init');
+  git(ws, 'remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  git(ws, 'push', '-q', bare, 'main:main');
+  git(ws, 'checkout', '-q', '-b', 'feat/x');
+  writeFileSync(join(ws, 'b.txt'), 'b\n');
+  git(ws, 'add', '.');
+  git(ws, 'commit', '-q', '-m', 'work');
+  // The HOST push env rewrites the github URL to the local bare remote (the sandbox env never sees this).
+  const hostGlobal = join(root, 'host.gitconfig');
+  writeFileSync(hostGlobal, `[url "file://${bare}"]\n\tinsteadOf = https://github.com/acme/app.git\n`);
+  return { root, bare, ws, hostGlobal, bin: join(root, 'bin'), sock: join(root, 's.sock') };
+}
+
+const sandboxEnv = (f) => {
+  const env = { PATH: [f.bin, process.env.PATH].join(delimiter), HOME: f.root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', [GH_BROKER_SOCKET_ENV]: f.sock };
+  return env; // no GH_TOKEN / GITHUB_TOKEN / GIT_ASKPASS / GIT_TOKEN
+};
+
+test('git shim: non-push subcommands pass straight through; push goes to the broker', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  const calls = [];
+  const broker = await startGhBroker({
+    socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger: { info() {}, warn() {} },
+    gitPush: async (r) => { calls.push(r); return { status: 0, stdout: '', stderr: 'brokered!\n' }; },
+  });
+  try {
+    const real = installGitShim(f.bin, { socketPath: f.sock });
+    assert.equal(real, resolveRealGit(process.env.PATH, f.bin));
+    assert.ok(!real.startsWith(f.bin), 'the shim never resolves to itself');
+    const st = await run(join(f.bin, 'git'), ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: f.ws, env: sandboxEnv(f) });
+    assert.equal(st.code, 0, st.err);
+    assert.equal(st.out.trim(), 'feat/x');
+    const ver = await run('git', ['-C', f.ws, 'log', '--oneline', '-1'], { cwd: f.root, env: sandboxEnv(f) });
+    assert.match(ver.out, /work/);
+    assert.equal(calls.length, 0, 'nothing but push is brokered');
+    const p = await run('git', ['-C', 'ws', 'push', '-u', 'origin', 'HEAD'], { cwd: f.root, env: sandboxEnv(f) });
+    assert.equal(p.code, 0, p.err);
+    assert.match(p.err, /brokered!/);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].pushArgs, ['-u', 'origin', 'HEAD:refs/heads/feat/x']);
+  } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('e2e: a credential-less sandboxed job pushes its branch via the broker; main and --force are denied', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  const logs = [];
+  const logger = { info: (m) => logs.push(m), warn: (m) => logs.push(m) };
+  const broker = await startGhBroker({
+    socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger,
+    gitPush: ({ pushArgs, signal }) => brokeredAgentPush({ pushArgs, signal, workspaceDir: f.ws, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: f.hostGlobal }, token: null, credentialSource: null, logger }),
+  });
+  try {
+    installGitShim(f.bin, { socketPath: f.sock });
+    const env = sandboxEnv(f);
+    for (const k of Object.keys(env)) assert.doesNotMatch(k, /TOKEN|ASKPASS/);
+    const ok = await run('git', ['push', 'origin', 'HEAD:refs/heads/feat/x'], { cwd: f.ws, env });
+    assert.equal(ok.code, 0, ok.err);
+    assert.equal(git(f.bare, 'rev-parse', 'refs/heads/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    const main = await run('git', ['push', 'origin', 'HEAD:main'], { cwd: f.ws, env });
+    assert.notEqual(main.code, 0);
+    assert.match(main.err, /refused — .*protected\/base branch/);
+    const force = await run('git', ['push', '--force', 'origin', 'feat/x'], { cwd: f.ws, env });
+    assert.notEqual(force.code, 0);
+    assert.match(force.err, /refused — plain --force/);
+    assert.notEqual(git(f.bare, 'rev-parse', 'refs/heads/main'), git(f.ws, 'rev-parse', 'HEAD'));
+    assert.ok(logs.some((l) => /ALLOW\(git-push acme\/app feat\/x\)/.test(l)));
+    assert.ok(logs.some((l) => /DENY git push --force/.test(l)));
+    // A hook planted in the agent-writable repo never runs during the credentialed push.
+    writeFileSync(join(f.ws, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch ${join(f.root, 'pwned')}\nexit 1\n`, { mode: 0o755 });
+    git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'more');
+    const again = await run('git', ['push'], { cwd: f.ws, env });
+    assert.equal(again.code, 0, again.err);
+    assert.throws(() => readFileSync(join(f.root, 'pwned')));
+  } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('broker without a gitPush handler refuses pushes with a reason', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  const broker = await startGhBroker({ socketPath: f.sock, scope: { ...scope }, roots: [f.ws], logger: { info() {}, warn() {} } });
+  try {
+    let err = '';
+    const code = await ghBrokerRequest(f.sock, { kind: GIT_PUSH_REQUEST, argv: ['push'], cwd: f.ws }, { onErr: (d) => { err += d; } });
+    assert.equal(code, 1);
+    assert.match(err, /not brokered for this job/);
+  } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// ── one push implementation ────────────────────────────────────────────────
+
+test('finalizeGit and the broker share ONE push implementation (pushWithAuthRecovery)', async () => {
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  // The only `git push` invocations in the plugin are inside the shared generator.
+  const pushSites = [...src.matchAll(/credArgs\(\), 'push'/g)].length;
+  assert.equal(pushSites, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');
+  const gen = src.slice(src.indexOf('function* pushWithAuthRecovery'), src.indexOf('function runPushSync'));
+  assert.equal([...gen.matchAll(/credArgs\(\), 'push'/g)].length, 2);
+  assert.match(src.slice(src.indexOf('function finalizeGit(')), /runPushSync\(pushWithAuthRecovery\(/);
+  assert.match(src.slice(src.indexOf('async function brokeredAgentPush')), /runPushAsync\(pushWithAuthRecovery\(/);
+
+  // Behaviourally: both drivers produce the same git invocation for the same input.
+  const { pushWithAuthRecovery, runPushSync, runPushAsync, brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const seenSync = []; const seenAsync = [];
+  const input = () => ({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: '/ws', gitEnv: { A: '1' }, token: null });
+  runPushSync(pushWithAuthRecovery(input()), (args) => { seenSync.push(args); return { status: 0, stdout: '', stderr: '' }; });
+  await runPushAsync(pushWithAuthRecovery(input()), async (args) => { seenAsync.push(args); return { status: 0, stdout: '', stderr: '' }; });
+  assert.deepEqual(seenSync, seenAsync);
+  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
+  const viaBroker = [];
+  await brokeredAgentPush({ ...input(), _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 0 }; } });
+  assert.deepEqual(viaBroker[0].args, seenSync[0]);
+  assert.equal(viaBroker[0].opts.env.GIT_CONFIG_KEY_0, 'core.hooksPath');
+});

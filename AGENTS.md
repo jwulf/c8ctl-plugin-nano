@@ -187,8 +187,19 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `workflow`, `pr merge`, aliases/extensions, foreign `--hostname`/`GH_HOST`, method
   overrides, host `@file`/`--input`/`--body-file` paths — the shim inlines readable files
   as stdin instead) is refused with a "the nano supervisor owns this action" message.
-  `pr create`/`pr edit` are limited to the job's working repository (`repository.url`, `scope.primary`). The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`, never the agent workspace) with `brokerExecEnv` (`GH_HOST` pinned to github.com, no caller `GH_REPO`/`GIT_DIR`, search `( )` grouping refused, help canonicalized to `--help`, git `core.fsmonitor`/hooks neutralized), and the `pr edit` head lookup uses the same env. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` stays
-  `finalizeGit`'s: no push proxy / credential helper (decision recorded in PR).
+  `pr create`/`pr edit` are limited to the job's working repository (`repository.url`, `scope.primary`). The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`, never the agent workspace) with `brokerExecEnv` (`GH_HOST` pinned to github.com, no caller `GH_REPO`/`GIT_DIR`, search `( )` grouping refused, help canonicalized to `--help`, git `core.fsmonitor`/hooks neutralized), and the `pr edit` head lookup uses the same env. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`).
+- **`git push` broker (issue #438, `gh-broker.mjs` + `git-broker-shim.mjs`).** A `git` shim
+  in the same `<res-*>/bin` execs the REAL git (path resolved at install, never recursing)
+  for every subcommand except `push`, which goes over the same socket (`kind: 'git-push'`)
+  to `evaluatePushPolicy` (pure, table-tested in `git-push-broker.test.mjs`): only `origin`
+  resolving to `scope.primary`, only `refs/heads/<job branch>` (never `protectedBranches`),
+  `-u`/`--force-with-lease` ok; `--force`/`+`/delete/`--mirror`/`--all`/`--tags`/`-o`/
+  `--receive-pack`/URLs/other remotes/cwd outside the workspace/`branch.push=false` denied.
+  The allowed push runs on the host via `brokeredAgentPush` → `runPushAsync(pushWithAuthRecovery)`
+  — the SAME generator `finalizeGit` drives with `runPushSync` (one push implementation;
+  only two `credArgs(), 'push'` sites, both in it) — with `brokerPushEnv` pinning hooks/
+  sshCommand/TLS off. `NANO_GIT_PUSH_BROKER=off` disables it. No credential helper ever
+  enters the sandbox.
   When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise
   variants and the resolved `authRef` secret are stripped from the harness env
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for

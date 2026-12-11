@@ -1172,6 +1172,39 @@ whose workspace is preserved best-effort so its
 `strandedCommits` stay recoverable; that preservation is still age-gated by the
 reaper and cleared on worker shutdown, so recover the SHAs promptly.
 
+#### Brokered `gh` and `git push` (no credentials in the sandbox)
+
+The job sandbox cannot read the host's GitHub credentials (`~/.config/gh`,
+`.git-credentials`, `.ssh`, …) and must not. Instead every HOST job with a GitHub
+repo gets credential-less **shims** in `<res-*>/bin`, first on the harness `PATH`
+(every runner: nano-coder, copilot, claude, goose). Both talk to the WORKER over
+one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
+(`[gh-broker] job K (eik E) ALLOW|DENY …`).
+
+- **`gh`** (issue #433): argv + stdin + cwd are forwarded; the worker runs the real
+  `gh` with the host credentials only when `evaluateGhPolicy` allows it (repo
+  scope = `repository.url` + `variables.repo` + `task.repos`; read/comment verbs,
+  `pr create/edit` for the job's own branch; `auth`, `secret`, `repo`, `release`,
+  `pr merge`, … are refused). Off switch: `NANO_GH_BROKER=off`.
+- **`git push`** (issue #438): the `git` shim runs **every other subcommand through
+  the real git unchanged** (resolved when the shim is written, so it can't recurse)
+  and forwards only `push`. `evaluatePushPolicy` allows a push to remote `origin`
+  only when it resolves to the job's working repo (`repository.url`), to
+  `refs/heads/<job branch>` only, with `-u/--set-upstream` and
+  `--force-with-lease` (on the job branch) allowed. It refuses, with a reason:
+  plain `--force`/`-f`/`+refspec`, `--delete`/`:ref`, `--mirror`/`--all`/`--tags`,
+  any other remote or a URL, the protected/base branch (`main`, `master`, the
+  task's base), `-o/--push-option`, `--receive-pack`/`--exec`, a cwd outside the
+  job workspace, and any push when `branch.push=false`. An allowed push runs **on
+  the host, in the job worktree, through the same push implementation
+  `finalizeGit` uses** (askpass + token, credential helpers disabled, the
+  fresh-token retry), with the repo-local hooks / `core.sshCommand` / TLS
+  overrides pinned off. Agents can simply `git push` (a rebase can
+  `git push --force-with-lease`); `finalizeGit` still pushes whatever is left as the
+  safety net and still reports `pushed`/`pushFailed`/`strandedCommits`. Off switch:
+  `NANO_GIT_PUSH_BROKER=off` (or `NANO_GH_BROKER=off`); then pushes only happen
+  after the job. Not on Windows or in containers.
+
 ```bash
 # The harness sees a cloned repo at $AGENT_WORKSPACE; branch/push/PR are handled for it.
 c8ctl nano work coder            # sandbox=none: repository-bearing jobs are provisioned on the host

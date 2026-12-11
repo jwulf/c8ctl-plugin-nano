@@ -88,6 +88,8 @@ const VALUE_FLAGS = {
   api: ['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--input', '--cache', '-p', '--preview'],
 };
 
+const own = (obj, k) => (typeof k === 'string' && Object.hasOwn(obj, k) ? obj[k] : undefined);
+
 const ALLOWED = {
   issue: { view: 'read', list: 'read', comment: 'write' },
   pr: { view: 'read', diff: 'read', checks: 'read', list: 'read', comment: 'write', review: 'write', create: 'write', edit: 'write' },
@@ -183,13 +185,13 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (cmd.startsWith('-')) return deny(`global flag ${cmd} before the command is not supported by the broker; put the command first`);
   if (ALWAYS_DENIED.has(cmd)) return deny(`gh ${cmd}: ${SUPERVISOR_OWNS}`);
   if (cmd === 'api') return evaluateApi(argv.slice(1), scope, ctx);
-  const table = ALLOWED[cmd];
+  const table = own(ALLOWED, cmd);
   if (!table) return deny(`gh ${cmd}: not in the broker allowlist (aliases and extensions are not brokered)`);
   if (sub === 'merge' && cmd === 'pr') return deny(`gh pr merge: ${SUPERVISOR_OWNS} (the PR gate merges)`);
-  const kind = typeof sub === 'string' ? table[sub] : undefined;
+  const kind = own(table, sub);
   if (!kind) return deny(`gh ${cmd} ${sub ?? ''}`.trim() + `: not in the broker allowlist${cmd === 'pr' || cmd === 'issue' ? ` (${SUPERVISOR_OWNS})` : ''}`);
   const key = `${cmd} ${sub}`;
-  const { flags, positionals, items, missingOperand } = parseArgs(rest0, [...VALUE_FLAGS.common, ...(VALUE_FLAGS[key] || [])]);
+  const { flags, positionals, items, missingOperand } = parseArgs(rest0, [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
   if (missingOperand) return deny(MISSING_OPERAND_DENY(missingOperand));
   for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
   // -w/-e are --web/--editor only where they are boolean (run list: --workflow/--event take values).
@@ -423,7 +425,7 @@ export function shimRewriteFiles(argv) {
   if (!fileFlags.length) return { argv: [...argv], file: null };
   const head = cmd === 'api' ? 1 : 2;
   const key = cmd === 'api' ? 'api' : `${cmd} ${argv[1]}`;
-  const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(VALUE_FLAGS[key] || [])]);
+  const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
   const out = argv.slice(0, head);
   let file = null;
   for (const it of items) {

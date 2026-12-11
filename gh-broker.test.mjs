@@ -566,3 +566,11 @@ test('review round 8: broker setup without a TMPDIR/result dir fails closed for 
   assert.equal(brokerSetupBlocked({ scope: none, jobTmpPath: null, resultDir: null }), false);
   assert.equal(brokerSetupBlocked({ scope: null }), true);
 });
+
+test('inherited Object.prototype names are never allowlisted (command, subcommand, flag table)', () => {
+  const scope = buildGhScope({ primaryUrl: 'https://github.com/o/r.git' });
+  for (const argv of [['toString', 'name'], ['constructor', 'x'], ['__proto__', 'x'], ['hasOwnProperty', 'x'],
+    ['issue', 'constructor'], ['issue', 'toString'], ['pr', '__proto__'], ['run', 'valueOf'], ['search', 'hasOwnProperty']]) {
+    assert.equal(evaluateGhPolicy([...argv, '-R', 'o/r'], scope, {}).allow, false, argv.join(' '));
+  }
+});

@@ -196,7 +196,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   variants and the resolved `authRef` secret are stripped from the harness env
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
-  `NANO_GH_BROKER=off` disables it; not on Windows or containers. Tests: `gh-broker.test.mjs`.
+  `NANO_GH_BROKER=off` disables it; not on Windows or containers.  **Shim-side conveniences (issue #443):** `shimPrepare` (pure) runs in the sandbox before the request is sent: `-q/--jq` and `-t/--template` (not the `-t` title of `pr|issue create|edit`) are stripped and applied LOCALLY to the brokered stdout (`applyShimFilter`: sandbox `jq -r`, or the `renderGoTemplate` subset), `api -F k=@path` is read in the sandbox and sent as `-f k=<contents>`, a missing `-R` on `issue`/`pr`/`run` is inferred from the cwd's git remote (`cwdGitRepo`, still scope-checked), and `gh auth …` is answered locally. The broker policy is unchanged and still denies the raw forms. `withGhBrokerNote` appends a "gh through the broker" note to the job prompt when the broker is active. Tests: `gh-broker.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for
   `--auto` workers (its result is applied solely via `autoWorkerId`). Hand-rolled
   non-activation engine fetches (`withEngineAuthFetch` → reconcile reader, the

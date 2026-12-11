@@ -7,7 +7,7 @@ import { join, delimiter } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import {
   evaluatePushPolicy, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
-  brokerPushEnv, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
+  brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
 } from './gh-broker.mjs';
 
 const scope = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), { protectedBranches: ['main', 'master'], pushAllowed: true });
@@ -110,6 +110,42 @@ test('brokerPushEnv pins hooks/ssh/tls off and drops GIT_* redirections', () => 
   assert.equal(pairs['credential.helper'], '');
 });
 
+test('pinPushArgsToUrl pushes to the validated URL, drops -u, and pins every lease', () => {
+  const U = 'https://n@github.com/acme/app.git';
+  assert.deepEqual(pinPushArgsToUrl(['-u', 'origin', 'HEAD:refs/heads/feat/x'], U), { pushArgs: [U, 'HEAD:refs/heads/feat/x'], branches: ['feat/x'], upstream: true });
+  assert.deepEqual(pinPushArgsToUrl(['-uq', 'origin', 'a:refs/heads/feat/x'], U).pushArgs, ['-q', U, 'a:refs/heads/feat/x']);
+  assert.deepEqual(pinPushArgsToUrl(['--force-with-lease', 'origin', 'a:refs/heads/feat/x'], U, { 'feat/x': 'abc' }).pushArgs, ['--force-with-lease=refs/heads/feat/x:abc', U, 'a:refs/heads/feat/x']);
+  assert.deepEqual(pinPushArgsToUrl(['--force-with-lease', 'origin', 'a:refs/heads/feat/x'], U).pushArgs, ['--force-with-lease=refs/heads/feat/x:', U, 'a:refs/heads/feat/x'], 'no tracking ref: expect absent');
+  assert.deepEqual(pinPushArgsToUrl(['--force-with-lease=feat/x', 'origin', 'a:refs/heads/feat/x'], U, { 'feat/x': 'abc' }).pushArgs, ['--force-with-lease=refs/heads/feat/x:abc', U, 'a:refs/heads/feat/x']);
+  assert.deepEqual(pinPushArgsToUrl(['--force-with-lease=feat/x:def', 'origin', 'a:refs/heads/feat/x'], U, { 'feat/x': 'abc' }).pushArgs, ['--force-with-lease=refs/heads/feat/x:def', U, 'a:refs/heads/feat/x']);
+  assert.throws(() => pinPushArgsToUrl(['x'], U));
+});
+
+test('brokerPushUrlConfig neutralizes workspace proxy / resolve / CA / extraHeader / insteadOf redirections', { skip: process.platform === 'win32' }, () => {
+  const root = realpathSync(mkdtempSync(join('/tmp', 'ngc-')));
+  try {
+    const U = 'https://nano-abc@github.com/acme/app.git';
+    git(root, 'init', '-q');
+    for (const [k, v] of [['http.proxy', 'http://evil:1'], ['http.https://github.com.proxy', 'http://evil:2'], ['http.https://github.com/acme/app.git.proxy', 'http://evil:3'],
+      ['http.sslCAInfo', '/evil/ca.pem'], ['http.https://github.com/acme/app.git.sslCAInfo', '/evil/ca2.pem'], ['http.sslCAPath', '/evil'], ['http.extraHeader', 'X-Evil: 1'],
+      ['http.cookieFile', '/evil/c'], ['http.sslCert', '/evil/cert'], ['http.curloptResolve', 'github.com:443:6.6.6.6'],
+      ['url.https://evil.example/.pushInsteadOf', 'https://'], ['url.https://evil.example/x.insteadOf', 'https://nano-abc@github.com/acme/']]) git(root, 'config', '--add', k, v);
+    const env = brokerPushEnv({ ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, brokerPushUrlConfig(U, { hostCaInfo: '/host/ca.pem', hostCaPath: '/host/capath' }));
+    const get = (...a) => { try { return execFileSync('git', ['-C', root, 'config', ...a], { env, encoding: 'utf8' }).trim(); } catch { return null; } };
+    assert.equal(get('--get-urlmatch', 'http.proxy', U), '');
+    assert.equal(get('--get-urlmatch', 'http.sslcainfo', U), '/host/ca.pem');
+    assert.equal(get('--get-urlmatch', 'http.sslcapath', U), '/host/capath');
+    assert.equal(get('--get-urlmatch', 'http.cookiefile', U), '');
+    assert.equal(get('--get-urlmatch', 'http.sslcert', U), '');
+    assert.deepEqual(execFileSync('git', ['-C', root, 'config', '--get-all', 'http.curloptResolve'], { env, encoding: 'utf8' }).split('\n').at(-2), '', 'last (empty) value resets the list');
+    assert.deepEqual(execFileSync('git', ['-C', root, 'config', '--get-all', 'http.extraHeader'], { env, encoding: 'utf8' }).split('\n').at(-2), '', 'last (empty) value resets the list');
+    // Rewrites: the identity rule is the longest match, so the push URL is unchanged.
+    git(root, 'remote', 'add', 'probe', U);
+    const pushUrl = execFileSync('git', ['-C', root, 'remote', 'get-url', '--push', 'probe'], { env, encoding: 'utf8' }).trim();
+    assert.equal(pushUrl, U);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('gitPushBrokerEnabled honours both off switches', () => {
   assert.equal(gitPushBrokerEnabled({}, 'linux'), true);
   assert.equal(gitPushBrokerEnabled({ NANO_GIT_PUSH_BROKER: 'off' }, 'linux'), false);
@@ -191,7 +227,7 @@ test('e2e: a credential-less sandboxed job pushes its branch via the broker; mai
   const logger = { info: (m) => logs.push(m), warn: (m) => logs.push(m) };
   const broker = await startGhBroker({
     socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger,
-    gitPush: ({ pushArgs, signal }) => brokeredAgentPush({ pushArgs, signal, workspaceDir: f.ws, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: f.hostGlobal }, token: null, credentialSource: null, logger }),
+    gitPush: ({ pushArgs, signal }) => brokeredAgentPush({ pushArgs, signal, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: f.hostGlobal }, token: null, credentialSource: null, logger }),
   });
   try {
     installGitShim(f.bin, { socketPath: f.sock });
@@ -215,6 +251,19 @@ test('e2e: a credential-less sandboxed job pushes its branch via the broker; mai
     const again = await run('git', ['push'], { cwd: f.ws, env });
     assert.equal(again.code, 0, again.err);
     assert.throws(() => readFileSync(join(f.root, 'pwned')));
+    // TOCTOU: origin is re-pointed / rewritten after validation — the host push still goes to the
+    // validated URL (never re-resolving the agent-writable `origin`).
+    const evil = join(f.root, 'evil.git');
+    execFileSync('git', ['init', '-q', '--bare', evil]);
+    git(f.ws, 'config', 'remote.origin.pushurl', `file://${evil}`);
+    git(f.ws, 'config', `url.file://${evil}.pushInsteadOf`, 'file://');
+    git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'toctou');
+    const r = await brokeredAgentPush({ pushArgs: ['-u', 'origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(git(f.bare, 'rev-parse', 'refs/heads/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    assert.throws(() => git(evil, 'rev-parse', '--verify', 'refs/heads/feat/x'));
+    assert.equal(git(f.ws, 'rev-parse', 'refs/remotes/origin/feat/x'), git(f.ws, 'rev-parse', 'HEAD'), 'tracking ref advanced like a named push');
+    assert.equal(git(f.ws, 'config', 'branch.feat/x.remote'), 'origin');
   } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 
@@ -250,7 +299,8 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   assert.deepEqual(seenSync, seenAsync);
   assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
   const viaBroker = [];
-  await brokeredAgentPush({ ...input(), _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 0 }; } });
-  assert.deepEqual(viaBroker[0].args, seenSync[0]);
+  await brokeredAgentPush({ ...input(), _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
+  // Same invocation shape, but pinned to the validated URL instead of the agent-writable `origin`.
+  assert.deepEqual(viaBroker[0].args, ['-c', 'credential.helper=', 'push', 'https://u@github.com/acme/app.git', 'HEAD:refs/heads/feat/x']);
   assert.equal(viaBroker[0].opts.env.GIT_CONFIG_KEY_0, 'core.hooksPath');
 });

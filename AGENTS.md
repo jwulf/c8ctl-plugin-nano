@@ -198,7 +198,10 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   The allowed push runs on the host via `brokeredAgentPush` → `runPushAsync(pushWithAuthRecovery)`
   — the SAME generator `finalizeGit` drives with `runPushSync` (one push implementation;
   only two `credArgs(), 'push'` sites, both in it) — with `brokerPushEnv` pinning hooks/
-  sshCommand/TLS off. `NANO_GIT_PUSH_BROKER=off` disables it. No credential helper ever
+  sshCommand/TLS off. The host push targets the EXPLICIT validated URL (`pinPushArgsToUrl`; a
+  per-push nonce username), never the agent-writable `origin`, with `brokerPushUrlConfig` pinning
+  proxy/curloptResolve/CA/extraHeader/client-cert and an identity `insteadOf` at that URL; the broker
+  then advances `refs/remotes/origin/<b>` and records `-u` itself. `NANO_GIT_PUSH_BROKER=off` disables it. No credential helper ever
   enters the sandbox.
   When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise
   variants and the resolved `authRef` secret are stripped from the harness env

@@ -559,7 +559,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       sock.on('close', kill);
       const timer = setTimeout(kill, timeoutMs);
       let r;
-      try { r = await gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, signal: ac.signal }); }
+      try { r = await gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, repo: scope.primary, signal: ac.signal }); }
       catch (e) { r = { status: 1, stdout: '', stderr: `git push failed (${e?.message})` }; }
       finally { clearTimeout(timer); sock.off('close', kill); }
       if (r?.stdout) send({ t: 'out', d: Buffer.from(redactText(r.stdout, secretVals)).toString('base64') });
@@ -935,13 +935,70 @@ export function shimGitArgv(argv, cwd) {
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).
 export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'], ['remote.origin.receivepack', 'git-receive-pack']];
 
+/**
+ * Per-URL pins for a brokered push to the explicit `url` (adversarial review of #438): the
+ * credentialed push runs in the agent-writable workspace, whose `.git/config` can set a proxy,
+ * a curl `--resolve`, a CA, client certs, extra headers or an `insteadOf` rewrite. Command-line
+ * config is read last, so a plain key pinned here wins; URL-matched keys (`http.<url>.*`) are
+ * pinned at the push URL itself — the most specific match, which an agent cannot out-specify
+ * because the URL carries a per-push nonce username it never sees. The identity
+ * `url.<url>.(push)insteadOf=<url>` is the longest possible prefix match, so no agent rewrite
+ * can redirect it. `hostCaInfo`/`hostCaPath` (the host's own trust store) replace any CA the
+ * workspace adds; when unknown, the proxy/resolve pins still keep traffic on the real host.
+ */
+export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null } = {}) {
+  const out = [['url.' + url + '.insteadOf', url], ['url.' + url + '.pushInsteadOf', url], ['http.curloptResolve', '']];
+  const httpPins = [['proxy', ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslCert', ''], ['sslKey', ''], ['sslVerify', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
+  if (hostCaInfo) httpPins.push(['sslCAInfo', hostCaInfo]);
+  if (hostCaPath) httpPins.push(['sslCAPath', hostCaPath]);
+  for (const [k, v] of httpPins) { out.push([`http.${k}`, v]); out.push([`http.${url}.${k}`, v]); }
+  return out;
+}
+
+/**
+ * Rewrite policy-approved pushArgs (`[...flags, 'origin', ...refspecs]`) to push to the explicit,
+ * validated `url` instead of re-resolving `origin` from agent-writable config (TOCTOU). `-u` is
+ * dropped (the broker records the upstream itself) and a lease with no explicit expected value is
+ * pinned to `tracking[branch]` (the workspace's `refs/remotes/origin/<branch>`; '' = must not exist),
+ * since a URL push has no remote-tracking ref for git to consult.
+ */
+export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
+  const i = pushArgs.indexOf('origin');
+  if (i < 0) throw new Error('pushArgs carry no origin remote');
+  const flags = []; let lease = false; const leased = new Set(); let upstream = false;
+  for (const f of pushArgs.slice(0, i)) {
+    if (f === '-u' || f === '--set-upstream') { upstream = true; continue; }
+    if (f === '--force-with-lease') { lease = true; continue; }
+    if (f.startsWith('--force-with-lease=')) {
+      const v = f.slice(f.indexOf('=') + 1);
+      const ref = v.includes(':') ? v.slice(0, v.indexOf(':')) : v;
+      const b = ref.replace(/^refs\/heads\//, '');
+      if (v.includes(':')) { flags.push(`--force-with-lease=refs/heads/${b}${v.slice(v.indexOf(':'))}`); leased.add(b); } else { lease = true; leased.add(`?${b}`); }
+      continue;
+    }
+    if (/^-[a-zA-Z0-9]+$/.test(f) && f.includes('u')) { upstream = true; const rest = f.replace(/u/g, ''); if (rest !== '-') flags.push(rest); continue; }
+    flags.push(f);
+  }
+  const specs = pushArgs.slice(i + 1);
+  const branches = specs.map((s) => s.slice(s.indexOf(':') + 1).replace(/^refs\/heads\//, ''));
+  if (lease) {
+    const named = [...leased].filter((b) => b.startsWith('?')).map((b) => b.slice(1));
+    for (const b of (named.length ? named : branches)) {
+      if (leased.has(b)) continue;
+      flags.push(`--force-with-lease=refs/heads/${b}:${tracking[b] || ''}`);
+    }
+  }
+  return { pushArgs: [...flags, url, ...specs], branches, upstream };
+}
+
 /** The credentialed host env for a brokered push: GIT_* redirections removed, safe config pinned. */
-export function brokerPushEnv(env) {
+export function brokerPushEnv(env, extraConfig = []) {
   const out = { ...env, GIT_TERMINAL_PROMPT: '0' };
   for (const k of [GH_BROKER_SOCKET_ENV, 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_SYSTEM', 'GIT_EXEC_PATH', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_PROXY_COMMAND', 'GIT_NAMESPACE']) delete out[k];
   for (const k of Object.keys(out)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k)) delete out[k];
-  out.GIT_CONFIG_COUNT = String(GIT_PUSH_SAFE_CONFIG.length);
-  GIT_PUSH_SAFE_CONFIG.forEach(([k, v], i) => { out[`GIT_CONFIG_KEY_${i}`] = k; out[`GIT_CONFIG_VALUE_${i}`] = v; });
+  const pins = [...GIT_PUSH_SAFE_CONFIG, ...extraConfig];
+  out.GIT_CONFIG_COUNT = String(pins.length);
+  pins.forEach(([k, v], i) => { out[`GIT_CONFIG_KEY_${i}`] = k; out[`GIT_CONFIG_VALUE_${i}`] = v; });
   return out;
 }
 

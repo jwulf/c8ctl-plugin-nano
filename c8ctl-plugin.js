@@ -95,7 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -9983,14 +9983,57 @@ function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal } = {}
 // #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
 // (pushWithAuthRecovery), driven asynchronously; runs in the job worktree with the
 // host credential and the repo-local code-running/redirecting git config pinned off.
-async function brokeredAgentPush({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null }) {
+// The push goes to an EXPLICIT url built from the policy-validated repo (never re-resolving the
+// agent-writable `origin`), with per-URL proxy/resolve/CA/rewrite pins (brokerPushUrlConfig).
+const HOST_CA_CANDIDATES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'];
+function hostGitCa(url, env) {
+  // The host's own setting, read from a neutral cwd (no repo config in play).
+  const read = (key) => {
+    const r = spawnSync('git', ['config', '--get-urlmatch', key, url], { cwd: tmpdir(), env: { ...env, GIT_DIR: join(tmpdir(), 'nano-no-such-repo') }, encoding: 'utf8', timeout: 5000 });
+    return r.status === 0 ? String(r.stdout).trim() || null : null;
+  };
+  const caInfo = env.GIT_SSL_CAINFO || read('http.sslcainfo') || HOST_CA_CANDIDATES.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
+  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath') };
+}
+async function brokeredAgentPush({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, repo = null, logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
+  const baseEnv = gitEnv || process.env;
+  let url = _remoteUrl;
+  if (!url) {
+    if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — no validated repository to push to\n' };
+    url = `https://nano-${randomBytes(8).toString('hex')}@github.com/${repo}.git`;
+  }
+  const tracking = {};
+  const branchesOf = pushArgs.slice(pushArgs.indexOf('origin') + 1).map((sp) => sp.slice(sp.indexOf(':') + 1).replace(/^refs\/heads\//, ''));
+  for (const b of branchesOf) {
+    const r = runGit(['rev-parse', '--verify', '-q', `refs/remotes/origin/${b}`], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+    tracking[b] = r.status === 0 ? String(r.stdout).trim() : '';
+  }
+  const pinned = pinPushArgsToUrl(pushArgs, url, tracking);
+  const ca = _hostCa || (url.startsWith('https://') ? hostGitCa(url, baseEnv) : {});
   const outcome = await runPushAsync(pushWithAuthRecovery({
-    pushArgs, workspaceDir, gitEnv: brokerPushEnv(gitEnv || process.env), token, credentialSource,
+    pushArgs: pinned.pushArgs, workspaceDir, gitEnv: brokerPushEnv(baseEnv, brokerPushUrlConfig(url, ca)), token, credentialSource,
     timeoutMs: () => timeoutMs, log: logger, label,
   }), runner);
-  return outcome.push;
+  const res = outcome.push;
+  if (res?.status === 0 && !pinPushArgsDryRun(pinned.pushArgs)) {
+    // Mirror a named-remote push: advance the tracking refs, and record the upstream on -u.
+    for (const sp of pinned.pushArgs.slice(pinned.pushArgs.indexOf(url) + 1)) {
+      const src = sp.slice(0, sp.indexOf(':')); const b = sp.slice(sp.indexOf(':') + 1).replace(/^refs\/heads\//, '');
+      const sha = runGit(['rev-parse', '--verify', '-q', `${src}^{commit}`], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+      if (sha.status === 0) runGit(['update-ref', `refs/remotes/origin/${b}`, String(sha.stdout).trim()], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+      if (pinned.upstream && /^(HEAD|@|refs\/heads\/.+|[^/].*)$/.test(src)) {
+        const local = src === 'HEAD' || src === '@' ? String(runGit(['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 }).stdout || '').trim() : src.replace(/^refs\/heads\//, '');
+        if (local) {
+          runGit(['config', `branch.${local}.remote`, 'origin'], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+          runGit(['config', `branch.${local}.merge`, `refs/heads/${b}`], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+        }
+      }
+    }
+  }
+  return res;
 }
+function pinPushArgsDryRun(args) { return args.some((a) => a === '-n' || a === '--dry-run' || (/^-[a-zA-Z0-9]+$/.test(a) && a.includes('n'))); }
 
 function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
@@ -16358,8 +16401,8 @@ async function workAgent(req, flags, ctx) {
               scope.protectedBranches = [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
                 .filter((b) => typeof b === 'string' && b.trim() && b !== provisioned?.workingBranch).map((b) => b.trim()))];
               if (provisioned?.baseBranch && provisioned.baseBranch === provisioned.workingBranch) scope.protectedBranches.push(provisioned.baseBranch);
-              const gitPush = pushBrokered ? ({ pushArgs, signal }) => brokeredAgentPush({
-                pushArgs, signal, workspaceDir: provisioned.workspaceDir,
+              const gitPush = pushBrokered ? ({ pushArgs, signal, repo }) => brokeredAgentPush({
+                pushArgs, signal, repo, workspaceDir: provisioned.workspaceDir,
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
               }) : null;

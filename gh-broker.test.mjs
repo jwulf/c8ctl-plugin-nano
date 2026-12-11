@@ -5,7 +5,8 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync, chmodSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV, brokerExecEnv, BROKER_EXEC_CWD, ghBrokerRequest } from './gh-broker.mjs';
+import { EventEmitter } from 'node:events';
 
 const scope = buildGhScope({ repoUrls: ['https://github.com/acme/app.git', 'acme/lib'], branches: ['feat/x'] });
 const ctx = { cwdRepos: ['acme/app'], cwdBranch: 'feat/x', env: {} };
@@ -338,4 +339,42 @@ test('shim file rewrite is value-aware and handles attached shorthand', () => {
   assert.ok(shimRewriteFiles(['pr', 'comment', '1', '-F', 'a', '--body-file', 'b']).error);
   const rewritten = shimRewriteFiles(['issue', 'comment', '1', '-Fcomment.md']).argv;
   assert.equal(pol(rewritten).allow, true);
+});
+
+test('PR writes are limited to the working repository (review round 3)', () => {
+  const ctx = { cwdRepos: ['acme/lib'], cwdBranch: 'feat/x' };
+  assert.equal(evaluateGhPolicy(['pr', 'create', '-R', 'acme/lib', '--head', 'feat/x', '-t', 't', '-b', 'b'], scope, ctx).allow, false);
+  assert.equal(evaluateGhPolicy(['pr', 'edit', '12', '-R', 'acme/lib', '-t', 't'], scope, ctx).allow, false);
+  assert.equal(evaluateGhPolicy(['pr', 'edit', 'feat/x', '-t', 't'], scope, ctx).allow, false);
+  assert.equal(evaluateGhPolicy(['pr', 'create', '-R', 'acme/app', '--head', 'feat/x', '-t', 't', '-b', 'b'], scope, ctx).allow, true);
+  assert.equal(evaluateGhPolicy(['pr', 'comment', '12', '-R', 'acme/lib', '-b', 'x'], scope, ctx).allow, true);
+});
+
+test('brokerExecEnv: same sanitized env for lookup + exec; git config neutralized', () => {
+  const e = brokerExecEnv({ GH_HOST: 'ghe.corp', GH_REPO: 'x/y', GIT_DIR: '/w/.git', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'evil', GIT_CONFIG_PARAMETERS: "'core.fsmonitor'='evil'", GH_TOKEN: 't' });
+  assert.equal(e.GH_HOST, undefined); assert.equal(e.GH_REPO, undefined); assert.equal(e.GIT_DIR, undefined); assert.equal(e.GIT_CONFIG_PARAMETERS, undefined);
+  assert.equal(e.GH_TOKEN, 't');
+  const cfg = Object.fromEntries([...Array(Number(e.GIT_CONFIG_COUNT)).keys()].map((i) => [e[`GIT_CONFIG_KEY_${i}`], e[`GIT_CONFIG_VALUE_${i}`]]));
+  assert.equal(cfg['core.fsmonitor'], 'false'); assert.equal(cfg['core.hooksPath'], '/dev/null');
+  assert.equal(e.GIT_CEILING_DIRECTORIES, '/');
+});
+
+test('broker runs gh outside the agent workspace and looks up PR heads with the exec env', async () => {
+  const dir = mkdtempSync(join(process.platform !== 'win32' ? '/tmp' : tmpdir(), 'gb3-'));
+  const calls = [];
+  const fakeSpawn = (bin, args, opts) => {
+    calls.push({ args, opts });
+    const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.stdin = Object.assign(new EventEmitter(), { end() {} }); c.kill = () => {};
+    setImmediate(() => {
+      if (args[0] === 'pr' && args.includes('--json')) c.stdout.emit('data', JSON.stringify({ number: 12, headRefName: 'feat/x', headRepository: { name: 'app' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false }));
+      c.emit('close', 0);
+    });
+    return c;
+  };
+  const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, env: { GH_HOST: 'ghe.corp', GH_TOKEN: 't' }, logger: { info() {}, warn() {} }, _spawn: fakeSpawn, _cwdContext: () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
+  try {
+    await ghBrokerRequest(join(dir, 's.sock'), { argv: ['pr', 'edit', '12', '-t', 'x'], cwd: '/agent/ws' });
+    assert.equal(calls.length, 2);
+    for (const c of calls) { assert.equal(c.opts.cwd, BROKER_EXEC_CWD); assert.equal(c.opts.env.GH_HOST, undefined); assert.notEqual(c.opts.cwd, '/agent/ws'); }
+  } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
 });

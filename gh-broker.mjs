@@ -236,6 +236,11 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     if (hasFlag(flags, '-a', '--approve', '-r', '--request-changes')) return deny(`gh pr review --approve/--request-changes: ${SUPERVISOR_OWNS}; use --comment`);
     if (!hasFlag(flags, '-c', '--comment')) return deny('gh pr review: only --comment reviews are brokered');
   }
+  // PR writes are pinned to the job's WORKING repository (repository.url): a same-named
+  // branch in another scoped repo (task.repos / variables.repo) is not this job's branch.
+  if ((key === 'pr create' || key === 'pr edit') && (!scope.primary || repo !== scope.primary)) {
+    return deny(`gh ${key}: PR writes are limited to the job's working repository (${scope.primary || 'none'}), not ${repo}`);
+  }
   if (key === 'pr create') {
     if (scope.branches.length === 0) return deny(`gh pr create: this job has no known working branch; ${SUPERVISOR_OWNS}`);
     const heads = flagValues(flags, '-H', '--head');
@@ -437,9 +442,13 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const argv = req.argv;
       const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ..._cwdContext(req.cwd, roots) };
       const decision = evaluateGhPolicy(argv, scope, ctx);
+      // One sanitized env for BOTH the head lookup and the execution, so they target the
+      // same host; executed from a neutral cwd with executable git config disabled, so the
+      // agent-writable repo's .git/config (core.fsmonitor, hooks…) never runs credentialed.
+      const runEnv = brokerExecEnv(env);
       if (decision.allow && decision.needsPrHeadCheck) {
         const chk = decision.needsPrHeadCheck;
-        const head = await ghPrHead(_spawn, ghBin, env, decision.repo, chk.number, { children, timeoutMs: Math.min(timeoutMs, 30_000) });
+        const head = await ghPrHead(_spawn, ghBin, runEnv, decision.repo, chk.number, { children, timeoutMs: Math.min(timeoutMs, 30_000) });
         if (closing) return finish(1, 'gh (nano broker): the job has ended');
         const verdict = verifyPrHead(head, decision.repo, chk.branches);
         if (verdict) Object.assign(decision, { allow: false, reason: `gh pr edit: PR ${chk.number}: ${verdict}` });
@@ -450,11 +459,9 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         return finish(1, `gh (nano broker): refused — ${decision.reason}`);
       }
       logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv)}`);
-      const runEnv = { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: env.NO_COLOR ?? '1' };
-      delete runEnv.GH_REPO; delete runEnv.GH_HOST; delete runEnv[GH_BROKER_SOCKET_ENV];
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       let child;
-      try { child = _spawn(ghBin, decision.argv, { cwd: ctx.cwd || defaultCwd || undefined, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
+      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
       children.add(child);
       const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
       child.stdout.on('data', (d) => send({ t: 'out', d: d.toString('base64') }));
@@ -480,6 +487,21 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   };
 }
 
+// gh runs from here (never the agent's workspace); every call is pinned with -R.
+export const BROKER_EXEC_CWD = process.platform === 'win32' ? process.cwd() : '/';
+const GIT_SAFE_CONFIG = [['core.fsmonitor', 'false'], ['core.hooksPath', '/dev/null'], ['core.sshCommand', 'ssh'], ['diff.external', ''], ['core.pager', 'cat']];
+
+/** The credentialed gh env: caller-controlled host/repo/git-dir vars removed, git config neutralized. */
+export function brokerExecEnv(env) {
+  const out = { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: env.NO_COLOR ?? '1' };
+  for (const k of ['GH_REPO', 'GH_HOST', GH_BROKER_SOCKET_ENV, 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_EXEC_PATH']) delete out[k];
+  for (const k of Object.keys(out)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k)) delete out[k];
+  out.GIT_CEILING_DIRECTORIES = '/';
+  out.GIT_CONFIG_COUNT = String(GIT_SAFE_CONFIG.length);
+  GIT_SAFE_CONFIG.forEach(([k, v], i) => { out[`GIT_CONFIG_KEY_${i}`] = k; out[`GIT_CONFIG_VALUE_${i}`] = v; });
+  return out;
+}
+
 /** null when the PR head is this job's branch in the checked repo; else a reason. */
 export function verifyPrHead(head, repo, branches) {
   if (!head || typeof head !== 'object' || !Number.isInteger(head.number)) return 'could not verify its head';
@@ -493,7 +515,7 @@ export function verifyPrHead(head, repo, branches) {
 function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), timeoutMs = 30_000 } = {}) {
   return new Promise((res) => {
     let out = '';
-    let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], { env: { ...env, GH_PROMPT_DISABLED: '1' }, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
+    let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
     children.add(c);
     const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
     const done = (v) => { clearTimeout(timer); children.delete(c); res(v); };

@@ -198,12 +198,24 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (cmd === 'search') {
     const repoVals = flagValues(flags, '-R', '--repo');
     if (repoVals.length === 0) return deny(`gh search ${sub}: pass --repo <owner/repo> (search is scoped to the job's repositories)`);
-    for (const r of repoVals) { const n = normalizeRepo(String(r)); if (!n || !scope.repos.has(n)) return deny(`repo ${r} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`); }
+    const checked = [];
+    for (const r of repoVals) {
+      // gh parses --repo as a comma-separated list: check EVERY element, then forward only the
+      // checked canonical names (never the raw value, whose URL/query could smuggle another repo).
+      for (const part of String(r).split(',')) {
+        const n = normalizeRepo(part.trim());
+        if (!n || !scope.repos.has(n)) return deny(`repo ${r} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`);
+        if (!checked.includes(n)) checked.push(n);
+      }
+    }
     if (hasFlag(flags, '--owner')) return deny('gh search --owner widens the scope beyond the job repositories');
     // Grouping syntax can break gh's keyword wrapping and escape the repo restriction.
     const bad = searchQueryProblem(positionals);
     if (bad) return deny(bad);
-    return { allow: true, kind, reason: `${key} in scope`, repo: normalizeRepo(String(repoVals[0])), argv };
+    const rebuilt = [cmd, sub];
+    for (const it of items) { if (it.flag && (it.flag.name === '-R' || it.flag.name === '--repo')) continue; rebuilt.push(...it.raw); }
+    for (const n of checked) rebuilt.push('--repo', n);
+    return { allow: true, kind, reason: `${key} in scope`, repo: checked[0], argv: rebuilt };
   }
   // issue/pr list -S/--search reach the same search API: same qualifier/grouping guard.
   { const bad = searchQueryProblem(flagValues(flags, '-S', '--search').map(String)); if (bad) return deny(bad); }
@@ -422,7 +434,20 @@ export function cwdContext(cwd, roots) {
   return { cwdRepos, cwdBranch: b || null, cwd };
 }
 
-const redactArgv = (argv) => argv.map((a) => (a.length > 120 ? `${a.slice(0, 117)}…` : a)).join(' ');
+const CRED_HEADER_RE = /^\s*(authorization|proxy-authorization|x-[\w-]*token[\w-]*|cookie)\s*:/i;
+const TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
+/** Audit-log form of argv: credential headers and known secret values redacted BEFORE truncation. */
+export function redactArgv(argv, secrets = []) {
+  const vals = secrets.filter((v) => typeof v === 'string' && v.length >= 8);
+  return argv.map((a) => {
+    let s = String(a);
+    const hv = s.replace(/^-H=?|^--header=/, '');
+    if (CRED_HEADER_RE.test(hv)) s = `${s.slice(0, s.length - hv.length)}${hv.slice(0, hv.indexOf(':') + 1)} [REDACTED]`;
+    for (const v of vals) s = s.split(v).join('[REDACTED]');
+    s = s.replace(TOKEN_RE, '[REDACTED]');
+    return s.length > 120 ? `${s.slice(0, 117)}…` : s;
+  }).join(' ');
+}
 
 /**
  * Start the per-job broker. Returns { socketPath, close() }.
@@ -433,12 +458,14 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   const children = new Set();
   const sockets = new Set();
   let closing = false;
+  const secretVals = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'].map((k) => env?.[k]).filter(Boolean);
   const tag = `[gh-broker] job ${audit.jobKey ?? '-'} (eik ${audit.elementInstanceKey ?? '-'})`;
   const server = createServer((sock) => {
     if (closing) { sock.destroy(); return; }
     sockets.add(sock);
     sock.on('close', () => sockets.delete(sock));
-    let buf = ''; let started = false;
+    let buf = ''; let started = false; let callerGone = false;
+    sock.on('close', () => { callerGone = true; });
     const send = (o) => { try { sock.write(`${JSON.stringify(o)}\n`); } catch { /* gone */ } };
     const finish = (code, err) => { if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
     sock.on('error', () => {});
@@ -467,16 +494,18 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         const chk = decision.needsPrHeadCheck;
         const head = await ghPrHead(_spawn, ghBin, runEnv, decision.repo, chk.number, { children, timeoutMs: Math.min(timeoutMs, 30_000) });
         if (closing) return finish(1, 'gh (nano broker): the job has ended');
+        if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
         const verdict = verifyPrHead(head, decision.repo, chk.branches);
         if (verdict) Object.assign(decision, { allow: false, reason: `gh pr edit: PR ${chk.number}: ${verdict}` });
         else { decision.argv = [...decision.argv]; decision.argv[chk.selIndex] = String(head.number); }
       }
       if (!decision.allow) {
-        logger.warn?.(`${tag} DENY gh ${redactArgv(argv)} — ${decision.reason}`);
+        logger.warn?.(`${tag} DENY gh ${redactArgv(argv, secretVals)} — ${decision.reason}`);
         return finish(1, `gh (nano broker): refused — ${decision.reason}`);
       }
-      logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv)}`);
+      logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv, secretVals)}`);
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
+      if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
       let child;
       try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
       children.add(child);

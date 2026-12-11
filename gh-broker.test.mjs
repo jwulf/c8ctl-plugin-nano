@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, rmSync, readFileSync, chmodSync, realpathSy
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV, brokerExecEnv, BROKER_EXEC_CWD, ghBrokerRequest } from './gh-broker.mjs';
+import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV, brokerExecEnv, BROKER_EXEC_CWD, ghBrokerRequest, redactArgv } from './gh-broker.mjs';
 import { EventEmitter } from 'node:events';
 
 const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', repoUrls: ['acme/lib'], branches: ['feat/x'] });
@@ -398,4 +398,50 @@ test('review round 4: help canonicalized, search grouping refused, primary only 
   const s2 = buildGhScope({ primaryUrl: 'https://gitlab.com/x/y.git', repoUrls: ['acme/lib'], branches: ['feat/x'] });
   assert.equal(s2.primary, null);
   assert.equal(evaluateGhPolicy(['pr', 'create', '-R', 'acme/lib', '--title', 't', '--body', 'b', '--head', 'feat/x'], s2).allow, false);
+});
+
+test('review round 5: search --repo lists are checked per element and forwarded canonical', () => {
+  const smuggle = evaluateGhPolicy(['search', 'issues', 'bug', '--repo', 'https://github.com/acme/app?x=ignored,other/private'], scope);
+  assert.equal(smuggle.allow, false);
+  assert.equal(evaluateGhPolicy(['search', 'issues', 'bug', '-R', 'acme/app,other/private'], scope).allow, false);
+  const ok = evaluateGhPolicy(['search', 'prs', 'bug', '--repo=https://github.com/acme/app.git', '-R', 'acme/lib,acme/app'], scope);
+  assert.equal(ok.allow, true);
+  assert.deepEqual(ok.argv, ['search', 'prs', 'bug', '--repo', 'acme/app', '--repo', 'acme/lib']);
+});
+
+test('review round 5: audit argv redacts credential headers and token values before truncation', () => {
+  const out = redactArgv(['api', 'repos/acme/app', '-H', 'Authorization: Bearer sekret-value-1', '--header=X-GitHub-Token: abc', '-HCookie: a=b', 'ghp_abcdefghijklmnopqrstuvwxyz0123', 'x secret-env-tok y'], ['secret-env-tok']);
+  assert.doesNotMatch(out, /sekret-value-1|abc$|a=b|ghp_abcdef|secret-env-tok/);
+  assert.match(out, /Authorization: \[REDACTED\]/);
+  assert.match(out, /repos\/acme\/app/);
+});
+
+test('review round 5: a caller that disconnects during the PR-head lookup gets no credentialed pr edit', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join('/tmp', 'gb5-'));
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const fakeSpawn = (bin, args) => {
+    calls.push(args);
+    const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.stdin = Object.assign(new EventEmitter(), { end() {} }); c.kill = () => {};
+    gate.then(() => setImmediate(() => {
+      c.stdout.emit('data', JSON.stringify({ number: 12, headRefName: 'feat/x', headRepository: { name: 'app' }, headRepositoryOwner: { login: 'acme' }, isCrossRepository: false }));
+      c.emit('close', 0);
+    }));
+    return c;
+  };
+  const sockPath = join(dir, 's.sock');
+  const b = await startGhBroker({ socketPath: sockPath, scope, logger: { info() {}, warn() {} }, _spawn: fakeSpawn, _cwdContext: () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
+  try {
+    const { connect } = await import('node:net');
+    const s = connect(sockPath);
+    await new Promise((r) => s.on('connect', r));
+    s.write(`${JSON.stringify({ argv: ['pr', 'edit', '12', '-t', 'x'], cwd: '/agent/ws' })}\n`);
+    while (calls.length === 0) await new Promise((r) => setTimeout(r, 5));
+    s.destroy();
+    await new Promise((r) => setTimeout(r, 30));
+    release();
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(calls.length, 1, 'only the head lookup ran');
+  } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
 });

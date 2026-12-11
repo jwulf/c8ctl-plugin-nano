@@ -445,3 +445,63 @@ test('review round 5: a caller that disconnects during the PR-head lookup gets n
     assert.equal(calls.length, 1, 'only the head lookup ran');
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+// ── review round 6 ──────────────────────────────────────────────────────────
+import { cwdContext as _cwdCtx, redactText as _redactText } from './gh-broker.mjs';
+
+test('review round 6: broker-added flags are inserted before a `--` terminator (search, -R, --head)', () => {
+  const s = pol(['search', 'issues', '--repo', 'acme/app', '--', 'is:open']);
+  assert.equal(s.allow, true);
+  assert.deepEqual(s.argv, ['search', 'issues', '--repo', 'acme/app', '--', 'is:open']);
+  const s2 = pol(['search', 'prs', '--', 'x', '--repo=acme/app']);
+  // `--repo=` after `--` is query text, not a repo flag → no scope → denied.
+  assert.equal(s2.allow, false);
+  const v = pol(['issue', 'view', '--', '7']);
+  assert.deepEqual(v.argv, ['issue', 'view', '-R', 'acme/app', '--', '7']);
+  const e = pol(['pr', 'edit', '-t', 'T', '--', '12']);
+  assert.equal(e.allow, true);
+  assert.equal(e.argv[e.needsPrHeadCheck.selIndex], '12');
+  assert.ok(e.argv.indexOf('-R') < e.argv.indexOf('--'));
+  const c = pol(['pr', 'create', '-t', 'T', '-b', '--']);
+  // `-b --`: the `--` is the body VALUE, not a terminator → flags are appended after it.
+  assert.equal(c.allow, true);
+  assert.deepEqual(c.argv.slice(-4), ['-R', 'acme/app', '--head', 'feat/x']);
+  const c2 = pol(['pr', 'create', '-t', 'T', '-b', 'B', '--', 'extra']);
+  if (c2.allow) assert.ok(c2.argv.indexOf('--head') < c2.argv.lastIndexOf('--') && c2.argv.indexOf('-R') < c2.argv.lastIndexOf('--'));
+});
+
+test('review round 6: denial reasons are redacted in both the audit log and the caller message', async () => {
+  const dir = mkdtempSync(join(process.platform !== 'win32' ? '/tmp' : tmpdir(), 'gb6-'));
+  const warns = [];
+  const tok = 'host-token-value-123';
+  const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, env: { GH_TOKEN: tok }, logger: { info() {}, warn: (l) => warns.push(l) }, _spawn: () => { throw new Error('no spawn'); }, _cwdContext: async () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
+  try {
+    let errText = '';
+    await ghBrokerRequest(join(dir, 's.sock'), { argv: ['issue', 'view', '1', '-R', `${tok}/ghp_abcdefghijklmnopqrstuvwxyz0123`], cwd: '/agent/ws' }, { onErr: (d) => { errText += Buffer.from(d).toString(); } }).catch(() => {});
+    assert.match(errText, /refused — .*\[REDACTED\]/);
+    const all = `${warns.join('\n')}\n${errText}`;
+    assert.ok(!all.includes(tok), all);
+    assert.ok(!all.includes('ghp_abcdefghijklmnopqrstuvwxyz0123'), all);
+    assert.match(warns.join('\n'), /DENY .*\[REDACTED\]/);
+  } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
+  assert.equal(_redactText(`x ${tok} y`, [tok]), 'x [REDACTED] y');
+});
+
+test('review round 6: cwdContext is async, reads all remotes in one call, fails closed on deadline', { skip: process.platform === 'win32' }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ghc-')));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'feat/x', root]);
+    execFileSync('git', ['-C', root, 'remote', 'add', 'up', 'https://github.com/acme/lib.git']);
+    execFileSync('git', ['-C', root, 'remote', 'add', 'origin', 'git@github.com:acme/app.git']);
+    execFileSync('git', ['-C', root, 'remote', 'add', 'evil', 'https://example.com/x/y.git']);
+    const p = _cwdCtx(root, [root]);
+    assert.ok(p instanceof Promise);
+    const c = await p;
+    assert.deepEqual([...c.cwdRepos].sort(), ['!foreign:evil', 'acme/app', 'acme/lib']);
+    assert.equal(c.cwdRepos[0], 'acme/app');
+    assert.equal(c.cwdBranch, 'feat/x');
+    const timedOut = await _cwdCtx(root, [root], { deadlineMs: 0 });
+    assert.deepEqual(timedOut.cwdRepos, []);
+    assert.deepEqual(await _cwdCtx('/', [root]), { cwdRepos: [], cwdBranch: null, cwd: null });
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

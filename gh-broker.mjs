@@ -17,7 +17,7 @@
 // credential helper is installed — an agent push fails (no credential) and the
 // prompt contract already tells agents the supervisor pushes their branch.
 import { createServer, connect } from 'node:net';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, execFile } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
 import { dirname, join, resolve, sep, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -212,10 +212,11 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     // Grouping syntax can break gh's keyword wrapping and escape the repo restriction.
     const bad = searchQueryProblem(positionals);
     if (bad) return deny(bad);
+    // Checked repo flags are inserted BEFORE any `--` terminator (insertFlags): after it gh
+    // would read them as query text, i.e. an unscoped search.
     const rebuilt = [cmd, sub];
     for (const it of items) { if (it.flag && (it.flag.name === '-R' || it.flag.name === '--repo')) continue; rebuilt.push(...it.raw); }
-    for (const n of checked) rebuilt.push('--repo', n);
-    return { allow: true, kind, reason: `${key} in scope`, repo: checked[0], argv: rebuilt };
+    return { allow: true, kind, reason: `${key} in scope`, repo: checked[0], argv: insertFlags(rebuilt, checked.flatMap((n) => ['--repo', n])).argv };
   }
   // issue/pr list -S/--search reach the same search API: same qualifier/grouping guard.
   { const bad = searchQueryProblem(flagValues(flags, '-S', '--search').map(String)); if (bad) return deny(bad); }
@@ -249,12 +250,16 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     rewritten.push(...conv.map((c, k) => (c && typeof c === 'object' ? c.number : it.raw[k])));
   }
   const selPositionals = positionals.map((p) => { const c = urlSelector(p); return c && typeof c === 'object' ? c.number : p; });
-  let out = [cmd, sub, ...rewritten, '-R', repo];
+  // Broker-added flags are inserted BEFORE any `--` terminator (after it gh reads them as
+  // positionals): shift the selector index when it sits past the insertion point.
+  const ins = insertFlags([cmd, sub, ...rewritten], ['-R', repo]);
+  let out = ins.argv;
+  if (selIndex >= ins.at) selIndex += 2;
   const selectorCmds = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment', 'pr review', 'pr edit']);
   if (selectorCmds.has(key) && positionals.length === 0) {
     // `-R` makes gh require an explicit selector; default to the agent's branch.
     if (!ctx.cwdBranch) return deny(`gh ${key}: pass a PR number/branch (cannot infer it from the current directory)`);
-    out = [cmd, sub, ctx.cwdBranch, ...rewritten, '-R', repo];
+    out = insertFlags([cmd, sub, ctx.cwdBranch, ...rewritten], ['-R', repo]).argv;
     selIndex = 2;
   }
   if (key === 'pr review') {
@@ -272,7 +277,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     let head = heads.length ? String(heads[heads.length - 1]) : ctx.cwdBranch;
     if (head && head.includes(':')) return deny(`gh pr create: owner-qualified head '${head}' is not brokered (its fork/owner cannot be verified); use the bare branch name`);
     if (!head || !scope.branches.includes(head)) return deny(`gh pr create: head '${head || '(unknown)'}' is not this job's branch (${scope.branches.join(', ')})`);
-    if (!heads.length) out = [...out, '--head', head];
+    if (!heads.length) out = insertFlags(out, ['--head', head]).argv;
     // The real gh runs from a neutral cwd (BROKER_EXEC_CWD), so it cannot derive a title/body
     // from local commits: refuse --fill* and require an explicit title and body up front.
     if (hasFlag(flags, '-f', '--fill', '--fill-first', '--fill-verbose')) return deny('gh pr create: --fill/--fill-first/--fill-verbose are not brokered (the broker cannot read your local commits); pass --title and --body');
@@ -291,6 +296,22 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     return deny(`gh pr edit: '${sel ?? '(none)'}' is not this job's PR/branch (${scope.branches.join(', ')})`);
   }
   return { allow: true, kind, reason: `${key} in scope`, repo, argv: out };
+}
+
+/**
+ * Insert broker-added flags before the first `--` terminator of a rebuilt argv (argv[0..1] are
+ * cmd/sub), else append. A `--` consumed as a value flag's operand is not a terminator.
+ * Returns { argv, at } (the insertion index).
+ */
+export function insertFlags(argv, add) {
+  const vf = new Set([...VALUE_FLAGS.common, ...(VALUE_FLAGS[`${argv[0]} ${argv[1]}`] || [])]);
+  let at = argv.length;
+  for (let i = 2; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { at = i; break; }
+    if (vf.has(a)) i++; // `--flag value` / `-f value` (attached/`=` forms are one token)
+  }
+  return { argv: [...argv.slice(0, at), ...add, ...argv.slice(at)], at };
 }
 
 /**
@@ -414,9 +435,16 @@ export function shimRewriteFiles(argv) {
 
 // ── broker server ───────────────────────────────────────────────────────────
 
-function gitOut(cwd, args) {
-  try { return execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch { return ''; }
+/** Async git read (never blocks the worker's event loop); '' on any failure/timeout. */
+function gitOut(cwd, args, signal) {
+  return new Promise((res) => {
+    try {
+      execFile('git', ['-C', cwd, ...args], { encoding: 'utf8', timeout: 5000, signal, maxBuffer: 1024 * 1024 }, (err, out) => res(err ? '' : String(out).trim()));
+    } catch { res(''); }
+  });
 }
+
+export const CWD_CONTEXT_DEADLINE_MS = 5000;
 
 function isUnder(p, roots) {
   let real; try { real = realpathSync(p); } catch { return false; }
@@ -424,29 +452,49 @@ function isUnder(p, roots) {
 }
 
 /** Repo context of the agent cwd (only inside the job's own roots). */
-export function cwdContext(cwd, roots) {
-  if (!cwd || !isUnder(cwd, roots)) return { cwdRepos: [], cwdBranch: null, cwd: null };
-  const remotes = gitOut(cwd, ['remote']).split('\n').filter(Boolean);
-  const cwdRepos = remotes.map((r) => normalizeRepo(gitOut(cwd, ['remote', 'get-url', r])) || `!foreign:${r}`);
-  const origin = remotes.indexOf('origin');
-  if (origin > 0) cwdRepos.unshift(cwdRepos.splice(origin, 1)[0]);
-  const b = gitOut(cwd, ['symbolic-ref', '-q', '--short', 'HEAD']);
-  return { cwdRepos, cwdBranch: b || null, cwd };
+/**
+ * Repo context of the agent cwd (only inside the job's own roots). Async, two git calls run in
+ * parallel (all remote URLs come from ONE `git remote -v`) under one overall deadline; on
+ * timeout/failure the context is empty, which fails closed (cwd-derived requests are denied).
+ */
+export async function cwdContext(cwd, roots, { deadlineMs = CWD_CONTEXT_DEADLINE_MS } = {}) {
+  const empty = { cwdRepos: [], cwdBranch: null, cwd: null };
+  if (!cwd || !isUnder(cwd, roots)) return empty;
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), deadlineMs);
+  try {
+    const [remoteV, b] = await Promise.all([gitOut(cwd, ['remote', '-v'], ac.signal), gitOut(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'], ac.signal)]);
+    if (ac.signal.aborted) return empty;
+    const names = []; const urls = new Map();
+    for (const line of remoteV.split('\n')) {
+      const m = /^(\S+)\t(.*) \(fetch\)$/.exec(line);
+      if (m && !urls.has(m[1])) { names.push(m[1]); urls.set(m[1], m[2]); }
+    }
+    const cwdRepos = names.map((r) => normalizeRepo(urls.get(r)) || `!foreign:${r}`);
+    const origin = names.indexOf('origin');
+    if (origin > 0) cwdRepos.unshift(cwdRepos.splice(origin, 1)[0]);
+    return { cwdRepos, cwdBranch: b || null, cwd };
+  } finally { clearTimeout(timer); }
 }
 
 const CRED_HEADER_RE = /^\s*(authorization|proxy-authorization|x-[\w-]*token[\w-]*|cookie)\s*:/i;
 const TOKEN_RE = /\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g;
 /** Audit-log form of argv: credential headers and known secret values redacted BEFORE truncation. */
 export function redactArgv(argv, secrets = []) {
-  const vals = secrets.filter((v) => typeof v === 'string' && v.length >= 8);
   return argv.map((a) => {
     let s = String(a);
     const hv = s.replace(/^-H=?|^--header=/, '');
     if (CRED_HEADER_RE.test(hv)) s = `${s.slice(0, s.length - hv.length)}${hv.slice(0, hv.indexOf(':') + 1)} [REDACTED]`;
-    for (const v of vals) s = s.split(v).join('[REDACTED]');
-    s = s.replace(TOKEN_RE, '[REDACTED]');
+    s = redactText(s, secrets);
     return s.length > 120 ? `${s.slice(0, 117)}…` : s;
   }).join(' ');
+}
+
+/** Free text (e.g. a denial reason echoing caller values) with known secrets/token shapes redacted. */
+export function redactText(text, secrets = []) {
+  let s = String(text);
+  for (const v of secrets) if (typeof v === 'string' && v.length >= 8) s = s.split(v).join('[REDACTED]');
+  return s.replace(TOKEN_RE, '[REDACTED]');
 }
 
 /**
@@ -484,7 +532,8 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const envStr = (v) => (typeof v === 'string' && v ? v : undefined);
       if ((req.cwd != null && typeof req.cwd !== 'string') || (req.stdin != null && typeof req.stdin !== 'string')) return finish(2, 'gh broker: malformed request');
       const argv = req.argv;
-      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ..._cwdContext(req.cwd, roots) };
+      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)) };
+      if (closing) return finish(1, 'gh (nano broker): the job has ended');
       const decision = evaluateGhPolicy(argv, scope, ctx);
       // One sanitized env for BOTH the head lookup and the execution, so they target the
       // same host; executed from a neutral cwd with executable git config disabled, so the
@@ -500,8 +549,10 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         else { decision.argv = [...decision.argv]; decision.argv[chk.selIndex] = String(head.number); }
       }
       if (!decision.allow) {
-        logger.warn?.(`${tag} DENY gh ${redactArgv(argv, secretVals)} — ${decision.reason}`);
-        return finish(1, `gh (nano broker): refused — ${decision.reason}`);
+        // The reason can echo caller values (a -R/GH_HOST/selector): redact it for BOTH sinks.
+        const reason = redactText(decision.reason, secretVals);
+        logger.warn?.(`${tag} DENY gh ${redactArgv(argv, secretVals)} — ${reason}`);
+        return finish(1, `gh (nano broker): refused — ${reason}`);
       }
       logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv, secretVals)}`);
       if (closing) return finish(1, 'gh (nano broker): the job has ended');

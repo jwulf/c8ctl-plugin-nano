@@ -187,7 +187,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `workflow`, `pr merge`, aliases/extensions, foreign `--hostname`/`GH_HOST`, method
   overrides, host `@file`/`--input`/`--body-file` paths — the shim inlines readable files
   as stdin instead) is refused with a "the nano supervisor owns this action" message.
-  `pr create`/`pr edit` are limited to the job's working repository (`repository.url`, `scope.primary`). The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`, never the agent workspace) with `brokerExecEnv` (no caller `GH_HOST`/`GH_REPO`/`GIT_DIR`, git `core.fsmonitor`/hooks neutralized), and the `pr edit` head lookup uses the same env. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` stays
+  `pr create`/`pr edit` are limited to the job's working repository (`repository.url`, `scope.primary`). The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`, never the agent workspace) with `brokerExecEnv` (`GH_HOST` pinned to github.com, no caller `GH_REPO`/`GIT_DIR`, search `( )` grouping refused, help canonicalized to `--help`, git `core.fsmonitor`/hooks neutralized), and the `pr edit` head lookup uses the same env. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` stays
   `finalizeGit`'s: no push proxy / credential helper (decision recorded in PR).
   When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise
   variants and the resolved `authRef` secret are stripped from the harness env

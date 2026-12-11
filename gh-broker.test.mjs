@@ -8,7 +8,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV, brokerExecEnv, BROKER_EXEC_CWD, ghBrokerRequest } from './gh-broker.mjs';
 import { EventEmitter } from 'node:events';
 
-const scope = buildGhScope({ repoUrls: ['https://github.com/acme/app.git', 'acme/lib'], branches: ['feat/x'] });
+const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', repoUrls: ['acme/lib'], branches: ['feat/x'] });
 const ctx = { cwdRepos: ['acme/app'], cwdBranch: 'feat/x', env: {} };
 const pol = (argv, c = ctx) => evaluateGhPolicy(argv, scope, c);
 
@@ -358,14 +358,14 @@ test('PR writes are limited to the working repository (review round 3)', () => {
 
 test('brokerExecEnv: same sanitized env for lookup + exec; git config neutralized', () => {
   const e = brokerExecEnv({ GH_HOST: 'ghe.corp', GH_REPO: 'x/y', GIT_DIR: '/w/.git', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: 'evil', GIT_CONFIG_PARAMETERS: "'core.fsmonitor'='evil'", GH_TOKEN: 't' });
-  assert.equal(e.GH_HOST, undefined); assert.equal(e.GH_REPO, undefined); assert.equal(e.GIT_DIR, undefined); assert.equal(e.GIT_CONFIG_PARAMETERS, undefined);
+  assert.equal(e.GH_HOST, 'github.com'); assert.equal(e.GH_REPO, undefined); assert.equal(e.GIT_DIR, undefined); assert.equal(e.GIT_CONFIG_PARAMETERS, undefined);
   assert.equal(e.GH_TOKEN, 't');
   const cfg = Object.fromEntries([...Array(Number(e.GIT_CONFIG_COUNT)).keys()].map((i) => [e[`GIT_CONFIG_KEY_${i}`], e[`GIT_CONFIG_VALUE_${i}`]]));
   assert.equal(cfg['core.fsmonitor'], 'false'); assert.equal(cfg['core.hooksPath'], '/dev/null');
   assert.equal(e.GIT_CEILING_DIRECTORIES, '/');
 });
 
-test('broker runs gh outside the agent workspace and looks up PR heads with the exec env', async () => {
+test('broker runs gh outside the agent workspace and looks up PR heads with the exec env', { skip: process.platform === 'win32' }, async () => {
   const dir = mkdtempSync(join(process.platform !== 'win32' ? '/tmp' : tmpdir(), 'gb3-'));
   const calls = [];
   const fakeSpawn = (bin, args, opts) => {
@@ -381,6 +381,16 @@ test('broker runs gh outside the agent workspace and looks up PR heads with the 
   try {
     await ghBrokerRequest(join(dir, 's.sock'), { argv: ['pr', 'edit', '12', '-t', 'x'], cwd: '/agent/ws' });
     assert.equal(calls.length, 2);
-    for (const c of calls) { assert.equal(c.opts.cwd, BROKER_EXEC_CWD); assert.equal(c.opts.env.GH_HOST, undefined); assert.notEqual(c.opts.cwd, '/agent/ws'); }
+    for (const c of calls) { assert.equal(c.opts.cwd, BROKER_EXEC_CWD); assert.equal(c.opts.env.GH_HOST, 'github.com'); assert.notEqual(c.opts.cwd, '/agent/ws'); }
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('review round 4: help canonicalized, search grouping refused, primary only from repository.url', () => {
+  assert.deepEqual(evaluateGhPolicy(['--help', 'auth', 'token', '--help=false'], scope).argv, ['--help']);
+  assert.deepEqual(evaluateGhPolicy(['help', 'auth', 'token'], scope).argv, ['--help']);
+  assert.equal(evaluateGhPolicy(['search', 'issues', 'is:open)', 'OR', '(repo:other/private)', 'OR', '(is:closed', '--repo', 'acme/app'], scope).allow, false);
+  assert.equal(evaluateGhPolicy(['search', 'issues', 'bug', '--repo', 'acme/app'], scope).allow, true);
+  const s2 = buildGhScope({ primaryUrl: 'https://gitlab.com/x/y.git', repoUrls: ['acme/lib'], branches: ['feat/x'] });
+  assert.equal(s2.primary, null);
+  assert.equal(evaluateGhPolicy(['pr', 'create', '-R', 'acme/lib', '--title', 't', '--body', 'b', '--head', 'feat/x'], s2).allow, false);
 });

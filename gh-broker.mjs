@@ -52,10 +52,12 @@ export function normalizeRepo(value) {
 }
 
 /** Build the job scope: { repos: Set<owner/repo>, branches: string[], primary }. */
-export function buildGhScope({ repoUrls = [], branches = [] } = {}) {
+export function buildGhScope({ primaryUrl = null, repoUrls = [], branches = [] } = {}) {
   const repos = new Set();
-  let primary = null;
-  for (const r of repoUrls) { const n = normalizeRepo(r); if (n) { repos.add(n); primary ||= n; } }
+  // The working repo comes ONLY from repository.url; extra repos are read/comment scope.
+  const primary = typeof primaryUrl === 'string' ? normalizeRepo(primaryUrl) : null;
+  if (primary) repos.add(primary);
+  for (const r of repoUrls) { const n = normalizeRepo(r); if (n) repos.add(n); }
   const br = [...new Set(branches.filter((b) => typeof b === 'string' && b.trim()).map((b) => b.trim()))];
   return { repos, branches: br, primary };
 }
@@ -165,7 +167,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (argv.length === 0) return deny('no command');
   const [cmd, sub, ...rest0] = argv;
   if (cmd === '--version' || cmd === 'version') return { allow: true, kind: 'read', reason: 'version', repo: null, argv: ['--version'] };
-  if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { allow: true, kind: 'read', reason: 'help', repo: null, argv };
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { allow: true, kind: 'read', reason: 'help', repo: null, argv: ['--help'] }; // fixed: never forward trailing args
   if (cmd.startsWith('-')) return deny(`global flag ${cmd} before the command is not supported by the broker; put the command first`);
   if (ALWAYS_DENIED.has(cmd)) return deny(`gh ${cmd}: ${SUPERVISOR_OWNS}`);
   if (cmd === 'api') return evaluateApi(argv.slice(1), scope, ctx);
@@ -191,6 +193,8 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     if (repoVals.length === 0) return deny(`gh search ${sub}: pass --repo <owner/repo> (search is scoped to the job's repositories)`);
     for (const r of repoVals) { const n = normalizeRepo(String(r)); if (!n || !scope.repos.has(n)) return deny(`repo ${r} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`); }
     if (hasFlag(flags, '--owner')) return deny('gh search --owner widens the scope beyond the job repositories');
+    // Grouping syntax can break gh's keyword wrapping and escape the repo restriction.
+    if (positionals.some((p) => /[()]/.test(p))) return deny('search grouping syntax ( ) is not allowed through the broker');
     if (positionals.some((p) => /(^|\s)(repo|org|user|owner):/i.test(p))) return deny('search qualifiers repo:/org:/user: are not allowed; use --repo');
     return { allow: true, kind, reason: `${key} in scope`, repo: normalizeRepo(String(repoVals[0])), argv };
   }
@@ -500,6 +504,7 @@ export function brokerExecEnv(env) {
   const out = { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: env.NO_COLOR ?? '1' };
   for (const k of ['GH_REPO', 'GH_HOST', GH_BROKER_SOCKET_ENV, 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_EXEC_PATH']) delete out[k];
   for (const k of Object.keys(out)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k)) delete out[k];
+  out.GH_HOST = 'github.com'; // gh would otherwise default to a sole configured enterprise host
   out.GIT_CEILING_DIRECTORIES = '/';
   out.GIT_CONFIG_COUNT = String(GIT_SAFE_CONFIG.length);
   GIT_SAFE_CONFIG.forEach(([k, v], i) => { out[`GIT_CONFIG_KEY_${i}`] = k; out[`GIT_CONFIG_VALUE_${i}`] = v; });

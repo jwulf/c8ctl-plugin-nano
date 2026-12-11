@@ -16328,7 +16328,8 @@ async function workAgent(req, flags, ctx) {
               try {
                 const extraRepos = Array.isArray(envelope?.task?.repos) ? envelope.task.repos : [];
                 const scope = buildGhScope({
-                  repoUrls: [envelope?.repository?.url, job.variables?.repo, ...extraRepos].filter((r) => typeof r === 'string'),
+                  primaryUrl: envelope?.repository?.url,
+                  repoUrls: [job.variables?.repo, ...extraRepos].filter((r) => typeof r === 'string'),
                   // Once provisioned, only the ACTUAL working branch (a rejected request may differ).
                   branches: provisioned ? [provisioned.workingBranch] : [envelope?.branch?.create],
                 });

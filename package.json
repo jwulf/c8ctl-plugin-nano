@@ -23,6 +23,8 @@
     "c8ctl-plugin.js",
     "agent-instance.mjs",
     "c8ctl-isolation.mjs",
+    "gh-broker.mjs",
+    "gh-broker-shim.mjs",
     "agent-resume.mjs",
     "agent-checkpoint.mjs",
     "acp-transcript-producer.mjs",

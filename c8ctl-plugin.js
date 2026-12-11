@@ -95,6 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
+import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -5194,6 +5195,8 @@ function normalizeTaskEnvelope(customHeaders, variables, opts = {}) {
     recoveryWindowMs: coerceInt(task.recoveryWindowMs, undefined),
     allowPr: coerceBool(task.allowPr, false),
     prBase: str(task.prBase),
+    // #433: extra repositories in the job's gh broker scope (strings only).
+    repos: Array.isArray(task.repos) ? task.repos.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim()) : undefined,
   };
 
   return env;
@@ -12606,7 +12609,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 function runAgentJob(profile, job, opts = {}) {
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, profileEnv = {}, gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], profileEnv = {}, gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -12691,6 +12694,8 @@ function runAgentJob(profile, job, opts = {}) {
     // can't reach the child, so its own Node runtime must read the flag at startup.
     // Merges (never clobbers) any inherited/operator NODE_OPTIONS.
     const harnessEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...(lockedEnv || {}), ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+    // #433: the gh broker is only a boundary if the harness can't hold the token itself.
+    for (const k of (Array.isArray(stripEnv) ? stripEnv : [])) delete harnessEnv[k];
 
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe
@@ -16219,6 +16224,9 @@ async function workAgent(req, flags, ctx) {
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
+        let ghBroker = null; // #433: per-job gh broker (shim on PATH, real gh in the worker)
+        let ghBrokerEnv = {};
+        let ghStripEnv = []; // #433: token env names removed from a brokered harness
         let hostC8ctlDir = null;
         let hostC8ctlBefore = null;
         // Idempotent: every exit path (success, abort, exception, preserved run dir).
@@ -16313,6 +16321,65 @@ async function workAgent(req, flags, ctx) {
               try { mkdirSync(dir, { recursive: true, mode: 0o700 }); jobTmpDir = dir; } catch { jobTmpDir = null; }
               if (jobTmpDir) ({ path: jobTmpPath, alias: jobTmpAlias } = boundJobTmpPath(jobTmpDir));
             }
+            // #433: broker `gh` through the worker — the sandbox can't read the
+            // host's gh credentials (and must not), so a credential-less shim on
+            // PATH forwards each call over a per-job socket to a repo-scoped policy.
+            const ghFailClosedStrip = () => brokerTokenStripNames({
+              brokerActive: true,
+              allowPr: !!envelope?.task?.allowPr,
+              authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }),
+            });
+            let ghScope = null;
+            if (ghBrokerEnabled() && !abortSignal?.aborted) {
+              try {
+                const extraRepos = Array.isArray(envelope?.task?.repos) ? envelope.task.repos : [];
+                ghScope = buildGhScope({
+                  primaryUrl: envelope?.repository?.url,
+                  repoUrls: [job.variables?.repo, ...extraRepos].filter((r) => typeof r === 'string'),
+                  // Once provisioned, only the ACTUAL working branch (a rejected request may differ).
+                  branches: provisioned ? [provisioned.workingBranch] : [envelope?.branch?.create],
+                });
+              } catch { ghScope = null; }
+              // Fail closed: a GitHub-scoped job whose broker cannot start (no TMPDIR for the
+              // socket, no result dir for the shim, unparseable scope) must not inherit the
+              // GH_TOKEN the broker would have stripped.
+              if (brokerSetupBlocked({ scope: ghScope, jobTmpPath, resultDir })) {
+                logger.warn?.(`[${jobType}] job ${job.jobKey}: gh broker unavailable (${ghScope ? 'no per-job TMPDIR/result dir' : 'scope error'}); agent gh calls will fail`);
+                ghStripEnv = ghFailClosedStrip();
+              }
+            }
+            if (ghScope && ghScope.repos.size > 0 && jobTmpPath && resultDir && !abortSignal?.aborted) {
+              const scope = ghScope;
+              try {
+                {
+                  const socketPath = join(jobTmpPath, 'ghb.sock');
+                  ghBroker = await startGhBroker({
+                    socketPath, scope, roots: [cwd, jobTmpDir, resultDir].filter(Boolean), defaultCwd: cwd, logger,
+                    // The worker-only gh env carries the job's resolved repo credential
+                    // (secrets/authRef/gh cache) so the broker acts as the same identity.
+                    // Only when the primary clone IS on github.com (`scope.primary`): a GitLab/other
+                    // clone token must never be sent to api.github.com.
+                    env: brokerGhEnv({ repoToken, scope }),
+                    audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
+                    signal: abortSignal,
+                  });
+                  const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
+                  ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
+                  ghStripEnv = brokerTokenStripNames({
+                    brokerActive: true,
+                    allowPr: !!envelope?.task?.allowPr,
+                    authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }),
+                  });
+                }
+              } catch (e) {
+                logger.warn?.(`[${jobType}] job ${job.jobKey}: gh broker unavailable (${e?.code || e?.message}); agent gh calls will fail`);
+                if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } }
+                ghBroker = null; ghBrokerEnv = {};
+                // Fail closed: a broker setup failure must not hand a non-allowPr
+                // harness the inherited GH_TOKEN the broker would have stripped.
+                ghStripEnv = ghFailClosedStrip();
+              }
+            }
             // #413: per-job build environment (class-1 dirs under the run dir, shared
             // class-2 cache paths, class-3 daemons disabled or per-run). Host only.
             if (buildEnvConf.enabled) {
@@ -16392,7 +16459,8 @@ async function workAgent(req, flags, ctx) {
             fenceEnv,
             tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
-            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv },
+            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv, ...ghBrokerEnv },
+            stripEnv: ghStripEnv,
             profileEnv,
             // #283: the provisioning git env — runAgentJob layers it UNDER
             // profile/setup env (minus the credential keys) so the harness's
@@ -16916,6 +16984,7 @@ async function workAgent(req, flags, ctx) {
           // #413: stop this job's sccache server (its UDS lives in the TMPDIR, so
           // BEFORE the TMPDIR goes) and drop the class-1 build dir.
           await releaseJobBuildEnv();
+          if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
           // #336: always release the per-job TMPDIR — aborted returns and exceptions
           // skip the success-path cleanup, and --keep-runs retains the workspace.
           if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }

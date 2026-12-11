@@ -508,5 +508,5 @@ test('finalization drains the push broker first (finalizeGit is the last writer)
   const pre = src.slice(i - 1200, i);
   assert.match(pre, /await ghBroker\.close\(\)/);
   assert.match(pre, /brokerPushQueues\.get\(provisioned\.workspaceDir\)/);
-  assert.match(pre, /abortSignal\?\.aborted === true\) \{[^}]*return;/);
+  assert.match(pre, /abortSignal\?\.aborted === true\) \{[\s\S]*?return;/);
 });

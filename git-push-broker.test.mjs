@@ -4,10 +4,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
+import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import {
   evaluatePushPolicy, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
   brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
+  pushWorktreeOf, originPushRepo, GIT_PUSH_SAFE_CONFIG,
 } from './gh-broker.mjs';
 
 const scope = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), { protectedBranches: ['main', 'master'], pushAllowed: true });
@@ -293,7 +295,10 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   // Behaviourally: both drivers produce the same git invocation for the same input.
   const { pushWithAuthRecovery, runPushSync, runPushAsync, brokeredAgentPush } = await import('./c8ctl-plugin.js');
   const seenSync = []; const seenAsync = [];
-  const input = () => ({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: '/ws', gitEnv: { A: '1' }, token: null });
+  const ws = mkdtempSync(join(tmpdir(), 'nano-onepush-'));
+  execFileSync('git', ['init', '-q', ws]); execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x']);
+  const head = execFileSync('git', ['-C', ws, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const input = () => ({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, gitEnv: { ...process.env, A: '1' }, token: null });
   runPushSync(pushWithAuthRecovery(input()), (args) => { seenSync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   await runPushAsync(pushWithAuthRecovery(input()), async (args) => { seenAsync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   assert.deepEqual(seenSync, seenAsync);
@@ -301,6 +306,74 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   const viaBroker = [];
   await brokeredAgentPush({ ...input(), _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
   // Same invocation shape, but pinned to the validated URL instead of the agent-writable `origin`.
-  assert.deepEqual(viaBroker[0].args, ['-c', 'credential.helper=', 'push', 'https://u@github.com/acme/app.git', 'HEAD:refs/heads/feat/x']);
+  // The source is pinned to the commit resolved before the push (tracking refs record what was sent).
+  assert.deepEqual(viaBroker[0].args, ['-c', 'credential.helper=', 'push', 'https://u@github.com/acme/app.git', `${head}:refs/heads/feat/x`]);
   assert.equal(viaBroker[0].opts.env.GIT_CONFIG_KEY_0, 'core.hooksPath');
+  rmSync(ws, { recursive: true, force: true });
+});
+
+// ── round 2 review (PR 440) ────────────────────────────────────────────────
+
+test('protected/base names stay protected even when they are the working branch', async () => {
+  const { brokerProtectedBranches } = await import('./c8ctl-plugin.js');
+  const p = brokerProtectedBranches({ baseBranch: 'develop', workingBranch: 'main' }, { branch: { create: 'main' } });
+  assert.ok(p.includes('main') && p.includes('master') && p.includes('develop'));
+  const s = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['master'] }), { protectedBranches: brokerProtectedBranches({ baseBranch: 'main', workingBranch: 'master' }, {}), pushAllowed: true });
+  assert.equal(evaluatePushPolicy(['push', 'origin', 'HEAD:master'], s, { ...ctx, cwdBranch: 'master' }).allow, false);
+});
+
+test('pushWorktreeOf refuses a nested checkout; originPushRepo refuses mixed push URLs', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  try {
+    assert.equal(await pushWorktreeOf(join(f.ws), [f.ws]), realpathSync(f.ws));
+    const nested = join(f.ws, 'nested');
+    mkdirSync(nested); git(nested, 'init', '-q');
+    assert.equal(await pushWorktreeOf(nested, [f.ws]), null);
+    assert.equal(await originPushRepo(f.ws), 'acme/app');
+    git(f.ws, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/acme/app.git');
+    git(f.ws, 'config', '--add', 'remote.origin.pushurl', 'https://evil.example/x/y.git');
+    assert.equal(await originPushRepo(f.ws), null);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('push env pins submodule recursion, signing, gitProxy; URL config pins the transport and host proxy', () => {
+  const keys = Object.fromEntries(GIT_PUSH_SAFE_CONFIG);
+  assert.equal(keys['push.recurseSubmodules'], 'no');
+  assert.equal(keys['push.gpgSign'], 'false');
+  assert.equal(keys['core.gitProxy'], 'none');
+  const u = Object.fromEntries(brokerPushUrlConfig('https://n@github.com/a/b.git', { hostProxy: 'http://proxy:3128' }));
+  assert.equal(u['protocol.allow'], 'never');
+  assert.equal(u['protocol.https.allow'], 'always');
+  assert.equal(u['http.proxy'], 'http://proxy:3128');
+  assert.equal(Object.fromEntries(brokerPushUrlConfig('git@github.com:a/b.git'))['protocol.ssh.allow'], 'always');
+});
+
+test('ssh-provisioned jobs keep the ssh transport; tracking update runs no agent hook', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush, isSshRemoteUrl } = await import('./c8ctl-plugin.js');
+  assert.equal(isSshRemoteUrl('git@github.com:a/b.git'), true);
+  assert.equal(isSshRemoteUrl('ssh://git@github.com/a/b.git'), true);
+  assert.equal(isSshRemoteUrl('https://github.com/a/b.git'), false);
+  const f = fixture();
+  try {
+    const seen = [];
+    await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, repo: 'acme/app', transport: 'ssh', gitEnv: process.env, token: null, _runner: async (args) => { seen.push(args); return { status: 1 }; } });
+    assert.ok(seen[0].includes('git@github.com:acme/app.git'));
+    writeFileSync(join(f.ws, '.git', 'hooks', 'reference-transaction'), `#!/bin/sh\ntouch ${join(f.root, 'pwned')}\n`, { mode: 0o755 });
+    const r = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(git(f.ws, 'rev-parse', 'refs/remotes/origin/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    assert.throws(() => readFileSync(join(f.root, 'pwned')));
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('runGitAsyncForPush settles only after the process group exits on abort', { skip: process.platform === 'win32' }, async () => {
+  const { runGitAsyncForPush } = await import('./c8ctl-plugin.js');
+  const ac = new AbortController();
+  const p = runGitAsyncForPush(['-c', 'alias.slow=!sleep 30', 'slow'], { cwd: tmpdir(), env: process.env, signal: ac.signal, killGraceMs: 200 });
+  setTimeout(() => ac.abort(), 100);
+  const t0 = Date.now();
+  const r = await p;
+  assert.ok(Date.now() - t0 < 5000);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /aborted/);
 });

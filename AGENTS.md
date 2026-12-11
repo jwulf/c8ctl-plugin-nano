@@ -201,7 +201,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   sshCommand/TLS off. The host push targets the EXPLICIT validated URL (`pinPushArgsToUrl`; a
   per-push nonce username), never the agent-writable `origin`, with `brokerPushUrlConfig` pinning
   proxy/curloptResolve/CA/extraHeader/client-cert and an identity `insteadOf` at that URL; the broker
-  then advances `refs/remotes/origin/<b>` and records `-u` itself. `NANO_GIT_PUSH_BROKER=off` disables it. No credential helper ever
+  then advances `refs/remotes/origin/<b>` to the source sha it resolved BEFORE the push and records `-u` itself (local helper git runs credential-free with hooks off). The request cwd must be the provisioned workspace's own top level (nested checkouts/worktrees refused) and every `origin` push URL must be the job repo. Protected/base names stay protected even when they are the working branch. The push env also pins `push.recurseSubmodules=no`, `push.gpgSign=false`, `core.gitProxy=none`, only the push URL's transport (`protocol.allow=never` + that scheme), and the HOST-approved proxy; an SSH-provisioned job (no token) pushes over SSH. A timeout/abort kills the push's whole process group (SIGTERM→SIGKILL). `NANO_GIT_PUSH_BROKER=off` disables it. No credential helper ever
   enters the sandbox.
   When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise
   variants and the resolved `authRef` secret are stripped from the harness env

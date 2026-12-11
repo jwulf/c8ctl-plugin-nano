@@ -429,14 +429,14 @@ test('#301 buildResultEnvelope records stopReason', async () => {
 
 // --- Copilot review on #302 (round 2) ---------------------------------------
 
-// discussion_r4464312531 / #438: pushes are now brokered (policy-checked to the task's
-// own branch, honouring branch.push=false), so the budget-cut nudge no longer forbids a
-// push; it asks for a commit and says the harness pushes whatever is left.
-test('#302/#438 the budget-continuation nudge asks for a commit and no longer forbids pushing', () => {
+// discussion_r4464312531: a budget-cut continuation must NOT tell the agent to
+// push — the fresh nudge session runs without the task's branch/push policy, so
+// a push could bypass `branch.push=false` / publish to the base. Commit locally
+// only; the harness (finalizeGit) pushes when the task allows it.
+test('#302 the budget-continuation nudge asks for a LOCAL commit only, never a push', () => {
   const p = buildResultNudgePrompt('prior', { stopReason: 'max_turn_requests' });
   assert.match(p, /commit/i, 'still asks the agent to preserve work by committing');
-  assert.doesNotMatch(p, /do NOT push/i, 'the contradictory "do NOT push" is gone');
-  assert.match(p, /brokered/i, 'explains the push is brokered');
+  assert.match(p, /do NOT push/i, 'explicitly forbids the push');
   assert.doesNotMatch(p, /and push them to your branch/i, 'the old "commit and push" instruction is gone');
 });
 

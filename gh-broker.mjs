@@ -462,6 +462,26 @@ function gitOut(cwd, args, signal) {
   });
 }
 
+/**
+ * #438: the push worktree for a request cwd — its git top level, ONLY when that is exactly one of
+ * the push roots (the provisioned workspace the push runs from). A nested checkout or linked
+ * worktree under the workspace resolves elsewhere and gets null (refused).
+ */
+export async function pushWorktreeOf(cwd, pushRoots, _gitOut = gitOut) {
+  const top = await _gitOut(cwd, ['rev-parse', '--show-toplevel']);
+  if (!top) return null;
+  let real; try { real = realpathSync(top); } catch { return null; }
+  return (pushRoots || []).some((r) => { try { return realpathSync(r) === real; } catch { return false; } }) ? real : null;
+}
+
+/** The single repo every configured `origin` push destination normalizes to, else null (mixed/none). */
+export async function originPushRepo(cwd, _gitOut = gitOut) {
+  const urls = String(await _gitOut(cwd, ['remote', 'get-url', '--push', '--all', 'origin'])).split('\n').map((u) => u.trim()).filter(Boolean);
+  if (!urls.length) return null;
+  const repos = new Set(urls.map((u) => normalizeRepo(u)));
+  return repos.size === 1 && !repos.has(null) && !repos.has(undefined) ? [...repos][0] : null;
+}
+
 export const CWD_CONTEXT_DEADLINE_MS = 5000;
 
 function isUnder(p, roots) {
@@ -545,9 +565,14 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         return finish(1, 'git (nano broker): refused — git push is not brokered for this job (no provisioned workspace, or pushing is disabled); the supervisor pushes your branch after the job');
       }
       const pctx = await _cwdContext(req.cwd, pushRoots || roots);
-      const originUrl = pctx.cwd ? await gitOut(pctx.cwd, ['remote', 'get-url', '--push', 'origin']) : '';
+      // Validate the SAME worktree the push runs from: the request cwd must resolve to a push
+      // root's own git top level (a nested checkout/linked worktree is refused), and EVERY
+      // configured origin destination (url + all pushurls) must be the job's repository.
+      const ctxCwd = pctx.cwd ? await pushWorktreeOf(pctx.cwd, pushRoots || roots) : null;
+      const originRepo = ctxCwd ? await originPushRepo(ctxCwd) : null;
       if (closing) return finish(1, 'git (nano broker): the job has ended');
-      const decision = evaluatePushPolicy(argv, scope, { cwd: pctx.cwd, cwdBranch: pctx.cwdBranch, originRepo: normalizeRepo(originUrl) });
+      if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
+      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, originRepo });
       if (!decision.allow) {
         const reason = redactText(decision.reason, secretVals);
         logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — ${reason}`);
@@ -557,6 +582,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const ac = new AbortController();
       const kill = () => ac.abort();
       sock.on('close', kill);
+      if (sock.destroyed || callerGone) ac.abort();
       const timer = setTimeout(kill, timeoutMs);
       let r;
       try { r = await gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, repo: scope.primary, signal: ac.signal }); }
@@ -933,7 +959,10 @@ export function shimGitArgv(argv, cwd) {
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).
-export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'], ['remote.origin.receivepack', 'git-receive-pack']];
+export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'], ['remote.origin.receivepack', 'git-receive-pack'],
+  // No submodule pushes (they'd run from other repos to unchecked remotes/branches), no signing
+  // program, no git:// proxy command (the transport itself is pinned per URL in brokerPushUrlConfig).
+  ['push.recurseSubmodules', 'no'], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
 
 /**
  * Per-URL pins for a brokered push to the explicit `url` (adversarial review of #438): the
@@ -946,9 +975,13 @@ export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsm
  * can redirect it. `hostCaInfo`/`hostCaPath` (the host's own trust store) replace any CA the
  * workspace adds; when unknown, the proxy/resolve pins still keep traffic on the real host.
  */
-export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null } = {}) {
+export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null, hostProxy = null } = {}) {
   const out = [['url.' + url + '.insteadOf', url], ['url.' + url + '.pushInsteadOf', url], ['http.curloptResolve', '']];
-  const httpPins = [['proxy', ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslCert', ''], ['sslKey', ''], ['sslVerify', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
+  // Only the push URL's own transport is allowed (no ext::/git:// /fd:: via config or rewrites).
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)?.[1]?.toLowerCase() || (/^[^/@:]+@[^/:]+:/.test(url) ? 'ssh' : null);
+  out.push(['protocol.allow', 'never']);
+  if (scheme) out.push([`protocol.${scheme}.allow`, 'always']);
+  const httpPins = [['proxy', hostProxy || ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslCert', ''], ['sslKey', ''], ['sslVerify', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
   if (hostCaInfo) httpPins.push(['sslCAInfo', hostCaInfo]);
   if (hostCaPath) httpPins.push(['sslCAPath', hostCaPath]);
   for (const [k, v] of httpPins) { out.push([`http.${k}`, v]); out.push([`http.${url}.${k}`, v]); }

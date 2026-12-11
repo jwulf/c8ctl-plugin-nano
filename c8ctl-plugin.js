@@ -4843,9 +4843,9 @@ function buildResultNudgePrompt(priorStdout, { hasResultFile = true, stopReason 
         'You did NOT emit a machine-readable result, and the task may be INCOMPLETE.',
         '',
         'Do not start new work. If you have uncommitted changes that belong to the task,',
-        'commit them (`git commit -s`) so they are not lost. You may `git push` your own',
-        'branch (pushes are brokered by the supervisor and limited to the task\'s branch);',
-        'the harness also pushes whatever is left afterwards when the task allows it.',
+        'commit them LOCALLY (`git commit -s`) so they are not lost — do NOT push:',
+        'the harness pushes for you afterwards when the task allows it (this continuation',
+        'may run where no push broker enforces the task\'s branch/push policy).',
         'Then report your TRUE status as a single flat JSON object of result variables.',
         'Use "blocked" (with a "summary" and a "question" explaining what remains) unless',
         'you actually delivered the full task (e.g. the PR is open). Never claim',
@@ -9966,18 +9966,54 @@ async function runPushAsync(gen, runner = runGitAsyncForPush) {
   return step.value;
 }
 
-// Async runGit-shaped runner (same result shape as runGit) for the broker path.
-function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal } = {}) {
+// Async runGit-shaped runner (same result shape as runGit) for the broker path. The child is a
+// process-group leader (POSIX) so a timeout/abort terminates git AND its transport/askpass
+// descendants (SIGTERM, then SIGKILL after a grace window), and the promise settles only on
+// `close` — after all child I/O has closed — never on an abort `error` while git still runs.
+function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000 } = {}) {
   return new Promise((resolveRun) => {
+    if (signal?.aborted) return resolveRun({ status: null, stdout: '', stderr: 'git push aborted', signal: null, timedOut: false, timeoutMs });
     let child;
-    try { child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], signal }); } catch (e) { return resolveRun({ status: null, stdout: '', stderr: e.message, signal: null, timedOut: false, timeoutMs }); }
-    let stdout = ''; let stderr = ''; let timedOut = false;
-    const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGTERM'); } catch { /* gone */ } }, timeoutMs);
+    try { child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { return resolveRun({ status: null, stdout: '', stderr: e.message, signal: null, timedOut: false, timeoutMs }); }
+    let stdout = ''; let stderr = ''; let timedOut = false; let killTimer = null; let spawnError = null;
+    const killGroup = (sig) => {
+      if (process.platform !== 'win32' && typeof child.pid === 'number') { try { process.kill(-child.pid, sig); return; } catch { /* fall through */ } }
+      try { child.kill(sig); } catch { /* gone */ }
+    };
+    const terminate = () => {
+      killGroup('SIGTERM');
+      if (!killTimer) { killTimer = setTimeout(() => killGroup('SIGKILL'), killGraceMs); killTimer.unref?.(); }
+    };
+    const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    const onAbort = () => terminate();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
-    child.on('error', (e) => { clearTimeout(timer); resolveRun({ status: null, stdout, stderr: [stderr.trim(), [e.code, e.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs }); });
-    child.on('close', (code, sig) => { clearTimeout(timer); resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr, signal: sig || null, timedOut, timeoutMs }); });
+    child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
+    child.on('close', (code, sig) => {
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener?.('abort', onAbort);
+      if (spawnError) return resolveRun({ status: null, stdout, stderr: [stderr.trim(), [spawnError.code, spawnError.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs });
+      resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
+    });
   });
+}
+
+/** `git@host:path` / `ssh://…` — the clone authenticated through the host's SSH setup. */
+function isSshRemoteUrl(url) {
+  const s = String(url ?? '').trim();
+  if (/^[^/@:]+@[^/:]+:/.test(s)) return true;
+  try { return new URL(s).protocol === 'ssh:'; } catch { return false; }
+}
+
+/**
+ * #438: the broker's protected set — base names (provisioned, envelope base, baseRef) plus
+ * main/master, ALWAYS kept, even when one of them is also the working branch (a job working on
+ * `main` must not get a brokered mid-job push to it; finalizeGit's own policy handles that).
+ */
+function brokerProtectedBranches(provisioned, envelope) {
+  return [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
+    .filter((b) => typeof b === 'string' && b.trim()).map((b) => b.trim()))];
 }
 
 // #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
@@ -9986,47 +10022,66 @@ function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal } = {}
 // The push goes to an EXPLICIT url built from the policy-validated repo (never re-resolving the
 // agent-writable `origin`), with per-URL proxy/resolve/CA/rewrite pins (brokerPushUrlConfig).
 const HOST_CA_CANDIDATES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'];
-function hostGitCa(url, env) {
+function hostGitHttp(url, env) {
   // The host's own setting, read from a neutral cwd (no repo config in play).
   const read = (key) => {
     const r = spawnSync('git', ['config', '--get-urlmatch', key, url], { cwd: tmpdir(), env: { ...env, GIT_DIR: join(tmpdir(), 'nano-no-such-repo') }, encoding: 'utf8', timeout: 5000 });
     return r.status === 0 ? String(r.stdout).trim() || null : null;
   };
   const caInfo = env.GIT_SSL_CAINFO || read('http.sslcainfo') || HOST_CA_CANDIDATES.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
-  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath') };
+  // The host-approved proxy (git config from a neutral context, else the standard env vars) —
+  // pinned instead of the workspace's, so proxy-only hosts still reach GitHub.
+  const hostProxy = read('http.proxy') || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || null;
+  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath'), hostProxy };
 }
-async function brokeredAgentPush({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, repo = null, logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+async function brokeredAgentPush({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
+  // Local helper git (rev-parse / update-ref / config) runs credential-free with hooks and
+  // other executable repo config pinned off: an agent-planted `reference-transaction` hook
+  // must never run on the host, let alone with GIT_TOKEN.
+  const localEnv = brokerPushEnv(baseEnv);
+  for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN']) delete localEnv[k];
+  const localGit = (args) => runGit(args, { cwd: workspaceDir, env: localEnv, timeoutMs: 5000 });
   let url = _remoteUrl;
   if (!url) {
     if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — no validated repository to push to\n' };
-    url = `https://nano-${randomBytes(8).toString('hex')}@github.com/${repo}.git`;
+    // SSH-provisioned clones (no token) keep their approved SSH transport; otherwise HTTPS with a
+    // per-push nonce username (the target of the per-URL config pins).
+    url = transport === 'ssh' ? `git@github.com:${repo}.git` : `https://nano-${randomBytes(8).toString('hex')}@github.com/${repo}.git`;
   }
+  // Pin each refspec SOURCE to the commit it names NOW, so the tracking ref we record afterwards
+  // is exactly what was sent (an agent commit/rebase during the push can't skew it).
+  const oi = pushArgs.indexOf('origin');
+  const srcSpecs = pushArgs.slice(oi + 1);
+  const shaSpecs = [];
   const tracking = {};
-  const branchesOf = pushArgs.slice(pushArgs.indexOf('origin') + 1).map((sp) => sp.slice(sp.indexOf(':') + 1).replace(/^refs\/heads\//, ''));
-  for (const b of branchesOf) {
-    const r = runGit(['rev-parse', '--verify', '-q', `refs/remotes/origin/${b}`], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+  for (const sp of srcSpecs) {
+    const src = sp.slice(0, sp.indexOf(':')); const dst = sp.slice(sp.indexOf(':') + 1);
+    const r = localGit(['rev-parse', '--verify', '-q', `${src}^{commit}`]);
+    if (r.status !== 0) return { status: 1, stdout: '', stderr: `git (nano broker): refused — cannot resolve '${src}' to a commit\n` };
+    shaSpecs.push({ src, sha: String(r.stdout).trim(), dst, b: dst.replace(/^refs\/heads\//, '') });
+  }
+  for (const { b } of shaSpecs) {
+    const r = localGit(['rev-parse', '--verify', '-q', `refs/remotes/origin/${b}`]);
     tracking[b] = r.status === 0 ? String(r.stdout).trim() : '';
   }
-  const pinned = pinPushArgsToUrl(pushArgs, url, tracking);
-  const ca = _hostCa || (url.startsWith('https://') ? hostGitCa(url, baseEnv) : {});
+  const pinned = pinPushArgsToUrl([...pushArgs.slice(0, oi), 'origin', ...shaSpecs.map((x) => `${x.sha}:${x.dst}`)], url, tracking);
+  const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
   const outcome = await runPushAsync(pushWithAuthRecovery({
     pushArgs: pinned.pushArgs, workspaceDir, gitEnv: brokerPushEnv(baseEnv, brokerPushUrlConfig(url, ca)), token, credentialSource,
     timeoutMs: () => timeoutMs, log: logger, label,
   }), runner);
   const res = outcome.push;
   if (res?.status === 0 && !pinPushArgsDryRun(pinned.pushArgs)) {
-    // Mirror a named-remote push: advance the tracking refs, and record the upstream on -u.
-    for (const sp of pinned.pushArgs.slice(pinned.pushArgs.indexOf(url) + 1)) {
-      const src = sp.slice(0, sp.indexOf(':')); const b = sp.slice(sp.indexOf(':') + 1).replace(/^refs\/heads\//, '');
-      const sha = runGit(['rev-parse', '--verify', '-q', `${src}^{commit}`], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
-      if (sha.status === 0) runGit(['update-ref', `refs/remotes/origin/${b}`, String(sha.stdout).trim()], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+    // Mirror a named-remote push: advance the tracking refs to the SENT sha, and record the upstream on -u.
+    for (const { src, sha, b } of shaSpecs) {
+      localGit(['update-ref', `refs/remotes/origin/${b}`, sha]);
       if (pinned.upstream && /^(HEAD|@|refs\/heads\/.+|[^/].*)$/.test(src)) {
-        const local = src === 'HEAD' || src === '@' ? String(runGit(['symbolic-ref', '-q', '--short', 'HEAD'], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 }).stdout || '').trim() : src.replace(/^refs\/heads\//, '');
+        const local = src === 'HEAD' || src === '@' ? String(localGit(['symbolic-ref', '-q', '--short', 'HEAD']).stdout || '').trim() : src.replace(/^refs\/heads\//, '');
         if (local) {
-          runGit(['config', `branch.${local}.remote`, 'origin'], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
-          runGit(['config', `branch.${local}.merge`, `refs/heads/${b}`], { cwd: workspaceDir, env: baseEnv, timeoutMs: 5000 });
+          localGit(['config', `branch.${local}.remote`, 'origin']);
+          localGit(['config', `branch.${local}.merge`, `refs/heads/${b}`]);
         }
       }
     }
@@ -16398,11 +16453,12 @@ async function workAgent(req, flags, ctx) {
               // implementation finalizeGit uses (credentials stay on the host).
               const pushBrokered = !!(provisioned?.workspaceDir && provisioned.workingBranch && gitPushBrokerEnabled());
               scope.pushAllowed = envelope?.branch?.push !== false;
-              scope.protectedBranches = [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
-                .filter((b) => typeof b === 'string' && b.trim() && b !== provisioned?.workingBranch).map((b) => b.trim()))];
-              if (provisioned?.baseBranch && provisioned.baseBranch === provisioned.workingBranch) scope.protectedBranches.push(provisioned.baseBranch);
+              // Protected/base names stay protected even when they are also the working branch:
+              // the broker then refuses the agent's push and finalizeGit's own policy decides.
+              scope.protectedBranches = brokerProtectedBranches(provisioned, envelope);
               const gitPush = pushBrokered ? ({ pushArgs, signal, repo }) => brokeredAgentPush({
                 pushArgs, signal, repo, workspaceDir: provisioned.workspaceDir,
+                transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
               }) : null;
@@ -27432,6 +27488,9 @@ export {
   runPushSync,
   runPushAsync,
   brokeredAgentPush,
+  brokerProtectedBranches,
+  isSshRemoteUrl,
+  runGitAsyncForPush,
   startGhAuthTokenRefresh,
   GH_AUTH_TOKEN_TTL_MS,
   ghAuthEnv,

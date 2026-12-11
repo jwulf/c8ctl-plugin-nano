@@ -683,6 +683,23 @@ test('issue #441: every other mutation shape is still refused', () => {
   assert.match(noBranch.reason, /no known working branch/);
 });
 
+test('issue #441: whitespace-heavy malformed mutations are rejected in linear time', () => {
+  const ws = ' '.repeat(200000);
+  const docs = [`mutation${ws}!`, `mutation A${ws}!`, `mutation${ws}(${ws}!`, `mutation($id:ID!)${ws}!`, `${ws}mutation${ws}{${ws}!`];
+  for (const doc of docs) {
+    const t = Date.now();
+    assert.equal(parseResolveReviewThread(doc, [{ v: 'query=' + doc }]), null);
+    assert.ok(Date.now() - t < 100, `slow parse (${Date.now() - t}ms)`);
+  }
+  // Below the size cap the regex itself must stay fast too.
+  const small = ' '.repeat(4000);
+  for (const doc of [`mutation${small}!`, `mutation A${small}(${small}!`]) {
+    const t = Date.now();
+    assert.equal(parseResolveReviewThread(doc, []), null);
+    assert.ok(Date.now() - t < 50, `slow parse (${Date.now() - t}ms)`);
+  }
+});
+
 test('issue #441: verifyThreadPr requires the job repository, head repository and branch', () => {
   const pr = { number: 7, headRefName: 'feat/x', isCrossRepository: false, headRepository: { name: 'app' }, headRepositoryOwner: { login: 'acme' }, repository: { nameWithOwner: 'Acme/App' } };
   assert.equal(verifyThreadPr(pr, 'acme/app', ['feat/x']), null);

@@ -423,12 +423,17 @@ function evaluateApi(tokens, scope, ctx) {
 // `resolveReviewThread(input: {threadId: …})` field, and a selection of plain field names and
 // braces only (no arguments, aliases, fragments, directives, strings or comments), so no
 // second top-level mutation can hide in it.
-const RESOLVE_THREAD_RE = /^\s*mutation(?:\s+[A-Za-z_]\w*)?\s*(?:\(\s*\$([A-Za-z_]\w*)\s*:\s*ID!\s*\))?\s*\{\s*resolveReviewThread\s*\(\s*input\s*:\s*\{\s*threadId\s*:\s*(?:"([^"\\]*)"|\$([A-Za-z_]\w*))\s*\}\s*\)\s*(\{[\sA-Za-z0-9_{}]*\})\s*\}\s*$/;
+const RESOLVE_THREAD_RE = /^\s*mutation(?:\s+[A-Za-z_]\w*)?(?:\s*\(\s*\$([A-Za-z_]\w*)\s*:\s*ID!\s*\))?\s*\{\s*resolveReviewThread\s*\(\s*input\s*:\s*\{\s*threadId\s*:\s*(?:"([^"\\]*)"|\$([A-Za-z_]\w*))\s*\}\s*\)\s*(\{[\sA-Za-z0-9_{}]*\})\s*\}\s*$/;
+const RESOLVE_THREAD_MAX_CHARS = 4096;
 const THREAD_ID_RE = /^PRRT_[A-Za-z0-9_-]{1,200}$/;
 
 /** The thread id of a brokerable `resolveReviewThread` mutation (issue #441), or null. `fields` are the -f/-F values. */
 export function parseResolveReviewThread(body, fields) {
-  const m = RESOLVE_THREAD_RE.exec(String(body));
+  // Bound the input: a legitimate resolve mutation is tiny, and capping it keeps any
+  // residual regex backtracking on a hostile body bounded (the parse runs synchronously).
+  const text = String(body);
+  if (text.length > RESOLVE_THREAD_MAX_CHARS) return null;
+  const m = RESOLVE_THREAD_RE.exec(text);
   if (!m) return null;
   const [, declared, literal, used, selection] = m;
   // The selection's braces must balance and only close at its end.

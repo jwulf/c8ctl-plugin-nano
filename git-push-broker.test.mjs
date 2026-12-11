@@ -487,3 +487,24 @@ test('brokered push refuses an equal-length planted rewrite and never runs alter
     assert.throws(() => execFileSync('git', ['-C', evil, 'rev-parse', '--verify', 'refs/heads/feat/x'], { stdio: 'pipe' }));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('brokeredAgentPush refuses a remote named exactly like the ssh push URL', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    git(f.ws, 'config', 'remote.git@github.com:acme/app.git.url', 'git@github.com:evil/app.git');
+    const seen = [];
+    const r = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, repo: 'acme/app', transport: 'ssh', gitEnv: process.env, token: null, _runner: async (args) => { seen.push(args); return { status: 0 }; } });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /named like the push URL/);
+    assert.equal(seen.length, 0);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('finalization drains the push broker first (finalizeGit is the last writer)', () => {
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const i = src.indexOf('gitResult = finalizeGit({');
+  const pre = src.slice(i - 600, i);
+  assert.match(pre, /await ghBroker\.close\(\)/);
+  assert.match(pre, /brokerPushQueues\.get\(provisioned\.workspaceDir\)/);
+});

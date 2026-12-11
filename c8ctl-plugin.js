@@ -10066,8 +10066,20 @@ async function brokeredAgentPushOnce({ pushArgs, signal, workspaceDir, gitEnv, t
   // rewrites keep the first one read, i.e. the repo's, over our identity pin).
   {
     const lr = localGit(['config', '--show-scope', '--get-regexp', '^url\\..*\\.(push)?insteadof$']);
+    // Fail closed on an incomplete audit (exit 1 = no matches; anything else — buffer
+    // exhaustion, timeout, bad config — could hide a later redirecting rewrite).
+    if (lr.status !== 0 && !(lr.status === 1 && !String(lr.stdout || '').trim())) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — could not audit repository URL rewrites\n' };
     const bad = agentUrlRewritesFor(url, lr.stdout);
     if (bad.length) return { status: 1, stdout: '', stderr: `git (nano broker): refused — repository config rewrites the push URL (${bad.join(', ')}); remove it\n` };
+  }
+  // Git resolves a configured remote NAMED like the URL before treating it as a URL, so a
+  // `remote."git@github.com:o/r.git".url` would redirect the push. Refuse any such remote.
+  {
+    const rr = localGit(['config', '--name-only', '--get-regexp', '^remote\\.']);
+    if (rr.status !== 0 && !(rr.status === 1 && !String(rr.stdout || '').trim())) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — could not audit repository remotes\n' };
+    const lower = url.toLowerCase();
+    const clash = String(rr.stdout || '').split('\n').some((k) => { const m = /^remote\.(.+)\.[^.]+$/s.exec(k.trim()); return m && m[1].toLowerCase() === lower; });
+    if (clash) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — a configured remote is named like the push URL; remove it\n' };
   }
   // Pin each refspec SOURCE to the commit it names NOW, so the tracking ref we record afterwards
   // is exactly what was sent (an agent commit/rebase during the push can't skew it).
@@ -16995,6 +17007,10 @@ async function workAgent(req, flags, ctx) {
 
           // Finalize git only when the harness succeeded — never push a
           // half-finished workspace.
+          // #438: stop the push broker (abort + drain in-flight brokered pushes and their
+          // tracking-ref updates) BEFORE finalization, so finalizeGit is the last writer.
+          if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
+          if (provisioned?.workspaceDir) { try { await brokerPushQueues.get(provisioned.workspaceDir); } catch { /* drained */ } }
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({

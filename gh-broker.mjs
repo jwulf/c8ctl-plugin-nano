@@ -422,24 +422,31 @@ function stripApiFlagsForExec(tokens, rawEndpoint, endpoint) {
 export function shimRewriteFiles(argv) {
   const cmd = argv[0];
   const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : [];
-  if (!fileFlags.length) return { argv: [...argv], file: null };
+  if (!fileFlags.length) return { argv: [...argv], file: null, stdin: false };
   const head = cmd === 'api' ? 1 : 2;
   const key = cmd === 'api' ? 'api' : `${cmd} ${argv[1]}`;
   const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
   const out = argv.slice(0, head);
   let file = null;
+  // Every argument that consumes the single stdin stream: a real file (inlined as
+  // stdin), an explicit `-`, or an api `-F k=@-` field. More than one is ambiguous.
+  let consumers = 0;
+  let stdin = false;
   for (const it of items) {
     if (it.flag && fileFlags.includes(it.flag.name) && typeof it.flag.value === 'string') {
-      if (it.flag.value !== '-') {
-        if (file !== null) return { error: 'only one file/stdin argument is supported' };
-        file = it.flag.value;
-      }
+      consumers++;
+      if (it.flag.value === '-') stdin = true;
+      else file = it.flag.value;
       out.push(it.flag.name, '-');
       continue;
     }
+    if (cmd === 'api' && it.flag && (it.flag.name === '-F' || it.flag.name === '--field') && typeof it.flag.value === 'string' && /=@-$/.test(it.flag.value)) {
+      consumers++; stdin = true;
+    }
     out.push(...it.raw);
   }
-  return { argv: out, file };
+  if (consumers > 1) return { error: 'only one file/stdin argument is supported' };
+  return { argv: out, file, stdin: stdin && file === null };
 }
 
 // ── broker server ───────────────────────────────────────────────────────────
@@ -521,7 +528,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     if (closing) { sock.destroy(); return; }
     sockets.add(sock);
     sock.on('close', () => sockets.delete(sock));
-    let buf = ''; let started = false; let callerGone = false;
+    let buf = Buffer.alloc(0); let started = false; let callerGone = false;
     // The request's own credentialed children: killed when the caller disconnects.
     const mine = new Set();
     sock.on('close', () => { callerGone = true; for (const c of mine) { try { c.kill('SIGKILL'); } catch { /* gone */ } } });
@@ -531,12 +538,12 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     sock.on('data', (chunk) => { handle(chunk).catch((e) => { try { finish(2, `gh broker: internal error (${e?.message})`); } catch { /* gone */ } }); });
     const handle = async (chunk) => {
       if (started) return;
-      buf += chunk.toString('utf8');
+      buf = Buffer.concat([buf, chunk]);
       if (buf.length > 8 * 1024 * 1024) { started = true; return finish(2, 'gh broker: request too large'); }
-      const nl = buf.indexOf('\n');
+      const nl = buf.indexOf(0x0a);
       if (nl < 0) return;
       started = true;
-      let req; try { req = JSON.parse(buf.slice(0, nl)); } catch { return finish(2, 'gh broker: malformed request'); }
+      let req; try { req = JSON.parse(buf.subarray(0, nl).toString('utf8')); } catch { return finish(2, 'gh broker: malformed request'); }
       if (!req || typeof req !== 'object' || Array.isArray(req)) return finish(2, 'gh broker: malformed request');
       if (!Array.isArray(req.argv) || req.argv.some((a) => typeof a !== 'string')) return finish(2, 'gh broker: malformed request (argv must be an array of strings)');
       const reqEnv = req.env && typeof req.env === 'object' && !Array.isArray(req.env) ? req.env : {};
@@ -628,14 +635,14 @@ export function verifyPrHead(head, repo, branches) {
 
 function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), own = new Set(), timeoutMs = 30_000 } = {}) {
   return new Promise((res) => {
-    let out = '';
+    const chunks = [];
     let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
     children.add(c); own.add(c);
     const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
     const done = (v) => { clearTimeout(timer); children.delete(c); own.delete(c); res(v); };
-    c.stdout.on('data', (d) => { out += d; });
+    c.stdout.on('data', (d) => { chunks.push(Buffer.from(d)); });
     c.on('error', () => done(null));
-    c.on('close', (code) => { if (code !== 0) return done(null); try { done(JSON.parse(out)); } catch { done(null); } });
+    c.on('close', (code) => { if (code !== 0) return done(null); try { done(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { done(null); } });
   });
 }
 
@@ -679,18 +686,31 @@ export function brokerTokenStripNames({ brokerActive, allowPr = false, authRefNa
   return [...names];
 }
 
+/**
+ * Newline-framed reader over raw socket Buffers: accumulates bytes and decodes
+ * only COMPLETE lines, so a multi-byte UTF-8 character split across chunks is
+ * never corrupted to U+FFFD.
+ */
+export function lineReader() {
+  let buf = Buffer.alloc(0);
+  return (chunk) => {
+    buf = buf.length ? Buffer.concat([buf, chunk]) : Buffer.from(chunk);
+    const lines = [];
+    let i;
+    while ((i = buf.indexOf(0x0a)) >= 0) { lines.push(buf.subarray(0, i).toString('utf8')); buf = buf.subarray(i + 1); }
+    return lines;
+  };
+}
+
 /** Tiny client used by tests and the shim. */
 export function ghBrokerRequest(socketPath, req, { onOut = () => {}, onErr = () => {} } = {}) {
   return new Promise((res, rej) => {
     const s = connect(socketPath);
-    let buf = '';
+    const lines = lineReader();
     s.on('connect', () => s.write(`${JSON.stringify(req)}\n`));
     s.on('error', rej);
     s.on('data', (d) => {
-      buf += d.toString('utf8');
-      let i;
-      while ((i = buf.indexOf('\n')) >= 0) {
-        const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      for (const line of lines(d)) {
         let m; try { m = JSON.parse(line); } catch { continue; }
         if (m.t === 'out') onOut(Buffer.from(m.d, 'base64'));
         else if (m.t === 'err') onErr(Buffer.from(m.d, 'base64'));

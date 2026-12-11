@@ -1,11 +1,12 @@
 // Issue #433: gh broker — policy kernel table tests + end-to-end shim/socket tests.
+import { connect } from 'node:net';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, chmodSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
-import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV, brokerExecEnv, BROKER_EXEC_CWD, ghBrokerRequest, redactArgv } from './gh-broker.mjs';
+import { evaluateGhPolicy, verifyPrHead, shimRewriteFiles, buildGhScope, normalizeRepo, startGhBroker, installGhShim, ghBrokerEnabled, GH_BROKER_SOCKET_ENV, brokerExecEnv, BROKER_EXEC_CWD, ghBrokerRequest, redactArgv, lineReader } from './gh-broker.mjs';
 import { EventEmitter } from 'node:events';
 
 const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', repoUrls: ['acme/lib'], branches: ['feat/x'] });
@@ -239,6 +240,32 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     const piped = await run(['pr', 'comment', '2', '--body-file', '-'], 'piped body');
     assert.match(piped.stdout, /piped body/);
 
+    // A real --body-file path with piped stdin: the FILE is the body; stdin is never substituted.
+    const mixed = await run(['issue', 'comment', '1', '--body-file', body], 'PIPED-SHOULD-NOT-APPEAR');
+    assert.equal(mixed.status, 0, mixed.stderr);
+    assert.match(mixed.stdout, /hello from file/);
+    assert.doesNotMatch(mixed.stdout, /PIPED-SHOULD-NOT-APPEAR/);
+    const twoStdin = await run(['issue', 'comment', '1', '--body-file', body, '-F', '-'], 'x');
+    assert.notEqual(twoStdin.status, 0);
+    assert.match(twoStdin.stderr, /only one file\/stdin argument/);
+
+    // Multi-byte UTF-8 split across chunk boundaries (written byte-by-byte) round-trips byte-exact.
+    const uni = 'Fix — naïve café 日本語 🚀 ü';
+    const reqBytes = Buffer.from(`${JSON.stringify({ argv: ['issue', 'comment', '1', '--body', uni], cwd: ws, stdin: Buffer.from(uni).toString('base64') })}\n`, 'utf8');
+    const respBytes = await new Promise((res, rej) => {
+      const s = connect(sock); const parts = [];
+      s.on('error', rej); s.on('data', (d) => parts.push(d)); s.on('close', () => res(Buffer.concat(parts)));
+      s.on('connect', async () => { for (const byte of reqBytes) { s.write(Buffer.from([byte])); await new Promise((r) => setImmediate(r)); } });
+    });
+    let outBytes = Buffer.alloc(0);
+    const reader = lineReader();
+    for (let i = 0; i < respBytes.length; i++) {
+      for (const line of reader(respBytes.subarray(i, i + 1))) { const m = JSON.parse(line); if (m.t === 'out') outBytes = Buffer.concat([outBytes, Buffer.from(m.d, 'base64')]); }
+    }
+    assert.ok(outBytes.includes(Buffer.from(`argv:issue comment 1 --body ${uni}`, 'utf8')), outBytes.toString('utf8'));
+    assert.ok(outBytes.includes(Buffer.from(uni, 'utf8')));
+    assert.ok(!outBytes.toString('utf8').includes('\uFFFD'));
+
     const fail = await run(['issue', 'view', 'boom']);
     assert.equal(fail.status, 3);
     assert.match(fail.stderr, /bad/);
@@ -261,7 +288,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
 });
 
 test('broker answers malformed frames (null / non-string argv) instead of crashing; close() drops open sockets', { skip: !posix }, async () => {
-  const { connect } = await import('node:net');
+
   const dir = mkdtempSync(join(tmpdir(), 'ghb-'));
   const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, logger: { info() {}, warn() {} }, _spawn: () => { throw new Error('must not spawn'); } });
   const raw = (line) => new Promise((res) => { const s = connect(b.socketPath); let o = ''; s.on('data', (d) => { o += d; }); s.on('close', () => res(o)); s.on('connect', () => s.write(line)); });
@@ -342,12 +369,23 @@ test('verifyPrHead requires the same repository and branch', () => {
 
 test('shim file rewrite is value-aware and handles attached shorthand', () => {
   assert.deepEqual(shimRewriteFiles(['issue', 'comment', '1', '--body', '--body-file', '-R', 'acme/app']),
-    { argv: ['issue', 'comment', '1', '--body', '--body-file', '-R', 'acme/app'], file: null });
-  assert.deepEqual(shimRewriteFiles(['issue', 'comment', '1', '-Fcomment.md']), { argv: ['issue', 'comment', '1', '-F', '-'], file: 'comment.md' });
-  assert.deepEqual(shimRewriteFiles(['pr', 'comment', '1', '--body-file=c.md']), { argv: ['pr', 'comment', '1', '--body-file', '-'], file: 'c.md' });
+    { argv: ['issue', 'comment', '1', '--body', '--body-file', '-R', 'acme/app'], file: null, stdin: false });
+  assert.deepEqual(shimRewriteFiles(['issue', 'comment', '1', '-Fcomment.md']), { argv: ['issue', 'comment', '1', '-F', '-'], file: 'comment.md', stdin: false });
+  assert.deepEqual(shimRewriteFiles(['pr', 'comment', '1', '--body-file=c.md']), { argv: ['pr', 'comment', '1', '--body-file', '-'], file: 'c.md', stdin: false });
   assert.deepEqual(shimRewriteFiles(['api', 'repos/a/b/issues/1/comments', '-F', 'body=x', '--input', 'b.json']),
-    { argv: ['api', 'repos/a/b/issues/1/comments', '-F', 'body=x', '--input', '-'], file: 'b.json' });
+    { argv: ['api', 'repos/a/b/issues/1/comments', '-F', 'body=x', '--input', '-'], file: 'b.json', stdin: false });
   assert.ok(shimRewriteFiles(['pr', 'comment', '1', '-F', 'a', '--body-file', 'b']).error);
+  // Stdin is substituted ONLY for an explicit `-`; a real path never reads stdin,
+  // and more than one stdin consumer (file + `-`, `-` twice, --input + @-) is refused.
+  assert.deepEqual(shimRewriteFiles(['pr', 'comment', '1', '--body-file', '-']), { argv: ['pr', 'comment', '1', '--body-file', '-'], file: null, stdin: true });
+  assert.deepEqual(shimRewriteFiles(['pr', 'comment', '1', '-F', '-']), { argv: ['pr', 'comment', '1', '-F', '-'], file: null, stdin: true });
+  assert.ok(shimRewriteFiles(['pr', 'comment', '1', '--body-file', 'a.md', '-F', '-']).error);
+  assert.ok(shimRewriteFiles(['pr', 'comment', '1', '-F', '-', '--body-file', '-']).error);
+  assert.ok(shimRewriteFiles(['api', 'x', '--input', '-', '-F', 'body=@-']).error);
+  assert.ok(shimRewriteFiles(['api', 'x', '--input', 'b.json', '-F', 'body=@-']).error);
+  assert.equal(shimRewriteFiles(['api', 'x', '-F', 'body=@-']).stdin, true);
+  // A literal `-` that is not a stdin flag value never triggers a stdin read.
+  assert.equal(shimRewriteFiles(['pr', 'comment', '1', '--body', '-']).stdin, false);
   const rewritten = shimRewriteFiles(['issue', 'comment', '1', '-Fcomment.md']).argv;
   assert.equal(pol(rewritten).allow, true);
 });
@@ -433,7 +471,7 @@ test('review round 5: a caller that disconnects during the PR-head lookup gets n
   const sockPath = join(dir, 's.sock');
   const b = await startGhBroker({ socketPath: sockPath, scope, logger: { info() {}, warn() {} }, _spawn: fakeSpawn, _cwdContext: () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
   try {
-    const { connect } = await import('node:net');
+
     const s = connect(sockPath);
     await new Promise((r) => s.on('connect', r));
     s.write(`${JSON.stringify({ argv: ['pr', 'edit', '12', '-t', 'x'], cwd: '/agent/ws' })}\n`);
@@ -515,7 +553,7 @@ test('review round 7: a disconnecting caller kills its gh child; job abort close
   const ac = new AbortController();
   const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, signal: ac.signal, logger: { info() {}, warn() {} }, _spawn: () => mk(), _cwdContext: async () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
   try {
-    const { connect } = await import('node:net');
+
     const s = connect(join(dir, 's.sock'));
     await new Promise((r) => s.once('connect', r));
     s.write(`${JSON.stringify({ argv: ['issue', 'view', '1', '-R', 'acme/app'], cwd: '/agent/ws' })}\n`);
@@ -573,4 +611,12 @@ test('inherited Object.prototype names are never allowlisted (command, subcomman
     ['issue', 'constructor'], ['issue', 'toString'], ['pr', '__proto__'], ['run', 'valueOf'], ['search', 'hasOwnProperty']]) {
     assert.equal(evaluateGhPolicy([...argv, '-R', 'o/r'], scope, {}).allow, false, argv.join(' '));
   }
+});
+
+test('lineReader decodes multi-byte UTF-8 split across chunks byte-exact', () => {
+  const text = 'é—日🚀\nsecond ü\n';
+  const bytes = Buffer.from(text, 'utf8');
+  const r = lineReader(); const got = [];
+  for (const b of bytes) got.push(...r(Buffer.from([b])));
+  assert.deepEqual(got, ['é—日🚀', 'second ü']);
 });

@@ -620,3 +620,16 @@ test('lineReader decodes multi-byte UTF-8 split across chunks byte-exact', () =>
   for (const b of bytes) got.push(...r(Buffer.from([b])));
   assert.deepEqual(got, ['é—日🚀', 'second ü']);
 });
+
+test('comment --delete-last/--edit-last/--create-if-none are refused (operator comments)', () => {
+  for (const c of ['issue', 'pr']) for (const f of ['--delete-last', '--edit-last', '--create-if-none'])
+    assert.equal(pol([c, 'comment', '1', f, '--yes', '-R', 'acme/app']).allow, false, `${c} ${f}`);
+  assert.equal(pol(['issue', 'comment', '1', '-b', 'hi', '-R', 'acme/app']).allow, true);
+});
+
+test('search --comments/--project/--reactions take values (missing operand refused)', () => {
+  for (const k of ['issues', 'prs']) for (const f of ['--comments', '--project', '--reactions']) {
+    assert.equal(pol(['search', k, '--repo', 'acme/app', f]).allow, false, `${k} ${f}`);
+    assert.equal(pol(['search', k, f, '--repo', 'acme/app']).allow, false, `${k} ${f} swallow`);
+  }
+});

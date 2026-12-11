@@ -81,8 +81,8 @@ const VALUE_FLAGS = {
   'run view': ['-a', '--attempt', '-j', '--job'],
   'run list': ['-b', '--branch', '-c', '--commit', '--created', '-e', '--event', '-L', '--limit', '-s', '--status', '-u', '--user', '-w', '--workflow'],
   'run watch': ['-i', '--interval'],
-  'search issues': ['--app', '--assignee', '--author', '--closed', '--commenter', '--created', '--interactions', '--involves', '--label', '--language', '-L', '--limit', '--match', '--mentions', '--milestone', '--order', '--owner', '--reactions', '-R', '--repo', '--sort', '--state', '--team-mentions', '--updated', '--visibility'],
-  'search prs': ['--app', '--assignee', '--author', '-B', '--base', '--checks', '--closed', '--commenter', '--created', '-H', '--head', '--interactions', '--involves', '--label', '--language', '-L', '--limit', '--match', '--mentions', '--merged-at', '--milestone', '--order', '--owner', '-R', '--repo', '--review', '--review-requested', '--reviewed-by', '--sort', '--state', '--team-mentions', '--updated', '--visibility'],
+  'search issues': ['--app', '--assignee', '--author', '--closed', '--commenter', '--created', '--interactions', '--involves', '--label', '--language', '-L', '--limit', '--match', '--mentions', '--milestone', '--comments', '--order', '--owner', '--project', '--reactions', '-R', '--repo', '--sort', '--state', '--team-mentions', '--updated', '--visibility'],
+  'search prs': ['--app', '--assignee', '--author', '-B', '--base', '--checks', '--closed', '--commenter', '--created', '-H', '--head', '--interactions', '--involves', '--label', '--language', '-L', '--limit', '--match', '--mentions', '--merged-at', '--milestone', '--comments', '--order', '--owner', '--project', '--reactions', '-R', '--repo', '--review', '--review-requested', '--reviewed-by', '--sort', '--state', '--team-mentions', '--updated', '--visibility'],
   'search commits': ['--author', '--author-date', '--author-email', '--author-name', '--committer', '--committer-date', '--committer-email', '--committer-name', '--hash', '-L', '--limit', '--order', '--owner', '--parent', '-R', '--repo', '--sort', '--tree', '--visibility'],
   'search code': ['--extension', '--filename', '--language', '-L', '--limit', '--match', '--owner', '-R', '--repo', '--size'],
   api: ['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--input', '--cache', '-p', '--preview'],
@@ -196,6 +196,8 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
   // -w/-e are --web/--editor only where they are boolean (run list: --workflow/--event take values).
   if (hasFlag(flags, '--web', '--editor') || flags.some((f) => (f.name === '-w' || f.name === '-e') && f.value === true)) return deny('interactive/browser flags (--web/--editor) are not available through the broker');
+  // --delete-last/--edit-last act on the AUTHENTICATED user's (the operator's) existing comment.
+  if (sub === 'comment' && hasFlag(flags, '--delete-last', '--edit-last', '--create-if-none')) return deny(`gh ${cmd} comment --delete-last/--edit-last: would modify the operator's existing comments (${SUPERVISOR_OWNS})`);
   const fileRef = hostFileRefs(flags);
   if (fileRef && fileRef.startsWith('JQ:')) return deny(JQ_DENY);
   if (fileRef && fileRef.startsWith('ATTACH:')) return deny(ATTACH_DENY);

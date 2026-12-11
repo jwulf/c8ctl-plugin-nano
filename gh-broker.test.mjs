@@ -74,6 +74,12 @@ const DENY = [
   [['pr', 'create', '--head', 'main', '-t', 't', '-b', 'b'], /not this job's branch/],
   [['pr', 'create', '--head', 'acme:other', '-t', 't', '-b', 'b'], /owner-qualified/],
   [['pr', 'create', '--head', 'other-user:feat/x', '-t', 't', '-b', 'b'], /owner-qualified/],
+  [['pr', 'create', '--head', 'feat/x', '--fill'], /--fill/],
+  [['pr', 'create', '--head', 'feat/x', '-f'], /--fill/],
+  [['pr', 'create', '--head', 'feat/x', '--fill-first'], /--fill/],
+  [['pr', 'create', '--head', 'feat/x', '--fill-verbose', '-t', 't', '-b', 'b'], /--fill/],
+  [['pr', 'create', '--head', 'feat/x', '-t', 't'], /--title and --body/],
+  [['pr', 'create', '--head', 'feat/x', '-b', 'b'], /--title and --body/],
   // review round 1 (#434): value-taking shorts inside clusters
   [['api', 'repos/acme/app/issues/1/comments', '-iFbody=@/etc/passwd'], /@file/],
   [['api', 'repos/acme/app/issues/1/comments', '-iF', 'body=@/etc/passwd'], /@file/],

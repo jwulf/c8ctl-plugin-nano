@@ -248,6 +248,10 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     if (head && head.includes(':')) return deny(`gh pr create: owner-qualified head '${head}' is not brokered (its fork/owner cannot be verified); use the bare branch name`);
     if (!head || !scope.branches.includes(head)) return deny(`gh pr create: head '${head || '(unknown)'}' is not this job's branch (${scope.branches.join(', ')})`);
     if (!heads.length) out = [...out, '--head', head];
+    // The real gh runs from a neutral cwd (BROKER_EXEC_CWD), so it cannot derive a title/body
+    // from local commits: refuse --fill* and require an explicit title and body up front.
+    if (hasFlag(flags, '-f', '--fill', '--fill-first', '--fill-verbose')) return deny('gh pr create: --fill/--fill-first/--fill-verbose are not brokered (the broker cannot read your local commits); pass --title and --body');
+    if (!hasFlag(flags, '-t', '--title') || !hasFlag(flags, '-b', '--body', '-F', '--body-file')) return deny('gh pr create: pass both --title and --body (--body-file) explicitly; defaults computed from local commits are not brokered');
   }
   if (key === 'pr edit') {
     if (scope.branches.length === 0) return deny(`gh pr edit: this job has no known working branch; ${SUPERVISOR_OWNS}`);

@@ -127,6 +127,11 @@ const DENY = [
   [['search', 'issues', 'x'], /--repo/],
   [['search', 'issues', 'x', '--repo', 'other/repo'], /outside/],
   [['search', 'code', 'repo:other/x', '--repo', 'acme/app'], /qualifiers/],
+  [['pr', 'list', '-R', 'acme/app', '-S', 'repo:victim/private'], /qualifiers/],
+  [['pr', 'list', '-R', 'acme/app', '--search', 'x) OR (repo:victim/private'], /grouping/],
+  [['issue', 'list', '-R', 'acme/app', '-S', 'org:victim'], /qualifiers/],
+  [['issue', 'list', '-R', 'acme/app', '--search=x (user:victim)'], /grouping/],
+  [['pr', 'list', '-R', 'acme/app', '-S', '-repo:acme/app'], /qualifiers/],
   [['co', '12'], /allowlist/], // an alias
   [['my-ext'], /allowlist/],
   [['extension', 'install', 'x/y'], /supervisor owns/],

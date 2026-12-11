@@ -153,6 +153,13 @@ function hostFileRefs(flags) {
   return null;
 }
 
+/** Search text that could widen a repo-scoped query (GitHub ORs extra repo qualifiers; grouping escapes gh's wrapping). */
+function searchQueryProblem(queries) {
+  if (queries.some((q) => /[()]/.test(q))) return 'search grouping syntax ( ) is not allowed through the broker';
+  if (queries.some((q) => /(^|[\s"'+-])(repo|org|user|owner):/i.test(q))) return 'search qualifiers repo:/org:/user: are not allowed; use --repo';
+  return null;
+}
+
 /**
  * Pure policy kernel.
  *   argv     — the agent's gh argv (without `gh`)
@@ -194,10 +201,12 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     for (const r of repoVals) { const n = normalizeRepo(String(r)); if (!n || !scope.repos.has(n)) return deny(`repo ${r} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`); }
     if (hasFlag(flags, '--owner')) return deny('gh search --owner widens the scope beyond the job repositories');
     // Grouping syntax can break gh's keyword wrapping and escape the repo restriction.
-    if (positionals.some((p) => /[()]/.test(p))) return deny('search grouping syntax ( ) is not allowed through the broker');
-    if (positionals.some((p) => /(^|\s)(repo|org|user|owner):/i.test(p))) return deny('search qualifiers repo:/org:/user: are not allowed; use --repo');
+    const bad = searchQueryProblem(positionals);
+    if (bad) return deny(bad);
     return { allow: true, kind, reason: `${key} in scope`, repo: normalizeRepo(String(repoVals[0])), argv };
   }
+  // issue/pr list -S/--search reach the same search API: same qualifier/grouping guard.
+  { const bad = searchQueryProblem(flagValues(flags, '-S', '--search').map(String)); if (bad) return deny(bad); }
   const repoVals = flagValues(flags, '-R', '--repo');
   if (repoVals.length > 1) return deny('multiple --repo flags');
   const explicit = repoVals[0] ?? env.GH_REPO;

@@ -93,7 +93,9 @@ export const reconcile = (
   Effect.gen(function* () {
     const keys = yield* reader.searchProcessDefinitionKeys();
     const hash = hashKeys(keys);
-    if (hash === prev.keySetHash) {
+    // "" is the "incomplete/never crawled" sentinel, never a match: an empty key
+    // set also hashes to "" and must still drop stale job types (PR #450 review).
+    if (prev.keySetHash !== "" && hash === prev.keySetHash) {
       return { cache: prev, crawled: false, fetchedKeys: [], failedKeys: [] };
     }
 
@@ -125,6 +127,9 @@ export const reconcile = (
       }
     }
 
+    // Nothing known and nothing fetched: fail the pass so the caller KEEPS its
+    // running subscriptions through an outage instead of publishing [] (PR #450 review).
+    if (error && next.size === 0) return yield* Effect.fail(error);
     const jobTypes = distinctJobTypes(keys, next, scope);
     return {
       cache: { keySetHash: failedKeys.length === 0 ? hash : "", leavesByKey: next, jobTypes },

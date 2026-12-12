@@ -2510,6 +2510,14 @@ function purgeData() {
     rmSync(dir, { recursive: true, force: true });
     logger.info(`Purged engine data: ${dir}`);
   }
+  purgeXmlCache();
+}
+
+// A data reset lets the engine re-mint definition keys from zero, so the
+// URL+key-keyed XML cache (issue #445) must go with the data (PR #450 review).
+function purgeXmlCache() {
+  const dir = join(getStateHome(), 'xml-cache');
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* fail open */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -2873,6 +2881,7 @@ function cleanCluster(req) {
     logger.info(`Removed engine data: ${dataDir}`);
     removed++;
   }
+  purgeXmlCache();
   if (existsSync(logDir)) {
     rmSync(logDir, { recursive: true, force: true });
     logger.info(`Removed logs: ${logDir}`);
@@ -5627,23 +5636,34 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {}) {
 // agent leaves, and return the distinct job types in first-occurrence order. An
 // optional `scope` narrows to one app/network — kept only when the leaf's
 // `bpmn:process` id equals or is prefixed by the scope string.
-async function readDeployedAgentJobTypes(reader, { scope = '', protocol, concurrency = DEFAULT_XML_FETCH_CONCURRENCY, signal, onPartial } = {}) {
+async function readDeployedAgentJobTypes(reader, { scope = '', protocol, concurrency = DEFAULT_XML_FETCH_CONCURRENCY, signal, onPartial, collected } = {}) {
   const { demand } = await import('./agentic.mjs');
   const keys = await reader.searchProcessDefinitionKeys();
   // Issue #445: fetch with bounded concurrency and keep partial progress — one
   // failed fetch no longer throws away every other definition (the disk XML cache
   // behind the default reader keeps what was fetched for the next pass too).
-  const settled = await mapSettledBounded(keys, concurrency, (key) => reader.getProcessDefinitionXml(key), { signal });
+  // `collected` (optional) receives each XML as it lands, so a caller whose
+  // deadline expires mid-crawl can still use what completed (PR #450 review).
+  if (collected) collected.total = keys.length;
+  const settled = await mapSettledBounded(keys, concurrency, async (key) => {
+    const xml = await reader.getProcessDefinitionXml(key);
+    if (collected) collected.xmls.push(xml);
+    return xml;
+  }, { signal });
   const failed = settled.filter((r) => r.status === 'rejected');
   if (failed.length > 0 && failed.length === settled.length) throw failed[0].reason;
   if (failed.length > 0 && typeof onPartial === 'function') {
     onPartial({ failed: failed.length, total: keys.length, error: failed[0].reason });
   }
+  return agentJobTypesFromXmls(settled.filter((r) => r.status === 'fulfilled').map((r) => r.value), { scope, protocol, demand });
+}
+
+// Distinct agent job types (first-occurrence order) across BPMN XML documents.
+function agentJobTypesFromXmls(xmls, { scope = '', protocol, demand }) {
   const seen = new Set();
   const out = [];
-  for (const r of settled) {
-    if (r.status !== 'fulfilled') continue;
-    for (const leaf of scanAgentTaskLeaves(r.value, demand.scanTaskDefinitions, { protocol })) {
+  for (const xml of xmls) {
+    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol })) {
       if (scope && !(leaf.process === scope || leaf.process.startsWith(scope))) continue;
       if (seen.has(leaf.taskType)) continue;
       seen.add(leaf.taskType);
@@ -5965,11 +5985,12 @@ async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl
   // retrying fetch never keeps attempting in the background past the deadline
   // and overlaps the next crawl (PR #324 review).
   const controller = new AbortController();
+  const collected = { xmls: [], total: 0 };
   const read = (async () => {
     const reader = readerFactory
       ? await readerFactory({ signal: controller.signal })
       : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal, xmlCacheRoot });
-    return readDeployedAgentJobTypes(reader, { scope, protocol, signal: controller.signal, onPartial });
+    return readDeployedAgentJobTypes(reader, { scope, protocol, signal: controller.signal, onPartial, collected });
   })();
   if (!(timeoutMs > 0)) return read;
   read.catch(() => {}); // a post-timeout abort rejection is expected, not unhandled
@@ -5983,6 +6004,16 @@ async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl
   });
   try {
     return await Promise.race([read, timeout]);
+  } catch (err) {
+    // Deadline hit mid-crawl: keep the definitions that DID land (a cold cache
+    // over a slow link can need minutes) instead of discarding them; the rest
+    // were aborted above and the reconcile fetches them (PR #450 review).
+    if (!controller.signal.aborted || collected.xmls.length === 0) throw err;
+    const { demand } = await import('./agentic.mjs');
+    if (typeof onPartial === 'function') {
+      onPartial({ failed: collected.total - collected.xmls.length, total: collected.total, error: err });
+    }
+    return agentJobTypesFromXmls(collected.xmls, { scope, protocol, demand });
   } finally {
     clearTimeout(timer);
   }

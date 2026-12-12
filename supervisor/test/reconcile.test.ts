@@ -114,3 +114,21 @@ test("a partial pass publishes the job types it could derive and reports the fai
   assert.equal(res.cache.jobTypes.length, 5);
   assert.ok(res.error instanceof SupervisorError);
 });
+
+test("an empty key set after a partial pass drops the stale job types (\"\" sentinel never short-circuits)", async () => {
+  const { reader } = lossyReader(10, 2);
+  const partial = await Effect.runPromise(reconcile(reader, scan, emptyCache, "", 1));
+  assert.ok(partial.cache.jobTypes.length > 0);
+  const empty: ReconcileReader = {
+    searchProcessDefinitionKeys: () => Effect.succeed([]),
+    getProcessDefinitionXml: () => Effect.fail(new SupervisorError("unused")),
+  };
+  const res = await Effect.runPromise(reconcile(empty, scan, partial.cache));
+  assert.deepEqual(res.cache.jobTypes, []);
+});
+
+test("every fetch failing with nothing cached FAILS the pass (keeps running subscriptions)", async () => {
+  const { reader } = lossyReader(4, 1);
+  const exit = await Effect.runPromiseExit(reconcile(reader, scan, emptyCache, "", 2));
+  assert.equal(exit._tag, "Failure");
+});

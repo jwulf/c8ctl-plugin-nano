@@ -123,3 +123,25 @@ test('NANO_XML_CACHE=off disables the disk cache', () => {
   assert.equal(defaultXmlCacheRoot({ NANO_XML_CACHE: 'off' }), null);
   assert.match(defaultXmlCacheRoot({}), /xml-cache$/);
 });
+
+test('cache dir keeps URL path case (only scheme/host fold)', () => {
+  assert.notEqual(xmlCacheDirFor('/r', 'https://h/Engine/v2'), xmlCacheDirFor('/r', 'https://h/engine/v2'));
+  assert.equal(xmlCacheDirFor('/r', 'HTTPS://H/engine/v2/'), xmlCacheDirFor('/r', 'https://h/engine/v2'));
+});
+
+test('resolveAutoJobTypes keeps completed discoveries when the startup deadline expires', async () => {
+  let n = 0;
+  const reader = {
+    async searchProcessDefinitionKeys() { return ['1', '2', '3']; },
+    getProcessDefinitionXml(key, signal) {
+      n += 1;
+      if (key === '1') return Promise.resolve(model('p1', 'senior:fast'));
+      return new Promise(() => {}); // stalls past the deadline
+    },
+  };
+  let partial;
+  const types = await resolveAutoJobTypes({ readerFactory: () => reader, timeoutMs: 50, onPartial: (p) => { partial = p; } });
+  assert.deepEqual(types, ['senior:fast']);
+  assert.equal(partial.total, 3);
+  assert.equal(partial.failed, 2);
+});

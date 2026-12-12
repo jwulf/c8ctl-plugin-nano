@@ -214,7 +214,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the supervisor reconcile caches only scanned leaves (`leavesByKey`, no XML in the heap),
   publishes the partial job types, and leaves `keySetHash` unset so the next pass fetches
   only the missing keys. The startup read (`resolveAutoJobTypes`) uses the same disk cache
-  and returns partial types (`onPartial`); it throws only when every fetch fails. Tests:
+  and returns partial types (`onPartial`); it throws only when every fetch fails, and on its deadline returns the job types of the XML that already landed. The cache key folds only scheme/host case; `nano clean`/`stop --purge` delete it (a data reset re-mints keys). A reconcile pass with every fetch failed and nothing cached FAILS (keeps the running set); `keySetHash` "" never short-circuits. Tests:
   `xml-cache.test.mjs`, `supervisor/test/reconcile.test.ts`.
 - **Resume on re-activation (issue #239, `agent-resume.mjs`).** A re-activated
   agent job **resumes from the prior agent's state** instead of cold-rerunning, so

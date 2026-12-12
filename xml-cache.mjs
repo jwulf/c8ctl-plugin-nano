@@ -16,7 +16,14 @@ export const DEFAULT_XML_FETCH_CONCURRENCY = 8;
 
 /** The per-engine cache directory: `<root>/<sha256(engineUrl)[0..16]>`. */
 export function xmlCacheDirFor(root, engineUrl) {
-  const norm = String(engineUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+  // Only scheme + host are case-insensitive; the path/query keep their case so
+  // engines mounted at /Engine and /engine never share a cache (PR #450 review).
+  const raw = String(engineUrl || '').trim().replace(/\/+$/, '');
+  let norm = raw;
+  try {
+    const u = new URL(raw);
+    norm = `${u.protocol}//${u.host}${u.pathname.replace(/\/+$/, '')}${u.search}`;
+  } catch { /* not a URL: hash it verbatim */ }
   return join(root, createHash('sha256').update(norm).digest('hex').slice(0, 16));
 }
 

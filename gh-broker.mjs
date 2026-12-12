@@ -475,11 +475,19 @@ export async function pushWorktreeOf(cwd, pushRoots, _gitOut = gitOut) {
 }
 
 /** The single repo every configured `origin` push destination normalizes to, else null (mixed/none). */
-export async function originPushRepo(cwd, _gitOut = gitOut) {
-  const urls = String(await _gitOut(cwd, ['remote', 'get-url', '--push', '--all', 'origin'])).split('\n').map((u) => u.trim()).filter(Boolean);
+export async function originPushRepo(cwd, _gitOut = gitOut, remote = 'origin') {
+  const urls = String(await _gitOut(cwd, ['remote', 'get-url', '--push', '--all', remote])).split('\n').map((u) => u.trim()).filter(Boolean);
   if (!urls.length) return null;
   const repos = new Set(urls.map((u) => normalizeRepo(u)));
   return repos.size === 1 && !repos.has(null) && !repos.has(undefined) ? [...repos][0] : null;
+}
+
+/** { remoteName → single github.com repo of every push URL | null } for every configured remote (bounded). */
+export async function remotePushRepos(cwd, _gitOut = gitOut) {
+  const names = String(await _gitOut(cwd, ['remote'])).split('\n').map((n) => n.trim()).filter(Boolean).slice(0, 32);
+  const out = {};
+  for (const n of names) out[n] = await originPushRepo(cwd, _gitOut, n);
+  return out;
 }
 
 export const CWD_CONTEXT_DEADLINE_MS = 5000;
@@ -571,16 +579,16 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       // root's own git top level (a nested checkout/linked worktree is refused), and EVERY
       // configured origin destination (url + all pushurls) must be the job's repository.
       const ctxCwd = pctx.cwd ? await pushWorktreeOf(pctx.cwd, pushRoots || roots) : null;
-      const originRepo = ctxCwd ? await originPushRepo(ctxCwd) : null;
+      const remoteRepos = ctxCwd ? await remotePushRepos(ctxCwd) : {};
       if (closing) return finish(1, 'git (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
-      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, originRepo });
+      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, remoteRepos });
       if (!decision.allow) {
         const reason = redactText(decision.reason, secretVals);
         logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — ${reason}`);
         return finish(1, `git (nano broker): refused — ${reason}`);
       }
-      logger.info?.(`${tag} ALLOW(git-push ${scope.primary} ${decision.branches.join(',')}) git ${redactArgv(argv, secretVals)}`);
+      logger.info?.(`${tag} ALLOW(git-push ${decision.repo} ${decision.branches.join(',')}) git ${redactArgv(argv, secretVals)}`);
       const ac = new AbortController();
       const kill = () => ac.abort();
       sock.on('close', kill);
@@ -588,7 +596,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const timer = setTimeout(kill, timeoutMs);
       let r;
       pushAborts.add(kill);
-      const p = Promise.resolve().then(() => gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, repo: scope.primary, signal: ac.signal }));
+      const p = Promise.resolve().then(() => gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, repo: decision.repo, trackingRemote: decision.trackingRemote, signal: ac.signal }));
       activePushes.add(p);
       try { r = await p; }
       catch (e) { r = { status: 1, stdout: '', stderr: `git push failed (${e?.message})` }; }
@@ -811,105 +819,120 @@ export function brokerSetupBlocked({ scope, jobTmpPath, resultDir } = {}) {
 //
 // The same per-job socket also brokers `git push`: a credential-less `git` shim on
 // the harness PATH runs every subcommand through the REAL git unchanged, except
-// `push`, which it forwards (argv + cwd) to the worker. `evaluatePushPolicy` (pure)
-// decides; an allowed push runs ON THE HOST in the job worktree through the same
+// `push`, which it forwards (argv + cwd) to the worker. `evaluatePushPolicy` (pure,
+// pass-through deny-list per issue #449) decides; an allowed push runs ON THE HOST in the job worktree through the same
 // push implementation finalizeGit uses (askpass + token, no credential helper, the
 // fresh-token retry) — the token never enters the sandbox.
 
 export const GIT_PUSH_REQUEST = 'git-push';
-const PUSH_BOOL_OK = new Set(['-u', '--set-upstream', '-q', '--quiet', '-v', '--verbose', '--progress', '--no-progress', '-n', '--dry-run', '--porcelain', '--atomic', '--no-atomic', '--no-force-if-includes', '--no-verify', '--verify', '--no-signed', '--no-follow-tags', '--no-tags', '--ipv4', '--ipv6', '-4', '-6', '--force-with-lease']);
+// Pass-through push policy (issue #449, operator scope change on PR 440): the broker keeps the
+// credential on the host; it does NOT restrict what the agent pushes. GitHub branch protection
+// guards protected branches. Only credential-exfiltration / host-code-execution vectors and
+// non-github.com destinations are refused.
 const PUSH_DENY = {
-  '-f': 'plain --force is not allowed (use --force-with-lease on your own branch)',
-  '--force': 'plain --force is not allowed (use --force-with-lease on your own branch)',
-  '-d': 'deleting remote refs is not allowed', '--delete': 'deleting remote refs is not allowed',
-  '--prune': 'pruning remote refs is not allowed',
-  '--mirror': '--mirror is not allowed', '--all': '--all is not allowed', '--branches': '--branches is not allowed',
-  '--tags': 'pushing tags is not allowed', '--follow-tags': 'pushing tags is not allowed',
-  '-o': 'push options are not allowed', '--push-option': 'push options are not allowed',
-  '--receive-pack': '--receive-pack is not allowed', '--exec': '--exec is not allowed', '--repo': '--repo is not allowed',
-  '--signed': 'signed pushes are not available through the broker', '--recurse-submodules': 'pushing submodules is not allowed',
+  '--receive-pack': '--receive-pack runs a program and is not allowed',
+  '--exec': '--exec runs a program and is not allowed',
+  // These would run host programs from agent-writable config (gpg.program, submodule remotes).
+  '--signed': 'signed pushes would run a host signing program from repository config; not available through the broker',
 };
-const SHORT_OK = new Set(['u', 'q', 'v', 'n', '4', '6']);
-
-/** `refs/heads/x` / `heads/x` / `x` → `x`; null for any other ref namespace or an invalid name. */
-function headBranch(ref) {
-  let r = String(ref);
-  if (r.startsWith('refs/')) { if (!r.startsWith('refs/heads/')) return null; r = r.slice('refs/heads/'.length); }
-  if (!r || r.startsWith('-') || /[\s~^:?*[\\]|\.\.|@\{|\/\/|^\/|\/$|\.lock$|^\.|\/\./.test(r)) return null;
-  return r;
+const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo']);
+/** `-c` keys an agent may never override on a credentialed push. */
+export function dangerousGitConfigKey(key) {
+  const k = String(key).toLowerCase();
+  return k === 'core.sshcommand' || k.startsWith('credential.') || /\.helper$/.test(k) || /^url\..*\.(push)?insteadof$/.test(k);
 }
+const isUrlRemote = (r) => /^[a-z][a-z0-9+.-]*:\/\//i.test(r) || /^[^/@:]+@[^/:]+:/.test(r) || r.includes('/') || r.startsWith('.');
 
 /**
- * Pure push policy. argv = git argv (`push …`, as the shim received it after `-C` handling);
- * scope = { primary, branches, protectedBranches, pushAllowed }; ctx = { cwd (null when the
- * cwd is outside the job workspace), cwdBranch, originRepo (normalized push URL of `origin`) }.
- * Returns { allow, reason, kind: 'git-push', pushArgs (what the host push runs, after `push`),
- * branches (destination branches) }.
+ * Pure push policy. argv = git argv (`[-c k=v …] push …`, after the shim's `-C` handling);
+ * scope = { pushAllowed }; ctx = { cwd (null when outside the job workspace), cwdBranch,
+ * originRepo, remoteRepos ({ name → normalized github.com repo | null }) }.
+ * Returns { allow, reason, kind, pushArgs (after `push`; the remote is the `origin` placeholder,
+ * pinned to the validated URL by the host transport), branches (head destinations), repo
+ * (target owner/name on github.com), trackingRemote (configured remote name, or null for a URL) }.
  */
 export function evaluatePushPolicy(argv, scope, ctx = {}) {
   const deny = (reason) => ({ allow: false, kind: GIT_PUSH_REQUEST, reason });
-  if (!Array.isArray(argv) || argv[0] !== 'push') return deny(argv?.[0]?.startsWith?.('-') ? 'git global options are not supported on a brokered push (use `cd` instead of -C/-c)' : 'only `git push` is brokered');
+  if (!Array.isArray(argv)) return deny('only `git push` is brokered');
+  let i0 = 0;
+  while (argv[i0] === '-c' || (typeof argv[i0] === 'string' && argv[i0].startsWith('-c') && argv[i0].length > 2 && !argv[i0].startsWith('--'))) {
+    const kv = argv[i0] === '-c' ? argv[i0 + 1] : argv[i0].slice(2);
+    if (typeof kv !== 'string') return deny('-c needs a key=value');
+    const key = kv.includes('=') ? kv.slice(0, kv.indexOf('=')) : kv;
+    if (dangerousGitConfigKey(key)) return deny(`-c ${key} is not allowed (credential / ssh-command / URL-rewrite overrides are refused)`);
+    i0 += argv[i0] === '-c' ? 2 : 1; // harmless overrides are dropped: the host push pins its own config
+  }
+  if (argv[i0] !== 'push') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered push (use \`cd\` instead)` : 'only `git push` is brokered');
   if (!scope || scope.pushAllowed === false) return deny('this task does not allow pushing (branch.push=false)');
-  const branches = Array.isArray(scope.branches) ? scope.branches.filter(Boolean) : [];
-  if (!branches.length) return deny('this job has no working branch to push');
   if (!ctx.cwd) return deny('the current directory is outside the job workspace');
-  const protectedSet = new Set((scope.protectedBranches || []).filter(Boolean));
-  const flags = []; const pos = []; let lease = false;
-  for (let i = 1; i < argv.length; i++) {
+  const flags = []; const pos = []; let del = false; let repoOpt = null; let bulk = false;
+  for (let i = i0 + 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
     if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
     const name = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
+    if (name.startsWith('--receive-pack') || name.startsWith('--exec')) return deny(PUSH_DENY[name.startsWith('--exec') ? '--exec' : '--receive-pack']);
     if (PUSH_DENY[name]) return deny(PUSH_DENY[name]);
-    if (name.startsWith('--receive-pack') || name.startsWith('--exec')) return deny(PUSH_DENY['--exec']);
-    if (name === '--force-with-lease') {
-      if (a.includes('=')) {
-        const v = a.slice(a.indexOf('=') + 1);
-        const ref = v.includes(':') ? v.slice(0, v.indexOf(':')) : v;
-        const b = headBranch(ref);
-        if (!b || !branches.includes(b)) return deny(`--force-with-lease may only name this job's branch (${branches.join(', ')})`);
+    if (name === '--recurse-submodules' && a !== '--recurse-submodules=no') return deny('pushing submodules is not available through the broker (it would push other repositories); use --recurse-submodules=no');
+    if (name === '--repo') { repoOpt = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i]; if (repoOpt == null) return deny('--repo needs a value'); continue; }
+    if (name === '-d' || name === '--delete') { del = true; continue; }
+    if (['--all', '--branches', '--mirror', '--tags'].includes(name)) bulk = true;
+    if (PUSH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); flags.push(a, argv[++i]); continue; }
+    if (!a.startsWith('--')) {
+      // short cluster: -d is turned into delete refspecs; -o takes a value; the rest pass through
+      let rest = '';
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j];
+        if (ch === 'd') { del = true; continue; }
+        if (ch === 'o') { const v = a.slice(j + 1) || argv[++i]; if (v == null) return deny('-o needs a value'); flags.push('-o', v); break; }
+        rest += ch;
       }
-      lease = true; flags.push(a); continue;
-    }
-    if (a.startsWith('--')) { if (PUSH_BOOL_OK.has(a)) { flags.push(a); continue; } return deny(`option ${name} is not available through the broker`); }
-    // short cluster (-uq…)
-    for (const ch of a.slice(1)) {
-      if (PUSH_DENY[`-${ch}`]) return deny(PUSH_DENY[`-${ch}`]);
-      if (!SHORT_OK.has(ch)) return deny(`option -${ch} is not available through the broker`);
+      if (rest) flags.push(`-${rest}`);
+      continue;
     }
     flags.push(a);
   }
-  const remote = pos.length ? pos[0] : 'origin';
-  if (remote !== 'origin') return deny(`only the 'origin' remote may be pushed to (got '${remote}'); URLs and other remotes are refused`);
-  if (!ctx.originRepo || !scope.primary || ctx.originRepo !== scope.primary) return deny(`remote 'origin' is not this job's working repository${scope.primary ? ` (${scope.primary})` : ''}`);
-  let specs = pos.slice(1);
-  if (!specs.length) {
+  const remote = repoOpt ?? (pos.length ? pos.shift() : 'origin');
+  let repo; let trackingRemote = null;
+  if (isUrlRemote(remote)) {
+    repo = normalizeRepo(remote);
+    if (!repo) return deny(`'${remote}' is not a github.com repository URL; only github.com destinations are brokered`);
+  } else {
+    const repos = ctx.remoteRepos || { origin: ctx.originRepo ?? null };
+    if (!Object.prototype.hasOwnProperty.call(repos, remote)) return deny(`no remote named '${remote}'`);
+    repo = repos[remote];
+    if (!repo) return deny(`remote '${remote}' does not point (every push URL) at a single github.com repository`);
+    trackingRemote = remote;
+  }
+  let specs = pos;
+  if (!specs.length && !bulk) {
+    if (del) return deny('--delete needs a ref to delete');
     if (!ctx.cwdBranch) return deny('no refspec given and HEAD is detached; push explicitly: git push origin HEAD:refs/heads/<branch>');
     specs = [`refs/heads/${ctx.cwdBranch}`];
   }
-  const out = []; const dsts = [];
-  for (const spec of specs) {
-    if (spec.startsWith('+')) return deny(`forced refspec '${spec}' is not allowed (use --force-with-lease)`);
-    if (spec.includes('*')) return deny(`wildcard refspec '${spec}' is not allowed`);
+  const out = []; const dsts = []; const heads = [];
+  for (const raw of specs) {
+    if (del) { if (raw.includes(':')) return deny(`invalid ref to delete '${raw}'`); out.push(`:${raw}`); dsts.push(raw); continue; }
+    const force = raw.startsWith('+');
+    const spec = force ? raw.slice(1) : raw;
     let src; let dst;
     const c = spec.indexOf(':');
     if (c >= 0) { src = spec.slice(0, c); dst = spec.slice(c + 1); } else { src = spec; dst = spec; }
-    if (!src) return deny(`refspec '${spec}' deletes a remote ref; deleting is not allowed`);
-    if (src.startsWith('-')) return deny(`invalid refspec '${spec}'`);
+    if (src.startsWith('-') || dst.startsWith('-') || !dst) return deny(`invalid refspec '${raw}'`);
     if (c < 0 && (src === 'HEAD' || src === '@')) {
       if (!ctx.cwdBranch) return deny('HEAD is detached; push explicitly: git push origin HEAD:refs/heads/<branch>');
-      dst = ctx.cwdBranch;
-    }
-    if (dst.startsWith('refs/') && !dst.startsWith('refs/heads/')) return deny(`only branches may be pushed (refused '${dst}')`);
-    const b = headBranch(dst);
-    if (!b) return deny(`invalid destination ref '${dst}'`);
-    if (protectedSet.has(b)) return deny(`'${b}' is a protected/base branch; push only to this job's branch (${branches.join(', ')})`);
-    if (!branches.includes(b)) return deny(`'${b}' is not this job's branch (${branches.join(', ')})`);
-    // Each destination at most once: bounds broker-side preparation by the authorized branch count.
-    if (dsts.includes(b)) return deny(`destination '${b}' is repeated; push each branch once`);
-    out.push(`${src}:refs/heads/${b}`); dsts.push(b);
+      dst = `refs/heads/${ctx.cwdBranch}`;
+    } else if ((src === 'HEAD' || src === '@') && !dst.startsWith('refs/')) dst = `refs/heads/${dst}`;
+    else if (c < 0 && src.startsWith('refs/')) dst = src;
+    // Each destination at most once: bounds broker-side preparation.
+    const key = dst.startsWith('refs/') ? dst : `refs/heads/${dst}`;
+    if (dsts.some((d) => (d.startsWith('refs/') ? d : `refs/heads/${d}`) === key)) return deny(`destination '${dst}' is repeated; push each ref once`);
+    out.push(`${force ? '+' : ''}${src}:${dst}`); dsts.push(dst);
+    const b = dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : (dst.startsWith('refs/') ? null : dst);
+    if (b) heads.push(b);
   }
-  return { allow: true, kind: GIT_PUSH_REQUEST, reason: lease ? 'force-with-lease on the job branch' : 'job branch', pushArgs: [...flags, 'origin', ...out], branches: dsts };
+  if (del) for (const d of dsts) { const b = d.replace(/^refs\/heads\//, ''); if (!d.startsWith('refs/') || d.startsWith('refs/heads/')) heads.push(b); }
+  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: [...flags, 'origin', ...out], branches: heads, repo, trackingRemote };
 }
 
 /** Find the real `git` on PATH (never inside `excludeDir`, so the shim can't recurse). */
@@ -1041,7 +1064,8 @@ export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
     flags.push(f);
   }
   const specs = pushArgs.slice(i + 1);
-  const branches = specs.map((s) => s.slice(s.indexOf(':') + 1).replace(/^refs\/heads\//, ''));
+  // Leases are pinned for branch destinations only (a delete/tag/other ref has no tracking ref).
+  const branches = specs.map((s) => s.slice(s.indexOf(':') + 1)).filter((d) => d.startsWith('refs/heads/')).map((d) => d.slice('refs/heads/'.length));
   if (lease) {
     const named = [...leased].filter((b) => b.startsWith('?')).map((b) => b.slice(1));
     for (const b of (named.length ? named : branches)) {

@@ -10046,7 +10046,7 @@ function brokeredAgentPush(opts) {
   tail.then(() => { if (brokerPushQueues.get(key) === tail) brokerPushQueues.delete(key); });
   return run;
 }
-async function brokeredAgentPushOnce({ pushArgs, signal, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origin', workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   // Local helper git (rev-parse / update-ref / config) runs credential-free with hooks and
@@ -10082,13 +10082,22 @@ async function brokeredAgentPushOnce({ pushArgs, signal, workspaceDir, gitEnv, t
     if (clash) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — a configured remote is named like the push URL; remove it\n' };
   }
   // Pin each refspec SOURCE to the commit it names NOW, so the tracking ref we record afterwards
-  // is exactly what was sent (an agent commit/rebase during the push can't skew it).
+  // is exactly what was sent (an agent commit/rebase during the push can't skew it). Deletes
+  // (`:dst`) and wildcard specs pass through unchanged; `+` (force) is preserved.
   const oi = pushArgs.indexOf('origin');
   const srcSpecs = pushArgs.slice(oi + 1);
   const shaSpecs = [];
   const tracking = {};
-  for (const sp of srcSpecs) {
-    let src = sp.slice(0, sp.indexOf(':')); const dst = sp.slice(sp.indexOf(':') + 1);
+  for (const raw of srcSpecs) {
+    const force = raw.startsWith('+') ? '+' : '';
+    const sp = force ? raw.slice(1) : raw;
+    let src = sp.slice(0, sp.indexOf(':')); let dst = sp.slice(sp.indexOf(':') + 1);
+    if (!src && !sp.includes('*')) {
+      // Delete: an unqualified destination is the branch of that name (delete a tag via refs/tags/<t>).
+      if (!dst.startsWith('refs/')) dst = `refs/heads/${dst}`;
+      shaSpecs.push({ spec: `${force}:${dst}`, src: null, sha: null, dst, b: null }); continue;
+    }
+    if (sp.includes('*')) { shaSpecs.push({ spec: raw, src: null, sha: null, dst: '', b: null }); continue; }
     // Resolve a short source the way `git push` does (refs/<x>, tags, heads, remotes) and refuse
     // an ambiguous one, instead of letting rev-parse silently pick (e.g.) a same-named tag.
     if (!/^(HEAD|@)$/.test(src) && !src.startsWith('refs/') && !/^[0-9a-f]{40,64}$/i.test(src)) {
@@ -10097,15 +10106,20 @@ async function brokeredAgentPushOnce({ pushArgs, signal, workspaceDir, gitEnv, t
       if (hits.length > 1) return { status: 1, stdout: '', stderr: `git (nano broker): refused — source '${src}' is ambiguous (${hits.join(', ')}); qualify it, e.g. refs/heads/${src}\n` };
       if (hits.length === 1) src = hits[0];
     }
-    const r = localGit(['rev-parse', '--verify', '-q', `${src}^{commit}`]);
-    if (r.status !== 0) return { status: 1, stdout: '', stderr: `git (nano broker): refused — cannot resolve '${src}' to a commit\n` };
-    shaSpecs.push({ src, sha: String(r.stdout).trim(), dst, b: dst.replace(/^refs\/heads\//, '') });
+    const isTag = src.startsWith('refs/tags/');
+    const r = localGit(['rev-parse', '--verify', '-q', isTag ? src : `${src}^{commit}`]);
+    if (r.status !== 0) return { status: 1, stdout: '', stderr: `git (nano broker): refused — cannot resolve '${src}'\n` };
+    // An unqualified destination is qualified the way git would for the source kind.
+    if (!dst.startsWith('refs/')) dst = `${isTag ? 'refs/tags/' : 'refs/heads/'}${dst}`;
+    const sha = String(r.stdout).trim();
+    shaSpecs.push({ spec: `${force}${sha}:${dst}`, src, sha, dst, b: dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : null });
   }
   for (const { b } of shaSpecs) {
-    const r = localGit(['rev-parse', '--verify', '-q', `refs/remotes/origin/${b}`]);
+    if (!b || !trackingRemote) continue;
+    const r = localGit(['rev-parse', '--verify', '-q', `refs/remotes/${trackingRemote}/${b}`]);
     tracking[b] = r.status === 0 ? String(r.stdout).trim() : '';
   }
-  const pinned = pinPushArgsToUrl([...pushArgs.slice(0, oi), 'origin', ...shaSpecs.map((x) => `${x.sha}:${x.dst}`)], url, tracking);
+  const pinned = pinPushArgsToUrl([...pushArgs.slice(0, oi), 'origin', ...shaSpecs.map((x) => x.spec)], url, tracking);
   const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
   const outcome = await runPushAsync(pushWithAuthRecovery({
     pushArgs: pinned.pushArgs, workspaceDir, gitEnv: brokerPushEnv(baseEnv, brokerPushUrlConfig(url, ca)), token, credentialSource,
@@ -10113,13 +10127,18 @@ async function brokeredAgentPushOnce({ pushArgs, signal, workspaceDir, gitEnv, t
   }), runner);
   const res = outcome.push;
   if (res?.status === 0 && !pinPushArgsDryRun(pinned.pushArgs)) {
-    // Mirror a named-remote push: advance the tracking refs to the SENT sha, and record the upstream on -u.
-    for (const { src, sha, b } of shaSpecs) {
-      localGit(['update-ref', `refs/remotes/origin/${b}`, sha]);
+    // Mirror a named-remote push: advance the tracking refs to the SENT sha (drop them for a
+    // deleted branch), and record the upstream on -u. A push to a bare URL has no tracking remote.
+    for (const { src, sha, dst, b } of shaSpecs) {
+      if (!trackingRemote || !dst.startsWith('refs/heads/')) continue;
+      const tb = dst.slice('refs/heads/'.length);
+      if (!src) { localGit(['update-ref', '-d', `refs/remotes/${trackingRemote}/${tb}`]); continue; }
+      if (!b || !sha) continue;
+      localGit(['update-ref', `refs/remotes/${trackingRemote}/${b}`, sha]);
       if (pinned.upstream && /^(HEAD|@|refs\/heads\/.+|[^/].*)$/.test(src)) {
         const local = src === 'HEAD' || src === '@' ? String(localGit(['symbolic-ref', '-q', '--short', 'HEAD']).stdout || '').trim() : src.replace(/^refs\/heads\//, '');
         if (local) {
-          localGit(['config', `branch.${local}.remote`, 'origin']);
+          localGit(['config', `branch.${local}.remote`, trackingRemote]);
           localGit(['config', `branch.${local}.merge`, `refs/heads/${b}`]);
         }
       }
@@ -16492,11 +16511,11 @@ async function workAgent(req, flags, ctx) {
               // implementation finalizeGit uses (credentials stay on the host).
               const pushBrokered = !!(provisioned?.workspaceDir && provisioned.workingBranch && gitPushBrokerEnabled());
               scope.pushAllowed = envelope?.branch?.push !== false;
-              // Protected/base names stay protected even when they are also the working branch:
-              // the broker then refuses the agent's push and finalizeGit's own policy decides.
+              // Informational only since #449 (pass-through push policy): GitHub branch
+              // protection, not the broker, guards protected branches.
               scope.protectedBranches = brokerProtectedBranches(provisioned, envelope);
-              const gitPush = pushBrokered ? ({ pushArgs, signal, repo }) => brokeredAgentPush({
-                pushArgs, signal, repo, workspaceDir: provisioned.workspaceDir,
+              const gitPush = pushBrokered ? ({ pushArgs, signal, repo, trackingRemote }) => brokeredAgentPush({
+                pushArgs, signal, repo, trackingRemote, workspaceDir: provisioned.workspaceDir,
                 transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,

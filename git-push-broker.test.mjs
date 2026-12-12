@@ -16,86 +16,85 @@ const scope = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/
 const ctx = { cwd: '/ws', cwdBranch: 'feat/x', originRepo: 'acme/app' };
 const pol = (argv, c = ctx, s = scope) => evaluatePushPolicy(argv, s, c);
 
+// Issue #449 (operator scope change on PR 440): pass-through policy. Everything the agent's own
+// git would push is allowed (force, delete, tags, other github.com remotes); only the deny-list refuses.
+const remoteRepos = { origin: 'acme/app', fork: 'me/app', gl: null };
+const pctx = { ...ctx, remoteRepos };
 const ALLOW = [
-  [['push'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x']],
-  [['push', 'origin'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x']],
-  [['push', 'origin', 'feat/x'], ['origin', 'feat/x:refs/heads/feat/x']],
-  [['push', 'origin', 'HEAD'], ['origin', 'HEAD:refs/heads/feat/x']],
-  [['push', 'origin', 'HEAD:refs/heads/feat/x'], ['origin', 'HEAD:refs/heads/feat/x']],
-  [['push', 'origin', 'HEAD:feat/x'], ['origin', 'HEAD:refs/heads/feat/x']],
-  [['push', '-u', 'origin', 'feat/x'], ['-u', 'origin', 'feat/x:refs/heads/feat/x']],
-  [['push', '--set-upstream', 'origin', 'feat/x'], ['--set-upstream', 'origin', 'feat/x:refs/heads/feat/x']],
-  [['push', '--force-with-lease', 'origin', 'feat/x'], ['--force-with-lease', 'origin', 'feat/x:refs/heads/feat/x']],
-  [['push', '--force-with-lease=feat/x', 'origin', 'feat/x'], ['--force-with-lease=feat/x', 'origin', 'feat/x:refs/heads/feat/x']],
-  [['push', '--force-with-lease=refs/heads/feat/x:abc123', 'origin', 'HEAD:feat/x'], ['--force-with-lease=refs/heads/feat/x:abc123', 'origin', 'HEAD:refs/heads/feat/x']],
-  [['push', '-uq', 'origin', 'feat/x'], ['-uq', 'origin', 'feat/x:refs/heads/feat/x']],
+  [['push'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', 'feat/x'], ['origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', 'HEAD'], ['origin', 'HEAD:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', 'HEAD:feat/x'], ['origin', 'HEAD:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', '-u', 'origin', 'feat/x'], ['-u', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', '--force-with-lease=main', 'origin', 'HEAD:main'], ['--force-with-lease=main', 'origin', 'HEAD:refs/heads/main'], 'acme/app', 'origin'],
+  [['push', '--force', 'origin', 'feat/x'], ['--force', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', '-f', 'origin', 'feat/x'], ['-f', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', '+feat/x'], ['origin', '+feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', '--delete', 'origin', 'old'], ['origin', ':old'], 'acme/app', 'origin'],
+  [['push', '-ud', 'origin', 'old'], ['-u', 'origin', ':old'], 'acme/app', 'origin'],
+  [['push', 'origin', ':old'], ['origin', ':old'], 'acme/app', 'origin'],
+  [['push', 'origin', 'HEAD:main'], ['origin', 'HEAD:refs/heads/main'], 'acme/app', 'origin'],
+  [['push', 'origin', 'v1:refs/tags/v1'], ['origin', 'v1:refs/tags/v1'], 'acme/app', 'origin'],
+  [['push', '--tags', 'origin'], ['--tags', 'origin'], 'acme/app', 'origin'],
+  [['push', '-o', 'ci.skip', 'origin', 'feat/x'], ['-o', 'ci.skip', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', 'fork', 'feat/x'], ['origin', 'feat/x:feat/x'], 'me/app', 'fork'],
+  [['push', '--repo=fork', 'feat/x'], ['origin', 'feat/x:feat/x'], 'me/app', 'fork'],
+  [['push', 'https://github.com/other/repo.git', 'HEAD:x'], ['origin', 'HEAD:refs/heads/x'], 'other/repo', null],
+  [['push', 'git@github.com:other/repo.git', 'HEAD:x'], ['origin', 'HEAD:refs/heads/x'], 'other/repo', null],
+  [['-c', 'push.default=current', 'push', 'origin', 'feat/x'], ['origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
 ];
-for (const [argv, pushArgs] of ALLOW) {
+for (const [argv, pushArgs, repo, trackingRemote] of ALLOW) {
   test(`push policy ALLOW: git ${argv.join(' ')}`, () => {
-    const d = pol(argv);
+    const d = pol(argv, pctx);
     assert.equal(d.allow, true, d.reason);
     assert.deepEqual(d.pushArgs, pushArgs);
-    assert.deepEqual(d.branches, ['feat/x']);
+    assert.equal(d.repo, repo);
+    assert.equal(d.trackingRemote, trackingRemote);
   });
 }
 
 const DENY = [
-  [['push', '--force', 'origin', 'feat/x'], /plain --force/],
-  [['push', '-f', 'origin', 'feat/x'], /plain --force/],
-  [['push', '-uf', 'origin', 'feat/x'], /plain --force/],
-  [['push', 'origin', '+feat/x'], /forced refspec/],
-  [['push', '--delete', 'origin', 'feat/x'], /delet/],
-  [['push', '-d', 'origin', 'feat/x'], /delet/],
-  [['push', 'origin', ':feat/x'], /delet/],
-  [['push', '--mirror', 'origin'], /--mirror/],
-  [['push', '--all', 'origin'], /--all/],
-  [['push', '--tags', 'origin'], /tags/],
-  [['push', '--follow-tags', 'origin', 'feat/x'], /tags/],
-  [['push', 'origin', 'v1:refs/tags/v1'], /only branches/],
-  [['push', 'upstream', 'feat/x'], /only the 'origin' remote/],
-  [['push', 'https://github.com/acme/app.git', 'feat/x'], /only the 'origin' remote/],
-  [['push', 'git@github.com:acme/app.git', 'feat/x'], /only the 'origin' remote/],
-  [['push', 'origin', 'HEAD:main'], /protected\/base branch/],
-  [['push', 'origin', 'main'], /protected\/base branch/],
-  [['push', 'origin', 'HEAD:refs/heads/master'], /protected\/base branch/],
-  [['push', 'origin', 'HEAD:other'], /not this job's branch/],
-  [['push', '--force-with-lease=main', 'origin', 'feat/x'], /--force-with-lease may only name/],
-  [['push', '--force-with-lease', '--force-if-includes', 'origin', 'feat/x'], /.+/],
-  [['push', '-o', 'ci.skip', 'origin', 'feat/x'], /push options/],
-  [['push', '--push-option=ci.skip', 'origin', 'feat/x'], /push options/],
   [['push', '--receive-pack=evil', 'origin', 'feat/x'], /--receive-pack/],
+  [['push', '--receive-pack', 'evil', 'origin'], /--receive-pack/],
   [['push', '--exec=evil', 'origin', 'feat/x'], /--exec/],
-  [['push', '--repo=x', 'origin', 'feat/x'], /--repo/],
-  [['push', 'origin', 'refs/heads/*:refs/heads/*'], /wildcard/],
-  [['push', '--weird', 'origin', 'feat/x'], /not available/],
-  [['-c', 'x=y', 'push', 'origin', 'feat/x'], /global options/],
+  [['-c', 'core.sshCommand=evil', 'push', 'origin'], /core\.sshCommand/],
+  [['-c', 'credential.helper=!evil', 'push', 'origin'], /credential\.helper/],
+  [['-c', 'credential.https://github.com.username=x', 'push', 'origin'], /credential/],
+  [['-c', 'remote.origin.helper=x', 'push', 'origin'], /helper/],
+  [['-c', 'url.https://evil/.insteadOf=https://github.com/', 'push', 'origin'], /insteadOf/],
+  [['-ccore.sshCommand=evil', 'push', 'origin'], /core\.sshCommand/],
+  [['push', 'https://gitlab.com/acme/app.git', 'feat/x'], /not a github\.com/],
+  [['push', 'git@evil.example:acme/app.git', 'feat/x'], /not a github\.com/],
+  [['push', '../other.git', 'feat/x'], /not a github\.com/],
+  [['push', 'gl', 'feat/x'], /does not point/],
+  [['push', 'nosuch', 'feat/x'], /no remote named/],
+  [['push', '--signed', 'origin', 'feat/x'], /signing program/],
+  [['push', '--recurse-submodules=on-demand', 'origin', 'feat/x'], /submodules/],
+  [['push', 'origin', 'HEAD:feat/x', 'HEAD:feat/x'], /repeated/],
+  [['--git-dir=/x', 'push', 'origin'], /global option/],
   [['status'], /only `git push`/],
 ];
 for (const [argv, re] of DENY) {
   test(`push policy DENY: git ${argv.join(' ')}`, () => {
-    const d = pol(argv);
+    const d = pol(argv, pctx);
     assert.equal(d.allow, false);
     assert.match(d.reason, re);
   });
 }
 
 test('push policy DENY: cwd outside the job workspace', () => {
-  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, cwd: null }).reason, /outside the job workspace/);
+  assert.match(pol(['push', 'origin', 'feat/x'], { ...pctx, cwd: null }).reason, /outside the job workspace/);
 });
-test('push policy DENY: origin is not the job working repo', () => {
-  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, originRepo: 'evil/app' }).reason, /not this job's working repository/);
-  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, originRepo: null }).reason, /not this job's working repository/);
+test('push policy DENY: origin not a single github.com repo', () => {
+  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, originRepo: null }).reason, /does not point/);
 });
-test('push policy DENY: branch.push=false and no job branch', () => {
-  assert.match(pol(['push'], ctx, { ...scope, pushAllowed: false }).reason, /branch\.push=false/);
-  assert.match(pol(['push'], ctx, { ...scope, branches: [] }).reason, /no working branch/);
+test('push policy DENY: branch.push=false', () => {
+  assert.match(pol(['push'], pctx, { ...scope, pushAllowed: false }).reason, /branch\.push=false/);
 });
 test('push policy DENY: implicit refspec on a detached HEAD', () => {
-  assert.match(pol(['push'], { ...ctx, cwdBranch: null }).reason, /detached/);
-  assert.match(pol(['push', 'origin', 'HEAD'], { ...ctx, cwdBranch: null }).reason, /detached/);
-});
-test('push policy DENY: a protected branch even when it is also listed as the job branch', () => {
-  assert.match(pol(['push', 'origin', 'main'], ctx, { ...scope, branches: ['main'], protectedBranches: ['main'] }).reason, /protected/);
+  assert.match(pol(['push'], { ...pctx, cwdBranch: null }).reason, /detached/);
+  assert.match(pol(['push', 'origin', 'HEAD'], { ...pctx, cwdBranch: null }).reason, /detached/);
 });
 
 test('shimGitArgv resolves -C and leaves other globals for the policy', () => {
@@ -223,7 +222,7 @@ test('git shim: non-push subcommands pass straight through; push goes to the bro
   } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('e2e: a credential-less sandboxed job pushes its branch via the broker; main and --force are denied', { skip: process.platform === 'win32' }, async () => {
+test('e2e: a credential-less sandboxed job pushes its branch via the broker; force, delete, tags pass through; deny-list refuses', { skip: process.platform === 'win32' }, async () => {
   const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
   const f = fixture();
   const logs = [];
@@ -239,15 +238,28 @@ test('e2e: a credential-less sandboxed job pushes its branch via the broker; mai
     const ok = await run('git', ['push', 'origin', 'HEAD:refs/heads/feat/x'], { cwd: f.ws, env });
     assert.equal(ok.code, 0, ok.err);
     assert.equal(git(f.bare, 'rev-parse', 'refs/heads/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
-    const main = await run('git', ['push', 'origin', 'HEAD:main'], { cwd: f.ws, env });
-    assert.notEqual(main.code, 0);
-    assert.match(main.err, /refused — .*protected\/base branch/);
-    const force = await run('git', ['push', '--force', 'origin', 'feat/x'], { cwd: f.ws, env });
-    assert.notEqual(force.code, 0);
-    assert.match(force.err, /refused — plain --force/);
-    assert.notEqual(git(f.bare, 'rev-parse', 'refs/heads/main'), git(f.ws, 'rev-parse', 'HEAD'));
+    // #449 pass-through: force, delete, tags and the base branch all go through the broker.
+    const force = await run('git', ['push', '--force', 'origin', 'HEAD:refs/heads/feat/x'], { cwd: f.ws, env });
+    assert.equal(force.code, 0, force.err);
+    git(f.ws, 'tag', 'v9');
+    const tag = await run('git', ['push', 'origin', 'v9'], { cwd: f.ws, env });
+    assert.equal(tag.code, 0, tag.err);
+    assert.equal(git(f.bare, 'rev-parse', 'refs/tags/v9'), git(f.ws, 'rev-parse', 'v9'));
+    const tmp = await run('git', ['push', 'origin', 'HEAD:refs/heads/tmp'], { cwd: f.ws, env });
+    assert.equal(tmp.code, 0, tmp.err);
+    const del = await run('git', ['push', '--delete', 'origin', 'tmp'], { cwd: f.ws, env });
+    assert.equal(del.code, 0, del.err);
+    assert.throws(() => git(f.bare, 'rev-parse', '--verify', 'refs/heads/tmp'));
+    assert.throws(() => git(f.ws, 'rev-parse', '--verify', 'refs/remotes/origin/tmp'), 'tracking ref dropped on delete');
+    // Deny-list: a non-github.com destination and a credential override are refused.
+    const gl = await run('git', ['push', 'https://gitlab.com/acme/app.git', 'HEAD:x'], { cwd: f.ws, env });
+    assert.notEqual(gl.code, 0);
+    assert.match(gl.err, /refused — .*not a github\.com/);
+    const cred = await run('git', ['-c', 'credential.helper=!echo', 'push', 'origin'], { cwd: f.ws, env });
+    assert.notEqual(cred.code, 0);
+    assert.match(cred.err, /refused — -c credential\.helper/);
     assert.ok(logs.some((l) => /ALLOW\(git-push acme\/app feat\/x\)/.test(l)));
-    assert.ok(logs.some((l) => /DENY git push --force/.test(l)));
+    assert.ok(logs.some((l) => /DENY git -c credential/.test(l)));
     // A hook planted in the agent-writable repo never runs during the credentialed push.
     writeFileSync(join(f.ws, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch ${join(f.root, 'pwned')}\nexit 1\n`, { mode: 0o755 });
     git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'more');
@@ -315,12 +327,12 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
 
 // ── round 2 review (PR 440) ────────────────────────────────────────────────
 
-test('protected/base names stay protected even when they are the working branch', async () => {
+test('#449: protected/base names are informational; GitHub branch protection guards them', async () => {
   const { brokerProtectedBranches } = await import('./c8ctl-plugin.js');
   const p = brokerProtectedBranches({ baseBranch: 'develop', workingBranch: 'main' }, { branch: { create: 'main' } });
   assert.ok(p.includes('main') && p.includes('master') && p.includes('develop'));
-  const s = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['master'] }), { protectedBranches: brokerProtectedBranches({ baseBranch: 'main', workingBranch: 'master' }, {}), pushAllowed: true });
-  assert.equal(evaluatePushPolicy(['push', 'origin', 'HEAD:master'], s, { ...ctx, cwdBranch: 'master' }).allow, false);
+  const s = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), { protectedBranches: p, pushAllowed: true });
+  assert.equal(evaluatePushPolicy(['push', 'origin', 'HEAD:master'], s, { ...ctx, cwdBranch: 'feat/x' }).allow, true);
 });
 
 test('pushWorktreeOf refuses a nested checkout; originPushRepo refuses mixed push URLs', { skip: process.platform === 'win32' }, async () => {

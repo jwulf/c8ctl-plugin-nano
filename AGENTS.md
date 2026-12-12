@@ -191,10 +191,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
 - **`git push` broker (issue #438, `gh-broker.mjs` + `git-broker-shim.mjs`).** A `git` shim
   in the same `<res-*>/bin` execs the REAL git (path resolved at install, never recursing)
   for every subcommand except `push`, which goes over the same socket (`kind: 'git-push'`)
-  to `evaluatePushPolicy` (pure, table-tested in `git-push-broker.test.mjs`): only `origin`
-  resolving to `scope.primary`, only `refs/heads/<job branch>` (never `protectedBranches`),
-  `-u`/`--force-with-lease` ok; `--force`/`+`/delete/`--mirror`/`--all`/`--tags`/`-o`/
-  `--receive-pack`/URLs/other remotes/cwd outside the workspace/`branch.push=false` denied.
+  to `evaluatePushPolicy` (pure, table-tested in `git-push-broker.test.mjs`). Since issue #449 it is
+  a **pass-through deny-list**: force, `+` refspecs, deletes, tags and any github.com remote/URL go
+  through (GitHub branch protection guards protected branches). Denied only: `--receive-pack`/`--exec`,
+  `--signed` and submodule recursion (host programs), `-c` overrides of `core.sshCommand`/`credential.*`/
+  `*.helper`/`url.*.insteadOf`, a remote/URL that is not a single github.com repo, a cwd outside the
+  workspace, and `branch.push=false`.
   The allowed push runs on the host via `brokeredAgentPush` → `runPushAsync(pushWithAuthRecovery)`
   — the SAME generator `finalizeGit` drives with `runPushSync` (one push implementation;
   only two `credArgs(), 'push'` sites, both in it) — with `brokerPushEnv` pinning hooks/

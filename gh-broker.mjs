@@ -1066,11 +1066,12 @@ export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null,
 export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
   const i = pushArgs.indexOf('origin');
   if (i < 0) throw new Error('pushArgs carry no origin remote');
-  const flags = []; let lease = false; const leased = new Set(); let upstream = false;
+  const flags = []; let lease = false; let bare = false; let namedAny = false; const leased = new Set(); let upstream = false;
   for (const f of pushArgs.slice(0, i)) {
     if (f === '-u' || f === '--set-upstream') { upstream = true; continue; }
-    if (f === '--force-with-lease') { lease = true; continue; }
+    if (f === '--force-with-lease') { lease = true; bare = true; continue; }
     if (f.startsWith('--force-with-lease=')) {
+      namedAny = true;
       const v = f.slice(f.indexOf('=') + 1);
       const ref = v.includes(':') ? v.slice(0, v.indexOf(':')) : v;
       // Qualify only an unqualified branch name; refs/tags/… and other full refs stay as given.
@@ -1082,6 +1083,9 @@ export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
     if (/^-[a-zA-Z0-9]+$/.test(f) && f.includes('u')) { upstream = true; const rest = f.replace(/u/g, ''); if (rest !== '-') flags.push(rest); continue; }
     flags.push(f);
   }
+  // git's bare lease still covers every ref a named lease does not; we cannot express that split
+  // as explicit leases faithfully, so refuse the mix rather than weaken it.
+  if (bare && namedAny) throw new Error('--force-with-lease without a value cannot be combined with --force-with-lease=<ref>; give every ref an explicit lease');
   const specs = pushArgs.slice(i + 1);
   // Leases are pinned for branch destinations only (a delete/tag/other ref has no tracking ref).
   const branches = specs.map((s) => s.slice(s.indexOf(':') + 1)).filter((d) => d.startsWith('refs/heads/')).map((d) => d.slice('refs/heads/'.length));

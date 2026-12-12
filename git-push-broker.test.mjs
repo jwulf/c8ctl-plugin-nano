@@ -588,3 +588,11 @@ test('pinPushArgsToUrl refuses a bare lease it cannot pin for non-branch destina
   assert.throws(() => pinPushArgsToUrl(['--force-with-lease', 'origin', ':v1'], U), /cannot be honored/);
   assert.deepEqual(pinPushArgsToUrl(['--force-with-lease=refs/tags/v1:abc', 'origin', 'def:refs/tags/v1'], U).pushArgs, ['--force-with-lease=refs/tags/v1:abc', U, 'def:refs/tags/v1']);
 });
+
+test('pinPushArgsToUrl refuses a bare lease mixed with a named lease (bare would cover the rest)', () => {
+  const U = 'https://github.com/o/r.git';
+  for (const named of ['--force-with-lease=feat/x', '--force-with-lease=feat/x:abc']) {
+    assert.throws(() => pinPushArgsToUrl(['--force', '--force-with-lease', named, 'origin', 'HEAD:refs/heads/feat/x', 'HEAD:refs/heads/feat/y'], U), /cannot be combined/);
+    assert.throws(() => pinPushArgsToUrl([named, '--force-with-lease', 'origin', 'HEAD:refs/heads/feat/x'], U), /cannot be combined/);
+  }
+});

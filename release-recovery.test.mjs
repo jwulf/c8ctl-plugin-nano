@@ -214,6 +214,9 @@ test('only the tag this run created is deleted, with a lease on its object', asy
   const { createdTagsFromLog } = await import('./scripts/release-cleanup-tag.mjs');
   assert.deepEqual(createdTagsFromLog('[x] ✔  Created tag v1.2.3\nother'), ['v1.2.3']);
   assert.deepEqual(createdTagsFromLog('nothing'), []);
+  // Tag pushed but git-notes push failed: no `Created tag`, the pre-push plan still records it.
+  assert.deepEqual(createdTagsFromLog('[x] ℹ  The next release version is 1.2.4\n[x] ✘  push notes failed'), ['v1.2.4']);
+  assert.deepEqual(createdTagsFromLog('The next release version is 2.0.0-alpha.1\nCreated tag v2.0.0-alpha.1'), ['v2.0.0-alpha.1']);
   const dir = mkdtempSync(join(tmpdir(), 'reltag4-'));
   const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
   const remote = join(dir, 'remote.git');

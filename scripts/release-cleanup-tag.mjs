@@ -53,9 +53,19 @@ export function makeHasRelease(repo, run = (args) => execFileSync('gh', args, { 
   };
 }
 
-/** Tags semantic-release reports creating (`Created tag vX`) in its log output. */
+/**
+ * Tags this run's semantic-release created or was about to create, from its log.
+ * `Created tag vX` is logged only after BOTH the tag and the git-notes pushes, so
+ * a notes-push failure would leave a pushed tag with no record; semantic-release
+ * also logs `The next release version is X` BEFORE it creates/pushes the tag,
+ * which records the exact tag (default `v${version}` tagFormat) up front. The
+ * local-tag object + preexisting snapshot + push lease still gate any delete.
+ */
 export function createdTagsFromLog(text) {
-  return [...String(text || '').matchAll(/Created tag (v[^\s]+)/g)].map((m) => m[1]);
+  const t = String(text || '');
+  const created = [...t.matchAll(/Created tag (v[^\s]+)/g)].map((m) => m[1]);
+  const planned = [...t.matchAll(/The next release version is (\d+\.\d+\.\d+[^\s]*)/g)].map((m) => `v${m[1]}`);
+  return [...new Set([...created, ...planned])];
 }
 
 /**

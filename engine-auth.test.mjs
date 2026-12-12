@@ -181,6 +181,7 @@ test("createSupervisorDeps: reconcile reader AND raw engine client (activate/ext
     workers: [{ id: "basic-auth-worker", types: [], capacity: 1 }],
     autoWorkerId: "basic-auth-worker",
     fetchImpl: stub,
+    xmlCacheRoot: null, // no persistent state: always exercise the XML request
   });
 
   // 1. Reconcile pass via the default (non-stubbed) reconcileReader built by createSupervisorDeps.

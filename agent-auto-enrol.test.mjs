@@ -402,3 +402,15 @@ test('resolveAutoJobTypes rejects on a stalled engine read (time-bounded so shut
     /engine read timed out after 20ms/,
   );
 });
+
+test('readDeployedAgentJobTypes forwards the abort signal to both reader calls (#450 review)', async () => {
+  const ac = new AbortController();
+  const seen = [];
+  const reader = {
+    searchProcessDefinitionKeys: async (s) => { seen.push(['keys', s]); return ['1']; },
+    getProcessDefinitionXml: async (k, s) => { seen.push(['xml', s]); return '<bpmn:definitions/>'; },
+  };
+  await readDeployedAgentJobTypes(reader, { signal: ac.signal });
+  assert.deepEqual(seen.map(([n]) => n), ['keys', 'xml']);
+  for (const [, s] of seen) assert.equal(s, ac.signal);
+});

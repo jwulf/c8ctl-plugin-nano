@@ -17,7 +17,7 @@
 // only `push` to `evaluatePushPolicy`; the push runs on the host through the same
 // implementation finalizeGit uses. No git credential helper ever enters the sandbox.
 import { createServer, connect } from 'node:net';
-import { spawn, execFile } from 'node:child_process';
+import { spawn, execFile, execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync, realpathSync, accessSync, statSync, constants as fsConstants } from 'node:fs';
 import { dirname, join, resolve, sep, delimiter, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -399,7 +399,15 @@ function evaluateApi(tokens, scope, ctx) {
     // Conservative: scan the ORIGINAL document (no comment stripping, which a string or
     // CR-terminated comment could defeat). Any occurrence of the keywords is refused.
     const body = q[0].v.slice('query='.length);
-    if (/mutation|subscription/i.test(body)) return deny(`gh api graphql mutations: ${SUPERVISOR_OWNS}`);
+    if (/mutation|subscription/i.test(body)) {
+      // Issue #441: the one mutation agents may run is resolving a review thread on their
+      // own PR. The document must match the strict shape below; the broker then checks the
+      // thread's PR (repository, head repository and branch) before running it.
+      const threadId = parseResolveReviewThread(body, fields);
+      if (!threadId) return deny(`gh api graphql mutations: ${SUPERVISOR_OWNS} (only \`mutation { resolveReviewThread(input: {threadId: "PRRT_…"}) { thread { isResolved } } }\` on this job's PR is brokered)`);
+      if (!scope.primary || scope.branches.length === 0) return deny(`gh api graphql resolveReviewThread: this job has no known working branch; ${SUPERVISOR_OWNS}`);
+      return { allow: true, kind: 'write', reason: 'resolveReviewThread (thread PR verified by broker)', repo: scope.primary, argv: ['api', ...rest], needsThreadCheck: { threadId, branches: scope.branches } };
+    }
     return { allow: true, kind: 'read', reason: 'graphql query', repo: null, argv: ['api', ...rest] };
   }
   const m = /^repos\/([^/]+)\/([^/]+)(\/|$)/.exec(path);
@@ -417,6 +425,43 @@ function evaluateApi(tokens, scope, ctx) {
     return { allow: true, kind: 'write', reason: 'api allowlisted write', repo, argv: ['api', ...rest] };
   }
   return deny(`gh api ${method} ${path}: ${SUPERVISOR_OWNS}`);
+}
+
+// Issue #441: `resolveReviewThread` is the only brokered GraphQL mutation. The document is
+// matched whole: one optional operation name, at most one `$var: ID!`, a single top-level
+// `resolveReviewThread(input: {threadId: …})` field, and a selection of plain field names and
+// braces only (no arguments, aliases, fragments, directives, strings or comments), so no
+// second top-level mutation can hide in it.
+const RESOLVE_THREAD_RE = /^\s*mutation(?:\s+[A-Za-z_]\w*)?(?:\s*\(\s*\$([A-Za-z_]\w*)\s*:\s*ID!\s*\))?\s*\{\s*resolveReviewThread\s*\(\s*input\s*:\s*\{\s*threadId\s*:\s*(?:"([^"\\]*)"|\$([A-Za-z_]\w*))\s*\}\s*\)\s*(\{[\sA-Za-z0-9_{}]*\})\s*\}\s*$/;
+const RESOLVE_THREAD_MAX_CHARS = 4096;
+const THREAD_ID_RE = /^PRRT_[A-Za-z0-9_-]{1,200}$/;
+
+/** The thread id of a brokerable `resolveReviewThread` mutation (issue #441), or null. `fields` are the -f/-F values. */
+export function parseResolveReviewThread(body, fields) {
+  // Bound the input: a legitimate resolve mutation is tiny, and capping it keeps any
+  // residual regex backtracking on a hostile body bounded (the parse runs synchronously).
+  const text = String(body);
+  if (text.length > RESOLVE_THREAD_MAX_CHARS) return null;
+  const m = RESOLVE_THREAD_RE.exec(text);
+  if (!m) return null;
+  const [, declared, literal, used, selection] = m;
+  // The selection's braces must balance and only close at its end.
+  let depth = 0;
+  for (let i = 0; i < selection.length; i++) {
+    if (selection[i] === '{') depth++;
+    else if (selection[i] === '}' && --depth === 0 && i !== selection.length - 1) return null;
+  }
+  if (depth !== 0 || !/[A-Za-z_]/.test(selection)) return null;
+  const others = fields.filter((f) => !/^query=/.test(f.v));
+  if (literal !== undefined) {
+    if (declared || others.length) return null;
+    return THREAD_ID_RE.test(literal) ? literal : null;
+  }
+  if (!declared || used !== declared || others.length !== 1) return null;
+  const eq = others[0].v.indexOf('=');
+  if (others[0].v.slice(0, eq) !== declared) return null;
+  const id = others[0].v.slice(eq + 1);
+  return THREAD_ID_RE.test(id) ? id : null;
 }
 
 function stripApiFlagsForExec(tokens, rawEndpoint, endpoint) {
@@ -458,6 +503,224 @@ export function shimRewriteFiles(argv) {
   }
   if (consumers > 1) return { error: 'only one file/stdin argument is supported' };
   return { argv: out, file, stdin: stdin && file === null };
+}
+
+// ── shim-side preparation (issue #443) ──────────────────────────────────────
+// Agents use `--jq`, `@file` and implicit repos by habit; each broker DENY costs a
+// turn. The shim handles them INSIDE the sandbox without weakening the broker:
+// output filters are applied locally to output that is already in the sandbox,
+// files are read under the sandbox's own read rules, and an inferred `-R` is still
+// scope-checked by the broker. The raw forms stay denied if they ever reach it.
+
+/** Agent-facing note on what the broker can never do (appended to the job prompt). */
+export const GH_BROKER_AGENT_NOTE = [
+  '',
+  '## gh through the broker',
+  'Your `gh` is brokered by the nano supervisor. `--jq`/`--template`, `@file`/`--body-file` and an implicit repository (from the',
+  'git remote) are handled for you. Do NOT try: `gh auth token`/`gh auth *` (there is no credential in your sandbox), GraphQL',
+  'mutations other than `resolveReviewThread`, `gh pr merge`, `gh repo`/`release`/`secret`/`workflow`. The supervisor owns',
+  'those actions; a refusal is policy, not an auth fault.',
+].join('\n');
+
+/** Append GH_BROKER_AGENT_NOTE to an envelope's task prompt (idempotent, never mutates). */
+export function withGhBrokerNote(envelope) {
+  if (!envelope || typeof envelope !== 'object' || !envelope.task || typeof envelope.task.prompt !== 'string') return envelope;
+  if (envelope.task.prompt.includes('## gh through the broker')) return envelope;
+  return { ...envelope, task: { ...envelope.task, prompt: `${envelope.task.prompt}\n${GH_BROKER_AGENT_NOTE}` } };
+}
+
+const REPO_INFER_CMDS = new Set(['issue', 'pr', 'run']);
+const TITLE_T_SUBS = new Set(['create', 'edit']); // `-t` is --title there, not a template
+
+/**
+ * Pure shim-side rewrite. `io` = { env, cwdRepo: () => 'owner/repo'|null, readFile: (p) => string }.
+ * Returns { argv, file, stdin, filter: null | { kind: 'jq'|'template', expr }, local?: { code, stderr }, error? }.
+ */
+export function shimPrepare(argv, io = {}) {
+  const env = io.env || {};
+  if (!Array.isArray(argv) || argv.length === 0) return { argv: [...(argv || [])], file: null, stdin: false, filter: null };
+  const [cmd, sub] = argv;
+  if (cmd === 'auth') {
+    return { argv: [], file: null, stdin: false, filter: null, local: { code: 1, stderr: `gh (nano broker): gh auth is not available — there is no GitHub credential in this sandbox by design; the nano supervisor brokers gh and pushes your branch\n` } };
+  }
+  const head = cmd === 'api' ? 1 : 2;
+  const key = cmd === 'api' ? 'api' : `${cmd} ${sub}`;
+  const titleT = (cmd === 'pr' || cmd === 'issue') && TITLE_T_SUBS.has(sub);
+  const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
+  const out = argv.slice(0, head);
+  let filter = null;
+  let hasRepo = false;
+  for (const it of items) {
+    const f = it.flag;
+    if (f && typeof f.value === 'string') {
+      if (f.name === '-q' || f.name === '--jq' || (!titleT && (f.name === '-t' || f.name === '--template'))) {
+        if (filter) return { error: 'only one --jq/--template filter is supported' };
+        filter = { kind: (f.name === '-q' || f.name === '--jq') ? 'jq' : 'template', expr: f.value };
+        continue;
+      }
+      if (f.name === '-R' || f.name === '--repo') hasRepo = true;
+      if (cmd === 'api' && (f.name === '-F' || f.name === '--field')) {
+        const m = /^([^=]*)=@(.+)$/s.exec(f.value);
+        if (m && m[2] !== '-') {
+          let content;
+          try { content = String(io.readFile(m[2])); } catch (e) { return { error: `cannot read ${m[2]}: ${e?.message || e}` }; }
+          out.push('-f', `${m[1]}=${content}`);
+          continue;
+        }
+      }
+    }
+    out.push(...it.raw);
+  }
+  let finalArgv = out;
+  if (REPO_INFER_CMDS.has(cmd) && !hasRepo && !env.GH_REPO && typeof io.cwdRepo === 'function') {
+    let repo = null;
+    try { repo = io.cwdRepo(); } catch { repo = null; }
+    if (repo) finalArgv = [cmd, sub, '-R', repo, ...out.slice(2)];
+  }
+  const rw = shimRewriteFiles(finalArgv);
+  if (rw.error) return { error: rw.error };
+  return { ...rw, filter };
+}
+
+/** Resolve owner/repo from the cwd's git remotes (origin first). Returns null when unknown. */
+export function cwdGitRepo(cwd, run = (args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 })) {
+  try {
+    const names = run(['remote']).split('\n').map((s) => s.trim()).filter(Boolean);
+    const ordered = names.includes('origin') ? ['origin', ...names.filter((n) => n !== 'origin')] : names;
+    for (const n of ordered) {
+      const r = normalizeRepo(run(['remote', 'get-url', n]).trim());
+      if (r) return r;
+    }
+  } catch { /* not a repo */ }
+  return null;
+}
+
+/** Apply a gh `--jq` expression locally with the sandbox's `jq` (strings raw, like gh). */
+export function applyJqFilter(stdout, expr, { jqBin = 'jq' } = {}) {
+  const r = spawnSync(jqBin, ['-r', expr], { input: stdout, maxBuffer: 256 * 1024 * 1024 });
+  if (r.error) throw new Error(`--jq needs jq in the sandbox (${r.error.code || r.error.message})`);
+  if (r.status !== 0) throw new Error(`jq: ${String(r.stderr || '').trim() || `exit ${r.status}`}`);
+  return r.stdout;
+}
+
+/**
+ * Minimal Go text/template subset for gh `--template`: `{{.a.b}}`, `{{.}}`, string literals,
+ * `{{range .x}}…{{end}}`, `{{if .x}}…{{else if .y}}…{{else}}…{{end}}`, `{{-`/`-}}` trim markers. Anything
+ * else throws (the shim then suggests --jq).
+ */
+export function renderGoTemplate(tpl, data) {
+  const toks = [];
+  // Action body is quote/escape-aware: a `}}` inside a "…" or `…` literal does not close it.
+  const re = /\{\{(-?)\s*((?:"(?:[^"\\]|\\.)*"|`[^`]*`|[^"`}]|\}(?!\}))*?)\s*(-?)\}\}/gs;
+  let last = 0; let m;
+  while ((m = re.exec(tpl))) {
+    toks.push({ text: tpl.slice(last, m.index) });
+    if (m[1] && toks.length) toks[toks.length - 1].text = toks[toks.length - 1].text.replace(/\s+$/, '');
+    toks.push({ act: m[2], trimRight: !!m[3] });
+    last = re.lastIndex;
+  }
+  toks.push({ text: tpl.slice(last) });
+  // An unmatched `{{` (e.g. an unterminated quote) must fail, not render as literal text.
+  if (toks.some((t) => t.text !== undefined && t.text.includes('{{'))) throw new Error('unsupported template: unterminated action');
+  for (let i = 0; i < toks.length; i++) if (toks[i].trimRight && toks[i + 1]?.text !== undefined) toks[i + 1].text = toks[i + 1].text.replace(/^\s+/, '');
+  let pos = 0;
+  // Parses from just after `{{if|range ARG}}` through its `{{end}}`; `{{else if C}}` chains nest
+  // as an `if` node in the alt branch (sharing the single `{{end}}`), anything else after
+  // `else` is rejected rather than silently treated as a plain `{{else}}`.
+  const parseBranch = (kind, arg) => {
+    const body = parseBlock(['end', 'else']);
+    let alt = [];
+    if (body.stop === 'else') {
+      const rest = toks[pos].act.slice(4).trim();
+      pos++;
+      if (rest === '') alt = parseBlock(['end']).nodes;
+      else if (kind === 'if' && /^if\s/.test(rest)) return { kind, arg, body: body.nodes, alt: [parseBranch('if', rest.slice(2).trim())] };
+      else throw new Error(`unsupported template action {{else ${rest}}}`);
+    }
+    if (pos >= toks.length) throw new Error('unterminated {{range}}/{{if}}');
+    pos++;
+    return { kind, arg, body: body.nodes, alt };
+  };
+  const parseBlock = (stops) => {
+    const nodes = [];
+    while (pos < toks.length) {
+      const t = toks[pos];
+      if (t.text !== undefined) { nodes.push(t); pos++; continue; }
+      const word = t.act.split(/\s+/)[0];
+      if (stops.includes(word)) return { nodes, stop: word };
+      pos++;
+      if (word === 'range' || word === 'if') {
+        const arg = t.act.slice(word.length).trim();
+        nodes.push(parseBranch(word, arg));
+        continue;
+      }
+      nodes.push({ kind: 'expr', arg: t.act });
+    }
+    if (stops.length) throw new Error('unterminated {{range}}/{{if}}');
+    return { nodes, stop: null };
+  };
+  const evalArg = (arg, dot) => {
+    if (/^"(?:[^"\\]|\\.)*"$/.test(arg)) return JSON.parse(arg);
+    if (arg === '.') return dot;
+    if (/^(\.[A-Za-z_][\w]*)+$/.test(arg)) return arg.slice(1).split('.').reduce((v, k) => (v == null ? undefined : v[k]), dot);
+    throw new Error(`unsupported template action {{${arg}}}`);
+  };
+  const fmt = (v) => (v == null ? '<no value>' : typeof v === 'object' ? JSON.stringify(v) : String(v));
+  const truthy = (v) => !(v == null || v === false || v === 0 || v === '' || (Array.isArray(v) && !v.length) || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length));
+  const render = (nodes, dot) => nodes.map((n) => {
+    if (n.text !== undefined) return n.text;
+    if (n.kind === 'expr') return fmt(evalArg(n.arg, dot));
+    const v = evalArg(n.arg, dot);
+    if (n.kind === 'if') return truthy(v) ? render(n.body, dot) : render(n.alt, dot);
+    const list = Array.isArray(v) ? v : (v && typeof v === 'object' ? Object.values(v) : []);
+    return list.length ? list.map((x) => render(n.body, x)).join('') : render(n.alt, dot);
+  }).join('');
+  const { nodes } = parseBlock([]);
+  return render(nodes, data);
+}
+
+/**
+ * Split concatenated top-level JSON documents (gh `api --paginate` output) with a JSON-aware
+ * scanner: tracks string/escape state and bracket depth, so `][` inside a string is never a
+ * boundary. Throws on unbalanced input or stray text between documents.
+ */
+export function splitJsonDocs(text) {
+  const docs = [];
+  let depth = 0; let inStr = false; let esc = false; let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false;
+      continue;
+    }
+    if (depth === 0) {
+      if (/\s/.test(c)) continue;
+      if (c !== '[' && c !== '{') throw new Error('not a sequence of JSON arrays/objects');
+      start = i;
+    }
+    if (c === '"') inStr = true;
+    else if (c === '[' || c === '{') depth++;
+    else if (c === ']' || c === '}') {
+      depth--;
+      if (depth < 0) throw new Error('unbalanced JSON');
+      if (depth === 0) docs.push(text.slice(start, i + 1));
+    }
+  }
+  if (depth !== 0 || inStr) throw new Error('unterminated JSON');
+  return docs;
+}
+
+/** Apply a shim filter to the brokered stdout. Paginated api output may be several JSON docs. */
+export function applyShimFilter(stdout, filter, opts = {}) {
+  if (!filter) return stdout;
+  if (filter.kind === 'jq') return applyJqFilter(stdout, filter.expr, opts);
+  const text = Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout);
+  let docs;
+  try { docs = [JSON.parse(text)]; } catch {
+    try { docs = splitJsonDocs(text).map((d) => JSON.parse(d)); } catch { docs = null; }
+    if (!docs || !docs.length) throw new Error('--template needs JSON output (add --json <fields>)');
+  }
+  return Buffer.from(docs.map((d) => renderGoTemplate(filter.expr, d)).join(''));
 }
 
 // ── broker server ───────────────────────────────────────────────────────────
@@ -646,6 +909,14 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         if (verdict) Object.assign(decision, { allow: false, reason: `gh pr edit: PR ${chk.number}: ${verdict}` });
         else { decision.argv = [...decision.argv]; decision.argv[chk.selIndex] = String(head.number); }
       }
+      if (decision.allow && decision.needsThreadCheck) {
+        const chk = decision.needsThreadCheck;
+        const out = await ghJson(_spawn, ghBin, runEnv, ['api', 'graphql', '-f', `query=${THREAD_PR_QUERY}`, '-f', `id=${chk.threadId}`], { children, own: mine, timeoutMs: Math.min(timeoutMs, 30_000) });
+        if (closing) return finish(1, 'gh (nano broker): the job has ended');
+        if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
+        const verdict = verifyThreadPr(out?.data?.node?.pullRequest, decision.repo, chk.branches);
+        if (verdict) Object.assign(decision, { allow: false, reason: `gh api graphql resolveReviewThread ${chk.threadId}: ${verdict}` });
+      }
       if (!decision.allow) {
         // The reason can echo caller values (a -R/GH_HOST/selector): redact it for BOTH sinks.
         const reason = redactText(decision.reason, secretVals);
@@ -716,10 +987,26 @@ export function verifyPrHead(head, repo, branches) {
   return null;
 }
 
-function ghPrHead(_spawn, ghBin, env, repo, number, { children = new Set(), own = new Set(), timeoutMs = 30_000 } = {}) {
+/** null when a review thread's PR is in `repo` with this job's head repository and branch; else a reason. */
+export function verifyThreadPr(pr, repo, branches) {
+  if (!pr || typeof pr !== 'object') return 'could not find the thread\'s pull request';
+  const prRepo = typeof pr.repository?.nameWithOwner === 'string' ? normalizeRepo(pr.repository.nameWithOwner) : null;
+  if (prRepo !== repo) return `the thread is on ${prRepo || 'an unknown repository'}, not this job's repository ${repo}`;
+  const v = verifyPrHead(pr, repo, branches);
+  return v ? `PR ${Number.isInteger(pr.number) ? pr.number : '?'}: ${v}` : null;
+}
+
+const THREAD_PR_QUERY = 'query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { pullRequest { number headRefName isCrossRepository headRepository { name } headRepositoryOwner { login } repository { nameWithOwner } } } } }';
+
+function ghPrHead(_spawn, ghBin, env, repo, number, opts = {}) {
+  return ghJson(_spawn, ghBin, env, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], opts);
+}
+
+/** Run a credentialed gh lookup and parse its JSON stdout; null on any failure or timeout. */
+function ghJson(_spawn, ghBin, env, args, { children = new Set(), own = new Set(), timeoutMs = 30_000 } = {}) {
   return new Promise((res) => {
     const chunks = [];
-    let c; try { c = _spawn(ghBin, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
+    let c; try { c = _spawn(ghBin, args, { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
     children.add(c); own.add(c);
     const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
     const done = (v) => { clearTimeout(timer); children.delete(c); own.delete(c); res(v); };

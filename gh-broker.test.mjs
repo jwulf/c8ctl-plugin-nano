@@ -201,7 +201,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
   try {
     // A fake "real gh" that echoes argv/stdin and proves it got the HOST token.
     const fake = join(root, 'fake-gh');
-    writeFileSync(fake, '#!/bin/sh\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\nif [ "$3" = "boom" ]; then echo bad >&2; exit 3; fi\ncat\n');
+    writeFileSync(fake, '#!/bin/sh\nif [ "$2" = "repos/acme/app/pulls" ]; then echo \'[{"number":7,"title":"a"},{"number":8,"title":"b"}]\'; exit 0; fi\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\nif [ "$3" = "boom" ]; then echo bad >&2; exit 3; fi\ncat\n');
     chmodSync(fake, 0o755);
     const ws = join(root, 'ws');
     execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
@@ -270,18 +270,35 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     assert.equal(fail.status, 3);
     assert.match(fail.stderr, /bad/);
 
+    // #443: `gh auth` is answered by the shim itself (no credential in the sandbox).
     const tok = await run(['auth', 'token']);
     assert.equal(tok.status, 1);
-    assert.match(tok.stderr, /refused — .*supervisor owns/);
+    assert.match(tok.stderr, /gh auth is not available/);
     assert.doesNotMatch(tok.stdout + tok.stderr, /host-secret/);
+
+    // #443 (1): --jq / --template are stripped and applied locally to the brokered output.
+    const jq = await run(['api', 'repos/acme/app/pulls', '--jq', '.[].number']);
+    assert.equal(jq.status, 0, jq.stderr);
+    assert.equal(jq.stdout, '7\n8\n');
+    const tpl = await run(['api', 'repos/acme/app/pulls', '-t', '{{range .}}#{{.number}} {{.title}}{{"\\n"}}{{end}}']);
+    assert.equal(tpl.status, 0, tpl.stderr);
+    assert.equal(tpl.stdout, '#7 a\n#8 b\n');
+    // #443 (2): api -F key=@file is read in the sandbox and sent inline.
+    const at = await run(['api', 'repos/acme/app/issues/1/comments', '-X', 'POST', '-F', `body=@${body}`]);
+    assert.equal(at.status, 0, at.stderr);
+    assert.match(at.stdout, /argv:api repos\/acme\/app\/issues\/1\/comments -X POST -f body=hello from file/);
+    // #443 (3): no -R → inferred from the cwd remote (the broker still pins/checks it).
+    const inf = await run(['pr', 'view', '5']);
+    assert.equal(inf.status, 0, inf.stderr);
+    assert.match(inf.stdout, /-R acme\/app/);
 
     const other = await run(['issue', 'view', '1', '-R', 'other/repo']);
     assert.equal(other.status, 1);
 
     // The shim itself carries no credential.
     assert.doesNotMatch(readFileSync(join(root, 'bin', 'gh'), 'utf8'), /host-secret/);
-    assert.ok(lines.some((l) => /ALLOW\(read acme\/app\) gh issue view 433/.test(l) && /job J1 \(eik E1\)/.test(l)));
-    assert.ok(lines.some((l) => /DENY gh auth token/.test(l)));
+    assert.ok(lines.some((l) => /ALLOW\(read acme\/app\) gh issue view .*433/.test(l) && /job J1 \(eik E1\)/.test(l)));
+    assert.ok(!lines.some((l) => /gh auth token/.test(l)));
     await broker.close();
     rmSync(sockDir, { recursive: true, force: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -632,4 +649,211 @@ test('search --comments/--project/--reactions take values (missing operand refus
     assert.equal(pol(['search', k, '--repo', 'acme/app', f]).allow, false, `${k} ${f}`);
     assert.equal(pol(['search', k, f, '--repo', 'acme/app']).allow, false, `${k} ${f} swallow`);
   }
+});
+
+// ── issue #441: agents resolve review threads on their own PR ───────────────
+import { parseResolveReviewThread, verifyThreadPr } from './gh-broker.mjs';
+
+const RESOLVE_PROMPT_FORM = 'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}';
+
+test('issue #441: resolveReviewThread is brokered (the review-round prompt form and inline ids) with a thread check', () => {
+  const d = pol(['api', 'graphql', '-f', RESOLVE_PROMPT_FORM, '-F', 'id=PRRT_kwDOAbc-1_x']);
+  assert.equal(d.allow, true, d.reason);
+  assert.equal(d.kind, 'write');
+  assert.equal(d.repo, 'acme/app');
+  assert.deepEqual(d.needsThreadCheck, { threadId: 'PRRT_kwDOAbc-1_x', branches: ['feat/x'] });
+  const inline = pol(['api', 'graphql', '-f', 'query=mutation Resolve { resolveReviewThread(input: { threadId: "PRRT_abc" }) { thread { id isResolved } } }']);
+  assert.equal(inline.allow, true, inline.reason);
+  assert.equal(inline.needsThreadCheck.threadId, 'PRRT_abc');
+});
+
+test('issue #441: every other mutation shape is still refused', () => {
+  const q = (s) => ['query=' + s];
+  const bad = [
+    // a second top-level mutation, inside or after the selection
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } deleteRepository { clientMutationId } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }  mutation B { x }', []],
+    ['mutation { a: resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { ...F } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread @include(if: true) { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { } }', []],
+    ['mutation { unresolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PR_notathread"}) { thread { id } } }', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a", extra: 1}) { thread { id } } }', []],
+    // variables: undeclared, mismatched, extra, or not a thread id
+    ['mutation { resolveReviewThread(input:{threadId:$id}){thread{id}} }', ['id=PRRT_a']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$other}){thread{id}}}', ['id=PRRT_a']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', ['id=PRRT_a', 'x=1']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', ['id=PRRT_a b']],
+    ['mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id}}}', []],
+    ['mutation { resolveReviewThread(input: {threadId: "PRRT_a"}) { thread { id } } }', ['id=PRRT_a']],
+  ];
+  for (const [doc, extra] of bad) {
+    const argv = ['api', 'graphql', '-f', ...q(doc), ...extra.flatMap((f) => ['-f', f])];
+    const d = pol(argv);
+    assert.equal(d.allow, false, `allowed: ${doc} ${extra.join(' ')}`);
+    assert.match(d.reason, /supervisor owns/);
+    assert.equal(parseResolveReviewThread(doc, [{ v: q(doc)[0] }, ...extra.map((v) => ({ v }))]), null, doc);
+  }
+  const noBranch = evaluateGhPolicy(['api', 'graphql', '-f', RESOLVE_PROMPT_FORM, '-F', 'id=PRRT_a'], buildGhScope({ primaryUrl: 'acme/app' }), ctx);
+  assert.equal(noBranch.allow, false);
+  assert.match(noBranch.reason, /no known working branch/);
+});
+
+test('issue #441: whitespace-heavy malformed mutations are rejected in linear time', () => {
+  const ws = ' '.repeat(200000);
+  const docs = [`mutation${ws}!`, `mutation A${ws}!`, `mutation${ws}(${ws}!`, `mutation($id:ID!)${ws}!`, `${ws}mutation${ws}{${ws}!`];
+  for (const doc of docs) {
+    const t = Date.now();
+    assert.equal(parseResolveReviewThread(doc, [{ v: 'query=' + doc }]), null);
+    assert.ok(Date.now() - t < 100, `slow parse (${Date.now() - t}ms)`);
+  }
+  // Below the size cap the regex itself must stay fast too.
+  const small = ' '.repeat(4000);
+  for (const doc of [`mutation${small}!`, `mutation A${small}(${small}!`]) {
+    const t = Date.now();
+    assert.equal(parseResolveReviewThread(doc, []), null);
+    assert.ok(Date.now() - t < 50, `slow parse (${Date.now() - t}ms)`);
+  }
+});
+
+test('issue #441: verifyThreadPr requires the job repository, head repository and branch', () => {
+  const pr = { number: 7, headRefName: 'feat/x', isCrossRepository: false, headRepository: { name: 'app' }, headRepositoryOwner: { login: 'acme' }, repository: { nameWithOwner: 'Acme/App' } };
+  assert.equal(verifyThreadPr(pr, 'acme/app', ['feat/x']), null);
+  assert.match(verifyThreadPr(null, 'acme/app', ['feat/x']), /could not find/);
+  assert.match(verifyThreadPr({ ...pr, repository: { nameWithOwner: 'acme/lib' } }, 'acme/app', ['feat/x']), /acme\/lib, not this job's repository/);
+  assert.match(verifyThreadPr({ ...pr, headRefName: 'main' }, 'acme/app', ['feat/x']), /PR 7: head 'main'/);
+  assert.match(verifyThreadPr({ ...pr, isCrossRepository: true }, 'acme/app', ['feat/x']), /head repository/);
+});
+
+test('issue #441: broker resolves a thread only after its PR checks out', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join('/tmp', 'gb441-'));
+  let threadPr;
+  const calls = [];
+  const fakeSpawn = (bin, args, opts) => {
+    calls.push({ args, opts });
+    const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.stdin = Object.assign(new EventEmitter(), { end() {} }); c.kill = () => {};
+    setImmediate(() => {
+      if (args.some((a) => a.startsWith('query=query('))) c.stdout.emit('data', JSON.stringify({ data: { node: threadPr === undefined ? null : { pullRequest: threadPr } } }));
+      else c.stdout.emit('data', '{"data":{"resolveReviewThread":{"thread":{"isResolved":true}}}}');
+      c.emit('close', 0);
+    });
+    return c;
+  };
+  const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, env: { GH_TOKEN: 't' }, logger: { info() {}, warn() {} }, _spawn: fakeSpawn, _cwdContext: () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
+  const run = async () => {
+    let out = ''; let err = '';
+    const code = await ghBrokerRequest(join(dir, 's.sock'), { argv: ['api', 'graphql', '-f', RESOLVE_PROMPT_FORM, '-F', 'id=PRRT_t1'], cwd: '/agent/ws' }, { onOut: (d) => { out += d; }, onErr: (d) => { err += d; } });
+    return { code, out, err };
+  };
+  try {
+    threadPr = { number: 7, headRefName: 'feat/x', isCrossRepository: false, headRepository: { name: 'app' }, headRepositoryOwner: { login: 'acme' }, repository: { nameWithOwner: 'acme/app' } };
+    const ok = await run();
+    assert.equal(ok.code, 0, ok.err);
+    assert.equal(calls.length, 2, 'thread lookup, then the mutation');
+    assert.deepEqual(calls[0].args.slice(-2), ['-f', 'id=PRRT_t1']);
+    assert.ok(calls[1].args.includes(RESOLVE_PROMPT_FORM));
+    for (const c of calls) assert.equal(c.opts.cwd, BROKER_EXEC_CWD);
+
+    calls.length = 0;
+    threadPr = { ...threadPr, headRefName: 'someone-else' };
+    const other = await run();
+    assert.notEqual(other.code, 0);
+    assert.match(other.err, /refused .*PR 7: head 'someone-else'/);
+    assert.equal(calls.length, 1, 'only the lookup ran');
+
+    calls.length = 0;
+    threadPr = undefined;
+    const missing = await run();
+    assert.notEqual(missing.code, 0);
+    assert.match(missing.err, /could not find the thread's pull request/);
+    assert.equal(calls.length, 1);
+  } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── issue #443: shim-side preparation ──────────────────────────────────────
+import { shimPrepare, renderGoTemplate, applyShimFilter, withGhBrokerNote, cwdGitRepo } from './gh-broker.mjs';
+test('#443 shimPrepare strips --jq/--template (not create/edit -t titles)', () => {
+  const io = { cwdRepo: () => 'acme/app' };
+  const a = shimPrepare(['api', 'repos/acme/app/pulls', '--jq', '.[].number'], io);
+  assert.deepEqual(a.argv, ['api', 'repos/acme/app/pulls']);
+  assert.deepEqual(a.filter, { kind: 'jq', expr: '.[].number' });
+  const b = shimPrepare(['pr', 'view', '1', '--json', 'title', '-q', '.title', '-R', 'acme/app'], io);
+  assert.deepEqual(b.argv, ['pr', 'view', '1', '--json', 'title', '-R', 'acme/app']);
+  const c = shimPrepare(['pr', 'list', '--json', 'number', '--template', '{{.}}'], io);
+  assert.equal(c.filter.kind, 'template');
+  const d = shimPrepare(['pr', 'create', '-t', 'My title', '-b', 'x', '-R', 'acme/app'], io);
+  assert.deepEqual(d.argv, ['pr', 'create', '-t', 'My title', '-b', 'x', '-R', 'acme/app']);
+  assert.equal(d.filter, null);
+  assert.ok(shimPrepare(['api', 'x', '-q', '.a', '--jq', '.b'], io).error);
+});
+test('#443 shimPrepare inlines api -F key=@file (not @-) and fails on unreadable files', () => {
+  const io = { readFile: (p) => (p === '/w/b.md' ? 'BODY' : (() => { throw new Error('ENOENT'); })()) };
+  assert.deepEqual(shimPrepare(['api', 'e', '-F', 'body=@/w/b.md', '-F', 'n=1'], io).argv, ['api', 'e', '-f', 'body=BODY', '-F', 'n=1']);
+  assert.deepEqual(shimPrepare(['api', 'graphql', '--field=query=@/w/b.md'], io).argv, ['api', 'graphql', '-f', 'query=BODY']);
+  const s = shimPrepare(['api', 'e', '-F', 'body=@-'], io);
+  assert.deepEqual(s.argv, ['api', 'e', '-F', 'body=@-']); assert.equal(s.stdin, true);
+  assert.match(shimPrepare(['api', 'e', '-F', 'body=@/nope'], io).error, /cannot read/);
+});
+test('#443 shimPrepare infers -R from the cwd remote only when no repo is given', () => {
+  const io = { cwdRepo: () => 'acme/app', env: {} };
+  assert.deepEqual(shimPrepare(['pr', 'create', '--title', 't', '--', 'x'], io).argv, ['pr', 'create', '-R', 'acme/app', '--title', 't', '--', 'x']);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1', '--repo=o/r'], io).argv, ['issue', 'view', '1', '--repo=o/r']);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1'], { ...io, env: { GH_REPO: 'o/r' } }).argv, ['issue', 'view', '1']);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1'], { cwdRepo: () => null }).argv, ['issue', 'view', '1']);
+  assert.deepEqual(shimPrepare(['api', 'user'], io).argv, ['api', 'user']);
+  assert.equal(shimPrepare(['auth', 'token'], io).local.code, 1);
+});
+test('#443 cwdGitRepo prefers origin and normalizes', () => {
+  const run = (a) => (a.length === 1 ? 'upstream\norigin\n' : a[2] === 'origin' ? 'git@github.com:acme/app.git\n' : 'https://github.com/x/y\n');
+  assert.equal(cwdGitRepo('/w', run), 'acme/app');
+  assert.equal(cwdGitRepo('/w', () => { throw new Error('no'); }), null);
+});
+test('#443 renderGoTemplate subset + applyShimFilter', () => {
+  assert.equal(renderGoTemplate('{{.a.b}}-{{if .c}}y{{else}}n{{end}}', { a: { b: 1 }, c: [] }), '1-n');
+  assert.equal(renderGoTemplate('{{range .}}{{.n}} {{- "," -}} {{end}}', [{ n: 1 }, { n: 2 }]), '1,2,');
+  assert.throws(() => renderGoTemplate('{{len .}}', []), /unsupported/);
+  assert.equal(renderGoTemplate('{{"}}"}}', {}), '}}');
+  assert.equal(renderGoTemplate('a{{"x}}\\"}}"}}b', {}), 'ax}}"}}b');
+  assert.equal(renderGoTemplate('{{if .a}}{{"}}"}}{{end}}', { a: 1 }), '}}');
+  assert.throws(() => renderGoTemplate('{{"}}', {}), /unsupported/);
+  assert.equal(applyShimFilter(Buffer.from('[{"n":1}][{"n":2}]'), { kind: 'template', expr: '{{range .}}{{.n}}{{end}}' }).toString(), '12');
+  assert.equal(applyShimFilter(Buffer.from('{"a":"x"}'), { kind: 'jq', expr: '.a' }).toString(), 'x\n');
+  assert.throws(() => applyShimFilter(Buffer.from('nope'), { kind: 'template', expr: '{{.}}' }), /JSON/);
+});
+test('#443 the broker still denies the raw forms if they reach it', () => {
+  const sc = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] });
+  assert.equal(evaluateGhPolicy(['api', 'repos/acme/app/pulls', '--jq', '.[]'], sc, {}).allow, false);
+  assert.equal(evaluateGhPolicy(['api', 'repos/acme/app/issues/1/comments', '-X', 'POST', '-F', 'body=@/etc/passwd'], sc, {}).allow, false);
+  assert.match(evaluateGhPolicy(['pr', 'view', '1'], sc, { cwdRepos: [] }).reason, /cannot determine the repository/);
+  assert.equal(evaluateGhPolicy(['auth', 'token'], sc, {}).allow, false);
+});
+test('#443 withGhBrokerNote appends the broker note once', () => {
+  const e = withGhBrokerNote({ task: { prompt: 'P' } });
+  assert.match(e.task.prompt, /^P\n\n## gh through the broker/);
+  assert.equal(withGhBrokerNote(e), e);
+  assert.equal(withGhBrokerNote(null), null);
+});
+
+test('#443 applyShimFilter splits paginated JSON docs string-aware', async () => {
+  const { splitJsonDocs } = await import('./gh-broker.mjs');
+  const text = '[{"body":"left][right"}]\n[{"body":"next"}]';
+  assert.deepEqual(splitJsonDocs(text).map((d) => JSON.parse(d)), [[{ body: 'left][right' }], [{ body: 'next' }]]);
+  assert.equal(String(applyShimFilter(Buffer.from(text), { kind: 'template', expr: '{{range .}}{{.body}}|{{end}}' })), 'left][right|next|');
+  assert.equal(String(applyShimFilter(Buffer.from('{"a":"}{\\"x"}{"a":"y"}'), { kind: 'template', expr: '{{.a}};' })), '}{"x;y;');
+  assert.throws(() => applyShimFilter(Buffer.from('[1] junk'), { kind: 'template', expr: '{{.}}' }), /needs JSON/);
+  assert.throws(() => applyShimFilter(Buffer.from('[1'), { kind: 'template', expr: '{{.}}' }), /needs JSON/);
+});
+
+test('#443 renderGoTemplate supports {{else if}} chains and rejects other else forms', () => {
+  const t = '{{if .open}}open{{else if .merged}}merged{{end}}';
+  assert.equal(renderGoTemplate(t, { open: false, merged: false }), '');
+  assert.equal(renderGoTemplate(t, { open: false, merged: true }), 'merged');
+  assert.equal(renderGoTemplate(t, { open: true, merged: true }), 'open');
+  const t3 = '{{if .a}}A{{else if .b}}B{{else}}C{{end}}!';
+  assert.equal(renderGoTemplate(t3, {}), 'C!');
+  assert.equal(renderGoTemplate(t3, { b: 1 }), 'B!');
+  assert.throws(() => renderGoTemplate('{{if .a}}A{{else with .b}}B{{end}}', {}), /unsupported/);
+  assert.throws(() => renderGoTemplate('{{range .a}}A{{else if .b}}B{{end}}', {}), /unsupported/);
+  assert.throws(() => renderGoTemplate('{{if .a}}A', {}), /unterminated/);
 });

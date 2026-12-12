@@ -74,6 +74,7 @@ import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
+import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
 // the single agentic import surface. `acpUpdateToTranscriptChunk(update)` maps one
 // raw ACP `session/update` to the exact transcript-chunk bytes the cockpit decodes,
@@ -95,7 +96,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl, agentUrlRewritesFor } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl, agentUrlRewritesFor } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -2509,6 +2510,14 @@ function purgeData() {
     rmSync(dir, { recursive: true, force: true });
     logger.info(`Purged engine data: ${dir}`);
   }
+  purgeXmlCache();
+}
+
+// A data reset lets the engine re-mint definition keys from zero, so the
+// URL+key-keyed XML cache (issue #445) must go with the data (PR #450 review).
+function purgeXmlCache() {
+  const dir = join(getStateHome(), 'xml-cache');
+  try { rmSync(dir, { recursive: true, force: true }); } catch { /* fail open */ }
 }
 
 // ---------------------------------------------------------------------------
@@ -2872,6 +2881,7 @@ function cleanCluster(req) {
     logger.info(`Removed engine data: ${dataDir}`);
     removed++;
   }
+  purgeXmlCache();
   if (existsSync(logDir)) {
     rmSync(logDir, { recursive: true, force: true });
     logger.info(`Removed logs: ${logDir}`);
@@ -5625,13 +5635,33 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {}) {
 // agent leaves, and return the distinct job types in first-occurrence order. An
 // optional `scope` narrows to one app/network — kept only when the leaf's
 // `bpmn:process` id equals or is prefixed by the scope string.
-async function readDeployedAgentJobTypes(reader, { scope = '', protocol } = {}) {
+async function readDeployedAgentJobTypes(reader, { scope = '', protocol, concurrency = DEFAULT_XML_FETCH_CONCURRENCY, signal, onPartial, collected } = {}) {
   const { demand } = await import('./agentic.mjs');
-  const keys = await reader.searchProcessDefinitionKeys();
+  const keys = await reader.searchProcessDefinitionKeys(signal);
+  // Issue #445: fetch with bounded concurrency and keep partial progress — one
+  // failed fetch no longer throws away every other definition (the disk XML cache
+  // behind the default reader keeps what was fetched for the next pass too).
+  // `collected` (optional) receives each XML as it lands, so a caller whose
+  // deadline expires mid-crawl can still use what completed (PR #450 review).
+  if (collected) collected.total = keys.length;
+  const settled = await mapSettledBounded(keys, concurrency, async (key) => {
+    const xml = await reader.getProcessDefinitionXml(key, signal);
+    if (collected) collected.xmls.push(xml);
+    return xml;
+  }, { signal });
+  const failed = settled.filter((r) => r.status === 'rejected');
+  if (failed.length > 0 && failed.length === settled.length) throw failed[0].reason;
+  if (failed.length > 0 && typeof onPartial === 'function') {
+    onPartial({ failed: failed.length, total: keys.length, error: failed[0].reason });
+  }
+  return agentJobTypesFromXmls(settled.filter((r) => r.status === 'fulfilled').map((r) => r.value), { scope, protocol, demand });
+}
+
+// Distinct agent job types (first-occurrence order) across BPMN XML documents.
+function agentJobTypesFromXmls(xmls, { scope = '', protocol, demand }) {
   const seen = new Set();
   const out = [];
-  for (const key of keys) {
-    const xml = await reader.getProcessDefinitionXml(key);
+  for (const xml of xmls) {
     for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol })) {
       if (scope && !(leaf.process === scope || leaf.process.startsWith(scope))) continue;
       if (seen.has(leaf.taskType)) continue;
@@ -5903,7 +5933,21 @@ function combineSignals(...signals) {
   if (live.length <= 1) return live[0];
   return AbortSignal.any(live);
 }
-async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal } = {}) {
+// Root of the host-shared on-disk BPMN XML cache (issue #445); `null` when
+// disabled with NANO_XML_CACHE=off.
+function defaultXmlCacheRoot(env = process.env) {
+  if (/^(?:0|off|false|no)$/i.test(String(env.NANO_XML_CACHE || '').trim())) return null;
+  return join(getStateHome(), 'xml-cache');
+}
+
+// Wrap a raw reader with the disk XML cache for `engineUrl` (issue #445), or
+// return it unchanged when `xmlCacheRoot` is falsy.
+function withXmlCacheRoot(reader, xmlCacheRoot, engineUrl) {
+  if (!xmlCacheRoot) return reader;
+  return withDiskXmlCache(reader, createDiskXmlCache(xmlCacheDirFor(xmlCacheRoot, engineUrl)));
+}
+
+async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot } = {}) {
   const { demand } = await import('./agentic.mjs');
   const base = String(restConfig?.baseUrl || DEFAULT_NANO_URL).replace(/\/+$/, '');
   const authedFetch = withEngineAuthFetch(fetchImpl, {
@@ -5920,12 +5964,12 @@ async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl
     restAddress: `${base}/v2`,
     fetch: scopedFetch,
   });
-  return {
+  return withXmlCacheRoot({
     searchProcessDefinitionKeys: (callSignal) =>
       readerSignalScope.run(callSignal, () => inner.searchProcessDefinitionKeys()),
     getProcessDefinitionXml: (key, callSignal) =>
       readerSignalScope.run(callSignal, () => inner.getProcessDefinitionXml(key)),
-  };
+  }, xmlCacheRoot, `${base}/v2`);
 }
 
 // Resolve the desired job-type set for `--auto`: all deployed agent job types
@@ -5935,16 +5979,17 @@ async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl
 // with a clear error, so a stalled engine read settles the awaited promise
 // (KEEP the running set) instead of wedging the reconcile — and, via shutdown's
 // `await inFlightReconcile`, wedging `Ctrl-C`/SIGTERM.
-async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS } = {}) {
+async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS, xmlCacheRoot, onPartial } = {}) {
   // Abort the read itself on timeout (not just stop awaiting it), so the
   // retrying fetch never keeps attempting in the background past the deadline
   // and overlaps the next crawl (PR #324 review).
   const controller = new AbortController();
+  const collected = { xmls: [], total: 0 };
   const read = (async () => {
     const reader = readerFactory
       ? await readerFactory({ signal: controller.signal })
-      : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal });
-    return readDeployedAgentJobTypes(reader, { scope, protocol });
+      : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal, xmlCacheRoot });
+    return readDeployedAgentJobTypes(reader, { scope, protocol, signal: controller.signal, onPartial, collected });
   })();
   if (!(timeoutMs > 0)) return read;
   read.catch(() => {}); // a post-timeout abort rejection is expected, not unhandled
@@ -5958,6 +6003,16 @@ async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl
   });
   try {
     return await Promise.race([read, timeout]);
+  } catch (err) {
+    // Deadline hit mid-crawl: keep the definitions that DID land (a cold cache
+    // over a slow link can need minutes) instead of discarding them; the rest
+    // were aborted above and the reconcile fetches them (PR #450 review).
+    if (!controller.signal.aborted || collected.xmls.length === 0) throw err;
+    const { demand } = await import('./agentic.mjs');
+    if (typeof onPartial === 'function') {
+      onPartial({ failed: collected.total - collected.xmls.length, total: collected.total, error: err });
+    }
+    return agentJobTypesFromXmls(collected.xmls, { scope, protocol, demand });
   } finally {
     clearTimeout(timer);
   }
@@ -6386,7 +6441,7 @@ async function createSupervisorDeps(opts = {}) {
   // `reconcileReader` (a raw `{ searchProcessDefinitionKeys, getProcessDefinitionXml }`)
   // may be injected to override the default keep-alive `httpC8RestReader` — the
   // caller may already hold one, and a test drives the crawl without a socket.
-  const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl }));
+  const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl, xmlCacheRoot: opts.xmlCacheRoot === undefined ? defaultXmlCacheRoot() : opts.xmlCacheRoot }));
   const reconcileReader = rt.makeReconcileReader(rawReader);
   const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol: autoProtocol });
   const logger = rt.asLogger(getLogger());
@@ -15000,7 +15055,11 @@ async function workAgent(req, flags, ctx) {
   let jobTypes;
   if (autoMode) {
     try {
-      const autoTypes = await resolveAutoJobTypes({ restConfig, camunda, scope: autoScope, protocol: roleProtocol });
+      const autoTypes = await resolveAutoJobTypes({
+        restConfig, camunda, scope: autoScope, protocol: roleProtocol,
+        xmlCacheRoot: defaultXmlCacheRoot(),
+        onPartial: ({ failed, total, error }) => logger.warn(`--auto: initial engine read partial — ${failed}/${total} definition(s) not fetched (${error?.message || error}); starting with the job types found, the reconcile fetches the rest.`),
+      });
       jobTypes = [...new Set([...autoTypes, ...extraJobTypes])];
     } catch (err) {
       if (isEngineAuthError(err)) {
@@ -16544,6 +16603,8 @@ async function workAgent(req, flags, ctx) {
                   if (gitPush && !installGitShim(join(resultDir, 'bin'), { socketPath, basePath })) {
                     logger.warn?.(`[${jobType}] job ${job.jobKey}: git push broker unavailable (no real git on PATH); the supervisor still pushes after the job`);
                   }
+                  // #443: tell the agent which gh actions the broker never performs.
+                  effectiveEnvelope = withGhBrokerNote(effectiveEnvelope);
                   ghStripEnv = brokerTokenStripNames({
                     brokerActive: true,
                     allowPr: !!envelope?.task?.allowPr,
@@ -27580,6 +27641,7 @@ export {
   serviceTaskOptsOutOfAutoSubscribe,
   autoSubscribeOptOutElementIds,
   readDeployedAgentJobTypes,
+  defaultXmlCacheRoot,
   defaultC8RestReader,
   createEngineAuthResolver,
   withEngineAuthFetch,

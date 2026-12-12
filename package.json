@@ -42,6 +42,7 @@
     "fence-check.mjs",
     "decide.mjs",
     "build-env.mjs",
+    "xml-cache.mjs",
     "supervisor.dist.js",
     "nanobpmn-binary.json",
     "README.md"

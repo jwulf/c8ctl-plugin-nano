@@ -729,3 +729,10 @@ test('brokerPushUrlConfig never pins an empty client cert/key (GnuTLS git reads 
     ['http.sslcert', 'http.https://github.com/a.sslkey', 'http.sslkeytype']);
   assert.deepEqual(agentClientCertConfig(''), []);
 });
+
+test('brokerPushUrlConfig pins http.emptyAuth=true so git 2.56 keeps the nonce user in the askpass prompt', () => {
+  const U = 'https://nano-abc@github.com/acme/app.git';
+  const pins = brokerPushUrlConfig(U, {});
+  assert.deepEqual(pins.find(([k]) => k === 'http.emptyAuth'), ['http.emptyAuth', 'true']);
+  assert.deepEqual(pins.find(([k]) => k === `http.${U}.emptyAuth`), [`http.${U}.emptyAuth`, 'true']);
+});

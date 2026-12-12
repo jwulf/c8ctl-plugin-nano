@@ -1375,7 +1375,12 @@ export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null,
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)?.[1]?.toLowerCase() || (/^[^/@:]+@[^/:]+:/.test(url) ? 'ssh' : null);
   out.push(['protocol.allow', 'never']);
   if (scheme) out.push([`protocol.${scheme}.allow`, 'always']);
-  const httpPins = [['proxy', hostProxy || ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslVerify', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
+  // http.emptyAuth=true (both forms): with the default `auto`, git 2.56 first tries the URL's
+  // username with an empty password and, after GitHub's 401, prompts `Username for
+  // 'https://github.com'` WITHOUT the nonce user, so the nonce-gated askpass refuses and every
+  // brokered push fails (seen on omarchy). With `true`, git asks `Password for
+  // 'https://nano-…@github.com'` on every version tested (2.43, 2.56).
+  const httpPins = [['proxy', hostProxy || ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslVerify', 'true'], ['emptyAuth', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
   if (hostCaInfo) httpPins.push(['sslCAInfo', hostCaInfo]);
   if (hostCaPath) httpPins.push(['sslCAPath', hostCaPath]);
   for (const [k, v] of httpPins) { out.push([`http.${k}`, v]); out.push([`http.${url}.${k}`, v]); }

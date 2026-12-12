@@ -434,3 +434,25 @@ test('adversarial: host file/dir siblings are denied', () => {
   assert.equal(evaluateGhPolicy(['release','create','v1','-n','x'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['workflow','run','w','-F','k=v'], null, {}).allow, true);
 });
+
+test('round-2 review: interleaved flags, alias, foreign selectors/GH_REPO, oauth_token, gist edit, {branch}, stdin forms', () => {
+  const ctx = { env: {}, cwdBranch: 'feat/x' };
+  const denied = [
+    ['auth', '--help=false', 'token'], ['pr', '-R', 'acme/app', 'checkout', '12'], ['pr', 'co', '12'],
+    ['issue', 'view', 'https://ghe.corp/acme/app/issues/1'], ['pr', 'view', 'https://ghe.corp/acme/app/pull/1'],
+    ['repo', 'view', 'ghe.corp/acme/app'], ['repo', 'view', 'git@ghe.corp:acme/app.git'],
+    ['config', 'get', 'oauth_token', '--host', 'github.com'],
+    ['gist', 'edit', 'abc', '--filename', 'existing.txt', '/home/op/.config/gh/hosts.yml'], ['gist', 'edit', 'abc'],
+  ];
+  for (const a of denied) assert.equal(evaluateGhPolicy(a, null, ctx).allow, false, a.join(' '));
+  assert.equal(evaluateGhPolicy(['pr', 'list'], null, { env: { GH_REPO: 'ghe.corp/acme/app' } }).allow, false);
+  for (const a of [['issue', 'view', 'https://github.com/acme/app/issues/1'], ['config', 'get', 'editor'], ['gist', 'edit', 'abc', '-f', 'x', '-'], ['gist', 'edit', 'abc', '--remove', 'x'], ['pr', '--help']]) {
+    assert.equal(evaluateGhPolicy(a, null, ctx).allow, true, a.join(' '));
+  }
+  assert.deepEqual(evaluateGhPolicy(['api', 'repos/{owner}/{repo}/branches/{branch}', '-X', 'GET'], null, ctx).argv, ['api', 'repos/{owner}/{repo}/branches/feat%2Fx', '-X', 'GET']);
+  assert.equal(shimRewriteFiles(['gist', 'create', '-']).stdin, true);
+  assert.equal(shimRewriteFiles(['gist', 'edit', 'abc', '-f', 'x', '-']).stdin, true);
+  assert.equal(shimRewriteFiles(['secret', 'set', 'NAME']).stdin, true);
+  assert.equal(shimRewriteFiles(['variable', 'set', 'NAME']).stdin, true);
+  assert.equal(shimRewriteFiles(['secret', 'set', 'NAME', '--body', 'v']).stdin, false);
+});

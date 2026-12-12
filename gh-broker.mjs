@@ -93,6 +93,8 @@ const VALUE_FLAGS = {
   'search prs': ['--app', '--assignee', '--author', '-B', '--base', '--checks', '--closed', '--commenter', '--created', '-H', '--head', '--interactions', '--involves', '--label', '--language', '-L', '--limit', '--match', '--mentions', '--merged-at', '--milestone', '--comments', '--order', '--owner', '--project', '--reactions', '-R', '--repo', '--review', '--review-requested', '--reviewed-by', '--sort', '--state', '--team-mentions', '--updated', '--visibility'],
   'search commits': ['--author', '--author-date', '--author-email', '--author-name', '--committer', '--committer-date', '--committer-email', '--committer-name', '--hash', '-L', '--limit', '--order', '--owner', '--parent', '-R', '--repo', '--sort', '--tree', '--visibility'],
   'search code': ['--extension', '--filename', '--language', '-L', '--limit', '--match', '--owner', '-R', '--repo', '--size'],
+  'gist edit': ['-a', '--add', '-d', '--desc', '-f', '--filename', '-r', '--remove'],
+  'gist create': ['-d', '--desc', '-f', '--filename'],
   'workflow run': ['-F', '--field', '-f', '--raw-field', '-r', '--ref'],
   api: ['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--input', '--cache', '-p', '--preview'],
 };
@@ -169,6 +171,7 @@ const DENIED = new Map([
   ['codespace', 'opens host ssh/editor sessions and copies host files'],
   ['cs', 'opens host ssh/editor sessions and copies host files'],
   ['browse', 'opens a browser on the host'],
+  ['pr co', 'checks out into a host directory; use git in your workspace'],
   ['co', 'checks out into a host directory; use git in your workspace'],
   ['pr checkout', 'checks out into a host directory; use git in your workspace'],
   ['repo clone', 'clones into a host directory; use git in your workspace'],
@@ -191,6 +194,8 @@ const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${D
 const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
 const flagValues = (flags, ...names) => flags.filter((f) => names.includes(f.name)).map((f) => f.value);
 const hasFlag = (flags, ...names) => flags.some((f) => names.includes(f.name));
+/** Top-level gh commands that are leaves (take flags directly); every other built-in is a group. */
+const GH_LEAF_CMDS = new Set(['api', 'status', 'completion']);
 const isGithubHost = (h) => /^(www\.)?github\.com$/i.test(String(h).trim());
 
 /** A `-R/--repo` value naming a non-github.com host. */
@@ -202,6 +207,14 @@ function foreignRepoHost(value) {
   const parts = s.split('/');
   if (parts.length >= 3) return isGithubHost(parts[0]) ? null : parts[0];
   return null;
+}
+
+/** A positional selector naming a non-github.com host (URL, ssh remote, or HOST/OWNER/REPO[/…]). */
+function foreignSelectorHost(value) {
+  const s = String(value).trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || /^(?:ssh:\/\/)?git@/.test(s)) return foreignRepoHost(s);
+  const m = /^([^/\s]+\.[^/\s]+)\/[^/\s]+\/[^/\s]+/.exec(s);
+  return m && !isGithubHost(m[1]) ? m[1] : null;
 }
 
 // PR commands whose default selector is "the current branch" — the real gh runs from a
@@ -224,6 +237,9 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (cmd === '--version' || cmd === 'version') return { allow: true, kind: 'read', reason: 'version', repo: null, argv: ['--version'], env: {} };
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { allow: true, kind: 'read', reason: 'help', repo: null, argv: ['--help'], env: {} };
   if (cmd.startsWith('-')) return deny(`global flag ${cmd} before the command is not supported by the broker; put the command first`);
+  // gh accepts flags between command names (`gh pr -R x checkout 1`): resolve the command path
+  // strictly — a group's subcommand must come right after it, or the deny-list could be evaded.
+  if (!GH_LEAF_CMDS.has(cmd) && GH_BUILTINS.has(cmd) && typeof sub === 'string' && sub.startsWith('-') && sub !== '--help' && sub !== '-h') return deny(`flag ${sub} before the gh ${cmd} subcommand is not supported by the broker; put the subcommand first`);
   const whole = DENIED.get(cmd) ?? (typeof sub === 'string' ? DENIED.get(`${cmd} ${sub}`) : undefined);
   if (whole) return deny(`gh ${DENIED.has(cmd) ? cmd : `${cmd} ${sub}`}: ${whole}`);
   if (!GH_BUILTINS.has(cmd)) return deny(`gh ${cmd}: not a built-in gh command (aliases and extensions run host code)`);
@@ -241,6 +257,10 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   // Foreign hosts would receive the credential.
   for (const h of flagValues(flags, '--hostname')) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
   for (const r of flagValues(flags, '-R', '--repo')) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
+  // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
+  if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
+  if (env.GH_REPO) { const h = foreignRepoHost(env.GH_REPO); if (h) return deny(`GH_REPO=${env.GH_REPO}: host ${h} is not brokered (only github.com)`); }
+  if (key === 'config get' && positionals.some((p) => /token/i.test(p))) return deny('gh config get oauth_token prints the credential');
   // Host code / browser / editor.
   if (hasFlag(flags, '--web', '--editor') || flags.some((f) => (f.name === '-w' || f.name === '-e') && f.value === true)) return deny('--web/--editor would open a browser/editor on the host');
   // Host file reads (the shim inlines sandbox files as stdin, so only `-` reaches here legitimately).
@@ -260,6 +280,10 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (key === 'release create' && positionals.slice(1).some((p) => p !== '-')) return deny(`gh release create: asset arguments are read on the host`);
   if (cmd === 'workflow' && sub === 'run') for (const v of flagValues(flags, '-F', '--field')) if (/^[^=]*=@/.test(String(v))) return deny(`gh workflow run -F ${v}: @file references are resolved on the host; inline the value`);
   for (const n of own(HOST_PATH_FLAGS, key) || []) if (hasFlag(flags, n) || rest.some((a) => a === n || a.startsWith(`${n}=`))) return deny(`gh ${key} ${n}: reads or writes a host path`);
+  if (key === 'gist edit') {
+    if (positionals.slice(1).some((p) => p !== '-')) return deny('gh gist edit: file arguments are read on the host; pipe the content on stdin (\'-\')');
+    if (!hasFlag(flags, '-r', '--remove') && positionals[1] !== '-') return deny('gh gist edit without a source would open an editor on the host; pipe the content on stdin (\'-\')');
+  }
   if (FILE_POSITIONAL.has(key) && positionals.some((p) => p !== '-')) return deny(`gh ${key}: file arguments are read on the host; pipe the content on stdin ('-')`);
 
   // Repo context: the real gh runs from a neutral cwd, so pass the agent's repo as GH_REPO.
@@ -277,7 +301,12 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (PR_SELECTOR_CMDS.has(key) && positionals.length === 0 && ctx.cwdBranch) out = [cmd, sub, ctx.cwdBranch, ...rest];
   // `gh pr create` without --head would infer it from the (neutral) cwd.
   if (key === 'pr create' && !hasFlag(flags, '-H', '--head') && ctx.cwdBranch) out = insertFlags(out, ['--head', ctx.cwdBranch]).argv;
-  void items; void scope; // eslint: kept for the caller contract
+  // `gh api …{branch}…` resolves {branch} from local git in the (neutral) cwd: substitute it.
+  if (isApi && ctx.cwdBranch) {
+    let done = false;
+    out = [cmd, ...items.flatMap((it) => (!done && it.pos && it.raw.length === 1 && (done = true) ? [it.raw[0].split('{branch}').join(encodeURIComponent(ctx.cwdBranch))] : it.raw))];
+  }
+  void scope; // eslint: kept for the caller contract
   return { allow: true, kind: 'pass-through', reason: key, repo, argv: out, env: execEnv };
 }
 
@@ -303,6 +332,11 @@ export function insertFlags(argv, add) {
  */
 export function shimRewriteFiles(argv) {
   const cmd = argv[0];
+  // Commands whose content comes from stdin (no file flag): forward the caller's stdin.
+  if ((cmd === 'gist' && (argv[1] === 'create' || argv[1] === 'edit') && argv.slice(2).includes('-'))
+    || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
+    return { argv: [...argv], file: null, stdin: true };
+  }
   const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : [];
   if (!fileFlags.length) return { argv: [...argv], file: null, stdin: false };
   const head = cmd === 'api' ? 1 : 2;

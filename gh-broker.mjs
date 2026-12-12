@@ -834,7 +834,20 @@ const PUSH_DENY = {
   '--exec': '--exec runs a program and is not allowed',
   // These would run host programs from agent-writable config (gpg.program, submodule remotes).
   '--signed': 'signed pushes would run a host signing program from repository config; not available through the broker',
+  // Lease pinning makes every lease explicit, which turns --force-if-includes into a silent no-op.
+  '--force-if-includes': '--force-if-includes cannot be honoured by the broker (leases are pinned explicitly); use --force-with-lease=<ref>:<expect>',
 };
+/** Restricted long options git also accepts as unambiguous abbreviations (e.g. `--rec`, `--sig`). */
+const PUSH_RESTRICTED_LONG = ['--receive-pack', '--exec', '--signed', '--recurse-submodules', '--force-if-includes'];
+const PUSH_KNOWN_LONG = new Set(['--repo', '--delete', '--all', '--branches', '--mirror', '--tags', '--force', '--force-with-lease', '--dry-run', '--porcelain', '--prune', '--verbose', '--quiet', '--progress', '--set-upstream', '--push-option', '--atomic', '--follow-tags', '--no-verify', '--verify', '--thin', '--no-thin', '--ipv4', '--ipv6']);
+/** Expand an abbreviation of a restricted option to its full name, so the deny-list cannot be bypassed. */
+export function canonicalPushOption(name) {
+  if (!name.startsWith('--') || PUSH_KNOWN_LONG.has(name) || PUSH_RESTRICTED_LONG.includes(name)) return name;
+  const hit = PUSH_RESTRICTED_LONG.find((r) => name.length > 2 && r.startsWith(name));
+  return hit ?? name;
+}
+/** Upper bound on refspecs in one brokered push (bounds synchronous broker-side preparation). */
+export const MAX_PUSH_REFSPECS = 64;
 const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo']);
 /** `-c` keys an agent may never override on a credentialed push. */
 export function dangerousGitConfigKey(key) {
@@ -870,10 +883,10 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     const a = argv[i];
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
     if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
-    const name = a.includes('=') ? a.slice(0, a.indexOf('=')) : a;
+    const name = canonicalPushOption(a.includes('=') ? a.slice(0, a.indexOf('=')) : a);
     if (name.startsWith('--receive-pack') || name.startsWith('--exec')) return deny(PUSH_DENY[name.startsWith('--exec') ? '--exec' : '--receive-pack']);
     if (PUSH_DENY[name]) return deny(PUSH_DENY[name]);
-    if (name === '--recurse-submodules' && a !== '--recurse-submodules=no') return deny('pushing submodules is not available through the broker (it would push other repositories); use --recurse-submodules=no');
+    if (name === '--recurse-submodules' && !/=no$/.test(a)) return deny('pushing submodules is not available through the broker (it would push other repositories); use --recurse-submodules=no');
     if (name === '--repo') { repoOpt = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i]; if (repoOpt == null) return deny('--repo needs a value'); continue; }
     if (name === '-d' || name === '--delete') { del = true; continue; }
     if (['--all', '--branches', '--mirror', '--tags'].includes(name)) bulk = true;
@@ -905,12 +918,14 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     trackingRemote = remote;
   }
   let specs = pos;
+  if (specs.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${specs.length}); push at most ${MAX_PUSH_REFSPECS} refs at once`);
+  if (bulk && flags.some((f) => f === '--force-with-lease' || f.startsWith('--force-with-lease=')) && !specs.length) return deny('--force-with-lease with --all/--branches/--mirror/--tags cannot be pinned by the broker; push explicit refspecs instead');
   if (!specs.length && !bulk) {
     if (del) return deny('--delete needs a ref to delete');
     if (!ctx.cwdBranch) return deny('no refspec given and HEAD is detached; push explicitly: git push origin HEAD:refs/heads/<branch>');
     specs = [`refs/heads/${ctx.cwdBranch}`];
   }
-  const out = []; const dsts = []; const heads = [];
+  const out = []; const dsts = []; const heads = []; const seen = new Set();
   for (const raw of specs) {
     if (del) { if (raw.includes(':')) return deny(`invalid ref to delete '${raw}'`); out.push(`:${raw}`); dsts.push(raw); continue; }
     const force = raw.startsWith('+');
@@ -926,7 +941,8 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     else if (c < 0 && src.startsWith('refs/')) dst = src;
     // Each destination at most once: bounds broker-side preparation.
     const key = dst.startsWith('refs/') ? dst : `refs/heads/${dst}`;
-    if (dsts.some((d) => (d.startsWith('refs/') ? d : `refs/heads/${d}`) === key)) return deny(`destination '${dst}' is repeated; push each ref once`);
+    if (seen.has(key)) return deny(`destination '${dst}' is repeated; push each ref once`);
+    seen.add(key);
     out.push(`${force ? '+' : ''}${src}:${dst}`); dsts.push(dst);
     const b = dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : (dst.startsWith('refs/') ? null : dst);
     if (b) heads.push(b);
@@ -1057,8 +1073,10 @@ export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
     if (f.startsWith('--force-with-lease=')) {
       const v = f.slice(f.indexOf('=') + 1);
       const ref = v.includes(':') ? v.slice(0, v.indexOf(':')) : v;
-      const b = ref.replace(/^refs\/heads\//, '');
-      if (v.includes(':')) { flags.push(`--force-with-lease=refs/heads/${b}${v.slice(v.indexOf(':'))}`); leased.add(b); } else { lease = true; leased.add(`?${b}`); }
+      // Qualify only an unqualified branch name; refs/tags/… and other full refs stay as given.
+      const full = ref.startsWith('refs/') ? ref : `refs/heads/${ref}`;
+      const b = full.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : full;
+      if (v.includes(':')) { flags.push(`--force-with-lease=${full}${v.slice(v.indexOf(':'))}`); leased.add(b); } else { lease = true; leased.add(`?${b}`); }
       continue;
     }
     if (/^-[a-zA-Z0-9]+$/.test(f) && f.includes('u')) { upstream = true; const rest = f.replace(/u/g, ''); if (rest !== '-') flags.push(rest); continue; }
@@ -1071,7 +1089,7 @@ export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
     const named = [...leased].filter((b) => b.startsWith('?')).map((b) => b.slice(1));
     for (const b of (named.length ? named : branches)) {
       if (leased.has(b)) continue;
-      flags.push(`--force-with-lease=refs/heads/${b}:${tracking[b] || ''}`);
+      flags.push(`--force-with-lease=${b.startsWith('refs/') ? b : `refs/heads/${b}`}:${tracking[b] || ''}`);
     }
   }
   return { pushArgs: [...flags, url, ...specs], branches, upstream };

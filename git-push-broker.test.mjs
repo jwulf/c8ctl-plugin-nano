@@ -553,3 +553,31 @@ test('git shim client sets exitCode (drains stderr) instead of process.exit', ()
   const src = readFileSync(new URL('./git-broker-shim.mjs', import.meta.url), 'utf8');
   assert.doesNotMatch(src.slice(src.indexOf('ghBrokerRequest(sock')), /process\.exit\(/);
 });
+
+test('round 9: abbreviated restricted options, force-if-includes, bulk leases, refspec cap are refused', () => {
+  for (const [argv, re] of [
+    [['push', '--recu=on-demand', 'origin', 'feat/x'], /submodules/],
+    [['push', '--sig', 'origin', 'feat/x'], /signed/],
+    [['push', '--receive=x', 'origin', 'feat/x'], /receive-pack/],
+    [['push', '--force-if-includes', '--force-with-lease', 'origin', 'feat/x'], /force-if-includes/],
+    [['push', '--force-if', 'origin', 'feat/x'], /force-if-includes/],
+    [['push', '--mirror', '--force-with-lease', 'origin'], /--force-with-lease/],
+    [['push', '--all', '--force-with-lease', 'origin'], /--force-with-lease/],
+    [['push', 'origin', ...Array.from({ length: 65 }, (_, i) => `HEAD:refs/heads/x${i}`)], /too many refspecs/],
+  ]) {
+    const d = pol(argv);
+    assert.equal(d.allow, false, argv.join(' '));
+    assert.match(d.reason, re);
+  }
+  assert.equal(pol(['push', '--recurse-submodules=no', 'origin', 'feat/x']).allow, true);
+  assert.equal(pol(['push', '--repo', 'origin', 'feat/x']).allow, true);
+});
+
+test('round 9: tag leases stay fully qualified', () => {
+  const p = pinPushArgsToUrl(['--force-with-lease=refs/tags/v1:abc', 'origin', 'abc:refs/tags/v1'], 'https://github.com/a/b.git');
+  assert.ok(p.pushArgs.includes('--force-with-lease=refs/tags/v1:abc'));
+  const q = pinPushArgsToUrl(['--force-with-lease=refs/tags/v1', 'origin', 'abc:refs/tags/v1'], 'https://github.com/a/b.git');
+  assert.ok(q.pushArgs.includes('--force-with-lease=refs/tags/v1:'));
+  const r = pinPushArgsToUrl(['--force-with-lease=feat/x:abc', 'origin', 'abc:refs/heads/feat/x'], 'https://github.com/a/b.git');
+  assert.ok(r.pushArgs.includes('--force-with-lease=refs/heads/feat/x:abc'));
+});

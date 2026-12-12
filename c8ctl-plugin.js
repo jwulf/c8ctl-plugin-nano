@@ -10107,7 +10107,7 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
       if (hits.length === 1) src = hits[0];
     }
     const isTag = src.startsWith('refs/tags/');
-    const r = localGit(['rev-parse', '--verify', '-q', isTag ? src : `${src}^{commit}`]);
+    const r = localGit(['rev-parse', '--verify', '-q', `${src}^{object}`]); // keep annotated tag objects intact
     if (r.status !== 0) return { status: 1, stdout: '', stderr: `git (nano broker): refused — cannot resolve '${src}'\n` };
     // An unqualified destination is qualified the way git would for the source kind.
     if (!dst.startsWith('refs/')) dst = `${isTag ? 'refs/tags/' : 'refs/heads/'}${dst}`;

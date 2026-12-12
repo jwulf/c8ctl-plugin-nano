@@ -436,7 +436,7 @@ test('#301 buildResultEnvelope records stopReason', async () => {
 test('#302 the budget-continuation nudge asks for a LOCAL commit only, never a push', () => {
   const p = buildResultNudgePrompt('prior', { stopReason: 'max_turn_requests' });
   assert.match(p, /commit/i, 'still asks the agent to preserve work by committing');
-  assert.match(p, /do NOT push/i, 'explicitly forbids the push');
+  assert.doesNotMatch(p, /do NOT push|pushes for you|supervisor owns/i, 'no stale push-ownership guidance (#449)');
   assert.doesNotMatch(p, /and push them to your branch/i, 'the old "commit and push" instruction is gone');
 });
 

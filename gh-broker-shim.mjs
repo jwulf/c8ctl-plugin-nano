@@ -25,7 +25,7 @@ if (rw.file !== null) {
   try { stdinData = readFileSync(rw.file); } catch (e) { fail(`cannot read ${rw.file}: ${e.message}`); }
 }
 const out = rw.argv;
-if (rw.stdin) { try { stdinData = readFileSync(0); } catch { stdinData = Buffer.alloc(0); } }
+if (rw.stdin && !process.stdin.isTTY) { try { stdinData = readFileSync(0); } catch { stdinData = Buffer.alloc(0); } }
 
 const s = connect(sock);
 const lines = lineReader();

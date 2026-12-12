@@ -93,6 +93,7 @@ const VALUE_FLAGS = {
   'search prs': ['--app', '--assignee', '--author', '-B', '--base', '--checks', '--closed', '--commenter', '--created', '-H', '--head', '--interactions', '--involves', '--label', '--language', '-L', '--limit', '--match', '--mentions', '--merged-at', '--milestone', '--comments', '--order', '--owner', '--project', '--reactions', '-R', '--repo', '--review', '--review-requested', '--reviewed-by', '--sort', '--state', '--team-mentions', '--updated', '--visibility'],
   'search commits': ['--author', '--author-date', '--author-email', '--author-name', '--committer', '--committer-date', '--committer-email', '--committer-name', '--hash', '-L', '--limit', '--order', '--owner', '--parent', '-R', '--repo', '--sort', '--tree', '--visibility'],
   'search code': ['--extension', '--filename', '--language', '-L', '--limit', '--match', '--owner', '-R', '--repo', '--size'],
+  'workflow run': ['-F', '--field', '-f', '--raw-field', '-r', '--ref'],
   api: ['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--input', '--cache', '-p', '--preview'],
 };
 
@@ -179,7 +180,9 @@ const DENIED = new Map([
 ]);
 
 /** Commands where a bare positional names a host file (only stdin `-` is allowed). */
-const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'gpg-key add']);
+const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'gpg-key add', 'attestation verify']);
+/** Host file/dir flags per command (read or write a host path regardless of value). */
+const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'] };
 /** Flags that read a host file (the shim inlines readable files as stdin first). */
 const HOST_FILE_FLAGS = new Set(['-F', '--body-file', '--input', '--env-file', '--notes-file', '--template-file', '--signer-workflow']);
 const FILE_FLAG_CMDS = { '-F': new Set(['issue', 'pr', 'release', 'discussion']) };
@@ -254,6 +257,9 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
       if (!/^api\.github\.com$/i.test(u.hostname) && !isGithubHost(u.hostname)) return deny(`gh api: host ${u.hostname} is not brokered (only github.com)`);
     }
   }
+  if (key === 'release create' && positionals.slice(1).some((p) => p !== '-')) return deny(`gh release create: asset arguments are read on the host`);
+  if (cmd === 'workflow' && sub === 'run') for (const v of flagValues(flags, '-F', '--field')) if (/^[^=]*=@/.test(String(v))) return deny(`gh workflow run -F ${v}: @file references are resolved on the host; inline the value`);
+  for (const n of own(HOST_PATH_FLAGS, key) || []) if (hasFlag(flags, n) || rest.some((a) => a === n || a.startsWith(`${n}=`))) return deny(`gh ${key} ${n}: reads or writes a host path`);
   if (FILE_POSITIONAL.has(key) && positionals.some((p) => p !== '-')) return deny(`gh ${key}: file arguments are read on the host; pipe the content on stdin ('-')`);
 
   // Repo context: the real gh runs from a neutral cwd, so pass the agent's repo as GH_REPO.

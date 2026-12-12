@@ -5736,6 +5736,30 @@ function createEngineAuthResolver({ camunda, token, authHeaders, targetUrl } = {
   return undefined;
 }
 
+/**
+ * Issue #463: the single precedence for engine REST/WS credentials on a target
+ * already proven to be the engine origin: caller `authHeaders` > explicit
+ * `NANO_REST_TOKEN` > profile (SDK) Authorization > `NANOBPM_API_TOKEN` >
+ * the implicit same-origin agentic channel secret (last: it is a channel
+ * identity, so it must never shadow a real API credential).
+ */
+async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env = process.env, targetUrl } = {}) {
+  const hasAuthz = (h) => !!h && typeof h === 'object' && Object.keys(h).some((k) => k.toLowerCase() === 'authorization');
+  if (authHeaders) {
+    const r = createEngineAuthResolver({ authHeaders });
+    return r ? await r() : undefined;
+  }
+  const explicit = typeof env.NANO_REST_TOKEN === 'string' ? env.NANO_REST_TOKEN.trim() : '';
+  if (explicit) return { Authorization: `Bearer ${explicit}` };
+  const profile = createEngineAuthResolver({ camunda, targetUrl });
+  let h = profile ? await profile() : undefined;
+  if (hasAuthz(h)) return h;
+  const apiToken = typeof env.NANOBPM_API_TOKEN === 'string' ? env.NANOBPM_API_TOKEN.trim() : '';
+  const fallback = apiToken || (resolveBrokerRestConfig(env, { baseUrl: targetUrl }).token || '');
+  if (fallback) h = { ...(h && typeof h === 'object' ? h : {}), Authorization: `Bearer ${fallback}` };
+  return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
+}
+
 // ── Transient engine-fetch retry (issue #323) ──────────────────────────────
 // Hand-rolled (non-activation) engine REST fetches open a fresh TLS connection
 // after an idle gap; a relay ingress (e.g. Tailscale Funnel) intermittently
@@ -13452,15 +13476,7 @@ async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders, authUr
     // localhost default is trusted only when no engine base is available.
     try { engineOrigins.push(resolveWorkerEngineBase(camunda, env)); } catch { /* none */ }
     if (!engineOrigins.some((o) => sameOrigin(target, o))) return undefined;
-    const restToken = authHeaders ? undefined : (resolveBrokerRestConfig(env, { baseUrl: target }).token || undefined);
-    const resolve = createEngineAuthResolver({ camunda, authHeaders, token: restToken, targetUrl: target });
-    let h = resolve ? await resolve() : undefined;
-    // Issue #463: a nanobpm API token (`NANOBPM_API_TOKEN`) is the bearer of
-    // last resort when neither an explicit override nor the profile supplied an
-    // Authorization header. Still behind the same-origin gate above.
-    const apiToken = typeof env.NANOBPM_API_TOKEN === 'string' ? env.NANOBPM_API_TOKEN.trim() : '';
-    const hasAuthz = h && typeof h === 'object' && Object.keys(h).some((k) => k.toLowerCase() === 'authorization');
-    if (!authHeaders && !hasAuthz && apiToken) h = { ...(h && typeof h === 'object' ? h : {}), Authorization: `Bearer ${apiToken}` };
+    const h = await resolveEngineRestAuthHeaders({ camunda, authHeaders, env, targetUrl: target });
     return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
   } catch {
     return undefined;
@@ -13763,8 +13779,10 @@ async function discoverAgenticHubs(engineBaseUrl, {
     // token gate as every other engine REST call (NANO_REST_TOKEN / same-origin
     // agentic fallback); `token` stays solely the WS channel identity. SDK
     // credentials are only forwarded same-origin (targetUrl gate).
-    const restToken = authHeaders ? undefined : (resolveBrokerRestConfig(process.env, { baseUrl: base }).token || undefined);
-    const authedFetch = withEngineAuthFetch(fetchImpl, { camunda, authHeaders, token: restToken, targetUrl: base });
+    // Issue #463: same credential precedence as the WS legs (incl. NANOBPM_API_TOKEN).
+    const authedFetch = withEngineAuthFetch(fetchImpl, {
+      authHeaders: () => resolveEngineRestAuthHeaders({ camunda, authHeaders, env: process.env, targetUrl: base }),
+    });
     const res = await authedFetch(`${base}/console/api/projects`, { signal: controller.signal });
     if (!res || !res.ok) return [];
     projects = await res.json();

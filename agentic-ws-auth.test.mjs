@@ -289,3 +289,35 @@ test('#463 NANOBPM_API_TOKEN is the bearer when the profile supplies no Authoriz
       { Authorization: BASIC });
   });
 });
+
+test('#463 API token outranks the implicit same-origin channel secret; channel secret is last resort', async () => {
+  const origin = 'http://engine.example:8080';
+  const camunda = { getConfig: () => ({ restAddress: `${origin}/v2` }) };
+  const ws = `ws://engine.example:8080/console/app-view/W/agentic`;
+  await withHome({}, { nanoUrl: origin }, async () => {
+    const both = { NANO_AGENTIC_SECRET: 'chan', NANOBPM_API_TOKEN: 'api', NANO_BASE_URL: origin };
+    assert.deepEqual(await resolveAgenticWsAuthHeaders(ws, { camunda, env: both }), { Authorization: 'Bearer api' });
+    const chanOnly = { NANO_AGENTIC_SECRET: 'chan', NANO_BASE_URL: origin };
+    assert.deepEqual(await resolveAgenticWsAuthHeaders(ws, { camunda, env: chanOnly }), { Authorization: 'Bearer chan' });
+    const explicit = { NANO_REST_TOKEN: 'rest', NANOBPM_API_TOKEN: 'api', NANO_BASE_URL: origin };
+    assert.deepEqual(await resolveAgenticWsAuthHeaders(ws, { camunda, env: explicit }), { Authorization: 'Bearer rest' });
+    const profile = { ...camundaFor(origin) };
+    assert.deepEqual(await resolveAgenticWsAuthHeaders(ws, { camunda: profile, env: both }), { Authorization: BASIC });
+  });
+});
+
+test('#463 automatic discovery sends NANOBPM_API_TOKEN on the projects fetch', async () => {
+  const seen = [];
+  const fetchImpl = async (u, init = {}) => {
+    const h = new Headers(init.headers || {});
+    seen.push({ u: String(u), auth: h.get('authorization') });
+    if (h.get('authorization') !== 'Bearer api') return new Response('', { status: 401 });
+    return new Response(JSON.stringify({}), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
+  await withHome({ NANOBPMN_X: '1', NANOBPM_API_TOKEN: 'api' }, null, async () => {
+    await discoverAgenticHubs('http://127.0.0.1:1', { fetchImpl, probeTimeoutMs: 200, fetchTimeoutMs: 1000 });
+  });
+  const p = seen.find((s) => s.u.includes('/console/api/projects'));
+  assert.ok(p, 'projects fetched');
+  assert.equal(p.auth, 'Bearer api');
+});

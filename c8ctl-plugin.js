@@ -74,6 +74,7 @@ import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
+import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
 // the single agentic import surface. `acpUpdateToTranscriptChunk(update)` maps one
 // raw ACP `session/update` to the exact transcript-chunk bytes the cockpit decodes,
@@ -5626,14 +5627,23 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {}) {
 // agent leaves, and return the distinct job types in first-occurrence order. An
 // optional `scope` narrows to one app/network — kept only when the leaf's
 // `bpmn:process` id equals or is prefixed by the scope string.
-async function readDeployedAgentJobTypes(reader, { scope = '', protocol } = {}) {
+async function readDeployedAgentJobTypes(reader, { scope = '', protocol, concurrency = DEFAULT_XML_FETCH_CONCURRENCY, signal, onPartial } = {}) {
   const { demand } = await import('./agentic.mjs');
   const keys = await reader.searchProcessDefinitionKeys();
+  // Issue #445: fetch with bounded concurrency and keep partial progress — one
+  // failed fetch no longer throws away every other definition (the disk XML cache
+  // behind the default reader keeps what was fetched for the next pass too).
+  const settled = await mapSettledBounded(keys, concurrency, (key) => reader.getProcessDefinitionXml(key), { signal });
+  const failed = settled.filter((r) => r.status === 'rejected');
+  if (failed.length > 0 && failed.length === settled.length) throw failed[0].reason;
+  if (failed.length > 0 && typeof onPartial === 'function') {
+    onPartial({ failed: failed.length, total: keys.length, error: failed[0].reason });
+  }
   const seen = new Set();
   const out = [];
-  for (const key of keys) {
-    const xml = await reader.getProcessDefinitionXml(key);
-    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol })) {
+  for (const r of settled) {
+    if (r.status !== 'fulfilled') continue;
+    for (const leaf of scanAgentTaskLeaves(r.value, demand.scanTaskDefinitions, { protocol })) {
       if (scope && !(leaf.process === scope || leaf.process.startsWith(scope))) continue;
       if (seen.has(leaf.taskType)) continue;
       seen.add(leaf.taskType);
@@ -5904,7 +5914,21 @@ function combineSignals(...signals) {
   if (live.length <= 1) return live[0];
   return AbortSignal.any(live);
 }
-async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal } = {}) {
+// Root of the host-shared on-disk BPMN XML cache (issue #445); `null` when
+// disabled with NANO_XML_CACHE=off.
+function defaultXmlCacheRoot(env = process.env) {
+  if (/^(?:0|off|false|no)$/i.test(String(env.NANO_XML_CACHE || '').trim())) return null;
+  return join(getStateHome(), 'xml-cache');
+}
+
+// Wrap a raw reader with the disk XML cache for `engineUrl` (issue #445), or
+// return it unchanged when `xmlCacheRoot` is falsy.
+function withXmlCacheRoot(reader, xmlCacheRoot, engineUrl) {
+  if (!xmlCacheRoot) return reader;
+  return withDiskXmlCache(reader, createDiskXmlCache(xmlCacheDirFor(xmlCacheRoot, engineUrl)));
+}
+
+async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot } = {}) {
   const { demand } = await import('./agentic.mjs');
   const base = String(restConfig?.baseUrl || DEFAULT_NANO_URL).replace(/\/+$/, '');
   const authedFetch = withEngineAuthFetch(fetchImpl, {
@@ -5921,12 +5945,12 @@ async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl
     restAddress: `${base}/v2`,
     fetch: scopedFetch,
   });
-  return {
+  return withXmlCacheRoot({
     searchProcessDefinitionKeys: (callSignal) =>
       readerSignalScope.run(callSignal, () => inner.searchProcessDefinitionKeys()),
     getProcessDefinitionXml: (key, callSignal) =>
       readerSignalScope.run(callSignal, () => inner.getProcessDefinitionXml(key)),
-  };
+  }, xmlCacheRoot, `${base}/v2`);
 }
 
 // Resolve the desired job-type set for `--auto`: all deployed agent job types
@@ -5936,7 +5960,7 @@ async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl
 // with a clear error, so a stalled engine read settles the awaited promise
 // (KEEP the running set) instead of wedging the reconcile — and, via shutdown's
 // `await inFlightReconcile`, wedging `Ctrl-C`/SIGTERM.
-async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS } = {}) {
+async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS, xmlCacheRoot, onPartial } = {}) {
   // Abort the read itself on timeout (not just stop awaiting it), so the
   // retrying fetch never keeps attempting in the background past the deadline
   // and overlaps the next crawl (PR #324 review).
@@ -5944,8 +5968,8 @@ async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl
   const read = (async () => {
     const reader = readerFactory
       ? await readerFactory({ signal: controller.signal })
-      : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal });
-    return readDeployedAgentJobTypes(reader, { scope, protocol });
+      : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal, xmlCacheRoot });
+    return readDeployedAgentJobTypes(reader, { scope, protocol, signal: controller.signal, onPartial });
   })();
   if (!(timeoutMs > 0)) return read;
   read.catch(() => {}); // a post-timeout abort rejection is expected, not unhandled
@@ -6387,7 +6411,7 @@ async function createSupervisorDeps(opts = {}) {
   // `reconcileReader` (a raw `{ searchProcessDefinitionKeys, getProcessDefinitionXml }`)
   // may be injected to override the default keep-alive `httpC8RestReader` — the
   // caller may already hold one, and a test drives the crawl without a socket.
-  const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl }));
+  const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl, xmlCacheRoot: opts.xmlCacheRoot === undefined ? defaultXmlCacheRoot() : opts.xmlCacheRoot }));
   const reconcileReader = rt.makeReconcileReader(rawReader);
   const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol: autoProtocol });
   const logger = rt.asLogger(getLogger());
@@ -14842,7 +14866,11 @@ async function workAgent(req, flags, ctx) {
   let jobTypes;
   if (autoMode) {
     try {
-      const autoTypes = await resolveAutoJobTypes({ restConfig, camunda, scope: autoScope, protocol: roleProtocol });
+      const autoTypes = await resolveAutoJobTypes({
+        restConfig, camunda, scope: autoScope, protocol: roleProtocol,
+        xmlCacheRoot: defaultXmlCacheRoot(),
+        onPartial: ({ failed, total, error }) => logger.warn(`--auto: initial engine read partial — ${failed}/${total} definition(s) not fetched (${error?.message || error}); starting with the job types found, the reconcile fetches the rest.`),
+      });
       jobTypes = [...new Set([...autoTypes, ...extraJobTypes])];
     } catch (err) {
       if (isEngineAuthError(err)) {
@@ -27384,6 +27412,7 @@ export {
   serviceTaskOptsOutOfAutoSubscribe,
   autoSubscribeOptOutElementIds,
   readDeployedAgentJobTypes,
+  defaultXmlCacheRoot,
   defaultC8RestReader,
   createEngineAuthResolver,
   withEngineAuthFetch,

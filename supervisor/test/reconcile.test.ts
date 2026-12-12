@@ -45,11 +45,72 @@ test("keys that vanish are dropped from the cache and from job types", async () 
   const reader = makeReader([["k1", "k2"], ["k1"]], { k1: "a", k2: "b" });
   const first = await Effect.runPromise(reconcile(reader, scan, emptyCache));
   const second = await Effect.runPromise(reconcile(reader, scan, first.cache));
-  assert.deepEqual([...second.cache.xmlByKey.keys()], ["k1"]);
+  assert.deepEqual([...second.cache.leavesByKey.keys()], ["k1"]);
   assert.deepEqual(second.cache.jobTypes, ["a"]);
 });
 
 test("hashKeys is order-insensitive", () => {
   assert.equal(hashKeys(["a", "b", "c"]), hashKeys(["c", "a", "b"]));
   assert.notEqual(hashKeys(["a", "b"]), hashKeys(["a", "b", "c"]));
+});
+
+// ── issue #445: partial progress, bounded concurrency, lossy link ─────────────
+
+import { SupervisorError } from "../src/ports.ts";
+import type { ReconcileReader } from "../src/ports.ts";
+
+/** A reader over `n` keys whose every `failEvery`-th XML request fails; tracks peak concurrency. */
+const lossyReader = (n: number, failEvery: number) => {
+  const keys = Array.from({ length: n }, (_, i) => `k${i}`);
+  let requests = 0;
+  let inFlight = 0;
+  let peak = 0;
+  const reader: ReconcileReader = {
+    searchProcessDefinitionKeys: () => Effect.succeed(keys),
+    getProcessDefinitionXml: (key) =>
+      Effect.gen(function* () {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        yield* Effect.yieldNow;
+        inFlight -= 1;
+        requests += 1;
+        if (failEvery > 0 && requests % failEvery === 0) {
+          return yield* Effect.fail(new SupervisorError("ECONNRESET"));
+        }
+        return `t${Number(key.slice(1)) % 50}`;
+      }),
+  };
+  return { reader, keys, stats: () => ({ requests, peak }) };
+};
+
+test("a lossy link (every 7th request fails) over 2,000 keys converges by keeping partial progress", async () => {
+  const { reader, stats } = lossyReader(2000, 7);
+  let cache = emptyCache;
+  let passes = 0;
+  let res;
+  do {
+    res = await Effect.runPromise(reconcile(reader, scan, cache, "", 8));
+    cache = res.cache;
+    passes += 1;
+    assert.ok(passes < 20, "must converge");
+  } while (res.failedKeys.length > 0);
+  assert.equal(cache.leavesByKey.size, 2000);
+  assert.equal(cache.jobTypes.length, 50);
+  assert.notEqual(cache.keySetHash, "", "complete pass records the key-set hash");
+  // Every key fetched successfully exactly once: total = 2000 + failures.
+  const failures = stats().requests - 2000;
+  assert.ok(failures < 400, `bounded refetch (failures=${failures})`);
+  assert.ok(stats().peak <= 8 && stats().peak > 1, `bounded concurrency (peak=${stats().peak})`);
+  const again = await Effect.runPromise(reconcile(reader, scan, cache));
+  assert.equal(again.crawled, false);
+});
+
+test("a partial pass publishes the job types it could derive and reports the failure", async () => {
+  const { reader } = lossyReader(10, 2);
+  const res = await Effect.runPromise(reconcile(reader, scan, emptyCache, "", 1));
+  assert.equal(res.failedKeys.length, 5);
+  assert.equal(res.fetchedKeys.length, 5);
+  assert.equal(res.cache.keySetHash, "");
+  assert.equal(res.cache.jobTypes.length, 5);
+  assert.ok(res.error instanceof SupervisorError);
 });

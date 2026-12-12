@@ -20,7 +20,7 @@ import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
 import { activateWinner, defaultActivationConfig, type ActivationConfig } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
 import { makeParkingLot, type ParkingLot } from "./parking.ts";
-import { emptyCache, reconcile, type ReconcileCache } from "./reconcile.ts";
+import { DEFAULT_RECONCILE_CONCURRENCY, emptyCache, reconcile, type ReconcileCache } from "./reconcile.ts";
 import {
   superviseAgentic,
   type AgenticConfig,
@@ -66,6 +66,8 @@ export interface SupervisorConfig {
   readonly presence: PresenceConfig;
   /** Optional process-id scope narrowing reconcile to one app/network. */
   readonly scope: string;
+  /** Max concurrent XML fetches per reconcile pass (issue #445). */
+  readonly reconcileConcurrency: number;
 }
 
 export const defaultSupervisorConfig: SupervisorConfig = {
@@ -75,6 +77,7 @@ export const defaultSupervisorConfig: SupervisorConfig = {
   idleSpacingMs: 1_000,
   presence: defaultPresenceConfig,
   scope: "",
+  reconcileConcurrency: DEFAULT_RECONCILE_CONCURRENCY,
 };
 
 export interface SupervisorDeps {
@@ -231,9 +234,18 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
 
     // Reconcile against the *current* cache each pass and publish job types.
     const doReconcile = Ref.get(cacheRef).pipe(
-      Effect.flatMap((prev) => reconcile(deps.reconcileReader, deps.scan, prev, cfg.scope)),
+      Effect.flatMap((prev) => reconcile(deps.reconcileReader, deps.scan, prev, cfg.scope, cfg.reconcileConcurrency)),
       Effect.flatMap((res) =>
         Ref.set(cacheRef, res.cache).pipe(
+          Effect.tap(() =>
+            res.failedKeys.length > 0
+              ? Effect.sync(() =>
+                  logger.warn(
+                    `reconcile partial — ${res.failedKeys.length} definition(s) not fetched (${res.error ? describeErrorWithCause(res.error) : "unknown error"}); kept ${res.fetchedKeys.length} newly fetched, serving ${res.cache.jobTypes.length} job type(s); retrying the rest next pass`,
+                  ),
+                )
+              : Effect.void,
+          ),
           Effect.flatMap(() =>
             deps.autoWorkerId
               ? deps.registry.setTypes(

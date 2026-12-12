@@ -81,6 +81,10 @@ const VALUE_FLAGS = {
   'issue close': ['-c', '--comment', '-r', '--reason'],
   'repo deploy-key add': ['-t', '--title'],
   'repo view': ['-b', '--branch'],
+  'issue develop': ['-i', '--issue-repo', '--branch-repo', '-b', '--base', '-n', '--name'],
+  'repo create': ['-p', '--template', '-d', '--description', '--homepage', '-t', '--team', '-g', '--gitignore', '-l', '--license', '-s', '--source', '-r', '--remote'],
+  'attestation trusted-root': ['--tuf-root', '--tuf-url', '--hostname'],
+  'attestation verify': ['-b', '--bundle', '--custom-trusted-root', '-o', '--owner', '-R', '--repo', '--signer-workflow', '--signer-repo', '--cert-identity', '--cert-oidc-issuer', '-d', '--digest-alg', '-L', '--limit', '--predicate-type'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
   'pr view': [],
   'pr diff': ['--color'],
@@ -198,7 +202,9 @@ const DENIED = new Map([
 /** Commands where a bare positional names a host file (only stdin `-` is allowed). */
 const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'repo deploy-key add', 'gpg-key add', 'attestation verify']);
 /** Host file/dir flags per command (read or write a host path regardless of value). */
-const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'] };
+const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'], 'attestation trusted-root': ['--tuf-root'], 'attestation verify': ['-b', '--bundle', '--custom-trusted-root'] };
+/** Flags whose value names a repository (possibly HOST/OWNER/REPO) besides -R/--repo. */
+const REPO_VALUE_FLAGS = { 'issue develop': ['-i', '--issue-repo', '--branch-repo'], 'repo create': ['-p', '--template'] };
 /** Flags that read a host file (the shim inlines readable files as stdin first). */
 const HOST_FILE_FLAGS = new Set(['-F', '--from-file', '--body-file', '--input', '--env-file', '--notes-file', '--template-file', '--signer-workflow']);
 const FILE_FLAG_CMDS = { '-F': new Set(['issue', 'pr', 'release', 'discussion', 'agent-task']) };
@@ -346,7 +352,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (hasFlag(flags, '--template') || (hasFlag(flags, '-t') && (isApi || hasFlag(flags, '--json')))) return deny('-t/--template must not reach the host (templates can read the credentialed environment); format the output in your sandbox');
   // Foreign hosts would receive the credential.
   for (const h of flagValues(flags, '--hostname', ...(keyValueFlags.includes('-h') ? ['-h'] : []))) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
-  for (const r of flagValues(flags, '-R', '--repo')) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
+  for (const r of flagValues(flags, '-R', '--repo', ...(own(REPO_VALUE_FLAGS, key) || []))) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
   // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
   if (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key)) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
   if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }

@@ -514,3 +514,19 @@ test('round-5: verify-asset, issue transfer dest, auth status -h/pinning, non-ht
   assert.equal(evaluateGhPolicy(['api', 'repos/acme/app/contents/a:b'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['repo', 'view', 'acme/app', '--branch', 'feature/a/b'], null, {}).allow, true);
 });
+
+test('round-6: repo-valued flags are host-checked; attestation host-path flags denied', () => {
+  for (const a of [
+    ['issue', 'develop', '1', '--issue-repo=ghe.corp/acme/app', '--list'],
+    ['issue', 'develop', '1', '-i', 'ghe.corp/acme/app'],
+    ['issue', 'develop', '1', '--branch-repo', 'ghe.corp/acme/app'],
+    ['repo', 'create', 'x', '--template', 'ghe.corp/acme/t'],
+    ['attestation', 'trusted-root', '--tuf-root=/etc/passwd', '--tuf-url=https://tuf-repo.github.com'],
+    ['attestation', 'trusted-root', '--tuf-root', '/dev/zero'],
+    ['attestation', 'verify', 'oci://x', '--bundle', '/etc/passwd', '-o', 'acme'],
+    ['attestation', 'verify', 'oci://x', '--custom-trusted-root=/etc/passwd', '-o', 'acme'],
+  ]) assert.equal(evaluateGhPolicy(a, null, {}).allow, false, a.join(' '));
+  assert.equal(evaluateGhPolicy(['issue', 'develop', '1', '--issue-repo', 'acme/app', '--list'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['issue', 'develop', '1', '--branch-repo', 'acme/fork', '-n', 'b'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['attestation', 'trusted-root'], null, {}).allow, true);
+});

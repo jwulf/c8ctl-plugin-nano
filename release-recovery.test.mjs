@@ -237,3 +237,29 @@ test('only the tag this run created is deleted, with a lease on its object', asy
   assert.deepEqual(cleanupOrphanTags({ cwd: work, hasRelease: () => false, created: ['v5.0.0'], log: quiet }), ['v5.0.0']);
   assert.equal(execFileSync('git', ['--git-dir', remote, 'tag', '--list'], { encoding: 'utf8' }).trim(), 'v5.0.0,other');
 });
+
+test('a tag pushed before "Created tag" was logged is still a cleanup candidate', async () => {
+  const { newLocalTagsAtHead } = await import('./scripts/release-cleanup-tag.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'reltag5-'));
+  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  g('init', '-q');
+  g('config', 'user.email', 't@t');
+  g('config', 'user.name', 't');
+  g('commit', '-q', '--allow-empty', '-m', 'x');
+  g('tag', 'v0.9.0');
+  g('tag', 'v1.0.0');
+  assert.deepEqual(newLocalTagsAtHead(dir, ['v0.9.0']), ['v1.0.0']);
+});
+
+test('--with-root refuses a root manifest that is not the requested version', async () => {
+  const { rootManifestMismatch } = await import('./scripts/publish-platform-packages.mjs');
+  const { ROOT_PKG } = await import('./platforms.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'relroot-'));
+  const { writeFileSync } = await import('node:fs');
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: ROOT_PKG, version: '0.1.0' }));
+  assert.match(rootManifestMismatch(dir, '1.2.3'), /stamp it first/);
+  assert.equal(rootManifestMismatch(dir, '0.1.0'), null);
+  writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'other', version: '1.2.3' }));
+  assert.match(rootManifestMismatch(dir, '1.2.3'), /name is other/);
+  assert.match(rootManifestMismatch(join(dir, 'missing'), '1.2.3'), /cannot read/);
+});

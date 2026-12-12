@@ -217,6 +217,22 @@ export async function publishPackages({
   return { published, skipped, deferred, missingTrustedPublisher };
 }
 
+/**
+ * Why the root manifest can't be published as `version` (npm publishes whatever
+ * package.json says), or null when its name and version match.
+ */
+export function rootManifestMismatch(dir, version) {
+  let pkg;
+  try { pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); } catch (e) {
+    return `cannot read root package.json: ${e.message}`;
+  }
+  if (pkg.name !== ROOT_PKG) return `root package.json name is ${pkg.name}, expected ${ROOT_PKG}`;
+  if (pkg.version !== version) {
+    return `root package.json version is ${pkg.version}, expected ${version}; stamp it first (npm version ${version} --no-git-tag-version --allow-same-version)`;
+  }
+  return null;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const withRoot = args.includes('--with-root');
@@ -235,6 +251,13 @@ async function main() {
   // The root meta-package is published LAST (after every platform package), and
   // through the same idempotent skip-if-exists + retry path, so a re-run or a
   // `publish_tag` dispatch can finish a partial release (issue #437).
+  if (withRoot) {
+    const err = rootManifestMismatch(repoRoot, version);
+    if (err) {
+      console.error(`::error::${err}`);
+      process.exit(1);
+    }
+  }
   if (withRoot) packages.push({ pkg: ROOT_PKG, dir: repoRoot });
   const r = await publishPackages({ version, packages, distTag, holdLast: withRoot });
   if (r.missingTrustedPublisher.length) {

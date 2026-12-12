@@ -70,6 +70,20 @@ export function pushRepoOf(remote, cwd) {
   return urls.length === 1 ? githubRepoOf(urls[0]) : null;
 }
 
+/**
+ * `v*` tags at HEAD that were not there before semantic-release ran. semantic-release
+ * creates the tag LOCALLY before pushing it, so this records the tag even when the
+ * run dies after the push but before it logs `Created tag` (e.g. a git-notes push
+ * failure). The release lock serialises every release run, and each candidate is
+ * still gated by the release check and a lease on the local object id.
+ */
+export function newLocalTagsAtHead(cwd, preexisting = []) {
+  const keep = new Set(preexisting);
+  let out;
+  try { out = git(['tag', '--points-at', 'HEAD', '--list', 'v*'], cwd); } catch { return []; }
+  return out.split('\n').filter((t) => t && !keep.has(t));
+}
+
 export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease, created = [], preexisting = [], log = console } = {}) {
   if (!hasRelease) {
     hasRelease = makeHasRelease(pushRepoOf(remote, cwd));
@@ -113,6 +127,6 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const read = (f) => { try { return f ? readFileSync(f, 'utf8') : ''; } catch { return ''; } };
   // Newline-separated snapshot file: tag names may contain any non-newline char.
   const preexisting = read(arg('--preexisting-file')).split('\n').filter(Boolean);
-  const created = createdTagsFromLog(read(arg('--semrel-log')));
+  const created = [...createdTagsFromLog(read(arg('--semrel-log'))), ...newLocalTagsAtHead(process.cwd(), preexisting)];
   cleanupOrphanTags({ remote: arg('--remote') || 'origin', created, preexisting });
 }

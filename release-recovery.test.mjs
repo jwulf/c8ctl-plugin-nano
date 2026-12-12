@@ -341,3 +341,16 @@ test('release.yml resolve: refuses a tag not reachable from a release branch', a
   // stable/1.2 (range 1.2.x) is valid: accepted
   assert.match(run('v1.2.1'), /^sha=[0-9a-f]{40}$/m);
 });
+
+test('rootPinMismatches: --with-root refuses missing or stale platform optionalDependencies pins', async () => {
+  const { rootPinMismatches } = await import('./scripts/publish-platform-packages.mjs');
+  const plats = [{ pkg: 'plat-a' }, { pkg: 'plat-b' }];
+  const mk = (pkg) => { const d = mkdtempSync(join(tmpdir(), 'pins-')); writeFileSync(join(d, 'package.json'), JSON.stringify(pkg)); return d; };
+  assert.deepEqual(rootPinMismatches(mk({ optionalDependencies: { 'plat-a': '1.0.0', 'plat-b': '1.0.0' } }), '1.0.0', plats), []);
+  const stale = rootPinMismatches(mk({ optionalDependencies: { 'plat-a': '0.9.0' } }), '1.0.0', plats);
+  assert.equal(stale.length, 2);
+  assert.match(stale[0], /plat-a.*"0\.9\.0".*stamp-optional-deps/);
+  assert.match(stale[1], /plat-b.*missing/);
+  assert.equal(rootPinMismatches(mk({}), '1.0.0', plats).length, 2);
+  assert.match(rootPinMismatches(join(tmpdir(), 'nope-pins-xyz'), '1.0.0', plats)[0], /cannot read/);
+});

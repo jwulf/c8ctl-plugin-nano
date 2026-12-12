@@ -7,7 +7,9 @@
  *   node scripts/publish-platform-packages.mjs <version> --with-root
  *
  * Run after build-platform-packages.mjs. With --with-root the root meta-package
- * (repo root) is published last through the same idempotent, retrying path. Publishes each npm-platforms/<pkg> at
+ * (repo root) is published last through the same idempotent, retrying path; its
+ * platform optionalDependencies must already be pinned to <version> (run
+ * scripts/stamp-optional-deps.mjs <version> first) or nothing is uploaded. Publishes each npm-platforms/<pkg> at
  * <version>. Idempotent: if a package@version is already on the registry it is
  * skipped (so a re-run after a partial failure is safe).
  *
@@ -238,6 +240,24 @@ export function rootManifestMismatch(dir, version) {
   return manifestMismatch(dir, ROOT_PKG, version);
 }
 
+/**
+ * Every platform optionalDependencies pin in the root manifest at `dir` that is
+ * missing or not exactly `version` (the root would otherwise install without its
+ * matching platform binaries).
+ */
+export function rootPinMismatches(dir, version, platforms = PLATFORMS) {
+  let pkg;
+  try { pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); } catch (e) {
+    return [`cannot read ${ROOT_PKG} package.json in ${dir}: ${e.message}`];
+  }
+  const deps = (pkg && typeof pkg.optionalDependencies === 'object' && pkg.optionalDependencies) || {};
+  return platforms
+    .filter((p) => deps[p.pkg] !== version)
+    .map((p) =>
+      `${ROOT_PKG} optionalDependencies["${p.pkg}"] is ${deps[p.pkg] === undefined ? 'missing' : JSON.stringify(deps[p.pkg])}, ` +
+      `expected ${version}; run scripts/stamp-optional-deps.mjs ${version} first`);
+}
+
 /** Every mismatch across `packages` (validated before ANY upload starts). */
 export function stagedMismatches(packages, version) {
   return packages.map((p) => manifestMismatch(p.dir, p.pkg, version)).filter(Boolean);
@@ -266,6 +286,7 @@ async function main() {
   // otherwise publish a different version than the one checked on the registry,
   // and the root would ship exact-version deps that are missing from npm.
   const mismatches = stagedMismatches(packages, version);
+  if (withRoot) mismatches.push(...rootPinMismatches(repoRoot, version));
   if (mismatches.length) {
     for (const m of mismatches) console.error(`::error::${m}`);
     process.exit(1);

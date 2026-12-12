@@ -291,3 +291,33 @@ test('cleanup CLI: an existing but unreadable snapshot disables deletion', async
     assert.match(r.stderr, /no readable pre-run tag snapshot; keeping every tag/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+// The recovery resolve step must refuse a tag whose commit is off main/stable/*.
+test('release.yml resolve: refuses a tag not reachable from a release branch', async () => {
+  const { readFileSync } = await import('node:fs');
+  const yml = readFileSync(new URL('./.github/workflows/release.yml', import.meta.url), 'utf8');
+  const m = yml.match(/      - id: r\n[\s\S]*?        run: \|\n([\s\S]*?)\n\n  test:/);
+  assert.ok(m, 'resolve run block not found');
+  const script = m[1].replace(/^ {10}/gm, '');
+  const root = mkdtempSync(join(tmpdir(), 'rel-resolve-'));
+  const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  const src = join(root, 'src'); mkdirSync(src);
+  g(src, 'init', '-q', '-b', 'main');
+  g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'a');
+  g(src, 'tag', 'v1.0.0');
+  g(src, 'checkout', '-q', '-b', 'evil');
+  g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'b');
+  g(src, 'tag', 'v6.6.6');
+  g(src, 'checkout', '-q', 'main');
+  const run = (tag) => {
+    const work = mkdtempSync(join(root, 'w-'));
+    const out = join(work, 'out');
+    writeFileSync(out, '');
+    try {
+      execFileSync('bash', ['-c', script], { cwd: work, stdio: 'pipe', env: { ...process.env, TAG: tag, REPO_URL: `file://${src}`, GH_SHA: 'x', GITHUB_OUTPUT: out } });
+      return readFileSync(out, 'utf8');
+    } catch { return null; }
+  };
+  assert.match(run('v1.0.0'), /^sha=[0-9a-f]{40}$/m);
+  assert.equal(run('v6.6.6'), null);
+});

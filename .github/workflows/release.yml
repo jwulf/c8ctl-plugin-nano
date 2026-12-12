@@ -52,6 +52,19 @@ jobs:
           git init -q r && cd r
           git fetch -q --depth=1 --no-tags "$REPO_URL" "+refs/tags/$TAG:refs/tags/$TAG"
           sha=$(git rev-parse "refs/tags/$TAG^{commit}")
+          # Only rebuild a tag whose commit is on a protected release branch (main or
+          # stable/*, the semantic-release branches): a tag on any other commit would run
+          # unreviewed install/build scripts with publish credentials.
+          git fetch -q --filter=tree:0 --no-tags "$REPO_URL" \
+            '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/stable/*:refs/remotes/origin/stable/*'
+          ok=
+          for b in $(git for-each-ref --format='%(refname)' refs/remotes/origin/); do
+            if git merge-base --is-ancestor "$sha" "$b"; then ok=$b; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::tag $TAG ($sha) is not reachable from main or stable/*; refusing to recover it"
+            exit 1
+          fi
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
   test:

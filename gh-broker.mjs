@@ -852,9 +852,10 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       // configured origin destination (url + all pushurls) must be the job's repository.
       const ctxCwd = pctx.cwd ? await pushWorktreeOf(pctx.cwd, pushRoots || roots) : null;
       const remoteRepos = ctxCwd ? await remotePushRepos(ctxCwd) : {};
+      const pushRemote = ctxCwd ? await gitPushRemoteOf(ctxCwd, pctx.cwdBranch) : null;
       if (closing) return finish(1, 'git (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
-      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, remoteRepos });
+      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, remoteRepos, pushRemote });
       if (!decision.allow) {
         const reason = redactText(decision.reason, secretVals);
         logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — ${reason}`);
@@ -868,7 +869,8 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const timer = setTimeout(kill, timeoutMs);
       let r;
       pushAborts.add(kill);
-      const p = Promise.resolve().then(() => gitPush({ pushArgs: decision.pushArgs, cwd: pctx.cwd, branches: decision.branches, repo: decision.repo, trackingRemote: decision.trackingRemote, signal: ac.signal }));
+      const rawUrls = decision.trackingRemote ? await remoteRawUrls(ctxCwd, decision.trackingRemote) : [decision.remote];
+      const p = Promise.resolve().then(() => gitPush({ pushArgs: decision.pushArgs, remote: decision.remote, rawUrls, cwd: pctx.cwd, branches: decision.branches, repo: decision.repo, trackingRemote: decision.trackingRemote, signal: ac.signal }));
       activePushes.add(p);
       try { r = await p; }
       catch (e) { r = { status: 1, stdout: '', stderr: `git push failed (${e?.message})` }; }
@@ -1130,12 +1132,10 @@ const PUSH_DENY = {
   '--exec': '--exec runs a program and is not allowed',
   // These would run host programs from agent-writable config (gpg.program, submodule remotes).
   '--signed': 'signed pushes would run a host signing program from repository config; not available through the broker',
-  // Lease pinning makes every lease explicit, which turns --force-if-includes into a silent no-op.
-  '--force-if-includes': '--force-if-includes cannot be honoured by the broker (leases are pinned explicitly); use --force-with-lease=<ref>:<expect>',
 };
 /** Restricted long options git also accepts as unambiguous abbreviations (e.g. `--rec`, `--sig`). */
-const PUSH_RESTRICTED_LONG = ['--receive-pack', '--exec', '--signed', '--recurse-submodules', '--force-if-includes'];
-const PUSH_KNOWN_LONG = new Set(['--repo', '--delete', '--all', '--branches', '--mirror', '--tags', '--force', '--force-with-lease', '--dry-run', '--porcelain', '--prune', '--verbose', '--quiet', '--progress', '--set-upstream', '--push-option', '--atomic', '--follow-tags', '--no-verify', '--verify', '--thin', '--no-thin', '--ipv4', '--ipv6']);
+const PUSH_RESTRICTED_LONG = ['--receive-pack', '--exec', '--signed', '--recurse-submodules'];
+const PUSH_KNOWN_LONG = new Set(['--repo', '--delete', '--all', '--branches', '--mirror', '--tags', '--force', '--force-with-lease', '--dry-run', '--porcelain', '--prune', '--verbose', '--quiet', '--progress', '--set-upstream', '--push-option', '--atomic', '--follow-tags', '--no-verify', '--verify', '--force-if-includes', '--no-force-if-includes', '--thin', '--no-thin', '--ipv4', '--ipv6']);
 /** Expand an abbreviation of a restricted option to its full name, so the deny-list cannot be bypassed. */
 export function canonicalPushOption(name) {
   if (!name.startsWith('--') || PUSH_KNOWN_LONG.has(name) || PUSH_RESTRICTED_LONG.includes(name)) return name;
@@ -1174,7 +1174,7 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   if (argv[i0] !== 'push') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered push (use \`cd\` instead)` : 'only `git push` is brokered');
   if (!scope || scope.pushAllowed === false) return deny('this task does not allow pushing (branch.push=false)');
   if (!ctx.cwd) return deny('the current directory is outside the job workspace');
-  const flags = []; const pos = []; let del = false; let repoOpt = null; let bulk = false;
+  const flags = []; const pos = []; let del = false; let repoOpt = null;
   for (let i = i0 + 1; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
@@ -1185,7 +1185,6 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if (name === '--recurse-submodules' && !/=no$/.test(a)) return deny('pushing submodules is not available through the broker (it would push other repositories); use --recurse-submodules=no');
     if (name === '--repo') { repoOpt = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i]; if (repoOpt == null) return deny('--repo needs a value'); continue; }
     if (name === '-d' || name === '--delete') { del = true; continue; }
-    if (['--all', '--branches', '--mirror', '--tags'].includes(name)) bulk = true;
     if (PUSH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); flags.push(a, argv[++i]); continue; }
     if (!a.startsWith('--')) {
       // short cluster: -d is turned into delete refspecs; -o takes a value; the rest pass through
@@ -1201,9 +1200,12 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     }
     flags.push(a);
   }
-  const remote = repoOpt ?? (pos.length ? pos.shift() : 'origin');
+  // git's own precedence: a positional <repository> wins over --repo; with neither, the remote git
+  // resolved for this branch (ctx.pushRemote: branch.<b>.pushRemote / remote.pushDefault /
+  // branch.<b>.remote / origin, read from git itself).
+  const remote = pos.length ? pos.shift() : (repoOpt ?? ctx.pushRemote ?? 'origin');
   let repo; let trackingRemote = null;
-  if (isUrlRemote(remote)) {
+  if (isUrlRemote(remote) && !(ctx.remoteRepos && Object.prototype.hasOwnProperty.call(ctx.remoteRepos, remote))) {
     repo = normalizeGitRemoteRepo(remote);
     if (!repo) return deny(`'${remote}' is not a github.com repository URL; only github.com destinations are brokered`);
   } else {
@@ -1213,39 +1215,55 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if (!repo) return deny(`remote '${remote}' does not point (every push URL) at a single github.com repository`);
     trackingRemote = remote;
   }
-  let specs = pos;
-  if (specs.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${specs.length}); push at most ${MAX_PUSH_REFSPECS} refs at once`);
-  if (bulk && flags.some((f) => f === '--force-with-lease' || f.startsWith('--force-with-lease=')) && !specs.length) return deny('--force-with-lease with --all/--branches/--mirror/--tags cannot be pinned by the broker; push explicit refspecs instead');
-  if (!specs.length && !bulk) {
-    if (del) return deny('--delete needs a ref to delete');
-    if (!ctx.cwdBranch) return deny('no refspec given and HEAD is detached; push explicitly: git push origin HEAD:refs/heads/<branch>');
-    specs = [`refs/heads/${ctx.cwdBranch}`];
+  if (pos.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${pos.length}); push at most ${MAX_PUSH_REFSPECS} refs at once`);
+  // Informational only (audit log): the branch names this push mentions. Git itself resolves the
+  // refspecs, upstream, leases, dry-run and porcelain output — the broker never rewrites them.
+  const heads = [];
+  for (const raw of (pos.length ? pos : (ctx.cwdBranch ? [ctx.cwdBranch] : []))) {
+    const sp = raw.replace(/^\+/, '');
+    let d = del ? sp : (sp.includes(':') ? sp.slice(sp.indexOf(':') + 1) : sp);
+    if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch;
+    if (d && !d.startsWith('refs/tags/') && (d.startsWith('refs/heads/') || !d.startsWith('refs/'))) heads.push(d.replace(/^refs\/heads\//, ''));
   }
-  const out = []; const dsts = []; const heads = []; const seen = new Set();
-  for (const raw of specs) {
-    if (del) { if (raw.includes(':')) return deny(`invalid ref to delete '${raw}'`); out.push(`:${raw}`); dsts.push(raw); continue; }
-    const force = raw.startsWith('+');
-    const spec = force ? raw.slice(1) : raw;
-    let src; let dst;
-    const c = spec.indexOf(':');
-    if (c >= 0) { src = spec.slice(0, c); dst = spec.slice(c + 1); } else { src = spec; dst = spec; }
-    if (src.startsWith('-') || dst.startsWith('-') || !dst) return deny(`invalid refspec '${raw}'`);
-    if (c < 0 && (src === 'HEAD' || src === '@')) {
-      if (!ctx.cwdBranch) return deny('HEAD is detached; push explicitly: git push origin HEAD:refs/heads/<branch>');
-      dst = `refs/heads/${ctx.cwdBranch}`;
-    } else if ((src === 'HEAD' || src === '@') && !dst.startsWith('refs/')) dst = `refs/heads/${dst}`;
-    else if (c < 0 && src.startsWith('refs/')) dst = src;
-    // Each destination at most once: bounds broker-side preparation.
-    const key = dst.startsWith('refs/') ? dst : `refs/heads/${dst}`;
-    if (seen.has(key)) return deny(`destination '${dst}' is repeated; push each ref once`);
-    seen.add(key);
-    out.push(`${force ? '+' : ''}${src}:${dst}`); dsts.push(dst);
-    const b = dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : (dst.startsWith('refs/') ? null : dst);
-    if (b) heads.push(b);
-  }
-  if (del) for (const d of dsts) { const b = d.replace(/^refs\/heads\//, ''); if (!d.startsWith('refs/') || d.startsWith('refs/heads/')) heads.push(b); }
-  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: [...flags, 'origin', ...out], branches: heads, repo, trackingRemote };
+  // The agent's own argv after `push` (harmless `-c` overrides dropped; the host pins its config).
+  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: argv.slice(i0 + 1), remote, branches: heads, repo, trackingRemote };
 }
+
+/** The remote `git push` with no <repository> would use, resolved by git (`%(push:remotename)`). */
+export async function gitPushRemoteOf(cwd, branch, _gitOut = gitOut) {
+  if (branch) {
+    const r = String(await _gitOut(cwd, ['for-each-ref', '--format=%(push:remotename)', `refs/heads/${branch}`])).trim();
+    if (r) return r;
+  }
+  return String(await _gitOut(cwd, ['config', '--get', 'remote.pushDefault'])).trim() || 'origin';
+}
+
+/** The raw (pre-rewrite) url + pushurl values configured for remote `name`. */
+export async function remoteRawUrls(cwd, name, _gitOut = gitOut) {
+  const get = async (k) => String(await _gitOut(cwd, ['config', '--get-all', `remote.${name}.${k}`])).split('\n').map((u) => u.trim()).filter(Boolean);
+  return [...await get('url'), ...await get('pushurl')];
+}
+
+/**
+ * The COMPLETE documented deny-list of the pass-through push broker (issue #449). README.md and
+ * AGENTS.md carry exactly these lines between `push-deny-list` markers, and
+ * git-push-broker.test.mjs proves each one is enforced. Everything else goes to git unchanged.
+ */
+export const PUSH_DENY_DOCS = [
+  ['receive-pack', '`--receive-pack` / `--exec` (and their abbreviations): they run a program'],
+  ['signed', '`--signed`: it would run a host signing program from repository config'],
+  ['submodules', '`--recurse-submodules` other than `=no`: it would push other repositories'],
+  ['config-override', '`-c` overrides of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`'],
+  ['global-option', 'git global options before `push` other than `-C`/`-c` (e.g. `--git-dir`)'],
+  ['not-github', 'a destination URL, or a remote with any push URL, that is not one github.com repository'],
+  ['no-remote', 'a remote name that is not configured'],
+  ['outside-workspace', 'a cwd outside the job workspace\'s own top level (nested checkouts / other worktrees)'],
+  ['push-disabled', 'any push when the task sets `branch.push=false`'],
+  ['refspec-cap', `more than ${MAX_PUSH_REFSPECS} refspecs in one push`],
+  ['url-rewrite', 'repository config with a `url.*.insteadOf`/`pushInsteadOf` rule equal to a URL the broker pins'],
+  ['remote-named-like-url', 'a configured remote named like the destination URL'],
+  ['remote-helper', 'a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set'],
+];
 
 /** Find the real `git` on PATH (never inside `excludeDir`, so the shim can't recurse). */
 export function resolveRealGit(basePath = process.env.PATH || '', excludeDir = null) {
@@ -1305,7 +1323,7 @@ export function shimGitArgv(argv, cwd) {
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).
-export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'], ['remote.origin.receivepack', 'git-receive-pack'],
+export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'],
   // No submodule pushes (they'd run from other repos to unchecked remotes/branches), no signing
   // program, no git:// proxy command (the transport itself is pinned per URL in brokerPushUrlConfig).
   ['push.recurseSubmodules', 'no'], ['core.alternateRefsCommand', 'true'], ['core.alternateRefsPrefixes', ''], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
@@ -1321,7 +1339,8 @@ export function agentUrlRewritesFor(url, listing) {
   const hits = [];
   for (const line of String(listing || '').split('\n')) {
     const m = /^(\S+)\s+(url\..*\.(?:push)?insteadof)(?:\s+(.*))?$/i.exec(line.trim());
-    if (!m || m[1] === 'command') continue;
+    // Only agent-writable scopes (the repo's own config / worktree config, incl. their includes).
+    if (!m || !/^(local|worktree)$/.test(m[1])) continue;
     const v = m[3] ?? '';
     if (v === url) hits.push(`${m[2]}=${v}`);
   }
@@ -1350,55 +1369,6 @@ export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null,
   if (hostCaPath) httpPins.push(['sslCAPath', hostCaPath]);
   for (const [k, v] of httpPins) { out.push([`http.${k}`, v]); out.push([`http.${url}.${k}`, v]); }
   return out;
-}
-
-/**
- * Rewrite policy-approved pushArgs (`[...flags, 'origin', ...refspecs]`) to push to the explicit,
- * validated `url` instead of re-resolving `origin` from agent-writable config (TOCTOU). `-u` is
- * dropped (the broker records the upstream itself) and a lease with no explicit expected value is
- * pinned to `tracking[branch]` (the workspace's `refs/remotes/origin/<branch>`; '' = must not exist),
- * since a URL push has no remote-tracking ref for git to consult.
- */
-export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
-  const i = pushArgs.indexOf('origin');
-  if (i < 0) throw new Error('pushArgs carry no origin remote');
-  const flags = []; let lease = false; let bare = false; let namedAny = false; const leased = new Set(); let upstream = false;
-  for (const f of pushArgs.slice(0, i)) {
-    if (f === '-u' || f === '--set-upstream') { upstream = true; continue; }
-    if (f === '--force-with-lease') { lease = true; bare = true; continue; }
-    if (f.startsWith('--force-with-lease=')) {
-      namedAny = true;
-      const v = f.slice(f.indexOf('=') + 1);
-      const ref = v.includes(':') ? v.slice(0, v.indexOf(':')) : v;
-      // Qualify only an unqualified branch name; refs/tags/… and other full refs stay as given.
-      const full = ref.startsWith('refs/') ? ref : `refs/heads/${ref}`;
-      const b = full.startsWith('refs/heads/') ? full.slice('refs/heads/'.length) : full;
-      if (v.includes(':')) { flags.push(`--force-with-lease=${full}${v.slice(v.indexOf(':'))}`); leased.add(b); } else { lease = true; leased.add(`?${b}`); }
-      continue;
-    }
-    if (/^-[a-zA-Z0-9]+$/.test(f) && f.includes('u')) { upstream = true; const rest = f.replace(/u/g, ''); if (rest !== '-') flags.push(rest); continue; }
-    flags.push(f);
-  }
-  // git's bare lease still covers every ref a named lease does not; we cannot express that split
-  // as explicit leases faithfully, so refuse the mix rather than weaken it.
-  if (bare && namedAny) throw new Error('--force-with-lease without a value cannot be combined with --force-with-lease=<ref>; give every ref an explicit lease');
-  const specs = pushArgs.slice(i + 1);
-  // Leases are pinned for branch destinations only (a delete/tag/other ref has no tracking ref).
-  const branches = specs.map((s) => s.slice(s.indexOf(':') + 1)).filter((d) => d.startsWith('refs/heads/')).map((d) => d.slice('refs/heads/'.length));
-  if (lease) {
-    const named = [...leased].filter((b) => b.startsWith('?')).map((b) => b.slice(1));
-    // A bare lease protects EVERY updated ref, but only branch destinations have a tracking ref
-    // to pin against; refuse rather than send an unprotected tag/other-ref/delete update.
-    if (!named.length) {
-      const other = specs.map((s) => s.slice(s.indexOf(':') + 1)).filter((d) => !d.startsWith('refs/heads/'));
-      if (other.length) throw new Error(`--force-with-lease without a value cannot be honored for ${other.join(', ')}; use --force-with-lease=<ref>:<expect>`);
-    }
-    for (const b of (named.length ? named : branches)) {
-      if (leased.has(b)) continue;
-      flags.push(`--force-with-lease=${b.startsWith('refs/') ? b : `refs/heads/${b}`}:${tracking[b] || ''}`);
-    }
-  }
-  return { pushArgs: [...flags, url, ...specs], branches, upstream };
 }
 
 /** The credentialed host env for a brokered push: GIT_* redirections removed, safe config pinned. */

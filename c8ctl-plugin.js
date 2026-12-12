@@ -96,7 +96,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, pinPushArgsToUrl, agentUrlRewritesFor } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -7352,7 +7352,10 @@ function describeGitFailure(action, result, { token, timeoutMs } = {}) {
 function writeAskpass(dir, token) {
   if (!token) return null;
   const js = join(dir, 'askpass.js');
-  writeFileSync(js, 'process.stdout.write(process.env.GIT_TOKEN || "");\n', { mode: 0o600 });
+  // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
+  // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
+  // its config after validation (no nonce) gets no token.
+  writeFileSync(js, 'const only = process.env.NANO_ASKPASS_ONLY; if (only && !String(process.argv[2] || "").includes(only)) process.exit(1);\nprocess.stdout.write(process.env.GIT_TOKEN || "");\n', { mode: 0o600 });
   // Launch via this process's own Node (process.execPath) rather than bare
   // `node`, which may not be on PATH when Node was invoked by absolute path.
   const node = process.execPath;
@@ -7362,7 +7365,7 @@ function writeAskpass(dir, token) {
     return p;
   }
   const p = join(dir, 'askpass.sh');
-  writeFileSync(p, `#!/bin/sh\nexec "${node}" "$(dirname "$0")/askpass.js"\n`, { mode: 0o700 });
+  writeFileSync(p, `#!/bin/sh\nexec "${node}" "$(dirname "$0")/askpass.js" "$@"\n`, { mode: 0o700 });
   try { chmodSync(p, 0o700); } catch { /* best effort */ }
   return p;
 }
@@ -10101,109 +10104,73 @@ function brokeredAgentPush(opts) {
   tail.then(() => { if (brokerPushQueues.get(key) === tail) brokerPushQueues.delete(key); });
   return run;
 }
-async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origin', workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+// Issue #449 / PR 440 operator decision: the brokered push behaves EXACTLY like the agent's own
+// `git push` — the agent's argv runs unchanged in the job worktree, so git itself resolves the
+// remote, refspecs, upstream (-u), leases, --dry-run and --porcelain, and updates the tracking refs.
+// The broker only (a) keeps the credential on the host and (b) pins WHERE the credentialed
+// connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
+// `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
+// per-push nonce username, at which the transport/proxy/TLS config is pinned.
+async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
-  // Local helper git (rev-parse / update-ref / config) runs credential-free with hooks and
-  // other executable repo config pinned off: an agent-planted `reference-transaction` hook
-  // must never run on the host, let alone with GIT_TOKEN.
+  const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
+  // Local helper git (config audits) runs credential-free with hooks and executable repo config off.
   const localEnv = brokerPushEnv(baseEnv);
   for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN']) delete localEnv[k];
   const localGit = (args) => runGit(args, { cwd: workspaceDir, env: localEnv, timeoutMs: 5000 });
+  const dest = remote ?? trackingRemote ?? 'origin';
   let url = _remoteUrl;
   if (!url) {
-    if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — no validated repository to push to\n' };
+    if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return refuse('no validated repository to push to');
     // SSH-provisioned clones (no token) keep their approved SSH transport; otherwise HTTPS with a
     // per-push nonce username (the target of the per-URL config pins).
     url = transport === 'ssh' ? `git@github.com:${repo}.git` : `https://nano-${randomBytes(8).toString('hex')}@github.com/${repo}.git`;
   }
-  // Refuse when agent-writable config carries a rewrite matching the push URL (equal-length
-  // rewrites keep the first one read, i.e. the repo's, over our identity pin).
+  let raws = Array.isArray(rawUrls) ? rawUrls.filter((u) => typeof u === 'string' && u) : null;
+  if (!raws) {
+    if (trackingRemote) {
+      const get = (k) => { const r = localGit(['config', '--get-all', `remote.${trackingRemote}.${k}`]); return r.status === 0 ? String(r.stdout).split('\n').map((u) => u.trim()).filter(Boolean) : []; };
+      raws = [...get('url'), ...get('pushurl')];
+    } else raws = [dest];
+  }
+  if (!raws.length) return refuse(`remote '${dest}' has no URL`);
+  // A remote helper (`remote.<n>.vcs`) would run a host program with the credential.
+  // A receive-pack override is multi-valued (git uses the FIRST, i.e. the repo's), so refuse it.
+  if (trackingRemote && localGit(['config', '--get', `remote.${trackingRemote}.vcs`]).status === 0) return refuse(`remote '${trackingRemote}' sets a remote helper (vcs); not available through the broker`);
+  if (trackingRemote && localGit(['config', '--get-all', `remote.${trackingRemote}.receivepack`]).status === 0) return refuse(`remote '${trackingRemote}' sets receivepack; not available through the broker`);
+  // Refuse when agent-writable config carries a rewrite EQUAL to a URL we pin (equal-length
+  // rewrites keep the first one read, i.e. the repo's, over our pin).
   {
     const lr = localGit(['config', '--show-scope', '--get-regexp', '^url\\..*\\.(push)?insteadof$']);
-    // Fail closed on an incomplete audit (exit 1 = no matches; anything else — buffer
-    // exhaustion, timeout, bad config — could hide a later redirecting rewrite).
-    if (lr.status !== 0 && !(lr.status === 1 && !String(lr.stdout || '').trim())) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — could not audit repository URL rewrites\n' };
-    const bad = agentUrlRewritesFor(url, lr.stdout);
-    if (bad.length) return { status: 1, stdout: '', stderr: `git (nano broker): refused — repository config rewrites the push URL (${bad.join(', ')}); remove it\n` };
+    // Fail closed on an incomplete audit (exit 1 = no matches).
+    if (lr.status !== 0 && !(lr.status === 1 && !String(lr.stdout || '').trim())) return refuse('could not audit repository URL rewrites');
+    const bad = [...new Set([url, ...raws].flatMap((u) => agentUrlRewritesFor(u, lr.stdout)))];
+    if (bad.length) return refuse(`repository config rewrites the push URL (${bad.join(', ')}); remove it`);
   }
-  // Git resolves a configured remote NAMED like the URL before treating it as a URL, so a
-  // `remote."git@github.com:o/r.git".url` would redirect the push. Refuse any such remote.
-  {
+  // A URL destination: git resolves a configured remote NAMED like it first. Refuse such a remote.
+  if (!trackingRemote || /^[^/@:]+@[^/:]+:/.test(url)) {
     const rr = localGit(['config', '--name-only', '--get-regexp', '^remote\\.']);
-    if (rr.status !== 0 && !(rr.status === 1 && !String(rr.stdout || '').trim())) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — could not audit repository remotes\n' };
-    const lower = url.toLowerCase();
-    const clash = String(rr.stdout || '').split('\n').some((k) => { const m = /^remote\.(.+)\.[^.]+$/s.exec(k.trim()); return m && m[1].toLowerCase() === lower; });
-    if (clash) return { status: 1, stdout: '', stderr: 'git (nano broker): refused — a configured remote is named like the push URL; remove it\n' };
+    if (rr.status !== 0 && !(rr.status === 1 && !String(rr.stdout || '').trim())) return refuse('could not audit repository remotes');
+    const names = new Set([url, trackingRemote ? null : dest].filter(Boolean).map((u) => u.toLowerCase()));
+    const clash = String(rr.stdout || '').split('\n').some((k) => { const m = /^remote\.(.+)\.[^.]+$/s.exec(k.trim()); return m && names.has(m[1].toLowerCase()); });
+    if (clash) return refuse('a configured remote is named like the push URL; remove it');
   }
-  // Pin each refspec SOURCE to the commit it names NOW, so the tracking ref we record afterwards
-  // is exactly what was sent (an agent commit/rebase during the push can't skew it). Deletes
-  // (`:dst`) and wildcard specs pass through unchanged; `+` (force) is preserved.
-  const oi = pushArgs.indexOf('origin');
-  const srcSpecs = pushArgs.slice(oi + 1);
-  const shaSpecs = [];
-  const tracking = {};
-  for (const raw of srcSpecs) {
-    const force = raw.startsWith('+') ? '+' : '';
-    const sp = force ? raw.slice(1) : raw;
-    let src = sp.slice(0, sp.indexOf(':')); let dst = sp.slice(sp.indexOf(':') + 1);
-    if (!src && !sp.includes('*')) {
-      // Delete: an unqualified destination is left for git to resolve against the REMOTE's refs
-      // (tag-only names delete the tag; a branch+tag clash is git's ambiguity error). Only a
-      // tracking ref of that name is dropped after a successful push either way (a stale one is
-      // only a cache; the next fetch restores it if git deleted a same-named tag instead).
-      shaSpecs.push({ spec: `${force}:${dst}`, src: null, sha: null, dst, b: null }); continue;
-    }
-    if (sp.includes('*')) { shaSpecs.push({ spec: raw, src: null, sha: null, dst: '', b: null }); continue; }
-    // Resolve a short source the way `git push` does (refs/<x>, tags, heads, remotes) and refuse
-    // an ambiguous one, instead of letting rev-parse silently pick (e.g.) a same-named tag.
-    if (!/^(HEAD|@)$/.test(src) && !src.startsWith('refs/') && !/^[0-9a-f]{40,64}$/i.test(src)) {
-      const hits = [`refs/${src}`, `refs/tags/${src}`, `refs/heads/${src}`, `refs/remotes/${src}`]
-        .filter((ref) => localGit(['show-ref', '--verify', '-q', ref]).status === 0);
-      if (hits.length > 1) return { status: 1, stdout: '', stderr: `git (nano broker): refused — source '${src}' is ambiguous (${hits.join(', ')}); qualify it, e.g. refs/heads/${src}\n` };
-      if (hits.length === 1) src = hits[0];
-    }
-    const isTag = src.startsWith('refs/tags/');
-    const r = localGit(['rev-parse', '--verify', '-q', `${src}^{object}`]); // keep annotated tag objects intact
-    if (r.status !== 0) return { status: 1, stdout: '', stderr: `git (nano broker): refused — cannot resolve '${src}'\n` };
-    // An unqualified destination is qualified the way git would for the source kind.
-    if (!dst.startsWith('refs/')) dst = `${isTag ? 'refs/tags/' : 'refs/heads/'}${dst}`;
-    const sha = String(r.stdout).trim();
-    // Capture the local branch HEAD names NOW (for -u): the agent may switch branches mid-push.
-    const local = src === 'HEAD' || src === '@' ? String(localGit(['symbolic-ref', '-q', '--short', 'HEAD']).stdout || '').trim() : (src.startsWith('refs/heads/') ? src.slice('refs/heads/'.length) : null);
-    shaSpecs.push({ spec: `${force}${sha}:${dst}`, src, sha, dst, local, b: dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : null });
-  }
-  for (const { b } of shaSpecs) {
-    if (!b || !trackingRemote) continue;
-    const r = localGit(['rev-parse', '--verify', '-q', `refs/remotes/${trackingRemote}/${b}`]);
-    tracking[b] = r.status === 0 ? String(r.stdout).trim() : '';
-  }
-  let pinned;
-  try { pinned = pinPushArgsToUrl([...pushArgs.slice(0, oi), 'origin', ...shaSpecs.map((x) => x.spec)], url, tracking); } catch (e) { return { status: 1, stdout: '', stderr: `git (nano broker): refused — ${e.message}\n` }; }
   const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
+  const pins = [...brokerPushUrlConfig(url, ca)];
+  for (const raw of raws) if (raw !== url) pins.push([`url.${url}.insteadOf`, raw], [`url.${url}.pushInsteadOf`, raw]);
+  if (trackingRemote) pins.push([`remote.${trackingRemote}.proxy`, ca.hostProxy || '']);
+  const pushEnv = brokerPushEnv(baseEnv, pins);
+  // Hand the token only to the pinned nonce URL (a URL added to repo config after the audit is
+  // never rewritten to it, so it would get no credential).
+  const nonceUser = /^(https:\/\/nano-[0-9a-f]+@github\.com)\//.exec(url)?.[1];
+  if (nonceUser) pushEnv.NANO_ASKPASS_ONLY = `'${nonceUser}'`;
   const outcome = await runPushAsync(pushWithAuthRecovery({
-    pushArgs: pinned.pushArgs, workspaceDir, gitEnv: brokerPushEnv(baseEnv, brokerPushUrlConfig(url, ca)), token, credentialSource,
+    pushArgs, workspaceDir, gitEnv: pushEnv, token, credentialSource,
     timeoutMs: () => timeoutMs, log: logger, label,
   }), runner);
-  const res = outcome.push;
-  if (res?.status === 0 && !pinPushArgsDryRun(pinned.pushArgs)) {
-    // Mirror a named-remote push: advance the tracking refs to the SENT sha (drop them for a
-    // deleted branch), and record the upstream on -u. A push to a bare URL has no tracking remote.
-    for (const { src, sha, dst, b, local } of shaSpecs) {
-      if (!trackingRemote || !dst || (dst.startsWith('refs/') && !dst.startsWith('refs/heads/')) || (src && !dst.startsWith('refs/heads/'))) continue;
-      const tb = dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : dst;
-      if (!src) { localGit(['update-ref', '-d', `refs/remotes/${trackingRemote}/${tb}`]); continue; }
-      if (!b || !sha) continue;
-      localGit(['update-ref', `refs/remotes/${trackingRemote}/${b}`, sha]);
-      if (pinned.upstream && local) {
-        localGit(['config', `branch.${local}.remote`, trackingRemote]);
-        localGit(['config', `branch.${local}.merge`, `refs/heads/${b}`]);
-      }
-    }
-  }
-  return res;
+  return outcome.push;
 }
-function pinPushArgsDryRun(args) { return args.some((a) => a === '-n' || a === '--dry-run' || (/^-[a-zA-Z0-9]+$/.test(a) && a.includes('n'))); }
 
 function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
@@ -16576,8 +16543,8 @@ async function workAgent(req, flags, ctx) {
               // Informational only since #449 (pass-through push policy): GitHub branch
               // protection, not the broker, guards protected branches.
               scope.protectedBranches = brokerProtectedBranches(provisioned, envelope);
-              const gitPush = pushBrokered ? ({ pushArgs, signal, repo, trackingRemote }) => brokeredAgentPush({
-                pushArgs, signal, repo, trackingRemote, workspaceDir: provisioned.workspaceDir,
+              const gitPush = pushBrokered ? ({ pushArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredAgentPush({
+                pushArgs, signal, repo, trackingRemote, remote, rawUrls, workspaceDir: provisioned.workspaceDir,
                 transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
@@ -27620,6 +27587,7 @@ export {
   runPushSync,
   runPushAsync,
   brokeredAgentPush,
+  writeAskpass,
   brokerProtectedBranches,
   isSshRemoteUrl,
   runGitAsyncForPush,

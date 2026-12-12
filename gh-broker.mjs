@@ -217,7 +217,7 @@ const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '-
 /** Flags whose value names a repository (possibly HOST/OWNER/REPO) besides -R/--repo. */
 const REPO_VALUE_FLAGS = { 'issue develop': ['-i', '--issue-repo', '--branch-repo'], 'repo create': ['-p', '--template'] };
 /** Flags that read a host file (the shim inlines readable files as stdin first). */
-const HOST_FILE_FLAGS = new Set(['-F', '--from-file', '--body-file', '--input', '--env-file', '--notes-file', '--template-file', '--signer-workflow']);
+const HOST_FILE_FLAGS = new Set(['-F', '--from-file', '--body-file', '--input', '--env-file', '--notes-file', '--template-file']);
 const FILE_FLAG_CMDS = { '-F': new Set(['issue', 'pr', 'release', 'discussion', 'agent-task']) };
 
 /**

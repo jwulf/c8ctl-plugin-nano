@@ -545,6 +545,9 @@ test('round-6: repo-valued flags are host-checked; attestation host-path flags d
   assert.equal(evaluateGhPolicy(['issue', 'develop', '1', '--issue-repo', 'acme/app', '--list'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['issue', 'develop', '1', '--branch-repo', 'acme/fork', '-n', 'b'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['attestation', 'trusted-root'], null, {}).allow, true);
+  // --signer-workflow names a workflow (owner/repo/path), not a host file: pass through.
+  assert.equal(evaluateGhPolicy(['attestation', 'verify', '-', '--owner', 'o', '--signer-workflow', 'o/r/.github/workflows/x.yml'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['attestation', 'verify', '-', '--owner', 'o', '--signer-workflow=o/r/.github/workflows/x.yml'], null, {}).allow, true);
 });
 
 // ── issue #443: shim-side preparation ──────────────────────────────────────

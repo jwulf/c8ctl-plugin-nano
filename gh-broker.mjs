@@ -80,6 +80,7 @@ const VALUE_FLAGS = {
   'issue edit': ['--add-assignee', '--add-label', '--add-project', '-b', '--body', '-F', '--body-file', '-m', '--milestone', '--remove-assignee', '--remove-label', '--remove-project', '-t', '--title'],
   'issue close': ['-c', '--comment', '-r', '--reason'],
   'repo deploy-key add': ['-t', '--title'],
+  'repo view': ['-b', '--branch'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
   'pr view': [],
   'pr diff': ['--color'],
@@ -188,6 +189,7 @@ const DENIED = new Map([
   ['repo clone', 'clones into a host directory; use git in your workspace'],
   ['release download', 'writes files on the host'],
   ['release upload', 'reads host files'],
+  ['release verify-asset', 'opens and hashes a host file'],
   ['run download', 'writes files on the host'],
   ['attestation download', 'writes files on the host'],
   ['gist clone', 'clones into a host directory'],
@@ -241,7 +243,7 @@ const GH_NESTED = {
   'repo license': ['list', 'view'],
 };
 /** Commands whose positional operand is a repository ([HOST/]OWNER/REPO, any host label). */
-const REPO_OPERAND_CMDS = new Set(['repo', 'label clone']);
+const REPO_OPERAND_CMDS = new Set(['repo', 'label clone', 'issue transfer']);
 
 const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${DENY_HINT}`, ...extra });
 const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
@@ -343,7 +345,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (hasFlag(flags, '-q', '--jq')) return deny('-q/--jq must not reach the host (gh jq can read the credentialed environment); pipe the output to jq instead');
   if (hasFlag(flags, '--template') || (hasFlag(flags, '-t') && (isApi || hasFlag(flags, '--json')))) return deny('-t/--template must not reach the host (templates can read the credentialed environment); format the output in your sandbox');
   // Foreign hosts would receive the credential.
-  for (const h of flagValues(flags, '--hostname')) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
+  for (const h of flagValues(flags, '--hostname', ...(keyValueFlags.includes('-h') ? ['-h'] : []))) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
   for (const r of flagValues(flags, '-R', '--repo')) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
   // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
   if (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key)) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
@@ -361,7 +363,8 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (isApi) {
     for (const v of flagValues(flags, '-F', '--field')) if (/^[^=]*=@/.test(String(v)) && !/^[^=]*=@-$/.test(String(v))) return deny(`gh api -F ${v}: @file references are resolved on the host; inline the value or use @-`);
     const ep = positionals[0];
-    if (typeof ep === 'string' && /^https?:\/\//i.test(ep)) {
+    if (typeof ep === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(ep)) {
+      if (!/^https:\/\//i.test(ep)) return deny('gh api: only https:// URLs are brokered (a plaintext URL would expose the credential)');
       let u; try { u = new URL(ep); } catch { return deny('gh api: bad URL'); }
       if (!/^api\.github\.com$/i.test(u.hostname) && !isGithubHost(u.hostname)) return deny(`gh api: host ${u.hostname} is not brokered (only github.com)`);
     }
@@ -390,6 +393,8 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (PR_SELECTOR_CMDS.has(key) && positionals.length === 0 && ctx.cwdBranch) out = [...path, ctx.cwdBranch, ...rest];
   // `gh pr create` without --head would infer it from the (neutral) cwd.
   if (key === 'pr create' && !hasFlag(flags, '-H', '--head') && ctx.cwdBranch) out = insertFlags(out, ['--head', ctx.cwdBranch]).argv;
+  // Selector-less `gh auth status` enumerates every configured host: pin it to github.com.
+  if (key === 'auth status' && !hasFlag(flags, '-h', '--hostname')) out = insertFlags(out, ['--hostname', 'github.com']).argv;
   // `gh api …{branch}…` resolves {branch} from local git in the (neutral) cwd: substitute it.
   if (isApi && ctx.cwdBranch) {
     let done = false;

@@ -495,3 +495,22 @@ test('round-4 review: nested groups through their leaf, deploy-key host files, s
   assert.equal(shimRewriteFiles(['repo', 'deploy-key', 'add', '-']).stdin, true);
   assert.equal(shimRewriteFiles(['ssh-key', 'add', '-']).stdin, true);
 });
+
+test('round-5: verify-asset, issue transfer dest, auth status -h/pinning, non-https api URLs, repo view --branch', () => {
+  for (const a of [
+    ['release', 'verify-asset', 'v1', '/etc/passwd', '-R', 'acme/app'],
+    ['issue', 'transfer', '1', 'intranet/acme/app', '-R', 'acme/app'],
+    ['issue', 'transfer', '1', 'ghe.corp/acme/app'],
+    ['auth', 'status', '-h', 'ghe.corp'],
+    ['auth', 'status', '--hostname', 'ghe.corp'],
+    ['api', 'http://api.github.com/user'],
+    ['api', 'HTTP://github.com/x'],
+    ['api', 'ftp://api.github.com/user'],
+  ]) assert.equal(evaluateGhPolicy(a, null, {}).allow, false, a.join(' '));
+  assert.equal(evaluateGhPolicy(['issue', 'transfer', '1', 'acme/other'], null, {}).allow, true);
+  assert.deepEqual(evaluateGhPolicy(['auth', 'status'], null, {}).argv, ['auth', 'status', '--hostname', 'github.com']);
+  assert.deepEqual(evaluateGhPolicy(['auth', 'status', '-h', 'github.com'], null, {}).argv, ['auth', 'status', '-h', 'github.com']);
+  assert.equal(evaluateGhPolicy(['api', 'https://api.github.com/user'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['api', 'repos/acme/app/contents/a:b'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['repo', 'view', 'acme/app', '--branch', 'feature/a/b'], null, {}).allow, true);
+});

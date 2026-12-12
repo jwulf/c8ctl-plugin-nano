@@ -97,7 +97,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, sshPushGateScript } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -10148,6 +10148,14 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     if (lr.status !== 0 && !(lr.status === 1 && !String(lr.stdout || '').trim())) return refuse('could not audit repository URL rewrites');
     const bad = [...new Set([url, ...raws].flatMap((u) => agentUrlRewritesFor(u, lr.stdout)))];
     if (bad.length) return refuse(`repository config rewrites the push URL (${bad.join(', ')}); remove it`);
+  }
+  // Client certificate/key settings can't be pinned empty (GnuTLS git fails on `''`, issue #461),
+  // so refuse a workspace that sets any instead of letting the credentialed push use them.
+  {
+    const cr = localGit(['config', '--name-only', '--get-regexp', CLIENT_CERT_CONFIG_RE]);
+    if (cr.status !== 0 && !(cr.status === 1 && !String(cr.stdout || '').trim())) return refuse('could not audit client certificate settings');
+    const bad = agentClientCertConfig(cr.stdout);
+    if (bad.length) return refuse(`repository config sets a client certificate (${bad.join(', ')}); remove it`);
   }
   // A URL destination: git resolves a configured remote NAMED like it first. Refuse such a remote.
   if (!trackingRemote || /^[^/@:]+@[^/:]+:/.test(url)) {

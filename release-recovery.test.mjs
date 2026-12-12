@@ -103,3 +103,25 @@ test('a tag with a GitHub release at HEAD is never deleted', () => {
   assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => true, log: quiet }), []);
   assert.equal(g('tag', '--points-at', 'HEAD'), 'v2.0.0');
 });
+
+test('root is held back when a platform package lacks a Trusted Publisher', async () => {
+  const packages = pkgs();
+  const reg = fakeRegistry(packages);
+  const getAuth = async (pkg) => (pkg === 'b' ? { mode: 'missing' } : { mode: 'ambient' });
+  const r = await publishPackages({ ...base, packages, npm: reg.npm, getAuth, holdLast: true });
+  assert.deepEqual(r.missingTrustedPublisher, ['b']);
+  assert.deepEqual(reg.calls, ['a', 'c']);
+  assert.ok(!reg.registry.has('root@1.0.0'));
+});
+
+test('publish forwards the dist-tag (stable channels must not move latest)', async () => {
+  const packages = pkgs().slice(0, 1);
+  const seen = [];
+  const npm = (args) => {
+    if (args[0] === 'view') throw new Error('E404');
+    seen.push(args);
+    return '';
+  };
+  await publishPackages({ ...base, packages, npm, distTag: '1-stable' });
+  assert.deepEqual(seen, [['publish', '--access', 'public', '--tag', '1-stable']]);
+});

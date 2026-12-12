@@ -126,6 +126,8 @@ export async function publishPackages({
   applyAuth = setAuthToken,
   sleep = defaultSleep,
   attempts = 5,
+  distTag = 'latest',
+  holdLast = false,
   baseDelayMs = 5000,
   log = console,
 }) {
@@ -141,7 +143,15 @@ export async function publishPackages({
   const skipped = [];
   const deferred = [];
   const missingTrustedPublisher = [];
-  for (const p of packages) {
+  for (const [i, p] of packages.entries()) {
+    // `holdLast`: the last package is the root meta-package; never publish it
+    // while a platform dependency lacks a Trusted Publisher (it would ship
+    // with missing optional deps).
+    if (holdLast && i === packages.length - 1 && missingTrustedPublisher.length) {
+      log.warn(`::warning::not publishing ${p.pkg}@${version}: platform package(s) unpublished (no Trusted Publisher)`);
+      deferred.push(p.pkg);
+      continue;
+    }
     if (!existsSync(p.dir)) {
       throw new Error(`staged package missing: ${p.dir} (run build-platform-packages.mjs first)`);
     }
@@ -161,7 +171,7 @@ export async function publishPackages({
       log.log(`publishing ${p.pkg}@${version} ...`);
       if (auth.mode === 'oidc') applyAuth(auth.token);
       try {
-        const out = npm(['publish', '--access', 'public'], { cwd: p.dir });
+        const out = npm(['publish', '--access', 'public', '--tag', distTag], { cwd: p.dir });
         if (out) log.log(String(out).trimEnd());
         published.push(p.pkg);
         break;
@@ -203,9 +213,15 @@ export async function publishPackages({
 async function main() {
   const args = process.argv.slice(2);
   const withRoot = args.includes('--with-root');
-  const version = args.find((a) => !a.startsWith('--'));
+  const tagIdx = args.indexOf('--tag');
+  const distTag = tagIdx >= 0 ? args[tagIdx + 1] : 'latest';
+  if (!distTag || distTag.startsWith('--')) {
+    console.error('--tag requires a dist-tag value');
+    process.exit(1);
+  }
+  const version = args.find((a, i) => !a.startsWith('--') && !(tagIdx >= 0 && i === tagIdx + 1));
   if (!version) {
-    console.error('usage: publish-platform-packages.mjs <version> [--with-root]');
+    console.error('usage: publish-platform-packages.mjs <version> [--with-root] [--tag <dist-tag>]');
     process.exit(1);
   }
   const packages = PLATFORMS.map((p) => ({ pkg: p.pkg, dir: join(outRoot, p.pkg) }));
@@ -213,7 +229,7 @@ async function main() {
   // through the same idempotent skip-if-exists + retry path, so a re-run or a
   // `publish_tag` dispatch can finish a partial release (issue #437).
   if (withRoot) packages.push({ pkg: ROOT_PKG, dir: repoRoot });
-  const r = await publishPackages({ version, packages });
+  const r = await publishPackages({ version, packages, distTag, holdLast: withRoot });
   if (r.missingTrustedPublisher.length) {
     console.error(
       `::error::No npm Trusted Publisher configured for ${r.missingTrustedPublisher.length} package(s): ` +

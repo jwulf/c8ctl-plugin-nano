@@ -31,7 +31,7 @@ module.exports = {
         // Publishes every platform package AND the root meta-package (last),
         // idempotently (skip pkg@version already on npm) with retry/backoff on
         // Sigstore/Rekor 5xx, so a re-run can finish a partial release (#437).
-        publishCmd: 'node scripts/publish-platform-packages.mjs ${nextRelease.version} --with-root',
+        publishCmd: 'node scripts/publish-platform-packages.mjs ${nextRelease.version} --with-root --tag ${nextRelease.channel || "latest"}',
       },
     ],
     // npmPublish:false — @semantic-release/npm still bumps package.json's

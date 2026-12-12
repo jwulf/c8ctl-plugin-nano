@@ -11,6 +11,10 @@ on:
         description: 'Re-publish an EXISTING tag (e.g. v1.96.0) idempotently: publishes any missing platform/root packages and creates the GitHub release if absent. Leave empty for a normal release.'
         required: false
         default: ''
+      dist_tag:
+        description: 'npm dist-tag for publish_tag (use <n>-stable for a stable/* maintenance tag so `latest` is not moved).'
+        required: false
+        default: 'latest'
 
 concurrency:
   group: c8ctl-plugin-nano-release-${{ github.ref_name }}
@@ -165,13 +169,14 @@ jobs:
         env:
           NPM_CONFIG_PROVENANCE: true
           TAG: ${{ inputs.publish_tag }}
+          DIST_TAG: ${{ inputs.dist_tag || 'latest' }}
         run: |
           set -euo pipefail
           version="${TAG#v}"
           npm version "$version" --no-git-tag-version --allow-same-version
           node scripts/stamp-optional-deps.mjs "$version"
           node scripts/build-platform-packages.mjs "$version" ./binaries
-          node scripts/publish-platform-packages.mjs "$version" --with-root
+          node scripts/publish-platform-packages.mjs "$version" --with-root --tag "$DIST_TAG"
 
       - name: Create GitHub release if missing
         env:

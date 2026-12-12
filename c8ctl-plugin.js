@@ -5638,7 +5638,7 @@ function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {}) {
 // `bpmn:process` id equals or is prefixed by the scope string.
 async function readDeployedAgentJobTypes(reader, { scope = '', protocol, concurrency = DEFAULT_XML_FETCH_CONCURRENCY, signal, onPartial, collected } = {}) {
   const { demand } = await import('./agentic.mjs');
-  const keys = await reader.searchProcessDefinitionKeys();
+  const keys = await reader.searchProcessDefinitionKeys(signal);
   // Issue #445: fetch with bounded concurrency and keep partial progress — one
   // failed fetch no longer throws away every other definition (the disk XML cache
   // behind the default reader keeps what was fetched for the next pass too).
@@ -5646,7 +5646,7 @@ async function readDeployedAgentJobTypes(reader, { scope = '', protocol, concurr
   // deadline expires mid-crawl can still use what completed (PR #450 review).
   if (collected) collected.total = keys.length;
   const settled = await mapSettledBounded(keys, concurrency, async (key) => {
-    const xml = await reader.getProcessDefinitionXml(key);
+    const xml = await reader.getProcessDefinitionXml(key, signal);
     if (collected) collected.xmls.push(xml);
     return xml;
   }, { signal });

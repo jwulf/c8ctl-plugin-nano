@@ -191,6 +191,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (the shim's `GH_REPO`, else the cwd's github.com `origin`), and a selector-less `gh pr <x>` /
   `pr create` gets the agent's branch. No other agent env passes through. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` brokering is
   issue #438 / PR #440 (same deny-list approach, per #449).
+- **Credential isolation (issue #470, `gh-broker.mjs`).** While the broker is on (`NANO_GH_BROKER`
+  not `off`) EVERY host harness — not only jobs whose broker started — has `GITHUB_TOKEN`/`GH_TOKEN`/
+  `GITHUB_PAT`/`GH_PAT`/enterprise variants and the `authRef` name stripped, plus any variable whose
+  VALUE carries one of those credentials (`scrubCredentialEnv`; values gathered by `credentialValuesFor`
+  from the worker env, resolved secrets, the repo token and `secrets.env`). A spawn-time sentinel
+  (`credentialSentinel`) refuses to start the harness if a value still leaks. `supervisor status` prints
+  `Credential isolation: effective|NOT effective` (`credentialIsolationStatus`). Containers are out of
+  scope (no broker there). Tests: `credential-isolation.test.mjs`.
 - **`git push` broker (issue #438, `gh-broker.mjs` + `git-broker-shim.mjs`).** A `git` shim
   in the same `<res-*>/bin` execs the REAL git (path resolved at install, never recursing)
   for every subcommand except `push`, which goes over the same socket (`kind: 'git-push'`)

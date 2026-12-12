@@ -1030,7 +1030,66 @@ export function ghBrokerEnabled(env = process.env, platform = process.platform) 
 
 /** Opt-out: keep the GitHub token in a brokered harness env (e.g. github-copilot model auth). */
 export const GH_BROKER_KEEP_TOKEN_ENV = 'NANO_GH_BROKER_KEEP_TOKEN';
-const GH_TOKEN_ENV_NAMES = ['GITHUB_TOKEN', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+export const GH_TOKEN_ENV_NAMES = ['GITHUB_TOKEN', 'GH_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GITHUB_PAT', 'GH_PAT'];
+
+/** Shortest credential value matched by value (shorter strings would false-positive). */
+export const MIN_SECRET_MATCH_LEN = 8;
+
+function secretList(values) {
+  const out = new Set();
+  for (const v of values || []) if (typeof v === 'string' && v.trim().length >= MIN_SECRET_MATCH_LEN) out.add(v.trim());
+  return [...out];
+}
+
+/**
+ * Names of env vars whose value equals or contains any of `secretValues`
+ * (issue #470). Pure; reports names only, never values.
+ */
+export function findSecretLeaks(env, secretValues) {
+  const secrets = secretList(secretValues);
+  if (!secrets.length || !env) return [];
+  const hits = [];
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string' || !v) continue;
+    if (secrets.some((s) => v.includes(s) || k.includes(s))) hits.push(k);
+  }
+  return hits;
+}
+
+/**
+ * Remove credential env from a harness env in place (issue #470): every name in
+ * `stripNames`, then every variable whose value carries a stripped credential
+ * VALUE (catches the same token re-exported under another name, e.g. a profile
+ * `GITHUB_PAT` or a secrets.env alias). Returns the removed names.
+ */
+export function scrubCredentialEnv(env, { stripNames = [], secretValues = [] } = {}) {
+  const removed = [];
+  for (const k of stripNames || []) if (Object.prototype.hasOwnProperty.call(env, k)) { delete env[k]; removed.push(k); }
+  for (const k of findSecretLeaks(env, secretValues)) { delete env[k]; removed.push(k); }
+  return removed;
+}
+
+/**
+ * Spawn-time sentinel (issue #470): refuse to start a harness whose env still
+ * carries a credential value. Returns null when clean, else an error message
+ * naming the offending variables (never their values).
+ */
+export function credentialSentinel(env, secretValues) {
+  const leaks = findSecretLeaks(env, secretValues);
+  return leaks.length ? `refusing to start the agent harness: a host credential value is present in its environment (${leaks.join(', ')}); credential isolation (issue #470)` : null;
+}
+
+/**
+ * Whether credential isolation is effective on this host (issue #470): the gh
+ * broker is on (credential env stripped from every host harness) and no
+ * NANO_GH_BROKER_KEEP_TOKEN opt-out. Pure; for `nano doctor`/`supervisor status`.
+ */
+export function credentialIsolationStatus(env = process.env, platform = process.platform) {
+  if (platform === 'win32') return { effective: false, reason: 'gh broker unsupported on Windows; host harnesses inherit credential env' };
+  if (!ghBrokerEnabled(env, platform)) return { effective: false, reason: `${GH_BROKER_ENABLE_ENV}=off; host harnesses inherit credential env` };
+  if (/^(1|on|true|yes)$/i.test(String(env?.[GH_BROKER_KEEP_TOKEN_ENV] ?? '').trim())) return { effective: false, reason: `${GH_BROKER_KEEP_TOKEN_ENV} keeps the GitHub token in brokered harness env` };
+  return { effective: true, reason: 'GitHub credential env stripped from every host harness; spawn-time sentinel active' };
+}
 
 /**
  * Env names to strip from the harness when the broker is the gh boundary.

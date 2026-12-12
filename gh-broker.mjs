@@ -79,7 +79,7 @@ export function buildGhScope({ primaryUrl = null, repoUrls = [], branches = [] }
 // Common value flags that are BOOLEAN for a specific command in gh (e.g. `workflow run --json`
 // reads JSON inputs from stdin). Treating them as value flags would let them swallow — and hide
 // from policy — the next option, so every parser goes through valueFlagsFor().
-const BOOLEAN_OVERRIDES = { 'workflow run': ['--json'] };
+const BOOLEAN_OVERRIDES = { 'workflow run': ['--json'], 'repo edit': ['--template'] };
 
 // Flags that take a value, per command (so positionals can be told from values).
 const VALUE_FLAGS = {

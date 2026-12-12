@@ -779,3 +779,12 @@ test('workflow run --json is boolean: it cannot hide a following host-file or fo
   // --json still takes a value on other commands.
   assert.equal(a(['pr', 'list', '--json', 'number', '-R', 'acme/app']), true);
 });
+
+test('repo edit --template is boolean: a foreign repo after it is the positional operand, not its value (#449)', () => {
+  const a = (argv) => evaluateGhPolicy(argv, null, {}).allow;
+  assert.equal(a(['repo', 'edit', '--template', 'ghe.corp/acme/app', '--template=false']), false);
+  assert.equal(a(['repo', 'edit', '--template', 'https://ghe.corp/acme/app']), false);
+  assert.equal(a(['repo', 'edit', '--template', 'acme/app']), true);
+  // repo create --template still takes a (scope-checked) repo value.
+  assert.equal(a(['repo', 'create', 'x', '--template', 'ghe.corp/acme/app']), false);
+});

@@ -86,7 +86,7 @@ test('failed publish: orphan tag is deleted so HEAD is re-releasable; released t
   g(work, 'remote', 'add', 'origin', remote);
   g(work, 'push', '-q', 'origin', 'HEAD:refs/heads/main', '--tags');
 
-  const deleted = cleanupOrphanTags({ cwd: work, hasRelease: (t) => t === 'v1.0.0', log: quiet });
+  const deleted = cleanupOrphanTags({ cwd: work, hasRelease: () => false, created: ['v1.1.0'], log: quiet });
   assert.deepEqual(deleted, ['v1.1.0']);
   assert.equal(g(work, 'tag', '--points-at', 'HEAD'), '');
   assert.equal(execFileSync('git', ['--git-dir', remote, 'tag', '--list'], { encoding: 'utf8' }).trim(), 'v1.0.0');
@@ -100,7 +100,7 @@ test('a tag with a GitHub release at HEAD is never deleted', () => {
   g('config', 'user.name', 't');
   g('commit', '-q', '--allow-empty', '-m', 'x');
   g('tag', 'v2.0.0');
-  assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => true, log: quiet }), []);
+  assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => true, created: ['v2.0.0'], log: quiet }), []);
   assert.equal(g('tag', '--points-at', 'HEAD'), 'v2.0.0');
 });
 
@@ -148,7 +148,7 @@ test('a v* tag that pointed at HEAD before this run is never deleted', () => {
   g('config', 'user.name', 't');
   g('commit', '-q', '--allow-empty', '-m', 'x');
   g('tag', 'v3.0.0');
-  assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => false, preexisting: ['v3.0.0'], log: quiet }), []);
+  assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => false, created: ['v3.0.0'], preexisting: ['v3.0.0'], log: quiet }), []);
   assert.equal(g('tag', '--points-at', 'HEAD'), 'v3.0.0');
 });
 
@@ -186,12 +186,15 @@ test('hasRelease queries the push destination; only a 404 means no release', asy
   assert.equal(githubRepoOf('git@github.com:o/r.git'), 'o/r');
   assert.equal(githubRepoOf('https://example.com/o/r.git'), null);
   const seen = [];
-  const err = (stderr) => () => { throw Object.assign(new Error('x'), { stderr }); };
-  assert.equal(makeHasRelease('o/r', (a) => { seen.push(a); return '{}'; })('v1.0.0'), true);
-  assert.deepEqual(seen, [['api', 'repos/o/r/releases/tags/v1.0.0']]);
-  assert.equal(makeHasRelease('o/r', err('gh: Not Found (HTTP 404)'))('v1'), false);
-  assert.equal(makeHasRelease('o/r', err('release not found'))('v1'), true);
-  assert.equal(makeHasRelease('o/r', err('HTTP 502'))('v1'), true);
+  const page = (rows) => JSON.stringify(rows);
+  assert.equal(makeHasRelease('o/r', (a) => { seen.push(a); return page([{ tag_name: 'v1.0.0', draft: true }]); })('v1.0.0'), true);
+  assert.deepEqual(seen, [['api', '--hostname', 'github.com', 'repos/o/r/releases?per_page=100&page=1']]);
+  assert.equal(makeHasRelease('o/r', () => page([{ tag_name: 'v0.9.0' }]))('v1'), false);
+  const full = Array.from({ length: 100 }, (_, i) => ({ tag_name: `x${i}` }));
+  assert.equal(makeHasRelease('o/r', (a) => page(a[3].endsWith('page=1') ? full : [{ tag_name: 'v1', draft: true }]))('v1'), true);
+  assert.equal(makeHasRelease('o/r', () => { throw new Error('HTTP 404'); })('v1'), true);
+  assert.equal(makeHasRelease('o/r', () => 'not json')('v1'), true);
+  assert.equal(makeHasRelease('o/r', () => page({ message: 'x' }))('v1'), true);
   assert.equal(makeHasRelease(null, () => '')('v1'), true);
 });
 
@@ -205,4 +208,32 @@ test('pushRepoOf uses the push URL, not the fetch URL, and fails safe on several
   execFileSync('git', ['remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/c/other.git'], { cwd: dir });
   assert.equal(pushRepoOf('origin', dir), null);
   assert.equal(pushRepoOf('nope', dir), null);
+});
+
+test('only the tag this run created is deleted, with a lease on its object', async () => {
+  const { createdTagsFromLog } = await import('./scripts/release-cleanup-tag.mjs');
+  assert.deepEqual(createdTagsFromLog('[x] ✔  Created tag v1.2.3\nother'), ['v1.2.3']);
+  assert.deepEqual(createdTagsFromLog('nothing'), []);
+  const dir = mkdtempSync(join(tmpdir(), 'reltag4-'));
+  const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const remote = join(dir, 'remote.git');
+  const work = join(dir, 'work');
+  g(dir, 'init', '-q', '--bare', remote);
+  g(dir, 'init', '-q', work);
+  g(work, 'config', 'user.email', 't@t');
+  g(work, 'config', 'user.name', 't');
+  g(work, 'commit', '-q', '--allow-empty', '-m', 'x');
+  g(work, 'tag', 'v5.0.0');
+  g(work, 'tag', 'v5.0.0,other'); // someone else's tag at the same commit, with a comma
+  g(work, 'remote', 'add', 'origin', remote);
+  g(work, 'push', '-q', 'origin', 'HEAD:refs/heads/main', '--tags');
+  assert.deepEqual(cleanupOrphanTags({ cwd: work, hasRelease: () => false, created: [], log: quiet }), []);
+  // remote tag moved by someone else: the lease refuses the delete
+  g(work, 'commit', '-q', '--allow-empty', '-m', 'y');
+  g(work, 'push', '-q', '-f', 'origin', 'HEAD:refs/tags/v5.0.0');
+  g(work, 'reset', '-q', '--hard', 'HEAD~1');
+  assert.deepEqual(cleanupOrphanTags({ cwd: work, hasRelease: () => false, created: ['v5.0.0'], log: quiet }), []);
+  g(work, 'push', '-q', '-f', 'origin', 'refs/tags/v5.0.0:refs/tags/v5.0.0');
+  assert.deepEqual(cleanupOrphanTags({ cwd: work, hasRelease: () => false, created: ['v5.0.0'], log: quiet }), ['v5.0.0']);
+  assert.equal(execFileSync('git', ['--git-dir', remote, 'tag', '--list'], { encoding: 'utf8' }).trim(), 'v5.0.0,other');
 });

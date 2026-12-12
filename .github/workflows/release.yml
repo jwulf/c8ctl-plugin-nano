@@ -112,7 +112,7 @@ jobs:
         run: scripts/fetch-binaries.sh "${{ github.repository }}" nanobpmn-binary.json binaries
 
       - name: Record tags already at HEAD
-        run: echo "PREEXISTING_TAGS=$(git tag --points-at HEAD --list 'v*' | tr '\n' ' ')" >> "$GITHUB_ENV"
+        run: git tag --points-at HEAD --list 'v*' > "$RUNNER_TEMP/preexisting-tags"
 
       - name: Publish (semantic-release)
         id: semrel
@@ -137,7 +137,7 @@ jobs:
           if [ "$budget" -lt 60 ]; then
             echo "::error::only ${budget}s of job budget left for publishing; failing before tagging"; exit 1
           fi
-          timeout --kill-after=60s "${budget}s" npx semantic-release
+          timeout --kill-after=60s "${budget}s" npx semantic-release 2>&1 | tee "$RUNNER_TEMP/semrel.log"
 
       # semantic-release pushes the tag BEFORE publishing. If publishing failed,
       # delete that orphan tag (only when no GitHub release exists for it) so a
@@ -147,7 +147,7 @@ jobs:
         if: failure() && steps.semrel.outcome == 'failure'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: node scripts/release-cleanup-tag.mjs --preexisting "$PREEXISTING_TAGS"
+        run: node scripts/release-cleanup-tag.mjs --preexisting-file "$RUNNER_TEMP/preexisting-tags" --semrel-log "$RUNNER_TEMP/semrel.log"
 
   publish-tag:
     name: Publish existing tag (${{ inputs.publish_tag }})

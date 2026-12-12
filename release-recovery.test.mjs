@@ -305,6 +305,8 @@ test('release.yml resolve: refuses a tag not reachable from a release branch', a
   g(src, 'init', '-q', '-b', 'main');
   g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'a');
   g(src, 'tag', 'v1.0.0');
+  g(src, 'tag', '1.0.0');
+  g(src, 'tag', 'v1.0');
   g(src, 'checkout', '-q', '-b', 'evil');
   g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'b');
   g(src, 'tag', 'v6.6.6');
@@ -340,6 +342,9 @@ test('release.yml resolve: refuses a tag not reachable from a release branch', a
   assert.equal(run('v8.8.8'), null);
   // stable/1.2 (range 1.2.x) is valid: accepted
   assert.match(run('v1.2.1'), /^sha=[0-9a-f]{40}$/m);
+  // not semantic-release's tag format (v<semver>), even on main: refused
+  assert.equal(run('1.0.0'), null);
+  assert.equal(run('v1.0'), null);
 });
 
 test('rootPinMismatches: --with-root refuses missing or stale platform optionalDependencies pins', async () => {

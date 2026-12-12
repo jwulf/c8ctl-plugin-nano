@@ -1207,7 +1207,7 @@ one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
 - `--receive-pack` / `--exec` (and their abbreviations): they run a program
 - `--signed`: it would run a host signing program from repository config
 - `--recurse-submodules` other than `=no`: it would push other repositories
-- `-c` overrides of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`
+- `-c` overrides other than `advice.*`/`color.*`/`user.*`/`i18n.*`/`core.quotePath` (they are not forwarded; use `git config`), and always of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`
 - git global options before `push` other than `-C`/`-c` (e.g. `--git-dir`)
 - a destination URL, or a remote with any push URL, that is not one github.com repository
 - a remote name that is not configured

@@ -43,7 +43,7 @@ const ALLOW = [
   [['push', '--repo=fork', 'origin', 'feat/x'], [], 'acme/app', 'origin'],
   [['push', 'https://github.com/other/repo.git', 'HEAD:x'], ['origin', 'HEAD:refs/heads/x'], 'other/repo', null],
   [['push', 'git@github.com:other/repo.git', 'HEAD:x'], ['origin', 'HEAD:refs/heads/x'], 'other/repo', null],
-  [['-c', 'push.default=current', 'push', 'origin', 'feat/x'], ['origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['-c', 'advice.pushUpdateRejected=false', 'push', 'origin', 'feat/x'], ['origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
 ];
 for (const [argv, pushArgs, repo, trackingRemote] of ALLOW) {
   test(`push policy ALLOW: git ${argv.join(' ')}`, () => {
@@ -61,6 +61,8 @@ const DENY = [
   [['push', '--receive-pack', 'evil', 'origin'], /--receive-pack/],
   [['push', '--exec=evil', 'origin', 'feat/x'], /--exec/],
   [['-c', 'core.sshCommand=evil', 'push', 'origin'], /core\.sshCommand/],
+  [['-c', 'push.default=nothing', 'push', 'origin'], /push\.default is not forwarded/],
+  [['-cremote.pushDefault=x', 'push'], /not forwarded/],
   [['-c', 'credential.helper=!evil', 'push', 'origin'], /credential\.helper/],
   [['-c', 'credential.https://github.com.username=x', 'push', 'origin'], /credential/],
   [['-c', 'remote.origin.helper=x', 'push', 'origin'], /helper/],
@@ -96,6 +98,13 @@ test('push policy DENY: branch.push=false', () => {
 test('shimGitArgv resolves -C and leaves other globals for the policy', () => {
   assert.deepEqual(shimGitArgv(['-C', 'sub', '-C', 'deeper', 'push'], '/a'), { argv: ['push'], cwd: '/a/sub/deeper' });
   assert.deepEqual(shimGitArgv(['-c', 'k=v', 'push'], '/a'), { argv: ['-c', 'k=v', 'push'], cwd: '/a' });
+  assert.deepEqual(shimGitArgv(['-c', 'k=v', '-C', 'sub', 'push', '-C', 'x'], '/a'), { argv: ['-c', 'k=v', 'push', '-C', 'x'], cwd: '/a/sub' });
+  assert.deepEqual(shimGitArgv(['-ck=v', '-C', 'sub', '--git-dir=/x', '-C', 'y', 'push'], '/a'), { argv: ['-ck=v', '--git-dir=/x', '-C', 'y', 'push'], cwd: '/a/sub' });
+});
+test('push pins: repository push.followTags/push.pushOption are honored; credential.useHttpPath pinned off (askpass prompt match)', () => {
+  const keys = GIT_PUSH_SAFE_CONFIG.map(([k]) => k);
+  assert.ok(!keys.includes('push.followTags') && !keys.includes('push.pushOption'));
+  assert.deepEqual(GIT_PUSH_SAFE_CONFIG.find(([k]) => k === 'credential.useHttpPath'), ['credential.useHttpPath', 'false']);
 });
 
 test('brokerPushEnv pins hooks/ssh/tls off and drops GIT_* redirections', () => {

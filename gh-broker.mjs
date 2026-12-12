@@ -1150,6 +1150,8 @@ export function dangerousGitConfigKey(key) {
   const k = String(key).toLowerCase();
   return k === 'core.sshcommand' || k.startsWith('credential.') || /\.helper$/.test(k) || /^url\..*\.(push)?insteadof$/.test(k);
 }
+/** `-c` keys that cannot change what a push publishes (dropped by the broker). */
+export const COSMETIC_GIT_CONFIG_KEY = /^(advice|color|user|i18n)\.|^core\.quotepath$/i;
 const isUrlRemote = (r) => /^[a-z][a-z0-9+.-]*:\/\//i.test(r) || /^[^/@:]+@[^/:]+:/.test(r) || r.includes('/') || r.startsWith('.');
 
 /**
@@ -1169,7 +1171,10 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if (typeof kv !== 'string') return deny('-c needs a key=value');
     const key = kv.includes('=') ? kv.slice(0, kv.indexOf('=')) : kv;
     if (dangerousGitConfigKey(key)) return deny(`-c ${key} is not allowed (credential / ssh-command / URL-rewrite overrides are refused)`);
-    i0 += argv[i0] === '-c' ? 2 : 1; // harmless overrides are dropped: the host push pins its own config
+    // Only cosmetic overrides may be dropped; any other key could change what git pushes (e.g.
+    // push.default), so refuse it explicitly rather than silently push something else.
+    if (!COSMETIC_GIT_CONFIG_KEY.test(key)) return deny(`-c ${key} is not forwarded to the brokered push; set it in the repository config (\`git config ${key} …\`) instead`);
+    i0 += argv[i0] === '-c' ? 2 : 1;
   }
   if (argv[i0] !== 'push') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered push (use \`cd\` instead)` : 'only `git push` is brokered');
   if (!scope || scope.pushAllowed === false) return deny('this task does not allow pushing (branch.push=false)');
@@ -1253,7 +1258,7 @@ export const PUSH_DENY_DOCS = [
   ['receive-pack', '`--receive-pack` / `--exec` (and their abbreviations): they run a program'],
   ['signed', '`--signed`: it would run a host signing program from repository config'],
   ['submodules', '`--recurse-submodules` other than `=no`: it would push other repositories'],
-  ['config-override', '`-c` overrides of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`'],
+  ['config-override', '`-c` overrides other than `advice.*`/`color.*`/`user.*`/`i18n.*`/`core.quotePath` (they are not forwarded; use `git config`), and always of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`'],
   ['global-option', 'git global options before `push` other than `-C`/`-c` (e.g. `--git-dir`)'],
   ['not-github', 'a destination URL, or a remote with any push URL, that is not one github.com repository'],
   ['no-remote', 'a remote name that is not configured'],
@@ -1314,16 +1319,22 @@ exec "$real" "$@"
   return real;
 }
 
-/** Shim-side: strip leading `-C <dir>` globals (resolving the cwd); other globals stay (policy denies). */
+/** Shim-side: strip `-C <dir>` globals from the `-c`/`-C` prefix (resolving the cwd); other globals stay (policy denies). */
 export function shimGitArgv(argv, cwd) {
-  let dir = cwd; let i = 0;
-  while (i < argv.length && argv[i] === '-C' && i + 1 < argv.length) { dir = resolve(dir, argv[i + 1]); i += 2; }
-  return { argv: argv.slice(i), cwd: dir };
+  // `-C <dir>` anywhere in the `-c`/`-C` global prefix (git applies -C in order); `-c` stays.
+  let dir = cwd; const out = []; let i = 0;
+  while (i < argv.length) {
+    if (argv[i] === '-C' && i + 1 < argv.length) { dir = resolve(dir, argv[i + 1]); i += 2; continue; }
+    if (argv[i] === '-c' && i + 1 < argv.length) { out.push(argv[i], argv[i + 1]); i += 2; continue; }
+    if (typeof argv[i] === 'string' && /^-c[^-]/.test(argv[i])) { out.push(argv[i]); i += 1; continue; }
+    break;
+  }
+  return { argv: [...out, ...argv.slice(i)], cwd: dir };
 }
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).
-export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['push.pushOption', ''], ['push.followTags', 'false'],
+export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['credential.useHttpPath', 'false'],
   // No submodule pushes (they'd run from other repos to unchecked remotes/branches), no signing
   // program, no git:// proxy command (the transport itself is pinned per URL in brokerPushUrlConfig).
   ['push.recurseSubmodules', 'no'], ['core.alternateRefsCommand', 'true'], ['core.alternateRefsPrefixes', ''], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];

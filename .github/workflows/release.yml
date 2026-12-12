@@ -59,6 +59,9 @@ jobs:
             '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/stable/*:refs/remotes/origin/stable/*'
           ok=
           for b in $(git for-each-ref --format='%(refname)' refs/remotes/origin/); do
+            # The fetch glob also matches nested stable/a/b, but semantic-release's
+            # `stable/*` branch is one level only: accept main and stable/<name> only.
+            case "${b#refs/remotes/origin/}" in main) ;; stable/*/*) continue ;; stable/?*) ;; *) continue ;; esac
             if git merge-base --is-ancestor "$sha" "$b"; then ok=$b; break; fi
           done
           if [ -z "$ok" ]; then

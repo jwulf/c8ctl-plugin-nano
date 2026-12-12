@@ -308,6 +308,12 @@ test('release.yml resolve: refuses a tag not reachable from a release branch', a
   g(src, 'checkout', '-q', '-b', 'evil');
   g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'b');
   g(src, 'tag', 'v6.6.6');
+  g(src, 'checkout', '-q', '-b', 'stable/x/y');
+  g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'c');
+  g(src, 'tag', 'v7.7.7');
+  g(src, 'checkout', '-q', '-b', 'stable/2', 'v1.0.0');
+  g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'd');
+  g(src, 'tag', 'v2.0.1');
   g(src, 'checkout', '-q', 'main');
   const run = (tag) => {
     const work = mkdtempSync(join(root, 'w-'));
@@ -320,4 +326,8 @@ test('release.yml resolve: refuses a tag not reachable from a release branch', a
   };
   assert.match(run('v1.0.0'), /^sha=[0-9a-f]{40}$/m);
   assert.equal(run('v6.6.6'), null);
+  // nested stable/x/y is not a semantic-release branch: refused
+  assert.equal(run('v7.7.7'), null);
+  // single-level stable/2 is: accepted
+  assert.match(run('v2.0.1'), /^sha=[0-9a-f]{40}$/m);
 });

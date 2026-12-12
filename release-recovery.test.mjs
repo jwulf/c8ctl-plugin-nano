@@ -212,11 +212,14 @@ test('pushRepoOf uses the push URL, not the fetch URL, and fails safe on several
 
 test('only the tag this run created is deleted, with a lease on its object', async () => {
   const { createdTagsFromLog } = await import('./scripts/release-cleanup-tag.mjs');
-  assert.deepEqual(createdTagsFromLog('[x] ✔  Created tag v1.2.3\nother'), ['v1.2.3']);
+  const L = (m) => `[1:02:03 PM] [semantic-release] › ${m}`;
+  assert.deepEqual(createdTagsFromLog(`${L('✔  Created tag v1.2.3')}\nother`), ['v1.2.3']);
+  // Commit-message text (analyzer scope / raw continuation lines) never nominates a tag.
+  assert.deepEqual(createdTagsFromLog('[1:02:03 PM] [semantic-release] [@semantic-release/commit-analyzer] › ℹ  Analyzing commit: Created tag v9.9.9\nThe next release version is 9.9.8\n  Created tag v9.9.7'), []);
   assert.deepEqual(createdTagsFromLog('nothing'), []);
   // Tag pushed but git-notes push failed: no `Created tag`, the pre-push plan still records it.
-  assert.deepEqual(createdTagsFromLog('[x] ℹ  The next release version is 1.2.4\n[x] ✘  push notes failed'), ['v1.2.4']);
-  assert.deepEqual(createdTagsFromLog('The next release version is 2.0.0-alpha.1\nCreated tag v2.0.0-alpha.1'), ['v2.0.0-alpha.1']);
+  assert.deepEqual(createdTagsFromLog(`${L('ℹ  The next release version is 1.2.4')}\n${L('✘  push notes failed')}`), ['v1.2.4']);
+  assert.deepEqual(createdTagsFromLog(`${L('ℹ  The next release version is 2.0.0-alpha.1')}\n${L('✔  Created tag v2.0.0-alpha.1')}`), ['v2.0.0-alpha.1']);
   const dir = mkdtempSync(join(tmpdir(), 'reltag4-'));
   const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
   const remote = join(dir, 'remote.git');
@@ -273,4 +276,18 @@ test('--with-root refuses a root manifest that is not the requested version', as
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: 'other', version: '1.2.3' }));
   assert.match(rootManifestMismatch(dir, '1.2.3'), /name is other/);
   assert.match(rootManifestMismatch(join(dir, 'missing'), '1.2.3'), /cannot read/);
+});
+
+test('cleanup CLI: an existing but unreadable snapshot disables deletion', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const dir = mkdtempSync(join(tmpdir(), 'snap-'));
+  try {
+    // A directory exists but cannot be read as a file (EISDIR).
+    const { spawnSync } = await import('node:child_process');
+    const r = spawnSync(process.execPath, ['scripts/release-cleanup-tag.mjs', '--preexisting-file', dir], { encoding: 'utf8' });
+    assert.equal(r.status, 0);
+    assert.match(r.stderr, /no readable pre-run tag snapshot; keeping every tag/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

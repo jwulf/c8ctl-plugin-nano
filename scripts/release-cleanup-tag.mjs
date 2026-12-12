@@ -62,9 +62,14 @@ export function makeHasRelease(repo, run = (args) => execFileSync('gh', args, { 
  * local-tag object + preexisting snapshot + push lease still gate any delete.
  */
 export function createdTagsFromLog(text) {
-  const t = String(text || '');
-  const created = [...t.matchAll(/Created tag (v[^\s]+)/g)].map((m) => m[1]);
-  const planned = [...t.matchAll(/The next release version is (\d+\.\d+\.\d+[^\s]*)/g)].map((m) => `v${m[1]}`);
+  // Only semantic-release's OWN logger lines count (`[time] [semantic-release] › <icon>  ...`,
+  // the whole line): commit messages echoed by the commit analyzer are logged under a
+  // plugin scope / as raw continuation lines, so their text can't nominate a tag.
+  const lines = String(text || '').split(/\r?\n/);
+  const own = (re) => lines.map((l) => re.exec(l)).filter(Boolean).map((m) => m[1]);
+  const head = String.raw`^\[[^\]\n]*\] \[semantic-release\] › \S+\s+`;
+  const created = own(new RegExp(`${head}Created tag (v\\S+)\\s*$`));
+  const planned = own(new RegExp(`${head}The next release version is (\\d+\\.\\d+\\.\\d+\\S*)\\s*$`)).map((v) => `v${v}`);
   return [...new Set([...created, ...planned])];
 }
 
@@ -121,6 +126,9 @@ export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasR
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
   const read = (f) => { try { return f ? readFileSync(f, 'utf8') : ''; } catch { return ''; } };
+  // The snapshot must be READ successfully (empty is fine): an unreadable one is not
+  // an empty one, so deletion stays disabled.
+  const readSnapshot = (f) => { try { return f ? readFileSync(f, 'utf8') : null; } catch { return null; } };
   // Newline-separated snapshot file: tag names may contain any non-newline char.
   // Only a tag this run's semantic-release LOGGED creating is a candidate, and
   // only with a readable pre-run snapshot. Tags merely present at HEAD (possibly
@@ -128,10 +136,11 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   // without either record nothing is deleted (fail safe: a re-run via
   // publish_tag recovers the partial release instead).
   const snap = arg('--preexisting-file');
-  if (!snap || !existsSync(snap)) {
-    console.warn('::warning::no pre-run tag snapshot; keeping every tag');
+  const snapText = snap && existsSync(snap) ? readSnapshot(snap) : null;
+  if (snapText === null) {
+    console.warn('::warning::no readable pre-run tag snapshot; keeping every tag');
   } else {
-    const preexisting = read(snap).split('\n').filter(Boolean);
+    const preexisting = snapText.split('\n').filter(Boolean);
     const created = createdTagsFromLog(read(arg('--semrel-log')));
     cleanupOrphanTags({ remote: arg('--remote') || 'origin', created, preexisting });
   }

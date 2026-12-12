@@ -206,6 +206,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the caller's abort signal stays the outer bound. The `--auto` startup read (`resolveAutoJobTypes`) aborts its signal on timeout and the reconcile reader forwards the Effect interruption signal, so no retry starts after the deadline. Warnings include the
   `cause.code`/`cause.message`, and `nano work` log lines carry an ISO-8601 prefix
   (text output mode only).
+- **Incremental `--auto` discovery (issue #445, `xml-cache.mjs`).** Definition XML is
+  cached on disk (`<stateHome>/xml-cache/<sha256(engine url)[:16]>/<key>.bpmn`, atomic
+  writes, fail-open, shared by every worker on the host; `NANO_XML_CACHE=off` disables)
+  via `withDiskXmlCache` around `defaultC8RestReader`. Missing XML is fetched 8 at a time
+  (`reconcile(..., concurrency)` / `mapSettledBounded`) and a failed fetch keeps the rest:
+  the supervisor reconcile caches only scanned leaves (`leavesByKey`, no XML in the heap),
+  publishes the partial job types, and leaves `keySetHash` unset so the next pass fetches
+  only the missing keys. The startup read (`resolveAutoJobTypes`) uses the same disk cache
+  and returns partial types (`onPartial`); it throws only when every fetch fails. Tests:
+  `xml-cache.test.mjs`, `supervisor/test/reconcile.test.ts`.
 - **Resume on re-activation (issue #239, `agent-resume.mjs`).** A re-activated
   agent job **resumes from the prior agent's state** instead of cold-rerunning, so
   at-least-once re-delivery is a *continuation*, not a duplicate of external side

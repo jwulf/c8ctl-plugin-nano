@@ -45,11 +45,21 @@ export function makeHasRelease(repo, run = (args) => execFileSync('gh', args, { 
   };
 }
 
+/**
+ * `owner/name` of the remote's single PUSH destination (where the tag delete
+ * goes), or null — keep every tag — when the remote is unknown, has several push
+ * URLs, or is not github.com. The fetch URL is never used: it may name a
+ * different repository than the one the delete reaches.
+ */
+export function pushRepoOf(remote, cwd) {
+  let urls;
+  try { urls = git(['remote', 'get-url', '--push', '--all', remote], cwd).split('\n').filter(Boolean); } catch { return null; }
+  return urls.length === 1 ? githubRepoOf(urls[0]) : null;
+}
+
 export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease, preexisting = [], log = console } = {}) {
   if (!hasRelease) {
-    let url = '';
-    try { url = git(['remote', 'get-url', remote], cwd); } catch { /* unknown remote: keep everything */ }
-    hasRelease = makeHasRelease(githubRepoOf(url));
+    hasRelease = makeHasRelease(pushRepoOf(remote, cwd));
   }
   const keep = new Set(preexisting);
   const tags = git(['tag', '--points-at', 'HEAD', '--list', 'v*'], cwd)

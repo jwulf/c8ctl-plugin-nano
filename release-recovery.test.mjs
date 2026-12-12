@@ -6,7 +6,7 @@ import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { publishPackages, isTransientPublishError } from './scripts/publish-platform-packages.mjs';
-import { cleanupOrphanTags } from './scripts/release-cleanup-tag.mjs';
+import { cleanupOrphanTags, pushRepoOf } from './scripts/release-cleanup-tag.mjs';
 
 const quiet = { log() {}, warn() {} };
 const TLOG = 'npm error code TLOG_CREATE_ENTRY_ERROR\nnpm error error creating tlog entry - (500) internal error';
@@ -193,4 +193,16 @@ test('hasRelease queries the push destination; only a 404 means no release', asy
   assert.equal(makeHasRelease('o/r', err('release not found'))('v1'), true);
   assert.equal(makeHasRelease('o/r', err('HTTP 502'))('v1'), true);
   assert.equal(makeHasRelease(null, () => '')('v1'), true);
+});
+
+test('pushRepoOf uses the push URL, not the fetch URL, and fails safe on several', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'push-repo-'));
+  execFileSync('git', ['init', '-q'], { cwd: dir });
+  execFileSync('git', ['remote', 'add', 'origin', 'https://github.com/a/fetch.git'], { cwd: dir });
+  assert.equal(pushRepoOf('origin', dir), 'a/fetch');
+  execFileSync('git', ['remote', 'set-url', '--push', 'origin', 'git@github.com:b/push.git'], { cwd: dir });
+  assert.equal(pushRepoOf('origin', dir), 'b/push');
+  execFileSync('git', ['remote', 'set-url', '--add', '--push', 'origin', 'https://github.com/c/other.git'], { cwd: dir });
+  assert.equal(pushRepoOf('origin', dir), null);
+  assert.equal(pushRepoOf('nope', dir), null);
 });

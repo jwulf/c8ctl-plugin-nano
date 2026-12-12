@@ -63,6 +63,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Record job start (publish timeout budget)
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -125,9 +128,16 @@ jobs:
           #
           # Provenance requires this repo to be public + OIDC (id-token: write).
           NPM_CONFIG_PROVENANCE: true
-        # Bounded well inside the 30-minute job timeout so a stalled npm/Sigstore
-        # exits nonzero and the cleanup step below still gets to run.
-        run: timeout --kill-after=60s 22m npx semantic-release
+        # Bounded by the REMAINING 30-minute job budget (setup time included),
+        # minus the 60s kill grace and a 3-minute cleanup reserve, so a stalled
+        # npm/Sigstore exits nonzero and the cleanup step below still gets to run.
+        run: |
+          set -euo pipefail
+          budget=$(( 30*60 - ($(date +%s) - JOB_START) - 60 - 180 ))
+          if [ "$budget" -lt 60 ]; then
+            echo "::error::only ${budget}s of job budget left for publishing; failing before tagging"; exit 1
+          fi
+          timeout --kill-after=60s "${budget}s" npx semantic-release
 
       # semantic-release pushes the tag BEFORE publishing. If publishing failed,
       # delete that orphan tag (only when no GitHub release exists for it) so a

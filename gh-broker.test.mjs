@@ -266,13 +266,31 @@ test('broker answers malformed frames (null / non-string argv) instead of crashi
 // #433 (operator decision): a brokered harness gets no GitHub token unless opted out.
 import { brokerTokenStripNames as _strip } from './gh-broker.mjs';
 import { runAgentJob as _runAgentJob } from './c8ctl-plugin.js';
-test('brokerTokenStripNames: broker job strips tokens + authRef; allowPr / opt-out / inactive keep them', () => {
+test('brokerTokenStripNames: broker job strips tokens + authRef; opt-out / inactive keep them', () => {
   const s = _strip({ brokerActive: true, authRefName: 'MY_PAT', env: {} });
   for (const k of ['GITHUB_TOKEN', 'GH_TOKEN', 'MY_PAT']) assert.ok(s.includes(k), k);
-  assert.deepEqual(_strip({ brokerActive: true, allowPr: true, env: {} }), []);
+  // #468: a PR-opening (allowPr) job is stripped too; a stray allowPr argument changes nothing.
+  for (const k of ['GITHUB_TOKEN', 'GH_TOKEN']) assert.ok(_strip({ brokerActive: true, allowPr: true, env: {} }).includes(k), k);
   assert.deepEqual(_strip({ brokerActive: true, env: { NANO_GH_BROKER_KEEP_TOKEN: '1' } }), []);
   assert.deepEqual(_strip({ brokerActive: false, env: {} }), []);
   assert.ok(_strip({ brokerActive: true, env: { NANO_GH_BROKER_KEEP_TOKEN: 'off' } }).includes('GH_TOKEN'));
+});
+test('#468: an allowPr broker job harness does not see the GitHub token', { skip: process.platform === 'win32' }, async () => {
+  const prev = { g: process.env.GITHUB_TOKEN, h: process.env.GH_TOKEN };
+  process.env.GITHUB_TOKEN = 'envtok'; process.env.GH_TOKEN = 'envtok2';
+  try {
+    const stripEnv = _strip({ brokerActive: true, authRefName: 'GITHUB_TOKEN', env: {} });
+    const job = { jobKey: 'jk', type: 'senior', variables: {}, customHeaders: {} };
+    const envelope = { schemaVersion: 1, setup: { commands: [], env: {} }, task: { allowPr: true } };
+    const profile = { name: 'p', rank: 'senior', command: 'printf "%s|%s" "$GITHUB_TOKEN" "$GH_TOKEN"', model: '', capabilities: [] };
+    // The resolved job credential arrives as secretEnv (resolveJobSecrets fills GITHUB_TOKEN for allowPr jobs).
+    const r = await _runAgentJob(profile, job, { sandbox: 'none', envelope, timeoutMs: 30_000, secretEnv: { GITHUB_TOKEN: 'resolved-gh-cache-token' }, stripEnv });
+    assert.equal(r.ok, true, r.error || r.stderr);
+    assert.equal(r.stdout, '|');
+  } finally {
+    if (prev.g === undefined) delete process.env.GITHUB_TOKEN; else process.env.GITHUB_TOKEN = prev.g;
+    if (prev.h === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = prev.h;
+  }
 });
 for (const keep of [false, true]) {
   test(`broker job harness ${keep ? 'with' : 'without'} the opt-out ${keep ? 'sees' : 'does not see'} the token`, { skip: process.platform === 'win32' }, async () => {

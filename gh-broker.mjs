@@ -601,7 +601,8 @@ export function applyJqFilter(stdout, expr, { jqBin = 'jq' } = {}) {
  */
 export function renderGoTemplate(tpl, data) {
   const toks = [];
-  const re = /\{\{(-?)\s*(.*?)\s*(-?)\}\}/gs;
+  // Action body is quote/escape-aware: a `}}` inside a "…" or `…` literal does not close it.
+  const re = /\{\{(-?)\s*((?:"(?:[^"\\]|\\.)*"|`[^`]*`|[^"`}]|\}(?!\}))*?)\s*(-?)\}\}/gs;
   let last = 0; let m;
   while ((m = re.exec(tpl))) {
     toks.push({ text: tpl.slice(last, m.index) });
@@ -610,6 +611,8 @@ export function renderGoTemplate(tpl, data) {
     last = re.lastIndex;
   }
   toks.push({ text: tpl.slice(last) });
+  // An unmatched `{{` (e.g. an unterminated quote) must fail, not render as literal text.
+  if (toks.some((t) => t.text !== undefined && t.text.includes('{{'))) throw new Error('unsupported template: unterminated action');
   for (let i = 0; i < toks.length; i++) if (toks[i].trimRight && toks[i + 1]?.text !== undefined) toks[i + 1].text = toks[i + 1].text.replace(/^\s+/, '');
   let pos = 0;
   // Parses from just after `{{if|range ARG}}` through its `{{end}}`; `{{else if C}}` chains nest

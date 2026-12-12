@@ -813,6 +813,10 @@ test('#443 renderGoTemplate subset + applyShimFilter', () => {
   assert.equal(renderGoTemplate('{{.a.b}}-{{if .c}}y{{else}}n{{end}}', { a: { b: 1 }, c: [] }), '1-n');
   assert.equal(renderGoTemplate('{{range .}}{{.n}} {{- "," -}} {{end}}', [{ n: 1 }, { n: 2 }]), '1,2,');
   assert.throws(() => renderGoTemplate('{{len .}}', []), /unsupported/);
+  assert.equal(renderGoTemplate('{{"}}"}}', {}), '}}');
+  assert.equal(renderGoTemplate('a{{"x}}\\"}}"}}b', {}), 'ax}}"}}b');
+  assert.equal(renderGoTemplate('{{if .a}}{{"}}"}}{{end}}', { a: 1 }), '}}');
+  assert.throws(() => renderGoTemplate('{{"}}', {}), /unsupported/);
   assert.equal(applyShimFilter(Buffer.from('[{"n":1}][{"n":2}]'), { kind: 'template', expr: '{{range .}}{{.n}}{{end}}' }).toString(), '12');
   assert.equal(applyShimFilter(Buffer.from('{"a":"x"}'), { kind: 'jq', expr: '.a' }).toString(), 'x\n');
   assert.throws(() => applyShimFilter(Buffer.from('nope'), { kind: 'template', expr: '{{.}}' }), /JSON/);

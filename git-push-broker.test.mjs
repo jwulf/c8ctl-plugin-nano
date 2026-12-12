@@ -9,7 +9,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import {
   evaluatePushPolicy, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
   brokerPushEnv, brokerPushUrlConfig, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
-  pushWorktreeOf, originPushRepo, GIT_PUSH_SAFE_CONFIG, PUSH_DENY_DOCS,
+  pushWorktreeOf, originPushRepo, GIT_PUSH_SAFE_CONFIG, PUSH_DENY_DOCS, agentClientCertConfig,
 } from './gh-broker.mjs';
 
 const scope = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), { protectedBranches: ['main', 'master'], pushAllowed: true });
@@ -124,7 +124,7 @@ test('brokerPushUrlConfig neutralizes workspace proxy / resolve / CA / extraHead
     git(root, 'init', '-q');
     for (const [k, v] of [['http.proxy', 'http://evil:1'], ['http.https://github.com.proxy', 'http://evil:2'], ['http.https://github.com/acme/app.git.proxy', 'http://evil:3'],
       ['http.sslCAInfo', '/evil/ca.pem'], ['http.https://github.com/acme/app.git.sslCAInfo', '/evil/ca2.pem'], ['http.sslCAPath', '/evil'], ['http.extraHeader', 'X-Evil: 1'],
-      ['http.cookieFile', '/evil/c'], ['http.sslCert', '/evil/cert'], ['http.curloptResolve', 'github.com:443:6.6.6.6'],
+      ['http.cookieFile', '/evil/c'], ['http.curloptResolve', 'github.com:443:6.6.6.6'],
       ['url.https://evil.example/.pushInsteadOf', 'https://'], ['url.https://evil.example/x.insteadOf', 'https://nano-abc@github.com/acme/']]) git(root, 'config', '--add', k, v);
     const env = brokerPushEnv({ ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, brokerPushUrlConfig(U, { hostCaInfo: '/host/ca.pem', hostCaPath: '/host/capath' }));
     const get = (...a) => { try { return execFileSync('git', ['-C', root, 'config', ...a], { env, encoding: 'utf8' }).trim(); } catch { return null; } };
@@ -132,7 +132,6 @@ test('brokerPushUrlConfig neutralizes workspace proxy / resolve / CA / extraHead
     assert.equal(get('--get-urlmatch', 'http.sslcainfo', U), '/host/ca.pem');
     assert.equal(get('--get-urlmatch', 'http.sslcapath', U), '/host/capath');
     assert.equal(get('--get-urlmatch', 'http.cookiefile', U), '');
-    assert.equal(get('--get-urlmatch', 'http.sslcert', U), '');
     assert.deepEqual(execFileSync('git', ['-C', root, 'config', '--get-all', 'http.curloptResolve'], { env, encoding: 'utf8' }).split('\n').at(-2), '', 'last (empty) value resets the list');
     assert.deepEqual(execFileSync('git', ['-C', root, 'config', '--get-all', 'http.extraHeader'], { env, encoding: 'utf8' }).split('\n').at(-2), '', 'last (empty) value resets the list');
     // Rewrites: the identity rule is the longest match, so the push URL is unchanged.
@@ -661,6 +660,12 @@ test('every documented push deny is enforced', { skip: process.platform === 'win
     'refspec-cap': () => assert.match(denied(['push', 'origin', ...Array.from({ length: 65 }, (_, i) => `HEAD:x${i}`)]), /too many refspecs/),
     'url-rewrite': async () => assert.match(await hostDeny((f) => git(f.ws, 'config', 'url.https://evil.example/x.git.pushInsteadOf', 'https://github.com/acme/app.git')), /rewrites the push URL/),
     'remote-named-like-url': async () => assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.https://github.com/o/r.git.url', 'https://evil.example/x.git'), { pushArgs: ['https://github.com/o/r.git', 'HEAD'], trackingRemote: null, remote: 'https://github.com/o/r.git' }), /named like the push URL/),
+    'client-cert': async () => {
+      // Issue #461: refused by audit, never neutralised with an empty pin (GnuTLS git fails on '').
+      assert.match(await hostDeny((f) => git(f.ws, 'config', 'http.sslCert', '/evil/cert')), /client certificate \(http\.sslcert\)/);
+      assert.match(await hostDeny((f) => git(f.ws, 'config', 'http.https://github.com/.sslKey', '/evil/key')), /client certificate/);
+      assert.match(await hostDeny((f) => git(f.ws, 'config', 'http.sslKeyType', 'ENG')), /client certificate/);
+    },
     'remote-helper': async () => {
       assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.origin.vcs', 'evil')), /remote helper/);
       assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.origin.receivepack', 'evil')), /receivepack/);
@@ -713,4 +718,14 @@ test('ssh push: the connection gate refuses a remote URL changed after validatio
     assert.match(r.stderr, /destination changed after validation/);
     assert.throws(() => readFileSync(log)); // the real ssh never ran
   } finally { rmSync(f.root, { recursive: true, force: true }); rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('brokerPushUrlConfig never pins an empty client cert/key (GnuTLS git reads it as a path, issue #461)', { skip: process.platform === 'win32' }, () => {
+  const pins = brokerPushUrlConfig('https://nano-abc@github.com/acme/app.git', { hostCaInfo: '/host/ca.pem' });
+  const bad = pins.filter(([k]) => /^http\.(.*\.)?ssl(cert|key)$/i.test(k));
+  assert.deepEqual(bad, []);
+  // The audit helper recognises every client-cert key form, global and per-URL, and nothing else.
+  assert.deepEqual(agentClientCertConfig('http.sslcert\nhttp.https://github.com/a.sslkey\nhttp.sslkeytype\nhttp.proxy\nhttp.sslverify\nhttp.proxysslcert\n'),
+    ['http.sslcert', 'http.https://github.com/a.sslkey', 'http.sslkeytype']);
+  assert.deepEqual(agentClientCertConfig(''), []);
 });

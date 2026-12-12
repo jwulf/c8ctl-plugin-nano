@@ -1254,7 +1254,7 @@ export const PUSH_DENY_DOCS = [
   ['refspec-cap', `more than ${MAX_PUSH_REFSPECS} refspecs in one push`],
   ['url-rewrite', 'repository config with a `url.*.insteadOf`/`pushInsteadOf` rule equal to a URL the broker pins'],
   ['remote-named-like-url', 'a configured remote named like the destination URL'],
-  ['remote-helper', 'a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set'],
+  ['remote-helper', 'a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set'],  ['client-cert', 'repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)'],
 ];
 
 /** Find the real `git` on PATH (never inside `excludeDir`, so the shim can't recurse). */
@@ -1356,13 +1356,26 @@ export function agentUrlRewritesFor(url, listing) {
  * can redirect it. `hostCaInfo`/`hostCaPath` (the host's own trust store) replace any CA the
  * workspace adds; when unknown, the proxy/resolve pins still keep traffic on the real host.
  */
+/**
+ * Client-certificate settings in agent-writable config (issue #461). The credentialed host push
+ * must not present an agent-chosen client certificate/key (or load a key engine), but it cannot
+ * neutralise them by pinning an empty value: GnuTLS-backed git (Debian/Ubuntu) reads `''` as a
+ * file path and fails every push with "error reading X.509 key or certificate file". So the
+ * broker audits instead and refuses the push when any is set. `listing` is
+ * `git config --name-only --get-regexp` output; returns the offending keys. Pure.
+ */
+export const CLIENT_CERT_CONFIG_RE = '^http\\.(.*\\.)?ssl(cert|key|certtype|keytype|certpasswordprotected)$';
+export function agentClientCertConfig(listing) {
+  return [...new Set(String(listing || '').split('\n').map((k) => k.trim()).filter((k) => /^http\.(.*\.)?ssl(cert|key|certtype|keytype|certpasswordprotected)$/i.test(k)))];
+}
+
 export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null, hostProxy = null } = {}) {
   const out = [['url.' + url + '.insteadOf', url], ['url.' + url + '.pushInsteadOf', url], ['http.curloptResolve', '']];
   // Only the push URL's own transport is allowed (no ext::/git:// /fd:: via config or rewrites).
   const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)?.[1]?.toLowerCase() || (/^[^/@:]+@[^/:]+:/.test(url) ? 'ssh' : null);
   out.push(['protocol.allow', 'never']);
   if (scheme) out.push([`protocol.${scheme}.allow`, 'always']);
-  const httpPins = [['proxy', hostProxy || ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslCert', ''], ['sslKey', ''], ['sslVerify', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
+  const httpPins = [['proxy', hostProxy || ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslVerify', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
   if (hostCaInfo) httpPins.push(['sslCAInfo', hostCaInfo]);
   if (hostCaPath) httpPins.push(['sslCAPath', hostCaPath]);
   for (const [k, v] of httpPins) { out.push([`http.${k}`, v]); out.push([`http.${url}.${k}`, v]); }

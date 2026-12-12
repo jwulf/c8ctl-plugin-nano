@@ -16549,7 +16549,6 @@ async function workAgent(req, flags, ctx) {
             // PATH forwards each call over a per-job socket to a repo-scoped policy.
             const ghFailClosedStrip = () => brokerTokenStripNames({
               brokerActive: true,
-              allowPr: !!envelope?.task?.allowPr,
               authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }),
             });
             let ghScope = null;
@@ -16613,7 +16612,6 @@ async function workAgent(req, flags, ctx) {
                   effectiveEnvelope = withGhBrokerNote(effectiveEnvelope);
                   ghStripEnv = brokerTokenStripNames({
                     brokerActive: true,
-                    allowPr: !!envelope?.task?.allowPr,
                     authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }),
                   });
                 }
@@ -16621,8 +16619,8 @@ async function workAgent(req, flags, ctx) {
                 logger.warn?.(`[${jobType}] job ${job.jobKey}: gh broker unavailable (${e?.code || e?.message}); agent gh calls will fail`);
                 if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } }
                 ghBroker = null; ghBrokerEnv = {};
-                // Fail closed: a broker setup failure must not hand a non-allowPr
-                // harness the inherited GH_TOKEN the broker would have stripped.
+                // Fail closed: a broker setup failure must not hand the harness
+                // the GitHub token the broker would have stripped.
                 ghStripEnv = ghFailClosedStrip();
               }
             }

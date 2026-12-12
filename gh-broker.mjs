@@ -109,7 +109,7 @@ const VALUE_FLAGS = {
   'search code': ['--extension', '--filename', '--language', '-L', '--limit', '--match', '--owner', '-R', '--repo', '--size'],
   'gist edit': ['-a', '--add', '-d', '--desc', '-f', '--filename', '-r', '--remove'],
   'gist create': ['-d', '--desc', '-f', '--filename'],
-  'agent-task create': ['-F', '--from-file', '-b', '--base', '-a', '--custom-agent', '--follow'],
+  'agent-task create': ['-F', '--from-file', '-b', '--base', '-a', '--custom-agent'],
   'workflow run': ['-F', '--field', '-f', '--raw-field', '-r', '--ref'],
   api: ['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--input', '--cache', '-p', '--preview'],
 };
@@ -349,7 +349,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (cmd === 'auth' && sub === 'status' && hasFlag(flags, '-t', '--show-token')) return deny('gh auth status --show-token prints the credential');
   // gh's jq/template evaluators can read the credentialed environment; the shim applies them sandbox-side.
   if (hasFlag(flags, '-q', '--jq')) return deny('-q/--jq must not reach the host (gh jq can read the credentialed environment); pipe the output to jq instead');
-  if (hasFlag(flags, '--template') || (hasFlag(flags, '-t') && (isApi || hasFlag(flags, '--json')))) return deny('-t/--template must not reach the host (templates can read the credentialed environment); format the output in your sandbox');
+  if (hasFlag(flags, '--template', '-t') && (isApi || hasFlag(flags, '--json'))) return deny('-t/--template must not reach the host (templates can read the credentialed environment); format the output in your sandbox');
   // Foreign hosts would receive the credential.
   for (const h of flagValues(flags, '--hostname', ...(keyValueFlags.includes('-h') ? ['-h'] : []))) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
   for (const r of flagValues(flags, '-R', '--repo', ...(own(REPO_VALUE_FLAGS, key) || []))) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
@@ -375,6 +375,8 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
       if (!/^api\.github\.com$/i.test(u.hostname) && !isGithubHost(u.hostname)) return deny(`gh api: host ${u.hostname} is not brokered (only github.com)`);
     }
   }
+  // `--fill*` computes title/body from local git, which the neutral exec cwd cannot see.
+  if (key === 'pr create' && flags.some((f) => /^--fill(-first|-verbose)?$/.test(f.name))) return deny('gh pr create --fill: the broker runs gh outside your checkout so it cannot read your commits; pass --title and --body (or --body-file) explicitly');
   if (key === 'release create' && positionals.slice(1).some((p) => p !== '-')) return deny(`gh release create: asset arguments are read on the host`);
   if (cmd === 'workflow' && sub === 'run') for (const v of flagValues(flags, '-F', '--field')) if (/^[^=]*=@/.test(String(v))) return deny(`gh workflow run -F ${v}: @file references are resolved on the host; inline the value`);
   for (const n of own(HOST_PATH_FLAGS, key) || []) if (hasFlag(flags, n) || rest.some((a) => a === n || a.startsWith(`${n}=`))) return deny(`gh ${key} ${n}: reads or writes a host path`);
@@ -404,7 +406,13 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   // `gh api …{branch}…` resolves {branch} from local git in the (neutral) cwd: substitute it.
   if (isApi && ctx.cwdBranch) {
     let done = false;
-    out = [cmd, ...items.flatMap((it) => (!done && it.pos && it.raw.length === 1 && (done = true) ? [it.raw[0].split('{branch}').join(encodeURIComponent(ctx.cwdBranch))] : it.raw))];
+    const sub = (e) => e.split('{branch}').join(encodeURIComponent(ctx.cwdBranch));
+    out = [cmd, ...items.flatMap((it) => {
+      if (done || !it.pos) return it.raw;
+      if (it.raw[0] === '--') { done = true; return it.raw.length > 1 ? ['--', sub(it.raw[1]), ...it.raw.slice(2)] : it.raw; }
+      if (it.raw.length === 1) { done = true; return [sub(it.raw[0])]; }
+      return it.raw;
+    })];
   }
   void scope; // eslint: kept for the caller contract
   return { allow: true, kind: 'pass-through', reason: key, repo, argv: out, env: execEnv };
@@ -436,6 +444,8 @@ export function shimRewriteFiles(argv) {
   if ((cmd === 'gist' && (argv[1] === 'create' || argv[1] === 'edit') && argv.slice(2).includes('-'))
     || ((cmd === 'ssh-key' || cmd === 'gpg-key') && argv[1] === 'add' && argv.slice(2).includes('-'))
     || (cmd === 'repo' && argv[1] === 'deploy-key' && argv[2] === 'add' && argv.slice(3).includes('-'))
+    || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => (f.name === '-f' || f.name === '--env-file') && f.value === '-'))
+    || (cmd === 'release' && argv[1] === 'create' && parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS['release create']]).flags.some((f) => (f.name === '-F' || f.name === '--notes-file') && f.value === '-'))
     || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
     return { argv: [...argv], file: null, stdin: true };
   }
@@ -501,6 +511,7 @@ const TITLE_T_SUBS = new Set(['create', 'edit']); // `-t` is --title there, not 
 export function shimPrepare(argv, io = {}) {
   const env = io.env || {};
   if (!Array.isArray(argv) || argv.length === 0) return { argv: [...(argv || [])], file: null, stdin: false, filter: null };
+  if (argv[0] !== 'api' && typeof argv[1] === 'string' && Object.hasOwn(SUB_ALIASES, argv[1])) argv = [argv[0], SUB_ALIASES[argv[1]], ...argv.slice(2)];
   const [cmd, sub] = argv;
   if (cmd === 'auth') {
     return { argv: [], file: null, stdin: false, filter: null, local: { code: 1, stderr: `gh (nano broker): gh auth is not available — there is no GitHub credential in this sandbox by design; the nano supervisor brokers gh and pushes your branch\n` } };
@@ -508,6 +519,10 @@ export function shimPrepare(argv, io = {}) {
   const head = cmd === 'api' ? 1 : 2;
   const key = cmd === 'api' ? 'api' : `${cmd} ${sub}`;
   const titleT = (cmd === 'pr' || cmd === 'issue') && TITLE_T_SUBS.has(sub);
+  const parsed = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
+  // `-t/--template` is an OUTPUT template only for `api` or alongside `--json`; elsewhere
+  // (`release create -t`, `repo create --template`) it is a command argument and stays.
+  const outputTemplate = cmd === 'api' || parsed.flags.some((f) => f.name === '--json');
   const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
   const out = argv.slice(0, head);
   let filter = null;
@@ -515,7 +530,7 @@ export function shimPrepare(argv, io = {}) {
   for (const it of items) {
     const f = it.flag;
     if (f && typeof f.value === 'string') {
-      if (f.name === '-q' || f.name === '--jq' || (!titleT && (f.name === '-t' || f.name === '--template'))) {
+      if (f.name === '-q' || f.name === '--jq' || (!titleT && outputTemplate && (f.name === '-t' || f.name === '--template'))) {
         if (filter) return { error: 'only one --jq/--template filter is supported' };
         filter = { kind: (f.name === '-q' || f.name === '--jq') ? 'jq' : 'template', expr: f.value };
         continue;

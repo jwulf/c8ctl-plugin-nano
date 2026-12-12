@@ -37,7 +37,6 @@ const ALLOW = [
   [['pr', 'close', '12']],
   [['pr', 'review', '12', '--approve']],
   [['pr', 'create', '--head', 'main', '-t', 't', '-b', 'b']],
-  [['pr', 'create', '--fill']],
   [['pr', 'edit', 'other-branch', '--title', 't']],
   [['pr', 'comment', '12', '--edit-last', '-b', 'x']],
   [['run', 'view', '99', '--log-failed']],
@@ -634,4 +633,32 @@ test('#443 renderGoTemplate supports {{else if}} chains and rejects other else f
   assert.throws(() => renderGoTemplate('{{if .a}}A{{else with .b}}B{{end}}', {}), /unsupported/);
   assert.throws(() => renderGoTemplate('{{range .a}}A{{else if .b}}B{{end}}', {}), /unsupported/);
   assert.throws(() => renderGoTemplate('{{if .a}}A', {}), /unterminated/);
+});
+
+test('PR #451 round: command-aware -t/--template, --follow boolean, --fill denied, api -- {branch}, alias + file stdin', () => {
+  const io = { env: {}, cwdRepo: () => null, readFile: () => { throw new Error('no'); } };
+  // -t / --template are command args unless api or --json.
+  const rc = shimPrepare(['release', 'create', 'v1', '-t', 'Title', '-n', 'x'], io);
+  assert.equal(rc.filter, null); assert.ok(rc.argv.includes('Title'));
+  const tpl = shimPrepare(['repo', 'create', 'acme/new', '--template', 'acme/tpl', '--private'], io);
+  assert.equal(tpl.filter, null); assert.ok(tpl.argv.includes('acme/tpl'));
+  assert.equal(evaluateGhPolicy(['repo', 'create', 'acme/new', '--template', 'acme/tpl', '--private'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['release', 'create', 'v1', '-t', 'Title', '-n', 'x'], null, {}).allow, true);
+  assert.equal(shimPrepare(['pr', 'list', '--json', 'number', '--template', '{{.}}'], io).filter.kind, 'template');
+  assert.equal(evaluateGhPolicy(['pr', 'list', '--json', 'number', '--template', '{{.}}'], null, {}).allow, false);
+  // --follow is boolean: it must not swallow a host --from-file.
+  assert.equal(evaluateGhPolicy(['agent-task', 'create', '--follow', '--from-file=/home/op/.config/gh/hosts.yml', '-R', 'acme/app'], null, {}).allow, false);
+  assert.equal(evaluateGhPolicy(['agent-task', 'create', '--follow', '-F', '/etc/passwd', '-R', 'acme/app'], null, {}).allow, false);
+  // --fill* cannot work from the neutral cwd.
+  for (const f of ['--fill', '--fill-first', '--fill-verbose']) assert.equal(evaluateGhPolicy(['pr', 'create', f], null, { cwdBranch: 'feat/x' }).allow, false);
+  // api -- endpoint gets {branch} substituted, terminator preserved.
+  const api = evaluateGhPolicy(['api', '--', 'repos/{owner}/{repo}/branches/{branch}'], null, { cwdBranch: 'feat/x' });
+  assert.deepEqual(api.argv, ['api', '--', 'repos/{owner}/{repo}/branches/feat%2Fx']);
+  // gist new alias forwards stdin; explicit -f - / -F - forward stdin.
+  assert.equal(shimPrepare(['gist', 'new', '-'], io).stdin, true);
+  assert.equal(shimPrepare(['secret', 'set', '-f', '-'], io).stdin, true);
+  assert.equal(shimPrepare(['variable', 'set', '--env-file', '-'], io).stdin, true);
+  assert.equal(shimPrepare(['release', 'create', 'v1', '-F', '-'], io).stdin, true);
+  assert.equal(shimPrepare(['release', 'create', 'v1', '--notes-file=-'], io).stdin, true);
+  assert.equal(shimPrepare(['release', 'create', 'v1', '-n', 'x'], io).stdin, false);
 });

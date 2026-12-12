@@ -74,6 +74,7 @@ import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
+import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
 // the single agentic import surface. `acpUpdateToTranscriptChunk(update)` maps one
@@ -15208,6 +15209,10 @@ async function workAgent(req, flags, ctx) {
   // The handle is retained so a rolling daemon upgrade (#309) can RETARGET the
   // same installation at the successor daemon's pid instead of self-reaping
   // when the old daemon hands over and exits (see the SIGUSR2 handler below).
+  // #459: a supervised worker's stdio may be pipes owned by the daemon that
+  // spawned it; after a daemon upgrade that daemon exits. Never let a dead pipe
+  // reader kill the worker (EPIPE safety net) and detach on the retarget.
+  const daemonStdio = activityFile ? installDaemonStdioDetach() : null;
   let parentWatchdog = null;
   if (activityFile) {
     const daemonPid = Number.parseInt(process.env.NANO_SUPERVISOR_DAEMON_PID ?? '', 10);
@@ -17827,6 +17832,8 @@ async function workAgent(req, flags, ctx) {
         } catch { /* no upgrade file — fall back to the env var */ }
       }
       if (Number.isInteger(upgradePid) && upgradePid > 0 && parentWatchdog && typeof parentWatchdog.retarget === 'function') {
+        // #459: stop writing into the predecessor daemon's pipes BEFORE it exits.
+        try { daemonStdio?.detach(`daemon upgrade to successor pid ${upgradePid}`); } catch { /* best effort */ }
         const ok = parentWatchdog.retarget(upgradePid);
         logger.info(`Received ${SUPERVISOR_DRAIN_SIGNAL} — daemon upgrade in progress: parent-death watchdog ${ok ? `retargeted to successor daemon pid ${upgradePid}` : `could NOT be retargeted (invalid pid)`}; this worker keeps serving.`);
         // Consume the retarget request: delete the `.upgrade` sidecar so a LATER
@@ -20562,6 +20569,11 @@ async function runSupervisorDaemon() {
     const childEnv = { ...process.env, NANO_SUPERVISOR_ACTIVITY_FILE: activityFile, NANO_SUPERVISOR_DAEMON_PID: String(process.pid) };
     const upgradeSuccessorPid = Number(process.env.NANO_SUPERVISOR_UPGRADE_PID ?? '', 10);
     if (Number.isInteger(upgradeSuccessorPid) && upgradeSuccessorPid > 0) childEnv.NANO_SUPERVISOR_UPGRADE_PID = String(upgradeSuccessorPid);
+    // #459: on the ringed path the child's stdout/stderr are pipes whose read
+    // ends live in THIS daemon; a successor that adopts the worker cannot take
+    // them over. Name the log file so the worker can switch to appending it
+    // directly at the upgrade retarget (or on EPIPE) instead of dying.
+    if (ringed) childEnv[WORKER_LOG_FILE_ENV] = w.logFile; else delete childEnv[WORKER_LOG_FILE_ENV];
     // #340 review: a child spawned while an older child of this worker is still
     // draining (surge, or a replacement restart during the drain) gets a distinct
     // agentic incarnation so the old child's teardown can't deregister it.
@@ -20791,7 +20803,7 @@ async function runSupervisorDaemon() {
       if (typeof w.restartTimer.unref === 'function') w.restartTimer.unref();
       persist();
     };
-    w.adoptTimer = setInterval(() => { if (!isPidAlive(rec.pid)) handleDeath('code 1 (adopted worker exited)'); }, SUPERVISOR_ADOPT_POLL_MS);
+    w.adoptTimer = setInterval(() => { if (!isPidAlive(rec.pid)) handleDeath('adopted worker exited (exit status unknown: not a child of this daemon; see its log)'); }, SUPERVISOR_ADOPT_POLL_MS);
     if (typeof w.adoptTimer.unref === 'function') w.adoptTimer.unref();
     workers.set(w.id, w);
     dlog(`worker '${w.id}' (profile ${w.profile}) adopted from predecessor daemon (pid ${w.pid})`);

@@ -35,6 +35,7 @@
     "agentic-endpoint.mjs",
     "supervisor-engine.mjs",
     "supervisor-log-ring.mjs",
+    "worker-stdio.mjs",
     "work-channel.mjs",
     "work-relay.mjs",
     "work-buffer.mjs",

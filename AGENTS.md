@@ -231,6 +231,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
   `NANO_GH_BROKER=off` disables it; not on Windows or containers.  **Shim-side conveniences (issue #443):** `shimPrepare` (pure) runs in the sandbox before the request is sent: `-q/--jq` and `-t/--template` (not the `-t` title of `pr|issue create|edit`) are stripped and applied LOCALLY to the brokered stdout (`applyShimFilter`: sandbox `jq -r`, or the `renderGoTemplate` subset), `api -F k=@path` is read in the sandbox and sent as `-f k=<contents>`, a missing `-R` on `issue`/`pr`/`run` is inferred from the cwd's git remote (`cwdGitRepo`, still scope-checked), and `gh auth …` (except `auth status`, which reaches the broker) is answered locally; the command path is resolved (`-R` hoisted) before any shim rewrite, and `release create -F`, `secret|variable set -f/--env-file` files are inlined like `--body-file`. The broker policy is unchanged and still denies the raw forms. `withGhBrokerNote` appends a "gh through the broker" note to the job prompt when the broker is active. Tests: `gh-broker.test.mjs`.
+- **Adopted-worker stdio (issue #459, `worker-stdio.mjs`).** On the ringed log path a
+  worker's stdout/stderr are pipes into the daemon that SPAWNED it; an upgrade successor
+  only adopts it and cannot inherit those pipe ends. The daemon passes the log path as
+  `NANO_SUPERVISOR_WORKER_LOG`; the worker's `installDaemonStdioDetach` switches its
+  output to a worker-owned `createLogRing` on that file at the upgrade retarget (before
+  the predecessor exits) and, as a safety net, on any EPIPE — so a busy worker never
+  dies writing to a dead daemon. An adopted worker's death reason no longer fakes
+  `code 1` (the successor can't waitpid a non-child). Tests: `worker-stdio.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for
   `--auto` workers (its result is applied solely via `autoWorkerId`). Hand-rolled
   non-activation engine fetches (`withEngineAuthFetch` → reconcile reader, the

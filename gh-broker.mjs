@@ -95,6 +95,7 @@ const VALUE_FLAGS = {
   'search code': ['--extension', '--filename', '--language', '-L', '--limit', '--match', '--owner', '-R', '--repo', '--size'],
   'gist edit': ['-a', '--add', '-d', '--desc', '-f', '--filename', '-r', '--remove'],
   'gist create': ['-d', '--desc', '-f', '--filename'],
+  'agent-task create': ['-F', '--from-file', '-b', '--base', '-a', '--custom-agent', '--follow'],
   'workflow run': ['-F', '--field', '-f', '--raw-field', '-r', '--ref'],
   api: ['-X', '--method', '-f', '--raw-field', '-F', '--field', '-H', '--header', '--input', '--cache', '-p', '--preview'],
 };
@@ -156,6 +157,7 @@ const GH_BUILTINS = new Set(['agent-task', 'api', 'attestation', 'auth', 'browse
 /** Whole commands (or `cmd sub`) denied: credential exfiltration, host code execution, host filesystem I/O. */
 const DENIED = new Map([
   ['auth token', 'prints the credential'],
+  ['auth git-credential', 'prints the credential (git credential helper)'],
   ['auth login', 'changes the host credential'],
   ['auth logout', 'changes the host credential'],
   ['auth refresh', 'changes the host credential'],
@@ -187,8 +189,41 @@ const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'gpg-key add', 'a
 /** Host file/dir flags per command (read or write a host path regardless of value). */
 const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'] };
 /** Flags that read a host file (the shim inlines readable files as stdin first). */
-const HOST_FILE_FLAGS = new Set(['-F', '--body-file', '--input', '--env-file', '--notes-file', '--template-file', '--signer-workflow']);
-const FILE_FLAG_CMDS = { '-F': new Set(['issue', 'pr', 'release', 'discussion']) };
+const HOST_FILE_FLAGS = new Set(['-F', '--from-file', '--body-file', '--input', '--env-file', '--notes-file', '--template-file', '--signer-workflow']);
+const FILE_FLAG_CMDS = { '-F': new Set(['issue', 'pr', 'release', 'discussion', 'agent-task']) };
+
+/**
+ * Built-in subcommands per gh group (canonical names). gh registers operator aliases beneath
+ * built-in groups (`issue local` → shell alias), so the full command path must be verified
+ * built-in, not just the top-level name. Unknown subcommands fail closed.
+ */
+const GH_SUBCOMMANDS = {
+  'agent-task': ['create', 'list', 'view'],
+  attestation: ['download', 'verify', 'trusted-root'],
+  auth: ['login', 'logout', 'refresh', 'setup-git', 'status', 'switch', 'token', 'git-credential'],
+  cache: ['delete', 'list'],
+  config: ['get', 'set', 'list', 'clear-cache'],
+  gist: ['clone', 'create', 'delete', 'edit', 'list', 'rename', 'view'],
+  'gpg-key': ['add', 'delete', 'list'],
+  issue: ['close', 'comment', 'create', 'delete', 'develop', 'edit', 'list', 'lock', 'pin', 'reopen', 'status', 'transfer', 'unlock', 'unpin', 'view'],
+  label: ['clone', 'create', 'delete', 'edit', 'list'],
+  org: ['list'],
+  pr: ['checkout', 'checks', 'close', 'comment', 'create', 'diff', 'edit', 'list', 'lock', 'merge', 'ready', 'reopen', 'revert', 'review', 'status', 'unlock', 'update-branch', 'view'],
+  preview: ['prompter'],
+  project: ['close', 'copy', 'create', 'delete', 'edit', 'field-create', 'field-delete', 'field-list', 'item-add', 'item-archive', 'item-create', 'item-delete', 'item-edit', 'item-list', 'link', 'list', 'mark-template', 'unlink', 'view'],
+  release: ['create', 'delete', 'delete-asset', 'download', 'edit', 'list', 'upload', 'view', 'verify', 'verify-asset'],
+  repo: ['archive', 'autolink', 'clone', 'create', 'delete', 'deploy-key', 'edit', 'fork', 'gitignore', 'license', 'list', 'rename', 'set-default', 'sync', 'unarchive', 'view'],
+  ruleset: ['check', 'list', 'view'],
+  run: ['cancel', 'delete', 'download', 'list', 'rerun', 'view', 'watch'],
+  search: ['code', 'commits', 'issues', 'prs', 'repos'],
+  secret: ['delete', 'list', 'set'],
+  'ssh-key': ['add', 'delete', 'list'],
+  variable: ['delete', 'get', 'list', 'set'],
+  workflow: ['disable', 'enable', 'list', 'run', 'view'],
+};
+/** gh's built-in subcommand aliases → canonical name (so every guard keys on one name). */
+const SUB_ALIASES = { new: 'create', ls: 'list', co: 'checkout', remove: 'delete', rm: 'delete' };
+const HELP_RE = /^(--help|-h)(=.*)?$/;
 
 const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${DENY_HINT}`, ...extra });
 const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
@@ -233,16 +268,31 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   const env = ctx.env || {};
   if (env.GH_HOST && !isGithubHost(env.GH_HOST)) return deny(`GH_HOST=${env.GH_HOST}: only github.com is brokered`);
   if (argv.length === 0) return deny('no command');
-  const [cmd, sub] = argv;
+  const cmd = argv[0];
   if (cmd === '--version' || cmd === 'version') return { allow: true, kind: 'read', reason: 'version', repo: null, argv: ['--version'], env: {} };
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { allow: true, kind: 'read', reason: 'help', repo: null, argv: ['--help'], env: {} };
   if (cmd.startsWith('-')) return deny(`global flag ${cmd} before the command is not supported by the broker; put the command first`);
+  const isGroup = GH_BUILTINS.has(cmd) && !GH_LEAF_CMDS.has(cmd);
+  // Help requests are canonicalized to `gh <cmd> [<sub>] --help` with every other argument
+  // dropped: an interleaved `--help=false` would otherwise disable help and run the command.
+  if (argv.slice(1).some((a) => /^--help(=.*)?$/.test(a)) || (isGroup && argv[1] === '-h')) {
+    if (argv.some((a) => /^--help=/.test(a) || /^-h=/.test(a))) return deny('--help=<value> is not supported by the broker; use plain --help');
+    if (!GH_BUILTINS.has(cmd)) return deny(`gh ${cmd}: not a built-in gh command (aliases and extensions run host code)`);
+    const s = argv[1];
+    const canon = isGroup && typeof s === 'string' && !s.startsWith('-') ? (SUB_ALIASES[s] ?? s) : null;
+    if (canon && !GH_SUBCOMMANDS[cmd]?.includes(canon)) return deny(`gh ${cmd} ${s}: not a built-in gh subcommand (aliases run host code)`);
+    return { allow: true, kind: 'read', reason: 'help', repo: null, argv: [cmd, ...(canon ? [canon] : []), '--help'], env: {} };
+  }
   // gh accepts flags between command names (`gh pr -R x checkout 1`): resolve the command path
   // strictly — a group's subcommand must come right after it, or the deny-list could be evaded.
-  if (!GH_LEAF_CMDS.has(cmd) && GH_BUILTINS.has(cmd) && typeof sub === 'string' && sub.startsWith('-') && sub !== '--help' && sub !== '-h') return deny(`flag ${sub} before the gh ${cmd} subcommand is not supported by the broker; put the subcommand first`);
+  if (isGroup && typeof argv[1] === 'string' && argv[1].startsWith('-')) return deny(`flag ${argv[1]} before the gh ${cmd} subcommand is not supported by the broker; put the subcommand first`);
+  // Normalize built-in subcommand aliases (`gist new` → `gist create`) so every guard applies.
+  if (isGroup && typeof argv[1] === 'string' && Object.hasOwn(SUB_ALIASES, argv[1])) argv = [cmd, SUB_ALIASES[argv[1]], ...argv.slice(2)];
+  const sub = argv[1];
   const whole = DENIED.get(cmd) ?? (typeof sub === 'string' ? DENIED.get(`${cmd} ${sub}`) : undefined);
   if (whole) return deny(`gh ${DENIED.has(cmd) ? cmd : `${cmd} ${sub}`}: ${whole}`);
   if (!GH_BUILTINS.has(cmd)) return deny(`gh ${cmd}: not a built-in gh command (aliases and extensions run host code)`);
+  if (isGroup && typeof sub === 'string' && !GH_SUBCOMMANDS[cmd]?.includes(sub)) return deny(`gh ${cmd} ${sub}: not a built-in gh subcommand (aliases beneath built-in groups run host code)`);
   const isApi = cmd === 'api';
   const key = isApi ? 'api' : `${cmd} ${sub}`;
   const rest = argv.slice(isApi ? 1 : 2);
@@ -337,7 +387,7 @@ export function shimRewriteFiles(argv) {
     || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
     return { argv: [...argv], file: null, stdin: true };
   }
-  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : [];
+  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file'] : [];
   if (!fileFlags.length) return { argv: [...argv], file: null, stdin: false };
   const head = cmd === 'api' ? 1 : 2;
   const key = cmd === 'api' ? 'api' : `${cmd} ${argv[1]}`;

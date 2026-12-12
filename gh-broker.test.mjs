@@ -456,3 +456,21 @@ test('round-2 review: interleaved flags, alias, foreign selectors/GH_REPO, oauth
   assert.equal(shimRewriteFiles(['variable', 'set', 'NAME']).stdin, true);
   assert.equal(shimRewriteFiles(['secret', 'set', 'NAME', '--body', 'v']).stdin, false);
 });
+
+test('round-3 review: git-credential, agent-task --from-file, new aliases, interleaved help, aliases under groups', () => {
+  const denied = [
+    ['auth', 'git-credential', 'get'],
+    ['agent-task', 'create', '--from-file', '/home/op/.config/gh/hosts.yml'], ['agent-task', 'create', '-F', '/etc/passwd'], ['agent-task', 'create', '--from-file=/etc/passwd'],
+    ['gist', 'new', '/home/op/.config/gh/hosts.yml'], ['release', 'new', 'v1', '/etc/passwd'], ['repo', 'new', 'x', '--source', '/h'], ['issue', 'new', '-F', '/etc/passwd'],
+    ['auth', '--help=false', 'token'], ['auth', 'token', '--help=false'], ['auth', '-h=false', 'token'],
+    ['issue', 'local'], ['pr', 'mine', '--help'], ['auth', 'foo'],
+  ];
+  for (const a of denied) assert.equal(evaluateGhPolicy(a, null, {}).allow, false, a.join(' '));
+  assert.deepEqual(evaluateGhPolicy(['auth', '--help', 'token', '--show-token'], null, {}).argv, ['auth', '--help']);
+  assert.deepEqual(evaluateGhPolicy(['auth', 'token', '--help'], null, {}).argv, ['auth', 'token', '--help']);
+  assert.deepEqual(evaluateGhPolicy(['pr', 'ls', '--help'], null, {}).argv, ['pr', 'list', '--help']);
+  assert.deepEqual(evaluateGhPolicy(['issue', 'ls'], null, {}).argv.slice(0, 2), ['issue', 'list']);
+  assert.equal(evaluateGhPolicy(['agent-task', 'create', '-F', '-'], null, {}).allow, true);
+  assert.deepEqual(evaluateGhPolicy(['auth', 'status', '-h', 'github.com'], null, {}).argv, ['auth', 'status', '-h', 'github.com']);
+  assert.deepEqual(shimRewriteFiles(['agent-task', 'create', '--from-file', 'task.md']).file, 'task.md');
+});

@@ -69,7 +69,7 @@ const camundaFor = (origin) => ({
 async function withHome(env, cfg, fn) {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-wsauth-'));
   const keys = ['C8CTL_NANO_HOME', 'NANO_AGENTIC', 'NANO_AGENTIC_URL', 'NANO_AGENTIC_TOKEN', 'NANO_AGENTIC_SECRET',
-    'NANO_BASE_URL', 'NANO_REST_URL', 'NANO_REST_TOKEN'];
+    'NANO_BASE_URL', 'NANO_REST_URL', 'NANO_REST_TOKEN', 'NANOBPM_API_TOKEN'];
   const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   for (const k of keys) delete process.env[k];
   process.env.C8CTL_NANO_HOME = HOME;
@@ -260,4 +260,32 @@ test('#365 a stalled auth-header lookup cannot block discovery past probeTimeout
       assert.deepEqual(hubs, []);
     });
   } finally { await stub.close(); }
+});
+
+test('#463 bearer (OAuth) profile: the WS handshake carries the refreshed token on every (re)connect', async () => {
+  await withHome({}, null, async () => {
+    let n = 0;
+    const camunda = {
+      getConfig: () => ({ restAddress: 'http://engine.example:8080/v2' }),
+      getAuthHeaders: async () => ({ Authorization: `Bearer tok-${++n}` }),
+    };
+    const u = 'ws://engine.example:8080/console/app-view/W/agentic?token=x';
+    assert.deepEqual(await resolveAgenticWsAuthHeaders(u, { camunda }), { Authorization: 'Bearer tok-1' });
+    assert.deepEqual(await resolveAgenticWsAuthHeaders(u, { camunda }), { Authorization: 'Bearer tok-2' }, 'reconnect uses the refreshed token');
+    assert.equal(await resolveAgenticWsAuthHeaders('ws://other.example:8080/agentic', { camunda }), undefined, 'never cross-origin');
+    assert.equal(n, 2, 'the profile token is not even fetched for a foreign origin');
+  });
+});
+
+test('#463 NANOBPM_API_TOKEN is the bearer when the profile supplies no Authorization, same-origin only', async () => {
+  await withHome({}, null, async () => {
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.example:8080/v2' }), getAuthHeaders: async () => ({}) };
+    const env = { NANOBPM_API_TOKEN: 'api-tok' };
+    assert.deepEqual(await resolveAgenticWsAuthHeaders('ws://engine.example:8080/agentic', { camunda, env }),
+      { Authorization: 'Bearer api-tok' });
+    assert.equal(await resolveAgenticWsAuthHeaders('ws://evil.example:8080/agentic', { camunda, env }), undefined);
+    // A profile credential wins over the API token.
+    assert.deepEqual(await resolveAgenticWsAuthHeaders('ws://engine.example:8080/agentic', { camunda: camundaFor('http://engine.example:8080'), env }),
+      { Authorization: BASIC });
+  });
 });

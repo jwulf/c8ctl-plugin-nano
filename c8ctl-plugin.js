@@ -13454,8 +13454,13 @@ async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders, authUr
     if (!engineOrigins.some((o) => sameOrigin(target, o))) return undefined;
     const restToken = authHeaders ? undefined : (resolveBrokerRestConfig(env, { baseUrl: target }).token || undefined);
     const resolve = createEngineAuthResolver({ camunda, authHeaders, token: restToken, targetUrl: target });
-    if (!resolve) return undefined;
-    const h = await resolve();
+    let h = resolve ? await resolve() : undefined;
+    // Issue #463: a nanobpm API token (`NANOBPM_API_TOKEN`) is the bearer of
+    // last resort when neither an explicit override nor the profile supplied an
+    // Authorization header. Still behind the same-origin gate above.
+    const apiToken = typeof env.NANOBPM_API_TOKEN === 'string' ? env.NANOBPM_API_TOKEN.trim() : '';
+    const hasAuthz = h && typeof h === 'object' && Object.keys(h).some((k) => k.toLowerCase() === 'authorization');
+    if (!authHeaders && !hasAuthz && apiToken) h = { ...(h && typeof h === 'object' ? h : {}), Authorization: `Bearer ${apiToken}` };
     return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
   } catch {
     return undefined;

@@ -1172,6 +1172,58 @@ whose workspace is preserved best-effort so its
 `strandedCommits` stay recoverable; that preservation is still age-gated by the
 reaper and cleared on worker shutdown, so recover the SHAs promptly.
 
+#### Brokered `gh` and `git push` (no credentials in the sandbox)
+
+The job sandbox cannot read the host's GitHub credentials (`~/.config/gh`,
+`.git-credentials`, `.ssh`, …) and must not. Instead every HOST job with a GitHub
+repo gets credential-less **shims** in `<res-*>/bin`, first on the harness `PATH`
+(every runner: nano-coder, copilot, claude, goose). Both talk to the WORKER over
+one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
+(`[gh-broker] job K (eik E) ALLOW|DENY …`).
+
+- **`gh`** (issue #433): argv + stdin + cwd are forwarded; the worker runs the real
+  `gh` with the host credentials only when `evaluateGhPolicy` allows it (repo
+  scope = `repository.url` + `variables.repo` + `task.repos`; read/comment verbs,
+  `pr create/edit` for the job's own branch; `auth`, `secret`, `repo`, `release`,
+  `pr merge`, … are refused). Off switch: `NANO_GH_BROKER=off`.
+- **`git push`** (issue #438, pass-through since issue #449): the `git` shim runs
+  **every other subcommand through the real git unchanged** (resolved when the shim
+  is written, so it can't recurse) and forwards only `push`. The broker exists to keep
+  the GitHub credential out of the sandbox, **not** to limit what the agent pushes: an
+  allowed push runs the agent's **own argv unchanged** with the real git, **on the host,
+  in the job worktree**, through the same push implementation `finalizeGit` uses
+  (askpass + token, credential helpers disabled, the fresh-token retry). Git itself
+  therefore resolves the remote (`branch.<name>.pushRemote` / `remote.pushDefault` /
+  upstream / `origin`), the refspecs and `push.default`, `-u`, `--force-with-lease`,
+  `--dry-run`/`-n` and `--porcelain`, and updates the remote-tracking refs. Force, `+`
+  refspecs, deletes, tags, `--all`/`--mirror` and other github.com repos go through;
+  GitHub branch protection guards protected branches. The broker only pins **where the
+  credentialed connection goes**: every raw URL of the destination is rewritten to the
+  validated github.com repo, and hooks, `core.sshCommand`, proxy/TLS/transport
+  overrides from repository config are pinned off. The complete deny-list (each entry
+  is enforced by a test in `git-push-broker.test.mjs`):
+
+<!-- push-deny-list:begin -->
+- `--receive-pack` / `--exec` (and their abbreviations): they run a program
+- `--signed`: it would run a host signing program from repository config
+- `--recurse-submodules` other than `=no`: it would push other repositories
+- `-c` overrides other than `advice.*`/`color.*`/`user.*`/`i18n.*`/`core.quotePath` (they are not forwarded; use `git config`), and always of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`
+- git global options before `push` other than `-C`/`-c` (e.g. `--git-dir`)
+- a destination URL, or a remote with any push URL, that is not one github.com repository
+- a remote name that is not configured
+- a cwd outside the job workspace's own top level (nested checkouts / other worktrees)
+- any push when the task sets `branch.push=false`
+- more than 64 refspecs in one push
+- repository config with a `url.*.insteadOf`/`pushInsteadOf` rule equal to a URL the broker pins
+- a configured remote named like the destination URL
+- a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set
+<!-- push-deny-list:end -->
+
+  `finalizeGit` still pushes whatever is left as the safety net and still reports
+  `pushed`/`pushFailed`/`strandedCommits`. Off switch: `NANO_GIT_PUSH_BROKER=off`
+  (or `NANO_GH_BROKER=off`); then pushes only happen after the job. Not on Windows
+  or in containers.
+
 ```bash
 # The harness sees a cloned repo at $AGENT_WORKSPACE; branch/push/PR are handled for it.
 c8ctl nano work coder            # sandbox=none: repository-bearing jobs are provisioned on the host

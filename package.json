@@ -25,6 +25,7 @@
     "c8ctl-isolation.mjs",
     "gh-broker.mjs",
     "gh-broker-shim.mjs",
+    "git-broker-shim.mjs",
     "agent-resume.mjs",
     "agent-checkpoint.mjs",
     "acp-transcript-producer.mjs",

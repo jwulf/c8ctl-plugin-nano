@@ -13,13 +13,13 @@
 //   startGhBroker     — the per-job socket server (impure; spawns the real gh)
 //   installGhShim     — writes `<binDir>/gh` (+ the node client) for one job
 //
-// `git push` stays the supervisor's (`finalizeGit`): no push proxy and no git
-// credential helper is installed — an agent push fails (no credential) and the
-// prompt contract already tells agents the supervisor pushes their branch.
+// `git push` is brokered over the same socket (issue #438): a `git` shim forwards
+// only `push` to `evaluatePushPolicy`; the push runs on the host through the same
+// implementation finalizeGit uses. No git credential helper ever enters the sandbox.
 import { createServer, connect } from 'node:net';
 import { spawn, execFile, execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
-import { dirname, join, resolve, sep, delimiter } from 'node:path';
+import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync, realpathSync, accessSync, statSync, constants as fsConstants } from 'node:fs';
+import { dirname, join, resolve, sep, delimiter, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const GH_BROKER_SOCKET_ENV = 'NANO_GH_BROKER_SOCK';
@@ -49,6 +49,15 @@ export function normalizeRepo(value) {
   const parts = s.split('/');
   if (parts.length !== 2 || !parts.every((p) => /^[A-Za-z0-9_.-]+$/.test(p)) || parts.some((p) => p === '.' || p === '..')) return null;
   return `${parts[0]}/${parts[1]}`.toLowerCase();
+}
+
+/** Git destination → github.com repo ONLY for a network remote (scheme URL or scp-style `user@host:path`).
+ * A bare `owner/repo` or `github.com/o/r` is a filesystem path to git, never a GitHub repo. */
+export function normalizeGitRemoteRepo(value) {
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s) && !/^[^/@:]+@[^/:]+:/.test(s)) return null;
+  return normalizeRepo(s);
 }
 
 /** Build the job scope: { repos: Set<owner/repo>, branches: string[], primary }. */
@@ -725,6 +734,34 @@ function gitOut(cwd, args, signal) {
   });
 }
 
+/**
+ * #438: the push worktree for a request cwd — its git top level, ONLY when that is exactly one of
+ * the push roots (the provisioned workspace the push runs from). A nested checkout or linked
+ * worktree under the workspace resolves elsewhere and gets null (refused).
+ */
+export async function pushWorktreeOf(cwd, pushRoots, _gitOut = gitOut) {
+  const top = await _gitOut(cwd, ['rev-parse', '--show-toplevel']);
+  if (!top) return null;
+  let real; try { real = realpathSync(top); } catch { return null; }
+  return (pushRoots || []).some((r) => { try { return realpathSync(r) === real; } catch { return false; } }) ? real : null;
+}
+
+/** The single repo every configured `origin` push destination normalizes to, else null (mixed/none). */
+export async function originPushRepo(cwd, _gitOut = gitOut, remote = 'origin') {
+  const urls = String(await _gitOut(cwd, ['remote', 'get-url', '--push', '--all', remote])).split('\n').map((u) => u.trim()).filter(Boolean);
+  if (!urls.length) return null;
+  const repos = new Set(urls.map((u) => normalizeGitRemoteRepo(u)));
+  return repos.size === 1 && !repos.has(null) && !repos.has(undefined) ? [...repos][0] : null;
+}
+
+/** { remoteName → single github.com repo of every push URL | null } for every configured remote (bounded). */
+export async function remotePushRepos(cwd, _gitOut = gitOut) {
+  const names = String(await _gitOut(cwd, ['remote'])).split('\n').map((n) => n.trim()).filter(Boolean).slice(0, 32);
+  const out = {};
+  for (const n of names) out[n] = await originPushRepo(cwd, _gitOut, n);
+  return out;
+}
+
 export const CWD_CONTEXT_DEADLINE_MS = 5000;
 
 function isUnder(p, roots) {
@@ -782,11 +819,13 @@ export function redactText(text, secrets = []) {
  * Start the per-job broker. Returns { socketPath, close() }.
  * opts: { socketPath, scope, roots (dirs the agent cwd may be in), defaultCwd, ghBin='gh', env (host env for the real gh), logger, audit: { jobKey, elementInstanceKey, jobType }, timeoutMs }
  */
-export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, _spawn = spawn, _cwdContext = cwdContext }) {
+export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, gitPush = null, pushRoots = null, _spawn = spawn, _cwdContext = cwdContext }) {
   try { rmSync(socketPath, { force: true }); } catch { /* fresh */ }
   const children = new Set();
   const sockets = new Set();
   let closing = false;
+  const activePushes = new Set();
+  const pushAborts = new Set();
   const secretVals = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'].map((k) => env?.[k]).filter(Boolean);
   const tag = `[gh-broker] job ${audit.jobKey ?? '-'} (eik ${audit.elementInstanceKey ?? '-'})`;
   const server = createServer((sock) => {
@@ -801,6 +840,46 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     const finish = (code, err) => { if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
     sock.on('error', () => {});
     sock.on('data', (chunk) => { handle(chunk).catch((e) => { try { finish(2, `gh broker: internal error (${e?.message})`); } catch { /* gone */ } }); });
+    const handlePush = async (req) => {
+      const argv = req.argv;
+      if (!gitPush) {
+        logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — git push is not brokered for this job`);
+        return finish(1, 'git (nano broker): refused — git push is not brokered for this job (no provisioned workspace, or pushing is disabled); the supervisor pushes your branch after the job');
+      }
+      const pctx = await _cwdContext(req.cwd, pushRoots || roots);
+      // Validate the SAME worktree the push runs from: the request cwd must resolve to a push
+      // root's own git top level (a nested checkout/linked worktree is refused), and EVERY
+      // configured origin destination (url + all pushurls) must be the job's repository.
+      const ctxCwd = pctx.cwd ? await pushWorktreeOf(pctx.cwd, pushRoots || roots) : null;
+      const remoteRepos = ctxCwd ? await remotePushRepos(ctxCwd) : {};
+      const pushRemote = ctxCwd ? await gitPushRemoteOf(ctxCwd, pctx.cwdBranch) : null;
+      if (closing) return finish(1, 'git (nano broker): the job has ended');
+      if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
+      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, remoteRepos, pushRemote });
+      if (!decision.allow) {
+        const reason = redactText(decision.reason, secretVals);
+        logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — ${reason}`);
+        return finish(1, `git (nano broker): refused — ${reason}`);
+      }
+      logger.info?.(`${tag} ALLOW(git-push ${decision.repo} ${decision.branches.join(',')}) git ${redactArgv(argv, secretVals)}`);
+      const ac = new AbortController();
+      const kill = () => ac.abort();
+      sock.on('close', kill);
+      if (sock.destroyed || callerGone) ac.abort();
+      const timer = setTimeout(kill, timeoutMs);
+      let r;
+      pushAborts.add(kill);
+      const rawUrls = decision.trackingRemote ? await remoteRawUrls(ctxCwd, decision.trackingRemote) : [decision.remote];
+      const p = Promise.resolve().then(() => gitPush({ pushArgs: decision.pushArgs, remote: decision.remote, rawUrls, cwd: pctx.cwd, branches: decision.branches, repo: decision.repo, trackingRemote: decision.trackingRemote, signal: ac.signal }));
+      activePushes.add(p);
+      try { r = await p; }
+      catch (e) { r = { status: 1, stdout: '', stderr: `git push failed (${e?.message})` }; }
+      finally { clearTimeout(timer); sock.off('close', kill); activePushes.delete(p); pushAborts.delete(kill); }
+      if (r?.stdout) send({ t: 'out', d: Buffer.from(redactText(r.stdout, secretVals)).toString('base64') });
+      if (r?.stderr) send({ t: 'err', d: Buffer.from(redactText(r.stderr, secretVals)).toString('base64') });
+      if (r?.timedOut) send({ t: 'err', d: Buffer.from('git (nano broker): push timed out\n').toString('base64') });
+      return finish(Number.isInteger(r?.status) ? r.status : 1);
+    };
     const handle = async (chunk) => {
       if (started) return;
       buf = Buffer.concat([buf, chunk]);
@@ -814,6 +893,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const reqEnv = req.env && typeof req.env === 'object' && !Array.isArray(req.env) ? req.env : {};
       const envStr = (v) => (typeof v === 'string' && v ? v : undefined);
       if ((req.cwd != null && typeof req.cwd !== 'string') || (req.stdin != null && typeof req.stdin !== 'string')) return finish(2, 'gh broker: malformed request');
+      if (req.kind === GIT_PUSH_REQUEST) return handlePush(req);
       const argv = req.argv;
       const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)) };
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
@@ -864,14 +944,17 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   await new Promise((res, rej) => { server.once('error', rej); server.listen(socketPath, () => { server.off('error', rej); res(); }); });
   try { chmodSync(socketPath, 0o600); } catch { /* best effort */ }
   let closeP = null;
+  // close() aborts in-flight brokered pushes and waits for them to drain (incl. the SIGTERM→SIGKILL
+  // grace), so the caller never reaps the workspace/TMPDIR under a still-running credentialed git.
   const close = () => closeP ??= new Promise((res) => {
       closing = true;
+      for (const k of pushAborts) { try { k(); } catch { /* gone */ } }
       for (const so of sockets) { try { so.destroy(); } catch { /* gone */ } }
       for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
       server.close(() => res());
       try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
       setTimeout(res, 1000).unref?.();
-  });
+  }).then(() => Promise.allSettled([...activePushes]));
   // Job abort: stop serving and kill credentialed children now, not at delayed cleanup.
   if (signal) {
     if (signal.aborted) close();
@@ -1028,4 +1111,326 @@ export function brokerGhEnv({ repoToken, scope, baseEnv = process.env } = {}) {
 export function brokerSetupBlocked({ scope, jobTmpPath, resultDir } = {}) {
   if (!scope || !(scope.repos instanceof Set)) return true;
   return scope.repos.size > 0 && !(jobTmpPath && resultDir);
+}
+
+// ── git push broker (issue #438) ────────────────────────────────────────────
+//
+// The same per-job socket also brokers `git push`: a credential-less `git` shim on
+// the harness PATH runs every subcommand through the REAL git unchanged, except
+// `push`, which it forwards (argv + cwd) to the worker. `evaluatePushPolicy` (pure,
+// pass-through deny-list per issue #449) decides; an allowed push runs ON THE HOST in the job worktree through the same
+// push implementation finalizeGit uses (askpass + token, no credential helper, the
+// fresh-token retry) — the token never enters the sandbox.
+
+export const GIT_PUSH_REQUEST = 'git-push';
+// Pass-through push policy (issue #449, operator scope change on PR 440): the broker keeps the
+// credential on the host; it does NOT restrict what the agent pushes. GitHub branch protection
+// guards protected branches. Only credential-exfiltration / host-code-execution vectors and
+// non-github.com destinations are refused.
+const PUSH_DENY = {
+  '--receive-pack': '--receive-pack runs a program and is not allowed',
+  '--exec': '--exec runs a program and is not allowed',
+  // These would run host programs from agent-writable config (gpg.program, submodule remotes).
+  '--signed': 'signed pushes would run a host signing program from repository config; not available through the broker',
+};
+/** Restricted long options git also accepts as unambiguous abbreviations (e.g. `--rec`, `--sig`). */
+const PUSH_RESTRICTED_LONG = ['--receive-pack', '--exec', '--signed', '--recurse-submodules'];
+const PUSH_KNOWN_LONG = new Set(['--repo', '--delete', '--all', '--branches', '--mirror', '--tags', '--force', '--force-with-lease', '--dry-run', '--porcelain', '--prune', '--verbose', '--quiet', '--progress', '--set-upstream', '--push-option', '--atomic', '--follow-tags', '--no-verify', '--verify', '--force-if-includes', '--no-force-if-includes', '--thin', '--no-thin', '--ipv4', '--ipv6']);
+/** Expand an abbreviation of a restricted option to its full name, so the deny-list cannot be bypassed. */
+export function canonicalPushOption(name) {
+  if (!name.startsWith('--') || PUSH_KNOWN_LONG.has(name) || PUSH_RESTRICTED_LONG.includes(name)) return name;
+  const hit = PUSH_RESTRICTED_LONG.find((r) => name.length > 2 && r.startsWith(name));
+  return hit ?? name;
+}
+/** Upper bound on refspecs in one brokered push (bounds synchronous broker-side preparation). */
+export const MAX_PUSH_REFSPECS = 64;
+const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo']);
+/** `-c` keys an agent may never override on a credentialed push. */
+export function dangerousGitConfigKey(key) {
+  const k = String(key).toLowerCase();
+  return k === 'core.sshcommand' || k.startsWith('credential.') || /\.helper$/.test(k) || /^url\..*\.(push)?insteadof$/.test(k);
+}
+/** `-c` keys that cannot change what a push publishes (dropped by the broker). */
+export const COSMETIC_GIT_CONFIG_KEY = /^(advice|color|user|i18n)\.|^core\.quotepath$/i;
+const isUrlRemote = (r) => /^[a-z][a-z0-9+.-]*:\/\//i.test(r) || /^[^/@:]+@[^/:]+:/.test(r) || r.includes('/') || r.startsWith('.');
+
+/**
+ * Pure push policy. argv = git argv (`[-c k=v …] push …`, after the shim's `-C` handling);
+ * scope = { pushAllowed }; ctx = { cwd (null when outside the job workspace), cwdBranch,
+ * originRepo, remoteRepos ({ name → normalized github.com repo | null }) }.
+ * Returns { allow, reason, kind, pushArgs (after `push`; the remote is the `origin` placeholder,
+ * pinned to the validated URL by the host transport), branches (head destinations), repo
+ * (target owner/name on github.com), trackingRemote (configured remote name, or null for a URL) }.
+ */
+export function evaluatePushPolicy(argv, scope, ctx = {}) {
+  const deny = (reason) => ({ allow: false, kind: GIT_PUSH_REQUEST, reason });
+  if (!Array.isArray(argv)) return deny('only `git push` is brokered');
+  let i0 = 0;
+  while (argv[i0] === '-c' || (typeof argv[i0] === 'string' && argv[i0].startsWith('-c') && argv[i0].length > 2 && !argv[i0].startsWith('--'))) {
+    const kv = argv[i0] === '-c' ? argv[i0 + 1] : argv[i0].slice(2);
+    if (typeof kv !== 'string') return deny('-c needs a key=value');
+    const key = kv.includes('=') ? kv.slice(0, kv.indexOf('=')) : kv;
+    if (dangerousGitConfigKey(key)) return deny(`-c ${key} is not allowed (credential / ssh-command / URL-rewrite overrides are refused)`);
+    // Only cosmetic overrides may be dropped; any other key could change what git pushes (e.g.
+    // push.default), so refuse it explicitly rather than silently push something else.
+    if (!COSMETIC_GIT_CONFIG_KEY.test(key)) return deny(`-c ${key} is not forwarded to the brokered push; set it in the repository config (\`git config ${key} …\`) instead`);
+    i0 += argv[i0] === '-c' ? 2 : 1;
+  }
+  if (argv[i0] !== 'push') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered push (use \`cd\` instead)` : 'only `git push` is brokered');
+  if (!scope || scope.pushAllowed === false) return deny('this task does not allow pushing (branch.push=false)');
+  if (!ctx.cwd) return deny('the current directory is outside the job workspace');
+  const flags = []; const pos = []; let del = false; let repoOpt = null;
+  for (let i = i0 + 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
+    const name = canonicalPushOption(a.includes('=') ? a.slice(0, a.indexOf('=')) : a);
+    if (name.startsWith('--receive-pack') || name.startsWith('--exec')) return deny(PUSH_DENY[name.startsWith('--exec') ? '--exec' : '--receive-pack']);
+    if (PUSH_DENY[name]) return deny(PUSH_DENY[name]);
+    if (name === '--recurse-submodules' && !/=no$/.test(a)) return deny('pushing submodules is not available through the broker (it would push other repositories); use --recurse-submodules=no');
+    if (name === '--repo') { repoOpt = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i]; if (repoOpt == null) return deny('--repo needs a value'); continue; }
+    if (name === '-d' || name === '--delete') { del = true; continue; }
+    if (PUSH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); flags.push(a, argv[++i]); continue; }
+    if (!a.startsWith('--')) {
+      // short cluster: -d is turned into delete refspecs; -o takes a value; the rest pass through
+      let rest = '';
+      for (let j = 1; j < a.length; j++) {
+        const ch = a[j];
+        if (ch === 'd') { del = true; continue; }
+        if (ch === 'o') { const v = a.slice(j + 1) || argv[++i]; if (v == null) return deny('-o needs a value'); flags.push('-o', v); break; }
+        rest += ch;
+      }
+      if (rest) flags.push(`-${rest}`);
+      continue;
+    }
+    flags.push(a);
+  }
+  // git's own precedence: a positional <repository> wins over --repo; with neither, the remote git
+  // resolved for this branch (ctx.pushRemote: branch.<b>.pushRemote / remote.pushDefault /
+  // branch.<b>.remote / origin, read from git itself).
+  const remote = pos.length ? pos.shift() : (repoOpt ?? ctx.pushRemote ?? 'origin');
+  let repo; let trackingRemote = null;
+  if (isUrlRemote(remote) && !(ctx.remoteRepos && Object.prototype.hasOwnProperty.call(ctx.remoteRepos, remote))) {
+    repo = normalizeGitRemoteRepo(remote);
+    if (!repo) return deny(`'${remote}' is not a github.com repository URL; only github.com destinations are brokered`);
+  } else {
+    const repos = ctx.remoteRepos || { origin: ctx.originRepo ?? null };
+    if (!Object.prototype.hasOwnProperty.call(repos, remote)) return deny(`no remote named '${remote}'`);
+    repo = repos[remote];
+    if (!repo) return deny(`remote '${remote}' does not point (every push URL) at a single github.com repository`);
+    trackingRemote = remote;
+  }
+  if (pos.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${pos.length}); push at most ${MAX_PUSH_REFSPECS} refs at once`);
+  // Informational only (audit log): the branch names this push mentions. Git itself resolves the
+  // refspecs, upstream, leases, dry-run and porcelain output — the broker never rewrites them.
+  const heads = [];
+  for (const raw of (pos.length ? pos : (ctx.cwdBranch ? [ctx.cwdBranch] : []))) {
+    const sp = raw.replace(/^\+/, '');
+    let d = del ? sp : (sp.includes(':') ? sp.slice(sp.indexOf(':') + 1) : sp);
+    if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch;
+    if (d && !d.startsWith('refs/tags/') && (d.startsWith('refs/heads/') || !d.startsWith('refs/'))) heads.push(d.replace(/^refs\/heads\//, ''));
+  }
+  // The agent's own argv after `push` (harmless `-c` overrides dropped; the host pins its config).
+  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: argv.slice(i0 + 1), remote, branches: heads, repo, trackingRemote };
+}
+
+/** The remote `git push` with no <repository> would use, resolved by git (`%(push:remotename)`). */
+export async function gitPushRemoteOf(cwd, branch, _gitOut = gitOut) {
+  if (branch) {
+    const r = String(await _gitOut(cwd, ['for-each-ref', '--format=%(push:remotename)', `refs/heads/${branch}`])).trim();
+    if (r) return r;
+  }
+  return String(await _gitOut(cwd, ['config', '--get', 'remote.pushDefault'])).trim() || 'origin';
+}
+
+/** The raw (pre-rewrite) url + pushurl values configured for remote `name`. */
+export async function remoteRawUrls(cwd, name, _gitOut = gitOut) {
+  const get = async (k) => String(await _gitOut(cwd, ['config', '--get-all', `remote.${name}.${k}`])).split('\n').map((u) => u.trim()).filter(Boolean);
+  return [...await get('url'), ...await get('pushurl')];
+}
+
+/**
+ * The COMPLETE documented deny-list of the pass-through push broker (issue #449). README.md and
+ * AGENTS.md carry exactly these lines between `push-deny-list` markers, and
+ * git-push-broker.test.mjs proves each one is enforced. Everything else goes to git unchanged.
+ */
+export const PUSH_DENY_DOCS = [
+  ['receive-pack', '`--receive-pack` / `--exec` (and their abbreviations): they run a program'],
+  ['signed', '`--signed`: it would run a host signing program from repository config'],
+  ['submodules', '`--recurse-submodules` other than `=no`: it would push other repositories'],
+  ['config-override', '`-c` overrides other than `advice.*`/`color.*`/`user.*`/`i18n.*`/`core.quotePath` (they are not forwarded; use `git config`), and always of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`'],
+  ['global-option', 'git global options before `push` other than `-C`/`-c` (e.g. `--git-dir`)'],
+  ['not-github', 'a destination URL, or a remote with any push URL, that is not one github.com repository'],
+  ['no-remote', 'a remote name that is not configured'],
+  ['outside-workspace', 'a cwd outside the job workspace\'s own top level (nested checkouts / other worktrees)'],
+  ['push-disabled', 'any push when the task sets `branch.push=false`'],
+  ['refspec-cap', `more than ${MAX_PUSH_REFSPECS} refspecs in one push`],
+  ['url-rewrite', 'repository config with a `url.*.insteadOf`/`pushInsteadOf` rule equal to a URL the broker pins'],
+  ['remote-named-like-url', 'a configured remote named like the destination URL'],
+  ['remote-helper', 'a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set'],
+];
+
+/** Find the real `git` on PATH (never inside `excludeDir`, so the shim can't recurse). */
+export function resolveRealGit(basePath = process.env.PATH || '', excludeDir = null) {
+  for (const d of basePath.split(delimiter)) {
+    // A relative (cwd-dependent) entry would resolve differently from the job's cwd: skip it.
+    if (!d || !isAbsolute(d) || (excludeDir && resolve(d) === resolve(excludeDir))) continue;
+    const p = join(d, 'git');
+    try { accessSync(p, fsConstants.X_OK); if (statSync(p).isFile()) return p; } catch { /* next */ }
+  }
+  return null;
+}
+
+export const GIT_SHIM_CLIENT_SOURCE = join(dirname(fileURLToPath(import.meta.url)), 'git-broker-shim.mjs');
+
+/**
+ * Write `<binDir>/git`: a POSIX sh wrapper that execs the REAL git (resolved now) for every
+ * subcommand except `push`, which goes to the node client → broker socket. Returns the real
+ * git path, or null (no shim written) when no real git could be resolved.
+ */
+export function installGitShim(binDir, { socketPath, nodePath = process.execPath, basePath = process.env.PATH || '', realGit = undefined } = {}) {
+  const real = realGit === undefined ? resolveRealGit(basePath, binDir) : realGit;
+  if (!real) return null;
+  mkdirSync(binDir, { recursive: true, mode: 0o700 });
+  const client = join(binDir, 'git-broker-shim.mjs');
+  copyFileSync(GIT_SHIM_CLIENT_SOURCE, client);
+  copyFileSync(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
+  const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+  const git = join(binDir, 'git');
+  writeFileSync(git, `#!/bin/sh
+# nano git broker shim (issue #438): only \`git push\` is brokered (no credentials here);
+# every other subcommand runs the real git unchanged.
+real=${q(real)}
+skip=0; sub=
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path|--list-cmds) skip=1 ;;
+    -*) ;;
+    *) sub=$a; break ;;
+  esac
+done
+if [ "$sub" = push ]; then
+  ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" exec ${q(nodePath)} ${q(client)} "$@"
+fi
+exec "$real" "$@"
+`, { mode: 0o755 });
+  chmodSync(git, 0o755);
+  return real;
+}
+
+/** Shim-side: strip `-C <dir>` globals from the `-c`/`-C` prefix (resolving the cwd); other globals stay (policy denies). */
+export function shimGitArgv(argv, cwd) {
+  // `-C <dir>` anywhere in the `-c`/`-C` global prefix (git applies -C in order); `-c` stays.
+  let dir = cwd; const out = []; let i = 0;
+  while (i < argv.length) {
+    if (argv[i] === '-C' && i + 1 < argv.length) { dir = resolve(dir, argv[i + 1]); i += 2; continue; }
+    if (argv[i] === '-c' && i + 1 < argv.length) { out.push(argv[i], argv[i + 1]); i += 2; continue; }
+    if (typeof argv[i] === 'string' && /^-c[^-]/.test(argv[i])) { out.push(argv[i]); i += 1; continue; }
+    break;
+  }
+  return { argv: [...out, ...argv.slice(i)], cwd: dir };
+}
+
+// Repo-local config that could run code or redirect a credentialed push is overridden at
+// command-line precedence (hooks, fsmonitor, ssh command, TLS verification).
+export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['credential.useHttpPath', 'false'],
+  // No submodule pushes (they'd run from other repos to unchecked remotes/branches), no signing
+  // program, no git:// proxy command (the transport itself is pinned per URL in brokerPushUrlConfig).
+  ['push.recurseSubmodules', 'no'], ['core.alternateRefsCommand', 'true'], ['core.alternateRefsPrefixes', ''], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
+
+/**
+ * Repo-local URL rewrites (`url.<base>.insteadOf`/`pushInsteadOf`, scope local/worktree, incl.
+ * includes) whose value EQUALS the push `url` (a shorter prefix loses to our identity pin, the
+ * longest possible match). Git keeps the FIRST equal-length rewrite,
+ * and repo config is read before command-line pins, so such a rule could redirect the push; the
+ * broker refuses instead. `listing` is `git config --show-scope --get-regexp` output.
+ */
+export function agentUrlRewritesFor(url, listing) {
+  const hits = [];
+  for (const line of String(listing || '').split('\n')) {
+    const m = /^(\S+)\s+(url\..*\.(?:push)?insteadof)(?:\s+(.*))?$/i.exec(line.trim());
+    // Only agent-writable scopes (the repo's own config / worktree config, incl. their includes).
+    if (!m || !/^(local|worktree)$/.test(m[1])) continue;
+    const v = m[3] ?? '';
+    if (v === url) hits.push(`${m[2]}=${v}`);
+  }
+  return hits;
+}
+
+/**
+ * Per-URL pins for a brokered push to the explicit `url` (adversarial review of #438): the
+ * credentialed push runs in the agent-writable workspace, whose `.git/config` can set a proxy,
+ * a curl `--resolve`, a CA, client certs, extra headers or an `insteadOf` rewrite. Command-line
+ * config is read last, so a plain key pinned here wins; URL-matched keys (`http.<url>.*`) are
+ * pinned at the push URL itself — the most specific match, which an agent cannot out-specify
+ * because the URL carries a per-push nonce username it never sees. The identity
+ * `url.<url>.(push)insteadOf=<url>` is the longest possible prefix match, so no agent rewrite
+ * can redirect it. `hostCaInfo`/`hostCaPath` (the host's own trust store) replace any CA the
+ * workspace adds; when unknown, the proxy/resolve pins still keep traffic on the real host.
+ */
+export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null, hostProxy = null } = {}) {
+  const out = [['url.' + url + '.insteadOf', url], ['url.' + url + '.pushInsteadOf', url], ['http.curloptResolve', '']];
+  // Only the push URL's own transport is allowed (no ext::/git:// /fd:: via config or rewrites).
+  const scheme = /^([a-z][a-z0-9+.-]*):\/\//i.exec(url)?.[1]?.toLowerCase() || (/^[^/@:]+@[^/:]+:/.test(url) ? 'ssh' : null);
+  out.push(['protocol.allow', 'never']);
+  if (scheme) out.push([`protocol.${scheme}.allow`, 'always']);
+  const httpPins = [['proxy', hostProxy || ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslCert', ''], ['sslKey', ''], ['sslVerify', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
+  if (hostCaInfo) httpPins.push(['sslCAInfo', hostCaInfo]);
+  if (hostCaPath) httpPins.push(['sslCAPath', hostCaPath]);
+  for (const [k, v] of httpPins) { out.push([`http.${k}`, v]); out.push([`http.${url}.${k}`, v]); }
+  return out;
+}
+
+/** The credentialed host env for a brokered push: GIT_* redirections removed, safe config pinned. */
+export function brokerPushEnv(env, extraConfig = []) {
+  // GIT_NO_LAZY_FETCH: never let a missing object trigger a promisor fetch from an agent-chosen remote.
+  const out = { ...env, GIT_TERMINAL_PROMPT: '0', GIT_NO_LAZY_FETCH: '1' };
+  for (const k of [GH_BROKER_SOCKET_ENV, 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_SYSTEM', 'GIT_EXEC_PATH', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_PROXY_COMMAND', 'GIT_NAMESPACE']) delete out[k];
+  for (const k of Object.keys(out)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k)) delete out[k];
+  const pins = [...GIT_PUSH_SAFE_CONFIG, ...extraConfig];
+  out.GIT_CONFIG_COUNT = String(pins.length);
+  pins.forEach(([k, v], i) => { out[`GIT_CONFIG_KEY_${i}`] = k; out[`GIT_CONFIG_VALUE_${i}`] = v; });
+  return out;
+}
+
+/** Off switch for the git push broker (the gh broker's own switch also disables it). */
+export const GIT_PUSH_BROKER_ENABLE_ENV = 'NANO_GIT_PUSH_BROKER';
+export function gitPushBrokerEnabled(env = process.env, platform = process.platform) {
+  return ghBrokerEnabled(env, platform) && !/^(off|0|false|no)$/i.test(String(env[GIT_PUSH_BROKER_ENABLE_ENV] ?? '').trim());
+}
+
+/**
+ * SSH connection gate for a brokered push (adversarial review, round 13): git resolves the
+ * destination remote again at push time from agent-writable config, so a remote URL changed
+ * between policy evaluation and the push could send the host SSH key to another repository. The
+ * HTTPS path is gated at connection time by the askpass nonce; this is the SSH equivalent:
+ * `core.sshCommand` runs this check, which allows only `git@github.com` + `git-receive-pack` of
+ * exactly the validated `repo`, then execs the real ssh. Pure and table-tested.
+ * `argv` = the arguments git hands the ssh command.
+ */
+export function sshPushGateAllows(argv, repo) {
+  if (!Array.isArray(argv) || argv.length < 2 || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return false;
+  const cmd = String(argv[argv.length - 1]);
+  const host = String(argv[argv.length - 2]);
+  // Only the options git itself passes (-o SendEnv=GIT_PROTOCOL, -p <port>, -4/-6) may precede.
+  for (let i = 0; i < argv.length - 2; i++) {
+    const a = String(argv[i]);
+    if (a === '-4' || a === '-6') continue;
+    if ((a === '-o' && String(argv[i + 1]) === 'SendEnv=GIT_PROTOCOL') || a === '-p') { i++; continue; }
+    return false;
+  }
+  if (host.toLowerCase() !== 'git@github.com') return false;
+  const m = /^git-receive-pack '\/?([^']+?)(?:\.git)?\/?'$/.exec(cmd);
+  return !!m && m[1].toLowerCase() === repo.toLowerCase();
+}
+
+/** Source of the gate script (`node <file> <ssh args…>`); env NANO_SSH_ONLY_REPO = validated repo. */
+export function sshPushGateScript() {
+  return `const { spawnSync } = require('node:child_process');\n`
+    + `const allows = ${sshPushGateAllows.toString()};\n`
+    + `const argv = process.argv.slice(2);\n`
+    + `if (!allows(argv, process.env.NANO_SSH_ONLY_REPO || '')) { process.stderr.write('git (nano broker): refused — the push destination changed after validation\\n'); process.exit(128); }\n`
+    + `const r = spawnSync('ssh', argv, { stdio: 'inherit' });\n`
+    + `process.exit(r.status == null ? 128 : r.status);\n`;
 }

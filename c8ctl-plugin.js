@@ -96,7 +96,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, sshPushGateScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -4854,9 +4854,8 @@ function buildResultNudgePrompt(priorStdout, { hasResultFile = true, stopReason 
         '',
         'Do not start new work. If you have uncommitted changes that belong to the task,',
         'commit them LOCALLY (`git commit -s`) so they are not lost — do NOT push:',
-        'this turn runs without the task\'s branch/push policy, and the harness pushes',
-        'for you afterwards when the task allows it (a push here could bypass that',
-        'policy and publish to the wrong branch).',
+        'the harness pushes for you afterwards when the task allows it (this continuation',
+        'may run where no push broker enforces the task\'s branch/push policy).',
         'Then report your TRUE status as a single flat JSON object of result variables.',
         'Use "blocked" (with a "summary" and a "question" explaining what remains) unless',
         'you actually delivered the full task (e.g. the PR is open). Never claim',
@@ -7353,7 +7352,10 @@ function describeGitFailure(action, result, { token, timeoutMs } = {}) {
 function writeAskpass(dir, token) {
   if (!token) return null;
   const js = join(dir, 'askpass.js');
-  writeFileSync(js, 'process.stdout.write(process.env.GIT_TOKEN || "");\n', { mode: 0o600 });
+  // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
+  // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
+  // its config after validation (no nonce) gets no token.
+  writeFileSync(js, 'const only = process.env.NANO_ASKPASS_ONLY; if (only && !String(process.argv[2] || "").includes(only)) process.exit(1);\nprocess.stdout.write(process.env.GIT_TOKEN || "");\n', { mode: 0o600 });
   // Launch via this process's own Node (process.execPath) rather than bare
   // `node`, which may not be on PATH when Node was invoked by absolute path.
   const node = process.execPath;
@@ -7363,7 +7365,7 @@ function writeAskpass(dir, token) {
     return p;
   }
   const p = join(dir, 'askpass.sh');
-  writeFileSync(p, `#!/bin/sh\nexec "${node}" "$(dirname "$0")/askpass.js"\n`, { mode: 0o700 });
+  writeFileSync(p, `#!/bin/sh\nexec "${node}" "$(dirname "$0")/askpass.js" "$@"\n`, { mode: 0o700 });
   try { chmodSync(p, 0o700); } catch { /* best effort */ }
   return p;
 }
@@ -9965,6 +9967,237 @@ function computeRelayCloseReason(result, runCompleted, gitResult) {
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
 // failure is reported (pushError) rather than thrown — the process model decides
 // what to do next, and re-running the agent would be non-idempotent.
+// Issue #438: the SINGLE push implementation shared by finalizeGit (post-job safety
+// net) and the git-push broker (agent's mid-job `git push`). A generator that YIELDS
+// each git invocation `{ args, opts }` and receives its runGit-shaped result, so the
+// same logic is driven synchronously (finalizeGit: `runPushSync`) and asynchronously
+// (the broker: `runPushAsync`, never blocking the event loop on the push itself).
+// Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
+// and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
+// Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
+function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push' }) {
+  // The full rationale for the retry lives in the #293 notes: only a gh-cache
+  // credential may be swapped; only a DIFFERENT fresh token retries; the
+  // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
+  // inside the worktree) and restores global config; the env is rebound to the
+  // fresh credential whenever the retry ran; a failed retry is the reported one.
+  const pushTimeout = timeoutMs();
+  let push = yield { args: [...credArgs(), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
+  let pushFailureToken = token;
+  let pushFailureTimeout = pushTimeout;
+  if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
+    const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: timeoutMs() });
+    if (fresh) {
+      log?.info?.(`${label}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
+      const retryEnv = { ...gitEnv, GIT_TOKEN: fresh };
+      if (!retryEnv.GIT_ASKPASS) {
+        const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
+        if (retryAskpass) {
+          retryEnv.GIT_ASKPASS = retryAskpass;
+          delete retryEnv.GIT_CONFIG_GLOBAL;
+        }
+      }
+      const retryTimeout = timeoutMs();
+      const retry = yield { args: [...credArgs(), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
+      gitEnv = retryEnv;
+      token = fresh;
+      push = retry;
+      if (retry.status !== 0) {
+        pushFailureToken = fresh;
+        pushFailureTimeout = retryTimeout;
+        log?.warn?.(`${label}: push still failed with the fresh gh token — ${oneLineLog(describeGitFailure('git push', retry, { token: fresh, timeoutMs: retryTimeout }))}`);
+      }
+    }
+  }
+  return { push, gitEnv, token, pushFailureToken, pushFailureTimeout };
+}
+
+function runPushSync(gen, runner = runGit) {
+  let step = gen.next();
+  while (!step.done) step = gen.next(runner(step.value.args, step.value.opts));
+  return step.value;
+}
+
+async function runPushAsync(gen, runner = runGitAsyncForPush) {
+  let step = gen.next();
+  while (!step.done) step = gen.next(await runner(step.value.args, step.value.opts));
+  return step.value;
+}
+
+// Async runGit-shaped runner (same result shape as runGit) for the broker path. The child is a
+// process-group leader (POSIX) so a timeout/abort terminates git AND its transport/askpass
+// descendants (SIGTERM, then SIGKILL after a grace window), and the promise settles only on
+// `close` — after all child I/O has closed — never on an abort `error` while git still runs.
+function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000 } = {}) {
+  return new Promise((resolveRun) => {
+    if (signal?.aborted) return resolveRun({ status: null, stdout: '', stderr: 'git push aborted', signal: null, timedOut: false, timeoutMs });
+    let child;
+    try { child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { return resolveRun({ status: null, stdout: '', stderr: e.message, signal: null, timedOut: false, timeoutMs }); }
+    let stdout = ''; let stderr = ''; let timedOut = false; let killTimer = null; let spawnError = null;
+    const killGroup = (sig) => {
+      if (process.platform !== 'win32' && typeof child.pid === 'number') { try { process.kill(-child.pid, sig); return; } catch { /* fall through */ } }
+      try { child.kill(sig); } catch { /* gone */ }
+    };
+    const terminate = () => {
+      killGroup('SIGTERM');
+      if (!killTimer) { killTimer = setTimeout(() => killGroup('SIGKILL'), killGraceMs); killTimer.unref?.(); }
+    };
+    const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    const onAbort = () => terminate();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
+    child.on('close', (code, sig) => {
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener?.('abort', onAbort);
+      if (spawnError) return resolveRun({ status: null, stdout, stderr: [stderr.trim(), [spawnError.code, spawnError.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs });
+      resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
+    });
+  });
+}
+
+/** `git@host:path` / `ssh://…` — the clone authenticated through the host's SSH setup. */
+function isSshRemoteUrl(url) {
+  const s = String(url ?? '').trim();
+  if (/^[^/@:]+@[^/:]+:/.test(s)) return true;
+  try { return new URL(s).protocol === 'ssh:'; } catch { return false; }
+}
+
+/**
+ * #438: the broker's protected set — base names (provisioned, envelope base, baseRef) plus
+ * main/master, ALWAYS kept, even when one of them is also the working branch (a job working on
+ * `main` must not get a brokered mid-job push to it; finalizeGit's own policy handles that).
+ */
+function brokerProtectedBranches(provisioned, envelope) {
+  return [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
+    .filter((b) => typeof b === 'string' && b.trim()).map((b) => b.trim()))];
+}
+
+// #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
+// (pushWithAuthRecovery), driven asynchronously; runs in the job worktree with the
+// host credential and the repo-local code-running/redirecting git config pinned off.
+// The push goes to an EXPLICIT url built from the policy-validated repo (never re-resolving the
+// agent-writable `origin`), with per-URL proxy/resolve/CA/rewrite pins (brokerPushUrlConfig).
+const HOST_CA_CANDIDATES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'];
+function hostGitHttp(url, env) {
+  // The host's own setting, read from a neutral cwd (no repo config in play).
+  const read = (key) => {
+    const r = spawnSync('git', ['config', '--get-urlmatch', key, url], { cwd: tmpdir(), env: { ...env, GIT_DIR: join(tmpdir(), 'nano-no-such-repo') }, encoding: 'utf8', timeout: 5000 });
+    return r.status === 0 ? String(r.stdout).trim() || null : null;
+  };
+  const caInfo = env.GIT_SSL_CAINFO || read('http.sslcainfo') || HOST_CA_CANDIDATES.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
+  // The host-approved proxy (git config from a neutral context, else the standard env vars) —
+  // pinned instead of the workspace's, so proxy-only hosts still reach GitHub.
+  const hostProxy = read('http.proxy') || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || null;
+  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath'), hostProxy };
+}
+// Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
+// time, so an older push that returns late can never overwrite a newer recorded remote tip.
+const brokerPushQueues = new Map();
+function brokeredAgentPush(opts) {
+  const key = opts?.workspaceDir || '';
+  const prev = brokerPushQueues.get(key) || Promise.resolve();
+  const run = prev.catch(() => {}).then(() => brokeredAgentPushOnce(opts));
+  const tail = run.catch(() => {});
+  brokerPushQueues.set(key, tail);
+  tail.then(() => { if (brokerPushQueues.get(key) === tail) brokerPushQueues.delete(key); });
+  return run;
+}
+// Issue #449 / PR 440 operator decision: the brokered push behaves EXACTLY like the agent's own
+// `git push` — the agent's argv runs unchanged in the job worktree, so git itself resolves the
+// remote, refspecs, upstream (-u), leases, --dry-run and --porcelain, and updates the tracking refs.
+// The broker only (a) keeps the credential on the host and (b) pins WHERE the credentialed
+// connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
+// `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
+// per-push nonce username, at which the transport/proxy/TLS config is pinned.
+async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+  const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
+  const baseEnv = gitEnv || process.env;
+  const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
+  // Local helper git (config audits) runs credential-free with hooks and executable repo config off.
+  const localEnv = brokerPushEnv(baseEnv);
+  for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN']) delete localEnv[k];
+  const localGit = (args) => runGit(args, { cwd: workspaceDir, env: localEnv, timeoutMs: 5000 });
+  const dest = remote ?? trackingRemote ?? 'origin';
+  let url = _remoteUrl;
+  if (!url) {
+    if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return refuse('no validated repository to push to');
+    // SSH-provisioned clones (no token) keep their approved SSH transport; otherwise HTTPS with a
+    // per-push nonce username (the target of the per-URL config pins).
+    url = transport === 'ssh' ? `git@github.com:${repo}.git` : `https://nano-${randomBytes(8).toString('hex')}@github.com/${repo}.git`;
+  }
+  let raws = Array.isArray(rawUrls) ? rawUrls.filter((u) => typeof u === 'string' && u) : null;
+  if (!raws) {
+    if (trackingRemote) {
+      const get = (k) => { const r = localGit(['config', '--get-all', `remote.${trackingRemote}.${k}`]); return r.status === 0 ? String(r.stdout).split('\n').map((u) => u.trim()).filter(Boolean) : []; };
+      raws = [...get('url'), ...get('pushurl')];
+    } else raws = [dest];
+  }
+  if (!raws.length) return refuse(`remote '${dest}' has no URL`);
+  // A remote helper (`remote.<n>.vcs`) would run a host program with the credential.
+  // A receive-pack override is multi-valued (git uses the FIRST, i.e. the repo's), so refuse it.
+  if (trackingRemote && localGit(['config', '--get', `remote.${trackingRemote}.vcs`]).status === 0) return refuse(`remote '${trackingRemote}' sets a remote helper (vcs); not available through the broker`);
+  if (trackingRemote && localGit(['config', '--get-all', `remote.${trackingRemote}.receivepack`]).status === 0) return refuse(`remote '${trackingRemote}' sets receivepack; not available through the broker`);
+  // Refuse when agent-writable config carries a rewrite EQUAL to a URL we pin (equal-length
+  // rewrites keep the first one read, i.e. the repo's, over our pin).
+  {
+    const lr = localGit(['config', '--show-scope', '--get-regexp', '^url\\..*\\.(push)?insteadof$']);
+    // Fail closed on an incomplete audit (exit 1 = no matches).
+    if (lr.status !== 0 && !(lr.status === 1 && !String(lr.stdout || '').trim())) return refuse('could not audit repository URL rewrites');
+    const bad = [...new Set([url, ...raws].flatMap((u) => agentUrlRewritesFor(u, lr.stdout)))];
+    if (bad.length) return refuse(`repository config rewrites the push URL (${bad.join(', ')}); remove it`);
+  }
+  // A URL destination: git resolves a configured remote NAMED like it first. Refuse such a remote.
+  if (!trackingRemote || /^[^/@:]+@[^/:]+:/.test(url)) {
+    const rr = localGit(['config', '--name-only', '--get-regexp', '^remote\\.']);
+    if (rr.status !== 0 && !(rr.status === 1 && !String(rr.stdout || '').trim())) return refuse('could not audit repository remotes');
+    const names = new Set([url, trackingRemote ? null : dest].filter(Boolean).map((u) => u.toLowerCase()));
+    const clash = String(rr.stdout || '').split('\n').some((k) => { const m = /^remote\.(.+)\.[^.]+$/s.exec(k.trim()); return m && names.has(m[1].toLowerCase()); });
+    if (clash) return refuse('a configured remote is named like the push URL; remove it');
+  }
+  const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
+  const pins = [...brokerPushUrlConfig(url, ca)];
+  for (const raw of raws) if (raw !== url) pins.push([`url.${url}.insteadOf`, raw], [`url.${url}.pushInsteadOf`, raw]);
+  if (trackingRemote) pins.push([`remote.${trackingRemote}.proxy`, ca.hostProxy || '']);
+  const pushEnv = brokerPushEnv(baseEnv, pins);
+  // Hand the token only to the pinned nonce URL (a URL added to repo config after the audit is
+  // never rewritten to it, so it would get no credential).
+  const nonceUser = /^(https:\/\/nano-[0-9a-f]+@github\.com)\//.exec(url)?.[1];
+  if (nonceUser) pushEnv.NANO_ASKPASS_ONLY = `'${nonceUser}'`;
+  // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
+  // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
+  // repo (sshPushGateAllows), whatever URL the config names by then.
+  let gateDir = null;
+  const sshRepo = /^git@github\.com:(.+?)(?:\.git)?$/.exec(url)?.[1];
+  if (sshRepo) {
+    try {
+      gateDir = mkdtempSync(join(tmpdir(), 'nano-sshgate-'));
+      const gate = join(gateDir, 'gate.cjs');
+      writeFileSync(gate, sshPushGateScript(), { mode: 0o600 });
+      const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+      const n = Object.keys(pushEnv).filter((k) => /^GIT_CONFIG_KEY_\d+$/.test(k)).length;
+      pushEnv[`GIT_CONFIG_KEY_${n}`] = 'core.sshCommand';
+      pushEnv[`GIT_CONFIG_VALUE_${n}`] = `${q(process.execPath)} ${q(gate)}`;
+      pushEnv.GIT_CONFIG_COUNT = String(n + 1);
+      pushEnv.GIT_SSH_VARIANT = 'ssh';
+      pushEnv.NANO_SSH_ONLY_REPO = sshRepo;
+    } catch (e) {
+      if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      return refuse(`could not install the ssh destination gate (${e?.message || e})`);
+    }
+  }
+  try {
+    const outcome = await runPushAsync(pushWithAuthRecovery({
+      pushArgs, workspaceDir, gitEnv: pushEnv, token, credentialSource,
+      timeoutMs: () => timeoutMs, log: logger, label,
+    }), runner);
+    return outcome.push;
+  } finally {
+    if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+}
+
 function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
@@ -10377,101 +10610,19 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
     // one" and misreports the work as unpublished (threads 4767/4777). The fully
     // qualified heads ref resolves unambiguously; --set-upstream still tracks the
     // local branch.
-    const pushTimeout = netTimeoutMs();
-    let push = pushGit([...credArgs(), 'push', '--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout });
-    // #293: an AUTH rejection (401/403, or the OAuth `workflow`-scope refusal)
-    // usually means the cached gh token went stale mid-run. Force a fresh
-    // re-read and retry the push ONCE with it before stranding the commits — a
-    // rotated credential self-heals instead of a `pushFailed`. Only when the
-    // re-read yields a token DIFFERENT from the one that failed (a same-token
-    // retry can't fix a genuine permission denial), and the retry runs with the
-    // fresh token in GIT_TOKEN so the askpass hands it to git. The recovery is
-    // NON-DESTRUCTIVE (see recoverGhTokenAfterAuthFailure): it never invalidates
-    // the cache first, so a transiently-failing re-read can't erase a still-valid
-    // — possibly newer — cached credential (Copilot review on #294).
-    // GATED on the credential's SOURCE (Copilot review on #293): only a token
-    // that CAME from the gh cache ('gh-cache') may be replaced by a fresh
-    // `gh auth token` read — an explicit GITHUB_TOKEN ('env') or custom authRef
-    // ('custom') is a deliberately configured identity that must fail as
-    // configured, never be silently swapped for the operator's gh login.
-    // The `token` guard is deliberately ABSENT (Copilot review on #293): a
-    // default gh-cache MISS (token null, source 'gh-cache') is eligible too, so
-    // a worker that cached "logged out" recovers null → fresh token after the
-    // operator runs `gh auth login` instead of stranding the commits. That
-    // recovery must REBUILD the credential plumbing the anonymous gitEnv lacked
-    // (the askpass helper + GIT_ASKPASS, and global git config) — a bare
-    // GIT_TOKEN swap leaves the push unauthenticated.
-    // The credential that PRODUCED the ORIGINAL `push` — preserved separately so
-    // the failure report below redacts the value that actually appeared in that
-    // push's output, even once `token` is swapped to the fresh credential for
-    // subsequent authenticated operations after a retry (Copilot review on #293).
-    let pushFailureToken = token;
-    // The timeout that bounded the reported `push` — promoted alongside
-    // pushFailureToken when a failed retry is promoted to the reported result, so
-    // describeGitFailure attributes the RETRY's timeout, not the original push's
-    // (Copilot review on #293).
-    let pushFailureTimeout = pushTimeout;
-    if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
-      const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: netTimeoutMs() });
-      if (fresh) {
-        log.info?.(`finalizeGit${cs}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
-        const retryEnv = { ...gitEnv, GIT_TOKEN: fresh };
-        // Reuse the clone-time askpass helper when gitEnv already carries one
-        // (the token-backed path): the helper emits GIT_TOKEN at runtime, so
-        // pointing GIT_TOKEN at the fresh credential is enough — no rewrite.
-        // On the null→fresh recovery the original gitEnv was the ANONYMOUS one
-        // (no askpass helper, GIT_CONFIG_GLOBAL neutralized), so mint one and
-        // restore global config. Mint it in the PARENT run directory
-        // (dirname(workspaceDir) === runDir), NEVER inside workspaceDir: writing
-        // askpass.js/.sh into the checked-out repo after the final commits leaves
-        // untracked files that make hasUncommittedChanges() retain the WIP
-        // checkpoint and pollute a preserved workspace (Copilot review on #294).
-        if (!retryEnv.GIT_ASKPASS) {
-          const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
-          if (retryAskpass) {
-            retryEnv.GIT_ASKPASS = retryAskpass;
-            delete retryEnv.GIT_CONFIG_GLOBAL;
-          }
-        }
-        const retryTimeout = netTimeoutMs();
-        const retry = pushGit([...credArgs(), 'push', '--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout });
-        // Rebind the git env to the FRESH credential whenever the retry ran —
-        // regardless of its exit code — so the post-push remote-tip verification
-        // below (`ls-remote`/`fetch`, all `env: gitEnv`) queries origin with the
-        // credential the retry used, not the REJECTED old token. A retry that
-        // exits nonzero because the server accepted the ref before a client-side
-        // timeout would otherwise be verified with the stale token, ls-remote
-        // would fail to authenticate, and a landed push would be misreported as
-        // pushFailed/stranded (Copilot review on #293).
-        gitEnv = retryEnv;
-        if (retry.status === 0) {
-          // Adopt the fresh token for the rest of finalization (the PR reconcile
-          // + attribution below read `token`) and record the success.
-          token = fresh;
-          push = retry;
-        } else {
-          // The retry ALSO exited nonzero. It may still have LANDED the ref before
-          // a client-side timeout (the transport-hiccup case verified below); if it
-          // did, `landed` flips on and pushError is never reported. But if it did
-          // NOT land, the RETRY — not the original stale-token rejection — is the
-          // failure that actually stranded the commits: the original failure is
-          // already RECOVERED (we re-read the token and retried), so reporting it
-          // would point at a resolved cause instead of the real one. Promote `retry`
-          // to the reported push result and carry ITS redaction credential (`fresh`,
-          // which appeared in the retry's output) and ITS timeout into the final
-          // error. The ORIGINAL rejected token must NOT be carried into the
-          // subsequent authenticated operations (PR reconcile + attribution read
-          // `token`): a landed retry would otherwise reconcile/attribute with the
-          // rejected old token and fail despite the push. Adopt `fresh` for all
-          // later ops; `gitEnv` is already rebound above (Copilot review on #293).
-          push = retry;
-          pushFailureToken = fresh;
-          pushFailureTimeout = retryTimeout;
-          token = fresh;
-          log.warn?.(`finalizeGit${cs}: push still failed with the fresh gh token — ${oneLineLog(describeGitFailure('git push', retry, { token: fresh, timeoutMs: retryTimeout }))}`);
-        }
-      }
-    }
+    // ONE push implementation (issue #438): finalizeGit's safety-net push and the
+    // agent's brokered mid-job `git push` both run `pushWithAuthRecovery` (askpass +
+    // token, credential helpers disabled, the #293 fresh-token retry). finalizeGit
+    // drives it synchronously; the broker drives the same generator asynchronously.
+    const pushOutcome = runPushSync(pushWithAuthRecovery({
+      pushArgs: ['--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`],
+      workspaceDir, gitEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
+    }), pushGit);
+    let push = pushOutcome.push;
+    gitEnv = pushOutcome.gitEnv;
+    token = pushOutcome.token;
+    const pushFailureToken = pushOutcome.pushFailureToken;
+    const pushFailureTimeout = pushOutcome.pushFailureTimeout;
     if (push.status === 0) out.pushed = true;
     else {
       // A nonzero `git push` does NOT prove the ref was not updated: a timeout or
@@ -16409,6 +16560,21 @@ async function workAgent(req, flags, ctx) {
             }
             if (ghScope && ghScope.repos.size > 0 && jobTmpPath && resultDir && !abortSignal?.aborted) {
               const scope = ghScope;
+              // #438: broker the agent's `git push` over the same socket — only for a
+              // provisioned workspace whose task allows pushing, through the SAME push
+              // implementation finalizeGit uses (credentials stay on the host).
+              // Only a GitHub primary clone's credential may be reused for a GitHub push (mirrors brokerGhEnv).
+              const pushBrokered = !!(scope.primary && provisioned?.workspaceDir && provisioned.workingBranch && gitPushBrokerEnabled());
+              scope.pushAllowed = envelope?.branch?.push !== false;
+              // Informational only since #449 (pass-through push policy): GitHub branch
+              // protection, not the broker, guards protected branches.
+              scope.protectedBranches = brokerProtectedBranches(provisioned, envelope);
+              const gitPush = pushBrokered ? ({ pushArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredAgentPush({
+                pushArgs, signal, repo, trackingRemote, remote, rawUrls, workspaceDir: provisioned.workspaceDir,
+                transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
+                gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
+                logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
+              }) : null;
               try {
                 {
                   const socketPath = join(jobTmpPath, 'ghb.sock');
@@ -16421,9 +16587,15 @@ async function workAgent(req, flags, ctx) {
                     env: brokerGhEnv({ repoToken, scope }),
                     audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
                     signal: abortSignal,
+                    gitPush,
+                    pushRoots: provisioned?.workspaceDir ? [provisioned.workspaceDir] : [],
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
+                  // Every runner gets the git shim (only `push` is brokered; the rest is the real git).
+                  if (gitPush && !installGitShim(join(resultDir, 'bin'), { socketPath, basePath })) {
+                    logger.warn?.(`[${jobType}] job ${job.jobKey}: git push broker unavailable (no real git on PATH); the supervisor still pushes after the job`);
+                  }
                   // #443: tell the agent which gh actions the broker never performs.
                   effectiveEnvelope = withGhBrokerNote(effectiveEnvelope);
                   ghStripEnv = brokerTokenStripNames({
@@ -16911,6 +17083,16 @@ async function workAgent(req, flags, ctx) {
 
           // Finalize git only when the harness succeeded — never push a
           // half-finished workspace.
+          // #438: stop the push broker (abort + drain in-flight brokered pushes and their
+          // tracking-ref updates) BEFORE finalization, so finalizeGit is the last writer.
+          if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
+          if (provisioned?.workspaceDir) { try { await brokerPushQueues.get(provisioned.workspaceDir); } catch { /* drained */ } }
+          // The drain awaits above can span a lease loss / force-stop: re-check before
+          // publishing so a lost activation never runs finalizeGit or settles the job.
+          if (abortSignal?.aborted === true) {
+            logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired while draining the push broker — yielding WITHOUT finalizeGit/settle (lease lost or force-stopped).`);
+            return;
+          }
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({
@@ -27427,6 +27609,14 @@ export {
   ghTokenScopes,
   ghTokenScopesAsync,
   isGitAuthFailure,
+  pushWithAuthRecovery,
+  runPushSync,
+  runPushAsync,
+  brokeredAgentPush,
+  writeAskpass,
+  brokerProtectedBranches,
+  isSshRemoteUrl,
+  runGitAsyncForPush,
   startGhAuthTokenRefresh,
   GH_AUTH_TOKEN_TTL_MS,
   ghAuthEnv,

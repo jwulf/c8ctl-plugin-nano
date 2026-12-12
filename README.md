@@ -1217,6 +1217,7 @@ one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
 - repository config with a `url.*.insteadOf`/`pushInsteadOf` rule equal to a URL the broker pins
 - a configured remote named like the destination URL
 - a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set
+- repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)
 <!-- push-deny-list:end -->
 
   `finalizeGit` still pushes whatever is left as the safety net and still reports

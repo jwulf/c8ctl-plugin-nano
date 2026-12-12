@@ -191,6 +191,41 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (the shim's `GH_REPO`, else the cwd's github.com `origin`), and a selector-less `gh pr <x>` /
   `pr create` gets the agent's branch. No other agent env passes through. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` brokering is
   issue #438 / PR #440 (same deny-list approach, per #449).
+- **`git push` broker (issue #438, `gh-broker.mjs` + `git-broker-shim.mjs`).** A `git` shim
+  in the same `<res-*>/bin` execs the REAL git (path resolved at install, never recursing)
+  for every subcommand except `push`, which goes over the same socket (`kind: 'git-push'`)
+  to `evaluatePushPolicy` (pure, table-tested in `git-push-broker.test.mjs`). Since issue #449 it is
+  **pass-through**: the brokered push behaves EXACTLY like the agent's own `git push` — the agent's
+  argv runs UNCHANGED with the real git in the job worktree, so git resolves the remote
+  (`gitPushRemoteOf` = `%(push:remotename)`), refspecs, `push.default`, `-u`, leases, `--dry-run`/`-n`,
+  `--porcelain` and the tracking refs. Never reimplement any of that in the broker. The complete
+  deny-list is `PUSH_DENY_DOCS` (README and this file carry it verbatim between the markers; a test
+  checks both and that every entry is enforced):
+
+<!-- push-deny-list:begin -->
+- `--receive-pack` / `--exec` (and their abbreviations): they run a program
+- `--signed`: it would run a host signing program from repository config
+- `--recurse-submodules` other than `=no`: it would push other repositories
+- `-c` overrides other than `advice.*`/`color.*`/`user.*`/`i18n.*`/`core.quotePath` (they are not forwarded; use `git config`), and always of `core.sshCommand`, `credential.*`, `*.helper` or `url.*.insteadOf`/`pushInsteadOf`
+- git global options before `push` other than `-C`/`-c` (e.g. `--git-dir`)
+- a destination URL, or a remote with any push URL, that is not one github.com repository
+- a remote name that is not configured
+- a cwd outside the job workspace's own top level (nested checkouts / other worktrees)
+- any push when the task sets `branch.push=false`
+- more than 64 refspecs in one push
+- repository config with a `url.*.insteadOf`/`pushInsteadOf` rule equal to a URL the broker pins
+- a configured remote named like the destination URL
+- a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set
+<!-- push-deny-list:end -->
+
+  The allowed push runs on the host via `brokeredAgentPush` → `runPushAsync(pushWithAuthRecovery)`
+  — the SAME generator `finalizeGit` drives with `runPushSync` (one push implementation;
+  only two `credArgs(), 'push'` sites, both in it) — with `brokerPushEnv` pinning hooks/
+  sshCommand/TLS off. Only the connection is pinned: every raw url/pushurl of the destination
+  (`remoteRawUrls`) is rewritten by `url.<target>.insteadOf`/`pushInsteadOf` (the longest possible
+  match) to the validated repo URL with a per-push nonce username, at which `brokerPushUrlConfig` pins
+  proxy/curloptResolve/CA/extraHeader/client-cert. The request cwd must be the provisioned workspace's own top level and every push URL of the destination remote must be one github.com repo. The push env also pins `push.recurseSubmodules=no`, `push.gpgSign=false`, `core.gitProxy=none`, only the push URL's transport (`protocol.allow=never` + that scheme), and the HOST-approved proxy (also `remote.<name>.proxy`); an SSH-provisioned job (no token) pushes over SSH through a connection gate (`core.sshCommand` → `sshPushGateAllows`: only `git@github.com` receive-pack of the validated repo), the SSH counterpart of the askpass nonce, so a remote URL changed after validation cannot reach another repo. A timeout/abort kills the push's whole process group (SIGTERM→SIGKILL). `NANO_GIT_PUSH_BROKER=off` disables it. No credential helper ever
+  enters the sandbox.
   When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise
   variants and the resolved `authRef` secret are stripped from the harness env
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for

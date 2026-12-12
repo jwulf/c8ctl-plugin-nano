@@ -670,3 +670,75 @@ test('PR #451 round: command-aware -t/--template, --follow boolean, --fill denie
   assert.equal(shimPrepare(['release', 'create', 'v1', '--notes-file=-'], io).stdin, true);
   assert.equal(shimPrepare(['release', 'create', 'v1', '-n', 'x'], io).stdin, false);
 });
+
+test('#449 injected agent guidance matches the pass-through policy', async () => {
+  const { GH_BROKER_AGENT_NOTE } = await import('./gh-broker.mjs');
+  const { buildResultNudgePrompt } = await import('./c8ctl-plugin.js');
+  const texts = [GH_BROKER_AGENT_NOTE, withGhBrokerNote({ task: { prompt: 'P' } }).task.prompt,
+    buildResultNudgePrompt('x', { stopReason: 'max_turn_requests' }), buildResultNudgePrompt('x', {})];
+  for (const t of texts) assert.doesNotMatch(t, /supervisor owns|do NOT push|pushes for you/i);
+  assert.match(GH_BROKER_AGENT_NOTE, /gh auth token/);
+});
+
+// #449 / #455: a corpus of common real agent invocations passes through unchanged.
+const CORPUS = [
+  ['pr', 'view', '451', '-R', 'acme/app', '--json', 'state,headRefOid'],
+  ['pr', 'diff', '451', '-R', 'acme/app', '--name-only'],
+  ['pr', 'checks', '451', '-R', 'acme/app'],
+  ['pr', 'comment', '451', '-R', 'acme/app', '--body', "it's done — ok"],
+  ['pr', 'comment', '451', '-R', 'acme/app', '--body-file', '-'],
+  ['pr', 'review', '451', '-R', 'acme/app', '--comment', '-b', 'LGTM'],
+  ['pr', 'merge', '451', '-R', 'acme/app', '--squash', '--delete-branch'],
+  ['issue', 'view', '449', '-R', 'acme/app', '--comments'],
+  ['issue', 'create', '-R', 'acme/app', '--title', 'follow-up', '--body', 'b', '--label', 'bug'],
+  ['issue', 'comment', '449', '-R', 'acme/app', '--body-file', '-'],
+  ['api', 'repos/acme/app/pulls/451/comments', '--paginate'],
+  ['api', '-X', 'POST', 'repos/acme/app/pulls/451/comments/9/replies', '-f', 'body=thanks'],
+  ['api', 'graphql', '-f', 'query=query($n:Int!){repository(owner:"acme",name:"app"){pullRequest(number:$n){id}}}', '-F', 'n=451'],
+  ['api', 'graphql', '-f', 'query=mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{isResolved}}}', '-F', 'id=PRRT_x'],
+  ['api', 'repos/acme/app/issues/1/comments', '--input', '-'],
+  ['run', 'view', '123', '-R', 'acme/app', '--log-failed'],
+  ['pr', '-R', 'acme/app', 'view', '451'],
+  ['issue', '--repo', 'acme/app', 'comment', '449', '--body', 'x'],
+];
+
+test('#455 corpus: common agent commands are ALLOWed with argv unchanged', () => {
+  for (const argv of CORPUS) {
+    const d = pol(argv);
+    assert.equal(d.allow, true, `${argv.join(' ')}: ${d.reason}`);
+    assert.deepEqual(d.argv, argv, argv.join(' '));
+  }
+});
+
+test('#455 corpus e2e: byte-exact argv and stdin forwarding', { skip: !posix }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ghc-')));
+  const sockDir = mkdtempSync(join(root.length > 60 ? '/tmp' : root, 'gc-'));
+  try {
+    const fake = join(root, 'fake-gh');
+    writeFileSync(fake, '#!/bin/sh\nfor a in "$@"; do printf "A:%s\\0" "$a"; done\nprintf "STDIN:"\ncat\n');
+    chmodSync(fake, 0o755);
+    const ws = join(root, 'ws');
+    execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', 'https://github.com/acme/app.git']);
+    const sock = join(sockDir, 's.sock');
+    const broker = await startGhBroker({ socketPath: sock, scope, roots: [ws], defaultCwd: ws, ghBin: fake, env: { ...process.env }, logger: { info() {}, warn() {} } });
+    const jobEnv = { ...process.env, ...installGhShim(join(root, 'bin'), { socketPath: sock, basePath: process.env.PATH }) };
+    const run = (args, input) => new Promise((res) => {
+      const c = spawn('gh', args, { cwd: ws, env: jobEnv });
+      const out = []; let stderr = '';
+      c.stdout.on('data', (d) => out.push(d)); c.stderr.on('data', (d) => { stderr += d; });
+      c.on('close', (status) => res({ status, stdout: Buffer.concat(out), stderr }));
+      c.stdin.end(input);
+    });
+    const stdin = Buffer.from('body — naïve 🚀\n$HOME `x` \'q\'\n', 'utf8');
+    for (const argv of CORPUS) {
+      const r = await run(argv, stdin);
+      assert.equal(r.status, 0, `${argv.join(' ')}: ${r.stderr}`);
+      const expArgs = Buffer.from(argv.map((a) => `A:${a}\0`).join(''), 'utf8');
+      const consumesStdin = argv.includes('-');
+      const exp = Buffer.concat([expArgs, Buffer.from('STDIN:'), consumesStdin ? stdin : Buffer.alloc(0)]);
+      assert.ok(r.stdout.equals(exp), `${argv.join(' ')}\n got: ${r.stdout.toString('utf8')}`);
+    }
+    await broker.close();
+  } finally { rmSync(sockDir, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
+});

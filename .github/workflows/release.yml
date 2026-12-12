@@ -6,9 +6,21 @@ on:
       - main
       - 'stable/**'
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: 'Re-publish an EXISTING tag (e.g. v1.96.0) idempotently: publishes any missing platform/root packages and creates the GitHub release if absent. Leave empty for a normal release.'
+        required: false
+        default: ''
+      dist_tag:
+        description: 'REQUIRED with publish_tag: npm dist-tag to publish missing packages under (latest for the newest main release, <n>-stable for a stable/* maintenance tag). No default, so a recovery never moves `latest` implicitly.'
+        required: false
+        default: ''
 
 concurrency:
-  group: c8ctl-plugin-nano-release-${{ github.ref_name }}
+  # One lock for every release run (normal, cleanup and publish_tag recovery):
+  # a recovery may target a tag from another branch, so keying on the dispatch
+  # ref would let cleanup and recovery race on the same tag.
+  group: c8ctl-plugin-nano-release
   cancel-in-progress: false
 
 permissions:
@@ -19,16 +31,73 @@ permissions:
   id-token: write
 
 jobs:
+  # Resolve the commit under test ONCE: the dispatch/push sha for a normal release,
+  # the publish_tag's commit for a recovery, so `test` and `publish-tag` check out
+  # the same commit (a recovery never publishes an untested tagged commit).
+  resolve:
+    name: Resolve release commit
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.r.outputs.sha }}
+    steps:
+      - id: r
+        env:
+          TAG: ${{ inputs.publish_tag }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          GH_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ]; then echo "sha=$GH_SHA" >> "$GITHUB_OUTPUT"; exit 0; fi
+          # Only semantic-release's own tag format (tagFormat `v${version}`, semver) is
+          # recoverable: a bare `1.96.0` tag is not a release semantic-release knows, so a
+          # later normal release could reuse that version for a different commit.
+          semver='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          if ! [[ "$TAG" =~ $semver ]]; then
+            echo "::error::publish_tag '$TAG' is not a semantic-release tag (v<semver>); refusing to recover it"
+            exit 1
+          fi
+          git init -q r && cd r
+          git fetch -q --depth=1 --no-tags "$REPO_URL" "+refs/tags/$TAG:refs/tags/$TAG"
+          sha=$(git rev-parse "refs/tags/$TAG^{commit}")
+          # Only rebuild a tag whose commit is on a protected release branch (main or
+          # stable/*, the semantic-release branches): a tag on any other commit would run
+          # unreviewed install/build scripts with publish credentials.
+          git fetch -q --filter=tree:0 --no-tags "$REPO_URL" \
+            '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/stable/*:refs/remotes/origin/stable/*'
+          ok=
+          for b in $(git for-each-ref --format='%(refname)' refs/remotes/origin/); do
+            # Accept only branches semantic-release would release from: main, and
+            # stable/<N> or stable/<N>.<M> (release.config.cjs maps the suffix to the
+            # maintenance range `<suffix>.x`, which must be N.x or N.M.x). Nested or
+            # invalid-suffix stable/* branches are ignored.
+            n=${b#refs/remotes/origin/}
+            [ "$n" = main ] || [[ "$n" =~ ^stable/[0-9]+(\.[0-9]+)?$ ]] || continue
+            if git merge-base --is-ancestor "$sha" "$b"; then ok=$b; break; fi
+          done
+          if [ -z "$ok" ]; then
+            echo "::error::tag $TAG ($sha) is not reachable from main or stable/*; refusing to recover it"
+            exit 1
+          fi
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
   test:
     name: Lint & Test (Node ${{ matrix.node }})
+    needs: resolve
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Runs the selected commit's install/test scripts: read-only, no publish identity.
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         node: [22.x]
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+          persist-credentials: false
 
       - uses: actions/setup-node@v6
         with:
@@ -47,9 +116,13 @@ jobs:
   publish:
     name: Version & Publish (${{ github.ref_name }})
     needs: test
+    if: ${{ !inputs.publish_tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Record job start (publish timeout budget)
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -95,7 +168,11 @@ jobs:
         # nanobpm/nano-bpm (nanobpm/nano-bpm#2288). See scripts/fetch-binaries.sh.
         run: scripts/fetch-binaries.sh "${{ github.repository }}" nanobpmn-binary.json binaries
 
+      - name: Record tags already at HEAD
+        run: git tag --points-at HEAD --list 'v*' > "$RUNNER_TEMP/preexisting-tags"
+
       - name: Publish (semantic-release)
+        id: semrel
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Trusted publishing (OIDC): no npm token is provided, so npm (>=11.5.1)
@@ -108,4 +185,136 @@ jobs:
           #
           # Provenance requires this repo to be public + OIDC (id-token: write).
           NPM_CONFIG_PROVENANCE: true
-        run: npx semantic-release
+        # Bounded by the REMAINING 30-minute job budget (setup time included),
+        # minus the 60s kill grace and a 3-minute cleanup reserve, so a stalled
+        # npm/Sigstore exits nonzero and the cleanup step below still gets to run.
+        run: |
+          set -euo pipefail
+          budget=$(( 30*60 - ($(date +%s) - JOB_START) - 60 - 180 ))
+          if [ "$budget" -lt 60 ]; then
+            echo "::error::only ${budget}s of job budget left for publishing; failing before tagging"; exit 1
+          fi
+          timeout --kill-after=60s "${budget}s" npx semantic-release 2>&1 | tee "$RUNNER_TEMP/semrel.log"
+
+      # semantic-release pushes the tag BEFORE publishing. If publishing failed,
+      # delete that orphan tag (only when no GitHub release exists for it) so a
+      # plain re-run recomputes the same version and the idempotent publish
+      # finishes the partial release (issue #437).
+      - name: Delete orphan release tag on failure
+        if: failure() && steps.semrel.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-cleanup-tag.mjs --preexisting-file "$RUNNER_TEMP/preexisting-tags" --semrel-log "$RUNNER_TEMP/semrel.log"
+
+  publish-tag:
+    name: Publish existing tag (${{ inputs.publish_tag }})
+    needs: [resolve, test]
+    if: ${{ inputs.publish_tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Require an explicit dist-tag
+        env:
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          if [ -z "$DIST_TAG" ]; then
+            echo "::error::dist_tag is required with publish_tag (latest or <n>-stable)"; exit 1
+          fi
+
+      - uses: actions/checkout@v6
+        with:
+          # The exact commit `test` validated, not a re-resolved (possibly moved) tag.
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      # A tag cut before #437 carries an old publisher that ignores --with-root/--tag:
+      # always run the publisher from THIS workflow revision against the tagged tree.
+      - name: Use the current publisher scripts
+        run: |
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "${{ github.sha }}"
+          git checkout FETCH_HEAD -- scripts/publish-platform-packages.mjs scripts/build-platform-packages.mjs scripts/stamp-optional-deps.mjs
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'npm'
+
+      - name: Upgrade npm for OIDC trusted publishing
+        run: npm install -g npm@latest
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Use OIDC for plain npm publish (remove setup-node placeholder token)
+        run: |
+          set -euo pipefail
+          npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          [ -f "$npmrc" ] && sed -i '/_authToken/d' "$npmrc" || true
+          echo "NODE_AUTH_TOKEN=" >> "$GITHUB_ENV"
+
+      - name: Download and verify prebuilt binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/fetch-binaries.sh "${{ github.repository }}" nanobpmn-binary.json binaries
+
+      - name: Recovery tag still points at the tested commit
+        env:
+          TAG: ${{ inputs.publish_tag }}
+          WANT: ${{ needs.resolve.outputs.sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          got=$(git ls-remote "$REPO_URL" "refs/tags/$TAG^{}" "refs/tags/$TAG" | awk -v t="refs/tags/$TAG" '$2==t"^{}"{p=$1} $2==t{l=$1} END{print (p?p:l)}')
+          if [ "$got" != "$WANT" ]; then
+            echo "::error::tag $TAG now resolves to '${got:-<missing>}', not the tested $WANT; refusing (tag moved). Re-run the recovery."; exit 1
+          fi
+
+      - name: Stage and publish missing packages (idempotent)
+        env:
+          NPM_CONFIG_PROVENANCE: true
+          TAG: ${{ inputs.publish_tag }}
+          DIST_TAG: ${{ inputs.dist_tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          node scripts/stamp-optional-deps.mjs "$version"
+          node scripts/build-platform-packages.mjs "$version" ./binaries
+          node scripts/publish-platform-packages.mjs "$version" --with-root --tag "$DIST_TAG"
+
+      - name: Recovery tag still points at the tested commit
+        env:
+          TAG: ${{ inputs.publish_tag }}
+          WANT: ${{ needs.resolve.outputs.sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          got=$(git ls-remote "$REPO_URL" "refs/tags/$TAG^{}" "refs/tags/$TAG" | awk -v t="refs/tags/$TAG" '$2==t"^{}"{p=$1} $2==t{l=$1} END{print (p?p:l)}')
+          if [ "$got" != "$WANT" ]; then
+            echo "::error::tag $TAG now resolves to '${got:-<missing>}', not the tested $WANT; refusing (tag moved). Re-run the recovery."; exit 1
+          fi
+
+      - name: Create GitHub release if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          name=$(node -p "require('./package.json').name")
+          if [ "$(npm view "$name@${TAG#v}" version 2>/dev/null)" != "${TAG#v}" ]; then
+            echo "::error::$name@${TAG#v} is not on npm; not creating the GitHub release"; exit 1
+          fi
+          # Pin the release to the tested commit: if the tag moved after the check
+          # above, the tag-name release would otherwise point elsewhere.
+          rel_sha=$(git ls-remote "${{ github.server_url }}/${{ github.repository }}.git" "refs/tags/$TAG^{}" "refs/tags/$TAG" | awk -v t="refs/tags/$TAG" '$2==t"^{}"{p=$1} $2==t{l=$1} END{print (p?p:l)}')
+          if [ "$rel_sha" != "${{ needs.resolve.outputs.sha }}" ]; then
+            echo "::error::tag $TAG moved off the tested commit; not creating the release"; exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            # Never promote a recovered (possibly older/maintenance) tag to the
+            # repository's latest release implicitly.
+            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" --latest=false
+          fi

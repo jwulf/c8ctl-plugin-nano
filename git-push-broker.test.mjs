@@ -1,0 +1,716 @@
+// Issue #438: brokered `git push` — policy table, shim round trip, end-to-end push to a
+// local bare remote with no credentials in the job env, and the single shared push path.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
+import { join, delimiter } from 'node:path';
+import { tmpdir } from 'node:os';
+import { spawn, execFileSync } from 'node:child_process';
+import {
+  evaluatePushPolicy, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
+  brokerPushEnv, brokerPushUrlConfig, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
+  pushWorktreeOf, originPushRepo, GIT_PUSH_SAFE_CONFIG, PUSH_DENY_DOCS,
+} from './gh-broker.mjs';
+
+const scope = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), { protectedBranches: ['main', 'master'], pushAllowed: true });
+const ctx = { cwd: '/ws', cwdBranch: 'feat/x', originRepo: 'acme/app' };
+const pol = (argv, c = ctx, s = scope) => evaluatePushPolicy(argv, s, c);
+
+// Issue #449 (operator scope change on PR 440): pass-through policy. Everything the agent's own
+// git would push is allowed (force, delete, tags, other github.com remotes); only the deny-list refuses.
+const remoteRepos = { origin: 'acme/app', fork: 'me/app', gl: null };
+const pctx = { ...ctx, remoteRepos };
+const ALLOW = [
+  [['push'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin'], ['origin', 'refs/heads/feat/x:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', 'feat/x'], ['origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', 'HEAD'], ['origin', 'HEAD:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', 'HEAD:feat/x'], ['origin', 'HEAD:refs/heads/feat/x'], 'acme/app', 'origin'],
+  [['push', '-u', 'origin', 'feat/x'], ['-u', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', '--force-with-lease=main', 'origin', 'HEAD:main'], ['--force-with-lease=main', 'origin', 'HEAD:refs/heads/main'], 'acme/app', 'origin'],
+  [['push', '--force', 'origin', 'feat/x'], ['--force', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', '-f', 'origin', 'feat/x'], ['-f', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', 'origin', '+feat/x'], ['origin', '+feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', '--delete', 'origin', 'old'], ['origin', ':old'], 'acme/app', 'origin'],
+  [['push', '-ud', 'origin', 'old'], ['-u', 'origin', ':old'], 'acme/app', 'origin'],
+  [['push', 'origin', ':old'], ['origin', ':old'], 'acme/app', 'origin'],
+  [['push', 'origin', 'HEAD:main'], ['origin', 'HEAD:refs/heads/main'], 'acme/app', 'origin'],
+  [['push', 'origin', 'v1:refs/tags/v1'], ['origin', 'v1:refs/tags/v1'], 'acme/app', 'origin'],
+  [['push', '--tags', 'origin'], ['--tags', 'origin'], 'acme/app', 'origin'],
+  [['push', '-o', 'ci.skip', 'origin', 'feat/x'], ['-o', 'ci.skip', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+  [['push', 'fork', 'feat/x'], ['origin', 'feat/x:feat/x'], 'me/app', 'fork'],
+  [['push', '--repo=fork'], [], 'me/app', 'fork'],
+  [['push', '--repo=fork', 'origin', 'feat/x'], [], 'acme/app', 'origin'],
+  [['push', 'https://github.com/other/repo.git', 'HEAD:x'], ['origin', 'HEAD:refs/heads/x'], 'other/repo', null],
+  [['push', 'git@github.com:other/repo.git', 'HEAD:x'], ['origin', 'HEAD:refs/heads/x'], 'other/repo', null],
+  [['-c', 'advice.pushUpdateRejected=false', 'push', 'origin', 'feat/x'], ['origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
+];
+for (const [argv, pushArgs, repo, trackingRemote] of ALLOW) {
+  test(`push policy ALLOW: git ${argv.join(' ')}`, () => {
+    const d = pol(argv, pctx);
+    assert.equal(d.allow, true, d.reason);
+    // The agent's own argv reaches git unchanged (only harmless `-c` overrides are dropped).
+    assert.deepEqual(d.pushArgs, argv.slice(argv.indexOf('push') + 1));
+    assert.equal(d.repo, repo);
+    assert.equal(d.trackingRemote, trackingRemote);
+  });
+}
+
+const DENY = [
+  [['push', '--receive-pack=evil', 'origin', 'feat/x'], /--receive-pack/],
+  [['push', '--receive-pack', 'evil', 'origin'], /--receive-pack/],
+  [['push', '--exec=evil', 'origin', 'feat/x'], /--exec/],
+  [['-c', 'core.sshCommand=evil', 'push', 'origin'], /core\.sshCommand/],
+  [['-c', 'push.default=nothing', 'push', 'origin'], /push\.default is not forwarded/],
+  [['-cremote.pushDefault=x', 'push'], /not forwarded/],
+  [['-c', 'credential.helper=!evil', 'push', 'origin'], /credential\.helper/],
+  [['-c', 'credential.https://github.com.username=x', 'push', 'origin'], /credential/],
+  [['-c', 'remote.origin.helper=x', 'push', 'origin'], /helper/],
+  [['-c', 'url.https://evil/.insteadOf=https://github.com/', 'push', 'origin'], /insteadOf/],
+  [['-ccore.sshCommand=evil', 'push', 'origin'], /core\.sshCommand/],
+  [['push', 'https://gitlab.com/acme/app.git', 'feat/x'], /not a github\.com/],
+  [['push', 'git@evil.example:acme/app.git', 'feat/x'], /not a github\.com/],
+  [['push', '../other.git', 'feat/x'], /not a github\.com/],
+  [['push', 'gl', 'feat/x'], /does not point/],
+  [['push', 'nosuch', 'feat/x'], /no remote named/],
+  [['push', '--signed', 'origin', 'feat/x'], /signing program/],
+  [['push', '--recurse-submodules=on-demand', 'origin', 'feat/x'], /submodules/],
+  [['--git-dir=/x', 'push', 'origin'], /global option/],
+  [['status'], /only `git push`/],
+];
+for (const [argv, re] of DENY) {
+  test(`push policy DENY: git ${argv.join(' ')}`, () => {
+    const d = pol(argv, pctx);
+    assert.equal(d.allow, false);
+    assert.match(d.reason, re);
+  });
+}
+
+test('push policy DENY: cwd outside the job workspace', () => {
+  assert.match(pol(['push', 'origin', 'feat/x'], { ...pctx, cwd: null }).reason, /outside the job workspace/);
+});
+test('push policy DENY: origin not a single github.com repo', () => {
+  assert.match(pol(['push', 'origin', 'feat/x'], { ...ctx, originRepo: null }).reason, /does not point/);
+});
+test('push policy DENY: branch.push=false', () => {
+  assert.match(pol(['push'], pctx, { ...scope, pushAllowed: false }).reason, /branch\.push=false/);
+});
+test('shimGitArgv resolves -C and leaves other globals for the policy', () => {
+  assert.deepEqual(shimGitArgv(['-C', 'sub', '-C', 'deeper', 'push'], '/a'), { argv: ['push'], cwd: '/a/sub/deeper' });
+  assert.deepEqual(shimGitArgv(['-c', 'k=v', 'push'], '/a'), { argv: ['-c', 'k=v', 'push'], cwd: '/a' });
+  assert.deepEqual(shimGitArgv(['-c', 'k=v', '-C', 'sub', 'push', '-C', 'x'], '/a'), { argv: ['-c', 'k=v', 'push', '-C', 'x'], cwd: '/a/sub' });
+  assert.deepEqual(shimGitArgv(['-ck=v', '-C', 'sub', '--git-dir=/x', '-C', 'y', 'push'], '/a'), { argv: ['-ck=v', '--git-dir=/x', '-C', 'y', 'push'], cwd: '/a/sub' });
+});
+test('push pins: repository push.followTags/push.pushOption are honored; credential.useHttpPath pinned off (askpass prompt match)', () => {
+  const keys = GIT_PUSH_SAFE_CONFIG.map(([k]) => k);
+  assert.ok(!keys.includes('push.followTags') && !keys.includes('push.pushOption'));
+  assert.deepEqual(GIT_PUSH_SAFE_CONFIG.find(([k]) => k === 'credential.useHttpPath'), ['credential.useHttpPath', 'false']);
+});
+
+test('brokerPushEnv pins hooks/ssh/tls off and drops GIT_* redirections', () => {
+  const e = brokerPushEnv({ GIT_DIR: '/x', GIT_SSH_COMMAND: 'evil', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/evil', GIT_TOKEN: 't' });
+  assert.equal(e.GIT_DIR, undefined);
+  assert.equal(e.GIT_SSH_COMMAND, undefined);
+  assert.equal(e.GIT_TOKEN, 't');
+  const pairs = Object.fromEntries(Array.from({ length: Number(e.GIT_CONFIG_COUNT) }, (_, i) => [e[`GIT_CONFIG_KEY_${i}`], e[`GIT_CONFIG_VALUE_${i}`]]));
+  assert.equal(pairs['core.hooksPath'], '/dev/null');
+  assert.equal(pairs['credential.helper'], '');
+});
+
+test('brokerPushUrlConfig neutralizes workspace proxy / resolve / CA / extraHeader / insteadOf redirections', { skip: process.platform === 'win32' }, () => {
+  const root = realpathSync(mkdtempSync(join('/tmp', 'ngc-')));
+  try {
+    const U = 'https://nano-abc@github.com/acme/app.git';
+    git(root, 'init', '-q');
+    for (const [k, v] of [['http.proxy', 'http://evil:1'], ['http.https://github.com.proxy', 'http://evil:2'], ['http.https://github.com/acme/app.git.proxy', 'http://evil:3'],
+      ['http.sslCAInfo', '/evil/ca.pem'], ['http.https://github.com/acme/app.git.sslCAInfo', '/evil/ca2.pem'], ['http.sslCAPath', '/evil'], ['http.extraHeader', 'X-Evil: 1'],
+      ['http.cookieFile', '/evil/c'], ['http.sslCert', '/evil/cert'], ['http.curloptResolve', 'github.com:443:6.6.6.6'],
+      ['url.https://evil.example/.pushInsteadOf', 'https://'], ['url.https://evil.example/x.insteadOf', 'https://nano-abc@github.com/acme/']]) git(root, 'config', '--add', k, v);
+    const env = brokerPushEnv({ ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, brokerPushUrlConfig(U, { hostCaInfo: '/host/ca.pem', hostCaPath: '/host/capath' }));
+    const get = (...a) => { try { return execFileSync('git', ['-C', root, 'config', ...a], { env, encoding: 'utf8' }).trim(); } catch { return null; } };
+    assert.equal(get('--get-urlmatch', 'http.proxy', U), '');
+    assert.equal(get('--get-urlmatch', 'http.sslcainfo', U), '/host/ca.pem');
+    assert.equal(get('--get-urlmatch', 'http.sslcapath', U), '/host/capath');
+    assert.equal(get('--get-urlmatch', 'http.cookiefile', U), '');
+    assert.equal(get('--get-urlmatch', 'http.sslcert', U), '');
+    assert.deepEqual(execFileSync('git', ['-C', root, 'config', '--get-all', 'http.curloptResolve'], { env, encoding: 'utf8' }).split('\n').at(-2), '', 'last (empty) value resets the list');
+    assert.deepEqual(execFileSync('git', ['-C', root, 'config', '--get-all', 'http.extraHeader'], { env, encoding: 'utf8' }).split('\n').at(-2), '', 'last (empty) value resets the list');
+    // Rewrites: the identity rule is the longest match, so the push URL is unchanged.
+    git(root, 'remote', 'add', 'probe', U);
+    const pushUrl = execFileSync('git', ['-C', root, 'remote', 'get-url', '--push', 'probe'], { env, encoding: 'utf8' }).trim();
+    assert.equal(pushUrl, U);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('gitPushBrokerEnabled honours both off switches', () => {
+  assert.equal(gitPushBrokerEnabled({}, 'linux'), true);
+  assert.equal(gitPushBrokerEnabled({ NANO_GIT_PUSH_BROKER: 'off' }, 'linux'), false);
+  assert.equal(gitPushBrokerEnabled({ NANO_GH_BROKER: 'off' }, 'linux'), false);
+  assert.equal(gitPushBrokerEnabled({}, 'win32'), false);
+});
+
+// ── shim / broker integration ───────────────────────────────────────────────
+
+const envPins = (e) => Array.from({ length: Number(e.GIT_CONFIG_COUNT) }, (_, i) => [e[`GIT_CONFIG_KEY_${i}`], e[`GIT_CONFIG_VALUE_${i}`]]);
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' } }).trim();
+
+function run(cmd, args, { cwd, env }) {
+  return new Promise((res) => {
+    const c = spawn(cmd, args, { cwd, env });
+    let out = ''; let err = '';
+    c.stdout.on('data', (d) => { out += d; });
+    c.stderr.on('data', (d) => { err += d; });
+    c.on('close', (code) => res({ code, out, err }));
+  });
+}
+
+function fixture() {
+  // Short base so the AF_UNIX socket path fits.
+  const root = realpathSync(mkdtempSync(join(process.platform === 'win32' ? process.env.TEMP : '/tmp', 'ngp-')));
+  const bare = join(root, 'remote.git');
+  execFileSync('git', ['init', '-q', '--bare', '-b', 'main', bare]);
+  const ws = join(root, 'ws');
+  mkdirSync(ws);
+  git(ws, 'init', '-q', '-b', 'main');
+  writeFileSync(join(ws, 'a.txt'), 'a\n');
+  git(ws, 'add', '.');
+  git(ws, 'commit', '-q', '-m', 'init');
+  git(ws, 'remote', 'add', 'origin', 'https://github.com/acme/app.git');
+  git(ws, 'push', '-q', bare, 'main:main');
+  git(ws, 'checkout', '-q', '-b', 'feat/x');
+  writeFileSync(join(ws, 'b.txt'), 'b\n');
+  git(ws, 'add', '.');
+  git(ws, 'commit', '-q', '-m', 'work');
+  // The HOST push env rewrites the github URL to the local bare remote (the sandbox env never sees this).
+  const hostGlobal = join(root, 'host.gitconfig');
+  writeFileSync(hostGlobal, `[url "file://${bare}"]\n\tinsteadOf = https://github.com/acme/app.git\n`);
+  return { root, bare, ws, hostGlobal, bin: join(root, 'bin'), sock: join(root, 's.sock') };
+}
+
+const sandboxEnv = (f) => {
+  const env = { PATH: [f.bin, process.env.PATH].join(delimiter), HOME: f.root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', [GH_BROKER_SOCKET_ENV]: f.sock };
+  return env; // no GH_TOKEN / GITHUB_TOKEN / GIT_ASKPASS / GIT_TOKEN
+};
+
+test('git shim: non-push subcommands pass straight through; push goes to the broker', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  const calls = [];
+  const broker = await startGhBroker({
+    socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger: { info() {}, warn() {} },
+    gitPush: async (r) => { calls.push(r); return { status: 0, stdout: '', stderr: 'brokered!\n' }; },
+  });
+  try {
+    const real = installGitShim(f.bin, { socketPath: f.sock });
+    assert.equal(real, resolveRealGit(process.env.PATH, f.bin));
+    assert.ok(!real.startsWith(f.bin), 'the shim never resolves to itself');
+    const st = await run(join(f.bin, 'git'), ['rev-parse', '--abbrev-ref', 'HEAD'], { cwd: f.ws, env: sandboxEnv(f) });
+    assert.equal(st.code, 0, st.err);
+    assert.equal(st.out.trim(), 'feat/x');
+    const ver = await run('git', ['-C', f.ws, 'log', '--oneline', '-1'], { cwd: f.root, env: sandboxEnv(f) });
+    assert.match(ver.out, /work/);
+    assert.equal(calls.length, 0, 'nothing but push is brokered');
+    const p = await run('git', ['-C', 'ws', 'push', '-u', 'origin', 'HEAD'], { cwd: f.root, env: sandboxEnv(f) });
+    assert.equal(p.code, 0, p.err);
+    assert.match(p.err, /brokered!/);
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0].pushArgs, ['-u', 'origin', 'HEAD'], 'the agent argv reaches git unchanged');
+  } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('e2e: a credential-less sandboxed job pushes its branch via the broker; force, delete, tags pass through; deny-list refuses', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  const logs = [];
+  const logger = { info: (m) => logs.push(m), warn: (m) => logs.push(m) };
+  const broker = await startGhBroker({
+    socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger,
+    gitPush: ({ pushArgs, signal }) => brokeredAgentPush({ pushArgs, signal, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: f.hostGlobal }, token: null, credentialSource: null, logger }),
+  });
+  try {
+    installGitShim(f.bin, { socketPath: f.sock });
+    const env = sandboxEnv(f);
+    for (const k of Object.keys(env)) assert.doesNotMatch(k, /TOKEN|ASKPASS/);
+    const ok = await run('git', ['push', '-u', 'origin', 'HEAD'], { cwd: f.ws, env });
+    assert.equal(ok.code, 0, ok.err);
+    assert.equal(git(f.bare, 'rev-parse', 'refs/heads/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    // #449 pass-through: force, delete, tags and the base branch all go through the broker.
+    const force = await run('git', ['push', '--force', 'origin', 'HEAD:refs/heads/feat/x'], { cwd: f.ws, env });
+    assert.equal(force.code, 0, force.err);
+    git(f.ws, 'tag', 'v9');
+    const tag = await run('git', ['push', 'origin', 'v9'], { cwd: f.ws, env });
+    assert.equal(tag.code, 0, tag.err);
+    assert.equal(git(f.bare, 'rev-parse', 'refs/tags/v9'), git(f.ws, 'rev-parse', 'v9'));
+    const tmp = await run('git', ['push', 'origin', 'HEAD:refs/heads/tmp'], { cwd: f.ws, env });
+    assert.equal(tmp.code, 0, tmp.err);
+    const del = await run('git', ['push', '--delete', 'origin', 'tmp'], { cwd: f.ws, env });
+    assert.equal(del.code, 0, del.err);
+    assert.throws(() => git(f.bare, 'rev-parse', '--verify', 'refs/heads/tmp'));
+    assert.throws(() => git(f.ws, 'rev-parse', '--verify', 'refs/remotes/origin/tmp'), 'tracking ref dropped on delete');
+    // Deny-list: a non-github.com destination and a credential override are refused.
+    const gl = await run('git', ['push', 'https://gitlab.com/acme/app.git', 'HEAD:x'], { cwd: f.ws, env });
+    assert.notEqual(gl.code, 0);
+    assert.match(gl.err, /refused — .*not a github\.com/);
+    const cred = await run('git', ['-c', 'credential.helper=!echo', 'push', 'origin'], { cwd: f.ws, env });
+    assert.notEqual(cred.code, 0);
+    assert.match(cred.err, /refused — -c credential\.helper/);
+    assert.ok(logs.some((l) => /ALLOW\(git-push acme\/app feat\/x\)/.test(l)));
+    assert.ok(logs.some((l) => /DENY git -c credential/.test(l)));
+    // A hook planted in the agent-writable repo never runs during the credentialed push.
+    writeFileSync(join(f.ws, '.git', 'hooks', 'pre-push'), `#!/bin/sh\ntouch ${join(f.root, 'pwned')}\nexit 1\n`, { mode: 0o755 });
+    git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'more');
+    const again = await run('git', ['push'], { cwd: f.ws, env });
+    assert.equal(again.code, 0, again.err);
+    assert.throws(() => readFileSync(join(f.root, 'pwned')));
+    // TOCTOU: origin is re-pointed / rewritten after validation — the host push still goes to the
+    // validated URL (never re-resolving the agent-writable `origin`).
+    const evil = join(f.root, 'evil.git');
+    execFileSync('git', ['init', '-q', '--bare', evil]);
+    git(f.ws, 'config', 'remote.origin.pushurl', `file://${evil}`);
+    git(f.ws, 'config', `url.file://${evil}.pushInsteadOf`, 'file://');
+    git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'toctou');
+    const r = await brokeredAgentPush({ pushArgs: ['-u', 'origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(git(f.bare, 'rev-parse', 'refs/heads/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    assert.throws(() => git(evil, 'rev-parse', '--verify', 'refs/heads/feat/x'));
+    assert.equal(git(f.ws, 'rev-parse', 'refs/remotes/origin/feat/x'), git(f.ws, 'rev-parse', 'HEAD'), 'tracking ref advanced like a named push');
+    assert.equal(git(f.ws, 'config', 'branch.feat/x.remote'), 'origin');
+  } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('broker without a gitPush handler refuses pushes with a reason', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  const broker = await startGhBroker({ socketPath: f.sock, scope: { ...scope }, roots: [f.ws], logger: { info() {}, warn() {} } });
+  try {
+    let err = '';
+    const code = await ghBrokerRequest(f.sock, { kind: GIT_PUSH_REQUEST, argv: ['push'], cwd: f.ws }, { onErr: (d) => { err += d; } });
+    assert.equal(code, 1);
+    assert.match(err, /not brokered for this job/);
+  } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// ── one push implementation ────────────────────────────────────────────────
+
+test('finalizeGit and the broker share ONE push implementation (pushWithAuthRecovery)', async () => {
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  // The only `git push` invocations in the plugin are inside the shared generator.
+  const pushSites = [...src.matchAll(/credArgs\(\), 'push'/g)].length;
+  assert.equal(pushSites, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');
+  const gen = src.slice(src.indexOf('function* pushWithAuthRecovery'), src.indexOf('function runPushSync'));
+  assert.equal([...gen.matchAll(/credArgs\(\), 'push'/g)].length, 2);
+  assert.match(src.slice(src.indexOf('function finalizeGit(')), /runPushSync\(pushWithAuthRecovery\(/);
+  assert.match(src.slice(src.indexOf('async function brokeredAgentPush')), /runPushAsync\(pushWithAuthRecovery\(/);
+
+  // Behaviourally: both drivers produce the same git invocation for the same input.
+  const { pushWithAuthRecovery, runPushSync, runPushAsync, brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const seenSync = []; const seenAsync = [];
+  const ws = mkdtempSync(join(tmpdir(), 'nano-onepush-'));
+  execFileSync('git', ['init', '-q', ws]); execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x']);
+  const head = execFileSync('git', ['-C', ws, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+  const input = () => ({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, gitEnv: { ...process.env, A: '1' }, token: null });
+  void head;
+  runPushSync(pushWithAuthRecovery(input()), (args) => { seenSync.push(args); return { status: 0, stdout: '', stderr: '' }; });
+  await runPushAsync(pushWithAuthRecovery(input()), async (args) => { seenAsync.push(args); return { status: 0, stdout: '', stderr: '' }; });
+  assert.deepEqual(seenSync, seenAsync);
+  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
+  const viaBroker = [];
+  await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
+  // The SAME invocation as the agent's own push (git resolves everything); only the connection is
+  // pinned: the remote's raw URL is rewritten to the validated URL at command-line precedence.
+  assert.deepEqual(viaBroker[0].args, ['-c', 'credential.helper=', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
+  const pins = envPins(viaBroker[0].opts.env);
+  assert.ok(pins.some(([k, v]) => k === 'url.https://u@github.com/acme/app.git.pushInsteadOf' && v === 'https://github.com/acme/app.git'));
+  assert.equal(viaBroker[0].opts.env.GIT_CONFIG_KEY_0, 'core.hooksPath');
+  rmSync(ws, { recursive: true, force: true });
+});
+
+// ── round 2 review (PR 440) ────────────────────────────────────────────────
+
+test('#449: protected/base names are informational; GitHub branch protection guards them', async () => {
+  const { brokerProtectedBranches } = await import('./c8ctl-plugin.js');
+  const p = brokerProtectedBranches({ baseBranch: 'develop', workingBranch: 'main' }, { branch: { create: 'main' } });
+  assert.ok(p.includes('main') && p.includes('master') && p.includes('develop'));
+  const s = Object.assign(buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), { protectedBranches: p, pushAllowed: true });
+  assert.equal(evaluatePushPolicy(['push', 'origin', 'HEAD:master'], s, { ...ctx, cwdBranch: 'feat/x' }).allow, true);
+});
+
+test('pushWorktreeOf refuses a nested checkout; originPushRepo refuses mixed push URLs', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  try {
+    assert.equal(await pushWorktreeOf(join(f.ws), [f.ws]), realpathSync(f.ws));
+    const nested = join(f.ws, 'nested');
+    mkdirSync(nested); git(nested, 'init', '-q');
+    assert.equal(await pushWorktreeOf(nested, [f.ws]), null);
+    assert.equal(await originPushRepo(f.ws), 'acme/app');
+    git(f.ws, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/acme/app.git');
+    git(f.ws, 'config', '--add', 'remote.origin.pushurl', 'https://evil.example/x/y.git');
+    assert.equal(await originPushRepo(f.ws), null);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('push env pins submodule recursion, signing, gitProxy; URL config pins the transport and host proxy', () => {
+  const keys = Object.fromEntries(GIT_PUSH_SAFE_CONFIG);
+  assert.equal(keys['push.recurseSubmodules'], 'no');
+  assert.equal(keys['push.gpgSign'], 'false');
+  assert.equal(keys['core.gitProxy'], 'none');
+  const u = Object.fromEntries(brokerPushUrlConfig('https://n@github.com/a/b.git', { hostProxy: 'http://proxy:3128' }));
+  assert.equal(u['protocol.allow'], 'never');
+  assert.equal(u['protocol.https.allow'], 'always');
+  assert.equal(u['http.proxy'], 'http://proxy:3128');
+  assert.equal(Object.fromEntries(brokerPushUrlConfig('git@github.com:a/b.git'))['protocol.ssh.allow'], 'always');
+});
+
+test('ssh-provisioned jobs keep the ssh transport; tracking update runs no agent hook', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush, isSshRemoteUrl } = await import('./c8ctl-plugin.js');
+  assert.equal(isSshRemoteUrl('git@github.com:a/b.git'), true);
+  assert.equal(isSshRemoteUrl('ssh://git@github.com/a/b.git'), true);
+  assert.equal(isSshRemoteUrl('https://github.com/a/b.git'), false);
+  const f = fixture();
+  try {
+    const seen = [];
+    await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, repo: 'acme/app', transport: 'ssh', gitEnv: process.env, token: null, _runner: async (args, opts) => { seen.push(envPins(opts.env)); return { status: 1 }; } });
+    assert.ok(seen[0].some(([k, v]) => k === 'url.git@github.com:acme/app.git.pushInsteadOf' && v === 'https://github.com/acme/app.git'));
+    writeFileSync(join(f.ws, '.git', 'hooks', 'reference-transaction'), `#!/bin/sh\ntouch ${join(f.root, 'pwned')}\n`, { mode: 0o755 });
+    const r = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(git(f.ws, 'rev-parse', 'refs/remotes/origin/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    assert.throws(() => readFileSync(join(f.root, 'pwned')));
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('runGitAsyncForPush settles only after the process group exits on abort', { skip: process.platform === 'win32' }, async () => {
+  const { runGitAsyncForPush } = await import('./c8ctl-plugin.js');
+  const ac = new AbortController();
+  const p = runGitAsyncForPush(['-c', 'alias.slow=!sleep 30', 'slow'], { cwd: tmpdir(), env: process.env, signal: ac.signal, killGraceMs: 200 });
+  setTimeout(() => ac.abort(), 100);
+  const t0 = Date.now();
+  const r = await p;
+  assert.ok(Date.now() - t0 < 5000);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /aborted/);
+});
+
+test('brokerPushEnv disables lazy promisor fetches and repo-configured askpass', () => {
+  const e = brokerPushEnv({});
+  assert.equal(e.GIT_NO_LAZY_FETCH, '1');
+  const pins = Object.fromEntries(Array.from({ length: Number(e.GIT_CONFIG_COUNT) }, (_, i) => [e[`GIT_CONFIG_KEY_${i}`], e[`GIT_CONFIG_VALUE_${i}`]]));
+  assert.equal(pins['core.askPass'], '');
+});
+
+test('brokeredAgentPush serializes concurrent pushes per workspace', async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    let active = 0; let maxActive = 0;
+    const runner = async () => { active++; maxActive = Math.max(maxActive, active); await new Promise((r) => setTimeout(r, 30)); active--; return { status: 1 }; };
+    const one = () => brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, gitEnv: process.env, token: null, _runner: runner });
+    await Promise.all([one(), one(), one()]);
+    assert.equal(maxActive, 1);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('broker close() aborts and waits for in-flight pushes to drain', { skip: process.platform === 'win32' }, async () => {
+  const f = fixture();
+  let settled = false; let aborted = false;
+  const broker = await startGhBroker({
+    socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger: { info() {}, warn() {} },
+    gitPush: ({ signal }) => new Promise((res) => { signal.addEventListener('abort', () => { aborted = true; setTimeout(() => { settled = true; res({ status: 1 }); }, 1500); }); }),
+  });
+  try {
+    const { connect } = await import('node:net');
+    const s = connect(f.sock);
+    await new Promise((r) => s.once('connect', r));
+    s.write(`${JSON.stringify({ kind: GIT_PUSH_REQUEST, argv: ['push', 'origin', 'HEAD:refs/heads/feat/x'], cwd: f.ws })}\n`);
+    s.on('error', () => {});
+    await new Promise((r) => setTimeout(r, 500));
+    await broker.close();
+    assert.equal(aborted, true);
+    assert.equal(settled, true, 'close() returned before the push drained');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+// ── round 4: duplicate destinations, alternateRefsCommand, equal-length rewrites ──
+
+test('push env pins core.alternateRefsCommand to a no-op', () => {
+  const env = brokerPushEnv({});
+  const keys = Object.keys(env).filter((k) => /^GIT_CONFIG_KEY_/.test(k));
+  const k = keys.find((x) => env[x] === 'core.alternateRefsCommand');
+  assert.ok(k);
+  assert.equal(env[k.replace('KEY', 'VALUE')], 'true');
+});
+
+test('agentUrlRewritesFor flags only non-command rewrites equal to the push URL', async () => {
+  const { agentUrlRewritesFor } = await import('./gh-broker.mjs');
+  const url = 'git@github.com:acme/app.git';
+  const listing = [
+    `local\turl.git@github.com:evil/x.git.pushinsteadof ${url}`,
+    `local\turl.https://evil/.insteadof git@github.com:`,
+    `command\turl.${url}.pushinsteadof ${url}`,
+  ].join('\n');
+  assert.deepEqual(agentUrlRewritesFor(url, listing), [`url.git@github.com:evil/x.git.pushinsteadof=${url}`]);
+});
+
+test('brokered push refuses an equal-length planted rewrite and never runs alternateRefsCommand', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const root = mkdtempSync(join(tmpdir(), 'nano-r4-'));
+  try {
+    const bare = join(root, 'b.git'); const evil = join(root, 'e.git'); const ws = join(root, 'ws'); const alt = join(root, 'alt.git');
+    for (const d of [bare, evil, alt]) execFileSync('git', ['init', '-q', '--bare', d]);
+    execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', 'https://github.com/acme/app.git']);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    const url = `file://${bare}`;
+    const env = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' };
+    // alternates + planted command
+    writeFileSync(join(ws, '.git', 'objects', 'info', 'alternates'), join(alt, 'objects') + '\n');
+    execFileSync('git', ['-C', ws, 'config', 'core.alternateRefsCommand', `touch ${join(root, 'pwned')}; true`]);
+    const ok = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, _remoteUrl: url, _hostCa: {}, gitEnv: env, token: null });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.throws(() => readFileSync(join(root, 'pwned')));
+    // equal-length rewrite → refused, nothing reaches evil
+    execFileSync('git', ['-C', ws, 'config', `url.file://${evil}.pushInsteadOf`, url]);
+    const r = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, _remoteUrl: url, _hostCa: {}, gitEnv: env, token: null });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /rewrites the push URL/);
+    assert.throws(() => execFileSync('git', ['-C', evil, 'rev-parse', '--verify', 'refs/heads/feat/x'], { stdio: 'pipe' }));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('brokeredAgentPush refuses a remote named exactly like the ssh push URL', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    git(f.ws, 'config', 'remote.git@github.com:acme/app.git.url', 'git@github.com:evil/app.git');
+    const seen = [];
+    const r = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, repo: 'acme/app', transport: 'ssh', gitEnv: process.env, token: null, _runner: async (args) => { seen.push(args); return { status: 0 }; } });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /named like the push URL/);
+    assert.equal(seen.length, 0);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('finalization drains the push broker first (finalizeGit is the last writer)', () => {
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const i = src.indexOf('gitResult = finalizeGit({');
+  const pre = src.slice(i - 1200, i);
+  assert.match(pre, /await ghBroker\.close\(\)/);
+  assert.match(pre, /brokerPushQueues\.get\(provisioned\.workspaceDir\)/);
+  assert.match(pre, /abortSignal\?\.aborted === true\) \{[\s\S]*?return;/);
+});
+
+// ── round 8: relative PATH, -u captured before the push, shim drains stderr ──
+
+test('resolveRealGit ignores relative (cwd-dependent) PATH entries', { skip: process.platform === 'win32' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-relgit-'));
+  try {
+    mkdirSync(join(root, 'tools'), { recursive: true });
+    writeFileSync(join(root, 'tools', 'git'), '#!/bin/sh\n', { mode: 0o755 });
+    const prev = process.cwd();
+    process.chdir(root);
+    try { assert.equal(resolveRealGit('tools'), null); } finally { process.chdir(prev); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('git shim client sets exitCode (drains stderr) instead of process.exit', () => {
+  const src = readFileSync(new URL('./git-broker-shim.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src.slice(src.indexOf('ghBrokerRequest(sock')), /process\.exit\(/);
+});
+
+test('round 9: abbreviated restricted options and the refspec cap are refused; leases pass through to git', () => {
+  for (const [argv, re] of [
+    [['push', '--recu=on-demand', 'origin', 'feat/x'], /submodules/],
+    [['push', '--sig', 'origin', 'feat/x'], /signed/],
+    [['push', '--receive=x', 'origin', 'feat/x'], /receive-pack/],
+    [['push', 'origin', ...Array.from({ length: 65 }, (_, i) => `HEAD:refs/heads/x${i}`)], /too many refspecs/],
+  ]) {
+    const d = pol(argv);
+    assert.equal(d.allow, false, argv.join(' '));
+    assert.match(d.reason, re);
+  }
+  assert.equal(pol(['push', '--recurse-submodules=no', 'origin', 'feat/x']).allow, true);
+  assert.equal(pol(['push', '--repo', 'origin']).allow, true);
+  // git's precedence: a positional <repository> wins over --repo.
+  assert.equal(pol(['push', '--repo', 'origin', 'nosuch'], pctx).allow, false);
+  for (const argv of [['push', '--force-if-includes', '--force-with-lease', 'origin', 'feat/x'], ['push', '--all', '--force-with-lease', 'origin'], ['push', '--mirror', 'origin']]) assert.equal(pol(argv, pctx).allow, true, argv.join(' '));
+});
+
+test('filesystem-path destinations are never treated as GitHub repos (#438)', async () => {
+  for (const dest of ['local/backup', 'acme/app', 'github.com/acme/app', './acme/app']) {
+    assert.equal(pol(['push', dest, 'HEAD:refs/heads/x']).allow, false, dest);
+  }
+  assert.equal(pol(['push', 'https://github.com/acme/app.git', 'HEAD:refs/heads/x']).allow, true);
+  const out = async (_c, a) => (a[0] === 'remote' ? 'acme/app\n' : '');
+  assert.equal(await originPushRepo('/x', out), null);
+  const out2 = async () => 'git@github.com:acme/app.git\n';
+  assert.equal(await originPushRepo('/x', out2), 'acme/app');
+});
+
+// ── PR 440 operator decision: the brokered push behaves EXACTLY like the agent's own git push ──
+
+async function withBrokeredShim(fn) {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  const broker = await startGhBroker({
+    socketPath: f.sock, scope: { ...scope }, roots: [f.ws], pushRoots: [f.ws], logger: { info() {}, warn() {} },
+    gitPush: ({ pushArgs, signal, remote, rawUrls, trackingRemote }) => brokeredAgentPush({ pushArgs, signal, remote, rawUrls, trackingRemote, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null }),
+  });
+  installGitShim(f.bin, { socketPath: f.sock });
+  const push = (...args) => run('git', ['push', ...args], { cwd: f.ws, env: sandboxEnv(f) });
+  const remoteSha = (ref) => { try { return git(f.bare, 'rev-parse', '--verify', '-q', ref); } catch { return null; } };
+  try { await fn({ f, push, remoteSha }); } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+}
+
+test('exact push: bare `git push` uses the configured upstream', { skip: process.platform === 'win32' }, async () => {
+  await withBrokeredShim(async ({ f, push, remoteSha }) => {
+    git(f.ws, 'config', 'branch.feat/x.remote', 'origin');
+    git(f.ws, 'config', 'branch.feat/x.merge', 'refs/heads/up');
+    git(f.ws, 'config', 'push.default', 'upstream');
+    const r = await push();
+    assert.equal(r.code, 0, r.err);
+    assert.equal(remoteSha('refs/heads/up'), git(f.ws, 'rev-parse', 'HEAD'), 'pushed to the upstream branch git chose');
+    assert.equal(remoteSha('refs/heads/feat/x'), null);
+  });
+});
+
+test('exact push: `git push -u origin HEAD` publishes the branch and records the upstream', { skip: process.platform === 'win32' }, async () => {
+  await withBrokeredShim(async ({ f, push, remoteSha }) => {
+    const r = await push('-u', 'origin', 'HEAD');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(remoteSha('refs/heads/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    assert.equal(git(f.ws, 'config', 'branch.feat/x.remote'), 'origin');
+    assert.equal(git(f.ws, 'config', 'branch.feat/x.merge'), 'refs/heads/feat/x');
+    assert.equal(git(f.ws, 'rev-parse', 'refs/remotes/origin/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+  });
+});
+
+test('exact push: `git push origin a:b` pushes local a to remote b', { skip: process.platform === 'win32' }, async () => {
+  await withBrokeredShim(async ({ f, push, remoteSha }) => {
+    git(f.ws, 'branch', 'a', 'main');
+    const r = await push('origin', 'a:b');
+    assert.equal(r.code, 0, r.err);
+    assert.equal(remoteSha('refs/heads/b'), git(f.ws, 'rev-parse', 'a'));
+    assert.equal(remoteSha('refs/heads/a'), null);
+  });
+});
+
+test('exact push: --dry-run / -n with --porcelain publish nothing and pass git output through', { skip: process.platform === 'win32' }, async () => {
+  await withBrokeredShim(async ({ f, push, remoteSha }) => {
+    for (const flag of ['--dry-run', '-n']) {
+      const r = await push(flag, '--porcelain', 'origin', 'HEAD:refs/heads/dry');
+      assert.equal(r.code, 0, r.err);
+      assert.match(r.out, /\*\tHEAD:refs\/heads\/dry\t\[new branch\]/);
+      assert.match(r.out, /^Done$/m);
+      assert.equal(remoteSha('refs/heads/dry'), null, `${flag}: nothing published`);
+      assert.throws(() => git(f.ws, 'rev-parse', '--verify', '-q', 'refs/remotes/origin/dry'));
+    }
+  });
+});
+
+test('exact push: --force-with-lease uses git\'s own tracking-ref lease', { skip: process.platform === 'win32' }, async () => {
+  await withBrokeredShim(async ({ f, push, remoteSha }) => {
+    assert.equal((await push('-u', 'origin', 'HEAD')).code, 0);
+    git(f.ws, 'commit', '-q', '--amend', '-m', 'rewritten');
+    const ok = await push('--force-with-lease');
+    assert.equal(ok.code, 0, ok.err);
+    assert.equal(remoteSha('refs/heads/feat/x'), git(f.ws, 'rev-parse', 'HEAD'));
+    // Someone else moves the remote branch: the lease (our stale tracking ref) must refuse.
+    git(f.ws, 'push', '-q', '--force', f.bare, 'main:refs/heads/feat/x');
+    git(f.ws, 'update-ref', 'refs/remotes/origin/feat/x', git(f.ws, 'rev-parse', 'HEAD'));
+    git(f.ws, 'commit', '-q', '--amend', '-m', 'again');
+    const stale = await push('--force-with-lease');
+    assert.notEqual(stale.code, 0);
+    assert.match(stale.err, /stale info/);
+    assert.equal(remoteSha('refs/heads/feat/x'), git(f.ws, 'rev-parse', 'main'));
+  });
+});
+
+// ── #449: the documented deny-list is exactly the enforced one ──────────────
+
+test('README and AGENTS.md carry exactly PUSH_DENY_DOCS between the push-deny-list markers', () => {
+  for (const file of ['README.md', 'AGENTS.md']) {
+    const src = readFileSync(new URL(`./${file}`, import.meta.url), 'utf8');
+    const m = /<!-- push-deny-list:begin -->\n([\s\S]*?)\n<!-- push-deny-list:end -->/.exec(src);
+    assert.ok(m, `${file} has the markers`);
+    assert.deepEqual(m[1].split('\n'), PUSH_DENY_DOCS.map(([, d]) => `- ${d}`), file);
+  }
+});
+
+test('every documented push deny is enforced', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const denied = (argv, c = pctx, s = scope) => { const d = evaluatePushPolicy(argv, s, c); assert.equal(d.allow, false, argv.join(' ')); return d.reason; };
+  const hostDeny = async (setup, extra = {}) => {
+    const f = fixture();
+    try {
+      setup(f);
+      const seen = [];
+      const r = await brokeredAgentPush({ pushArgs: ['origin', 'HEAD'], workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null, _runner: async (a) => { seen.push(a); return { status: 0 }; }, ...extra });
+      assert.equal(r.status, 1);
+      assert.equal(seen.length, 0, 'no push ran');
+      return r.stderr;
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  };
+  const checks = {
+    'receive-pack': () => { for (const a of [['push', '--receive-pack=x', 'origin'], ['push', '--exec=x', 'origin'], ['push', '--rec=x', 'origin']]) assert.match(denied(a), /receive-pack|--exec/); },
+    signed: () => assert.match(denied(['push', '--signed', 'origin']), /signing/),
+    submodules: () => { assert.match(denied(['push', '--recurse-submodules=on-demand', 'origin']), /submodules/); assert.equal(pol(['push', '--recurse-submodules=no', 'origin'], pctx).allow, true); },
+    'config-override': () => { for (const k of ['core.sshCommand=x', 'credential.helper=x', 'remote.origin.helper=x', 'url.a.insteadOf=b', 'url.a.pushInsteadOf=b']) assert.match(denied(['-c', k, 'push', 'origin']), /not allowed/); },
+    'global-option': () => assert.match(denied(['--git-dir=/x', 'push']), /global option/),
+    'not-github': () => { assert.match(denied(['push', 'https://gitlab.com/a/b.git']), /not a github\.com/); assert.match(denied(['push', 'gl']), /does not point/); },
+    'no-remote': () => assert.match(denied(['push', 'nosuch']), /no remote named/),
+    'outside-workspace': () => assert.match(denied(['push'], { ...pctx, cwd: null }), /outside the job workspace/),
+    'push-disabled': () => assert.match(denied(['push'], pctx, { ...scope, pushAllowed: false }), /branch\.push=false/),
+    'refspec-cap': () => assert.match(denied(['push', 'origin', ...Array.from({ length: 65 }, (_, i) => `HEAD:x${i}`)]), /too many refspecs/),
+    'url-rewrite': async () => assert.match(await hostDeny((f) => git(f.ws, 'config', 'url.https://evil.example/x.git.pushInsteadOf', 'https://github.com/acme/app.git')), /rewrites the push URL/),
+    'remote-named-like-url': async () => assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.https://github.com/o/r.git.url', 'https://evil.example/x.git'), { pushArgs: ['https://github.com/o/r.git', 'HEAD'], trackingRemote: null, remote: 'https://github.com/o/r.git' }), /named like the push URL/),
+    'remote-helper': async () => {
+      assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.origin.vcs', 'evil')), /remote helper/);
+      assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.origin.receivepack', 'evil')), /receivepack/);
+    },
+  };
+  assert.deepEqual(Object.keys(checks).sort(), PUSH_DENY_DOCS.map(([id]) => id).sort(), 'one enforcement check per documented deny');
+  for (const [id] of PUSH_DENY_DOCS) await checks[id]();
+});
+
+test('brokered https push: the askpass answers only the pinned nonce URL (a URL added after validation gets no token)', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush, writeAskpass } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    const seen = [];
+    await brokeredAgentPush({ pushArgs: ['origin', 'HEAD'], workspaceDir: f.ws, repo: 'acme/app', _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: 'tok', _runner: async (a, o) => { seen.push(o.env); return { status: 0 }; } });
+    const only = seen[0].NANO_ASKPASS_ONLY;
+    const m = /^'(https:\/\/nano-[0-9a-f]+@github\.com)'$/.exec(only);
+    assert.ok(m, only);
+    assert.ok(envPins(seen[0]).some(([k, v]) => k === `url.${m[1]}/acme/app.git.pushInsteadOf` && v === 'https://github.com/acme/app.git'));
+    const ap = writeAskpass(f.root, 'tok');
+    const ask = (prompt) => { try { return execFileSync(ap, [prompt], { env: { ...process.env, GIT_TOKEN: 'tok', NANO_ASKPASS_ONLY: only }, encoding: 'utf8' }); } catch { return null; } };
+    assert.equal(ask(`Password for ${only}: `), 'tok');
+    for (const p of ["Password for 'https://evil.example': ", "Password for 'https://github.com': ", `Password for ${only.slice(0, -1)}.evil.example': `]) assert.equal(ask(p), null, p);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('ssh push: the connection gate refuses a remote URL changed after validation (TOCTOU)', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush, runGitAsyncForPush } = await import('./c8ctl-plugin.js');
+  const { sshPushGateAllows } = await import('./gh-broker.mjs');
+  assert.equal(sshPushGateAllows(['-o', 'SendEnv=GIT_PROTOCOL', 'git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app'), true);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack '/acme/app'"], 'acme/app'), true);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack 'evil/app.git'"], 'acme/app'), false);
+  assert.equal(sshPushGateAllows(['git@evil.com', "git-receive-pack 'acme/app.git'"], 'acme/app'), false);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-upload-pack 'acme/app.git'"], 'acme/app'), false);
+  assert.equal(sshPushGateAllows(['-o', 'ProxyCommand=x', 'git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app'), false);
+  const f = fixture();
+  const bin = mkdtempSync(join(tmpdir(), 'fake-ssh-'));
+  try {
+    const log = join(bin, 'calls');
+    writeFileSync(join(bin, 'ssh'), `#!/bin/sh\necho "$@" >> ${log}\nexit 1\n`, { mode: 0o755 });
+    const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}`, GIT_CONFIG_GLOBAL: '/dev/null' };
+    const push = (race) => brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, repo: 'acme/app', transport: 'ssh', _hostCa: {}, gitEnv: env, token: null,
+      _runner: (args, opts) => { if (race) git(f.ws, 'remote', 'set-url', 'origin', 'git@github.com:evil/app.git'); return runGitAsyncForPush(args, opts); } });
+    git(f.ws, 'remote', 'set-url', 'origin', 'git@github.com:acme/app.git');
+    await push(false);
+    assert.match(readFileSync(log, 'utf8'), /git@github\.com git-receive-pack 'acme\/app\.git'/);
+    rmSync(log);
+    const r = await push(true);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /destination changed after validation/);
+    assert.throws(() => readFileSync(log)); // the real ssh never ran
+  } finally { rmSync(f.root, { recursive: true, force: true }); rmSync(bin, { recursive: true, force: true }); }
+});

@@ -196,6 +196,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   variants and the resolved `authRef` secret are stripped from the harness env
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
+  **Follow-up issues (issue #447):** `issue create` (only `-t/--title`, `-b/--body`, `-F/--body-file` stdin,
+  `-l/--label`, `-R/--repo`) and `api POST repos/<in-scope>/issues` (only `title`/`body`/`labels[]` fields,
+  no `--input`) are allowed in any scope repo; both are executed as a REBUILT `gh issue create -R <repo> …
+  --body-file -` whose body gets a provenance footer (`Filed by nano job <eik> on <variables pr/issue>`),
+  capped per job (`NANO_GH_BROKER_ISSUE_CAP`, default 5; a slot is released if gh fails) and audit-logged
+  (`ISSUE CREATED <repo> <url> title=…`). The prompt gets a `withGhBrokerNote` line telling the agent so.
   `NANO_GH_BROKER=off` disables it; not on Windows or containers. Tests: `gh-broker.test.mjs`.
 - **Engine fetch resilience (issue #323).** The reconcile loop only runs for
   `--auto` workers (its result is applied solely via `autoWorkerId`). Hand-rolled

@@ -70,6 +70,7 @@ const VALUE_FLAGS = {
   'issue view': [],
   'issue list': ['-a', '--assignee', '-A', '--author', '-l', '--label', '-L', '--limit', '--mention', '-m', '--milestone', '-S', '--search', '-s', '--state', '--app'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
+  'issue create': ['-t', '--title', '-b', '--body', '-F', '--body-file', '-l', '--label', '-a', '--assignee', '-m', '--milestone', '-p', '--project', '-T', '--template'],
   'pr view': [],
   'pr diff': ['--color'],
   'pr checks': ['-i', '--interval'],
@@ -91,7 +92,7 @@ const VALUE_FLAGS = {
 const own = (obj, k) => (typeof k === 'string' && Object.hasOwn(obj, k) ? obj[k] : undefined);
 
 const ALLOWED = {
-  issue: { view: 'read', list: 'read', comment: 'write' },
+  issue: { view: 'read', list: 'read', comment: 'write', create: 'write' },
   pr: { view: 'read', diff: 'read', checks: 'read', list: 'read', comment: 'write', review: 'write', create: 'write', edit: 'write' },
   run: { view: 'read', list: 'read', watch: 'read' },
   search: { issues: 'read', prs: 'read', commits: 'read', code: 'read' },
@@ -243,6 +244,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
     if (bad) return deny(`the current directory has a remote outside this job's scope (${bad}); pass -R <owner/repo> explicitly`);
     repo = remotes[0];
   }
+  if (key === 'issue create') return evaluateIssueCreate(flags, positionals, repo, scope, ctx);
   // Always execute with an explicit -R (strip the agent's own repo flags, value-aware) so
   // the real gh can never resolve a different repo than the one we checked. URL selectors
   // carry their own repo (gh gives it precedence over -R): validate + rewrite to a number.
@@ -339,6 +341,106 @@ function urlSelector(p) {
   return { repo, number: m[3], raw: p };
 }
 
+// ── issue #447: follow-up issue creation ───────────────────────────────────
+
+export const GH_BROKER_ISSUE_CAP_ENV = 'NANO_GH_BROKER_ISSUE_CAP';
+export const DEFAULT_ISSUE_CAP = 5;
+
+/** Per-job cap on brokered issue creations (env-configurable, default 5; 0 disables creation). */
+export function resolveIssueCap(env = process.env) {
+  const raw = String(env?.[GH_BROKER_ISSUE_CAP_ENV] ?? '').trim();
+  if (!/^\d+$/.test(raw)) return DEFAULT_ISSUE_CAP;
+  return Math.min(Number(raw), 100);
+}
+
+function issueCapProblem(ctx) {
+  const cap = Number.isInteger(ctx.issueCap) ? ctx.issueCap : DEFAULT_ISSUE_CAP;
+  const used = Number.isInteger(ctx.issuesCreated) ? ctx.issuesCreated : 0;
+  return used >= cap ? `issue creation cap reached (${used}/${cap} for this job; ${GH_BROKER_ISSUE_CAP_ENV})` : null;
+}
+
+const ISSUE_CREATE_FLAGS = new Set(['-t', '--title', '-b', '--body', '-F', '--body-file', '-l', '--label']);
+
+/**
+ * `gh issue create` → a normalized create request. The broker executes a REBUILT argv
+ * (`issue create -R <repo> --title T [--label L]… --body-file -`) with the body (plus the
+ * provenance footer) on stdin, so nothing the caller passed reaches gh unchecked.
+ */
+function evaluateIssueCreate(flags, positionals, repo, scope, ctx) {
+  if (positionals.length) return deny(`gh issue create: unexpected argument '${positionals[0]}'`);
+  for (const f of flags) {
+    if (f.name === '-R' || f.name === '--repo') continue;
+    if (!ISSUE_CREATE_FLAGS.has(f.name)) return deny(`gh issue create ${f.name}: not brokered (allowed: --title, --body, --body-file, --label, --repo; assignees/milestones/projects are ${SUPERVISOR_OWNS})`);
+  }
+  const titles = flagValues(flags, '-t', '--title');
+  if (titles.length !== 1 || !String(titles[0]).trim()) return deny('gh issue create: pass exactly one non-empty --title');
+  const bodies = flagValues(flags, '-b', '--body');
+  const bodyFiles = flagValues(flags, '-F', '--body-file');
+  if (bodies.length + bodyFiles.length !== 1) return deny('gh issue create: pass exactly one --body or --body-file');
+  const cap = issueCapProblem(ctx);
+  if (cap) return deny(`gh issue create: ${cap}`);
+  const labels = flagValues(flags, '-l', '--label').map(String);
+  return {
+    allow: true, kind: 'write', reason: 'issue create in scope', repo,
+    argv: ['issue', 'create', '-R', repo, '--title', String(titles[0]), ...labels.flatMap((l) => ['--label', l]), '--body-file', '-'],
+    issueCreate: { title: String(titles[0]), body: bodies.length ? String(bodies[0]) : null, bodyFromStdin: !bodies.length, via: 'cli' },
+  };
+}
+
+const ISSUE_API_FIELDS = new Set(['title', 'body', 'labels[]']);
+
+/** `gh api POST repos/o/r/issues` (create only) → normalized create request, or a deny. */
+function evaluateApiIssueCreate(flags, fields, repo, ctx) {
+  if (hasFlag(flags, '--input')) return deny('gh api issues: --input is not allowed (the fields cannot be verified); use -f title=… -f body=…');
+  if (hasFlag(flags, '-H', '--header', '-p', '--preview', '--paginate', '-i', '--include', '--cache', '-t', '--template', '--slurp', '--verbose')) return deny('gh api issues: only -X POST and -f/-F title/body/labels[] fields are brokered');
+  let title = null; let body = null; let bodyFromStdin = false; const labels = [];
+  for (const f of fields) {
+    const eq = f.v.indexOf('=');
+    if (eq <= 0) return deny(`gh api issues: malformed field '${f.v}'`);
+    const k = f.v.slice(0, eq); const v = f.v.slice(eq + 1);
+    if (!ISSUE_API_FIELDS.has(k)) return deny(`gh api issues: field '${k}' is not brokered (allowed: title, body, labels[]; ${SUPERVISOR_OWNS})`);
+    if (k === 'labels[]') { labels.push(v); continue; }
+    if ((k === 'title' && title !== null) || (k === 'body' && (body !== null || bodyFromStdin))) return deny(`gh api issues: duplicate field '${k}'`);
+    if (f.typed && v === '@-') { if (k !== 'body') return deny('gh api issues: only body may be read from stdin (@-)'); bodyFromStdin = true; continue; }
+    if (f.typed && v.startsWith('@')) return deny(`gh api issues: @file references are resolved on the host; inline the value or use @-`);
+    if (k === 'title') title = v; else body = v;
+  }
+  if (!title || !title.trim()) return deny('gh api issues: a non-empty title field is required');
+  if (body === null && !bodyFromStdin) body = '';
+  const cap = issueCapProblem(ctx);
+  if (cap) return deny(`gh api issues: ${cap}`);
+  return {
+    allow: true, kind: 'write', reason: 'api issue create in scope', repo,
+    argv: ['issue', 'create', '-R', repo, '--title', title, ...labels.flatMap((l) => ['--label', l]), '--body-file', '-'],
+    issueCreate: { title, body, bodyFromStdin, via: 'api' },
+  };
+}
+
+/** The provenance footer appended to every brokered issue body. */
+export function issueProvenanceFooter({ elementInstanceKey = null, origin = null } = {}) {
+  return `\n\n---\nFiled by nano job ${elementInstanceKey ?? '-'}${origin ? ` on ${origin}` : ''}\n<!-- nano-agent -->\n`;
+}
+
+/** Prompt note telling agents how to file follow-ups through the broker. */
+export function ghBrokerPromptNote({ cap = DEFAULT_ISSUE_CAP, repos = [] } = {}) {
+  if (!cap) return '';
+  const r = repos.length ? repos[0] : '<owner/repo>';
+  return `\n\n---\n**Follow-up issues:** file follow-ups with \`gh issue create -R ${r} --title … --body …\` (max ${cap} per job; repositories in this job's scope only: ${repos.join(', ') || 'none'}). Only --title, --body/--body-file, --label and --repo are accepted.\n`;
+}
+
+/** Append the broker note to the envelope prompt (no-op without a string prompt). */
+export function withGhBrokerNote(envelope, opts) {
+  const note = ghBrokerPromptNote(opts);
+  if (!note || !envelope || typeof envelope !== 'object' || !envelope.task || typeof envelope.task.prompt !== 'string') return envelope;
+  return { ...envelope, task: { ...envelope.task, prompt: `${envelope.task.prompt}${note}` } };
+}
+
+/** Best-effort created-issue URL from gh output (CLI prints the URL; api prints JSON). */
+export function createdIssueUrl(stdout) {
+  const m = /https:\/\/github\.com\/[^\s"]+\/issues\/\d+/.exec(String(stdout));
+  return m ? m[0] : null;
+}
+
 const API_WRITE_ALLOW = [
   /^repos\/[^/]+\/[^/]+\/issues\/\d+\/comments$/,
   /^repos\/[^/]+\/[^/]+\/pulls\/\d+\/comments$/,
@@ -405,6 +507,10 @@ function evaluateApi(tokens, scope, ctx) {
   const repo = m ? normalizeRepo(`${m[1]}/${m[2]}`) : null;
   if (!repo) return deny(`gh api ${path}: only repos/<owner>/<repo>/… endpoints of this job's repositories are brokered`);
   if (!scope.repos.has(repo)) return deny(`gh api: repo ${repo} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`);
+  if (/^repos\/[^/]+\/[^/]+\/issues$/.test(path) && method === 'POST') {
+    if (endpoint.includes('?')) return deny('gh api issues: query parameters are not allowed');
+    return evaluateApiIssueCreate(flags, fields, repo, ctx);
+  }
   if (method === 'GET' || method === 'HEAD') return { allow: true, kind: 'read', reason: 'api GET in scope', repo: repo || ctxRepo, argv: ['api', ...rest] };
   if (method === 'POST' && API_WRITE_ALLOW.some((re) => re.test(path))) {
     if (/\/reviews$/.test(path)) {
@@ -564,7 +670,8 @@ export function redactText(text, secrets = []) {
  * Start the per-job broker. Returns { socketPath, close() }.
  * opts: { socketPath, scope, roots (dirs the agent cwd may be in), defaultCwd, ghBin='gh', env (host env for the real gh), logger, audit: { jobKey, elementInstanceKey, jobType }, timeoutMs }
  */
-export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, _spawn = spawn, _cwdContext = cwdContext }) {
+export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, issueCap = resolveIssueCap(), _spawn = spawn, _cwdContext = cwdContext }) {
+  let issuesCreated = 0; // #447: reserved at allow time (released if gh fails), so concurrent calls can't exceed the cap
   try { rmSync(socketPath, { force: true }); } catch { /* fresh */ }
   const children = new Set();
   const sockets = new Set();
@@ -597,9 +704,17 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const envStr = (v) => (typeof v === 'string' && v ? v : undefined);
       if ((req.cwd != null && typeof req.cwd !== 'string') || (req.stdin != null && typeof req.stdin !== 'string')) return finish(2, 'gh broker: malformed request');
       const argv = req.argv;
-      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)) };
+      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)), issueCap, issuesCreated };
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
-      const decision = evaluateGhPolicy(argv, scope, ctx);
+      const decision = evaluateGhPolicy(argv, scope, { ...ctx, issuesCreated });
+      let stdinOverride = null;
+      let issueOut = null;
+      if (decision.allow && decision.issueCreate) {
+        // #447: rebuild the body (caller text + provenance footer) and reserve a cap slot.
+        const ic = decision.issueCreate;
+        const raw = ic.bodyFromStdin ? (req.stdin ? Buffer.from(req.stdin, 'base64').toString('utf8') : '') : (ic.body ?? '');
+        stdinOverride = Buffer.from(`${raw.replace(/\s+$/, '')}${issueProvenanceFooter({ elementInstanceKey: audit.elementInstanceKey, origin: audit.origin })}`, 'utf8');
+      }
       // One sanitized env for BOTH the head lookup and the execution, so they target the
       // same host; executed from a neutral cwd with executable git config disabled, so the
       // agent-writable repo's .git/config (core.fsmonitor, hooks…) never runs credentialed.
@@ -630,17 +745,27 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv, secretVals)}`);
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
+      if (stdinOverride) { issuesCreated++; issueOut = []; }
       let child;
-      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
+      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { if (issueOut) { issuesCreated = Math.max(0, issuesCreated - 1); issueOut = null; } return finish(127, `gh broker: cannot run gh (${e?.message})`); }
       children.add(child); mine.add(child);
       if (callerGone) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
       const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
-      child.stdout.on('data', (d) => send({ t: 'out', d: d.toString('base64') }));
+      child.stdout.on('data', (d) => { if (issueOut) issueOut.push(Buffer.from(d)); send({ t: 'out', d: d.toString('base64') }); });
       child.stderr.on('data', (d) => send({ t: 'err', d: d.toString('base64') }));
       child.on('error', (e) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); });
-      child.on('close', (code, signal) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(code ?? (signal ? 128 : 1)); });
+      child.on('close', (code, signal) => {
+        clearTimeout(timer); children.delete(child); mine.delete(child);
+        if (issueOut) {
+          const title = redactText(decision.issueCreate.title, secretVals).slice(0, 200);
+          if (code === 0) logger.info?.(`${tag} ISSUE CREATED ${decision.repo} ${createdIssueUrl(Buffer.concat(issueOut).toString('utf8')) || '(url unknown)'} title=${JSON.stringify(title)} (${issuesCreated}/${issueCap})`);
+          else { issuesCreated = Math.max(0, issuesCreated - 1); logger.warn?.(`${tag} ISSUE CREATE FAILED ${decision.repo} title=${JSON.stringify(title)} (exit ${code ?? signal})`); }
+        }
+        finish(code ?? (signal ? 128 : 1));
+      });
+      child.on('error', () => { if (issueOut) { issuesCreated = Math.max(0, issuesCreated - 1); issueOut = null; } });
       child.stdin.on('error', () => {});
-      try { child.stdin.end(req.stdin ? Buffer.from(req.stdin, 'base64') : undefined); } catch { /* closed */ }
+      try { child.stdin.end(stdinOverride ?? (req.stdin ? Buffer.from(req.stdin, 'base64') : undefined)); } catch { /* closed */ }
     };
   });
   await new Promise((res, rej) => { server.once('error', rej); server.listen(socketPath, () => { server.off('error', rej); res(); }); });

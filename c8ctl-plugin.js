@@ -95,7 +95,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, resolveIssueCap, withGhBrokerNote, installGhShim, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -4492,6 +4492,16 @@ function buildAgenticCapability(profile, host = hostname()) {
 // that cannot write the file. The harness stays app-agnostic: it merges whatever
 // object the agent returns; the *app's prompt* owns the field vocabulary.
 const AGENT_RESULT_FILE_ENV = 'AGENT_RESULT_FILE';
+
+// #447: the PR/issue a brokered follow-up issue is "filed on" (provenance footer).
+function ghIssueOrigin(vars) {
+  if (!vars || typeof vars !== 'object') return null;
+  for (const k of ['prUrl', 'pr', 'issueUrl', 'issue']) {
+    const v = vars[k];
+    if (typeof v === 'string' && v.trim() && v.length < 300 && !/[\r\n]/.test(v)) return v.trim();
+  }
+  return null;
+}
 // #283: an agent run is headless, so any git command that launches an editor
 // would block until the tool timeout kills the run (which then ends with no
 // result). Point every editor git might spawn at a non-interactive no-op so
@@ -16360,9 +16370,12 @@ async function workAgent(req, flags, ctx) {
                     // Only when the primary clone IS on github.com (`scope.primary`): a GitLab/other
                     // clone token must never be sent to api.github.com.
                     env: brokerGhEnv({ repoToken, scope }),
-                    audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
+                    audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType, origin: ghIssueOrigin(job.variables) },
+                    issueCap: resolveIssueCap(),
                     signal: abortSignal,
                   });
+                  // #447: tell the agent how to file follow-up issues through the broker.
+                  effectiveEnvelope = withGhBrokerNote(effectiveEnvelope, { cap: resolveIssueCap(), repos: [...scope.repos] });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
                   ghStripEnv = brokerTokenStripNames({

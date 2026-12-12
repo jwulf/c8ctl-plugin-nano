@@ -107,7 +107,7 @@ const DENY = [
   [['issue', 'comment', '1', '--body-file', '/Users/x/.config/gh/hosts.yml'], /stdin/],
   [['issue', 'comment', '1', '-F', '/etc/passwd'], /stdin/],
   [['issue', 'view', '1', '--web'], /web/],
-  [['api', '-X', 'POST', 'repos/acme/app/issues'], /supervisor owns/],
+  [['api', '-X', 'POST', 'repos/acme/app/issues'], /title field is required/],
   [['api', '--method=DELETE', 'repos/acme/app/git/refs/heads/main'], /supervisor owns/],
   [['api', 'repos/acme/app/pulls/1/merge', '-X', 'PUT'], /supervisor owns/],
   [['api', 'repos/acme/app/labels', '-f', 'name=x'], /supervisor owns/],
@@ -751,5 +751,103 @@ test('issue #441: broker resolves a thread only after its PR checks out', { skip
     assert.notEqual(missing.code, 0);
     assert.match(missing.err, /could not find the thread's pull request/);
     assert.equal(calls.length, 1);
+  } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ── issue #447: follow-up issue creation ────────────────────────────────────
+import { resolveIssueCap, issueProvenanceFooter, withGhBrokerNote, createdIssueUrl } from './gh-broker.mjs';
+
+test('#447 policy: issue create allowed in scope, rebuilt argv reads the body from stdin', () => {
+  const d = pol(['issue', 'create', '-t', 'Follow up', '-b', 'details', '-l', 'bug']);
+  assert.equal(d.allow, true);
+  assert.equal(d.repo, 'acme/app');
+  assert.deepEqual(d.argv, ['issue', 'create', '-R', 'acme/app', '--title', 'Follow up', '--label', 'bug', '--body-file', '-']);
+  assert.deepEqual(d.issueCreate, { title: 'Follow up', body: 'details', bodyFromStdin: false, via: 'cli' });
+  const f = pol(['issue', 'create', '-R', 'acme/lib', '--title', 'T', '--body-file', '-']);
+  assert.equal(f.allow, true);
+  assert.equal(f.repo, 'acme/lib');
+  assert.equal(f.issueCreate.bodyFromStdin, true);
+});
+
+test('#447 policy: issue create denials (scope, flags, missing fields, cap)', () => {
+  const cases = [
+    [['issue', 'create', '-R', 'other/repo', '-t', 'T', '-b', 'B'], /outside this job's scope/],
+    [['issue', 'create', '-t', 'T', '-b', 'B', '--assignee', 'me'], /not brokered/],
+    [['issue', 'create', '-t', 'T', '-b', 'B', '-m', 'v1'], /not brokered/],
+    [['issue', 'create', '-t', 'T', '-b', 'B', '--project', 'P'], /not brokered/],
+    [['issue', 'create', '-t', 'T', '-b', 'B', '--web'], /interactive|not brokered/],
+    [['issue', 'create', '-t', 'T', '-b', 'B', '-T', 'tmpl'], /not brokered/],
+    [['issue', 'create', '-b', 'B'], /--title/],
+    [['issue', 'create', '-t', 'T'], /--body/],
+    [['issue', 'create', '-t', 'T', '-F', '/etc/passwd'], /stdin/],
+  ];
+  for (const [argv, re] of cases) { const d = pol(argv); assert.equal(d.allow, false, argv.join(' ')); assert.match(d.reason, re, argv.join(' ')); }
+  assert.equal(pol(['issue', 'create', '-t', 'T', '-b', 'B'], { ...ctx, issuesCreated: 4, issueCap: 5 }).allow, true);
+  const sixth = pol(['issue', 'create', '-t', 'T', '-b', 'B'], { ...ctx, issuesCreated: 5, issueCap: 5 });
+  assert.equal(sixth.allow, false);
+  assert.match(sixth.reason, /cap reached/);
+  assert.equal(pol(['issue', 'create', '-t', 'T', '-b', 'B'], { ...ctx, issuesCreated: 5 }).allow, false, 'default cap is 5');
+});
+
+test('#447 policy: gh api POST repos/o/r/issues allowed with title/body/labels; PATCH/close denied', () => {
+  const ok = pol(['api', '-X', 'POST', 'repos/acme/app/issues', '-f', 'title=T', '-f', 'body=B', '-f', 'labels[]=bug']);
+  assert.equal(ok.allow, true);
+  assert.deepEqual(ok.argv, ['issue', 'create', '-R', 'acme/app', '--title', 'T', '--label', 'bug', '--body-file', '-']);
+  assert.equal(ok.issueCreate.body, 'B');
+  assert.equal(pol(['api', 'repos/acme/app/issues', '-f', 'title=T', '-F', 'body=@-']).issueCreate.bodyFromStdin, true);
+  const denies = [
+    [['api', '-X', 'POST', 'repos/other/repo/issues', '-f', 'title=T'], /outside/],
+    [['api', '-X', 'POST', 'repos/acme/app/issues', '-f', 'title=T', '-f', 'assignees[]=me'], /not brokered/],
+    [['api', '-X', 'POST', 'repos/acme/app/issues', '-f', 'title=T', '-f', 'milestone=1'], /not brokered/],
+    [['api', '-X', 'POST', 'repos/acme/app/issues', '--input', '-'], /--input/],
+    [['api', '-X', 'PATCH', 'repos/acme/app/issues/3', '-f', 'state=closed'], /supervisor owns/],
+    [['api', '-X', 'PATCH', 'repos/acme/app/issues', '-f', 'title=T'], /supervisor owns/],
+    [['api', '-X', 'POST', 'repos/acme/app/issues/3', '-f', 'state=closed'], /supervisor owns/],
+    [['api', '-X', 'PUT', 'repos/acme/app/issues/3/lock'], /supervisor owns/],
+  ];
+  for (const [argv, re] of denies) { const d = pol(argv); assert.equal(d.allow, false, argv.join(' ')); assert.match(d.reason, re, argv.join(' ')); }
+  assert.equal(pol(['api', 'repos/acme/app/issues', '-f', 'title=T'], { ...ctx, issuesCreated: 5 }).allow, false);
+});
+
+test('#447 helpers: cap env, footer, prompt note, url extraction', () => {
+  assert.equal(resolveIssueCap({}), 5);
+  assert.equal(resolveIssueCap({ NANO_GH_BROKER_ISSUE_CAP: '2' }), 2);
+  assert.equal(resolveIssueCap({ NANO_GH_BROKER_ISSUE_CAP: 'x' }), 5);
+  assert.match(issueProvenanceFooter({ elementInstanceKey: 'E9', origin: 'acme/app#1' }), /Filed by nano job E9 on acme\/app#1/);
+  const env = withGhBrokerNote({ task: { prompt: 'P' } }, { cap: 5, repos: ['acme/app'] });
+  assert.match(env.task.prompt, /gh issue create -R acme\/app/);
+  assert.match(env.task.prompt, /max 5 per job/);
+  assert.equal(withGhBrokerNote({ task: { prompt: 'P' } }, { cap: 0 }).task.prompt, 'P');
+  assert.equal(createdIssueUrl('https://github.com/acme/app/issues/42\n'), 'https://github.com/acme/app/issues/42');
+});
+
+test('#447 broker round-trip: provenance footer appended, audit line written, cap enforced', { skip: process.platform === 'win32' }, async () => {
+  const dir = mkdtempSync(join('/tmp', 'gb447-'));
+  const calls = [];
+  let n = 0;
+  const fakeSpawn = (bin, args) => {
+    const c = new EventEmitter(); c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); c.kill = () => {};
+    const call = { args, stdin: '' };
+    calls.push(call);
+    c.stdin = Object.assign(new EventEmitter(), { end(b) { call.stdin = b ? Buffer.from(b).toString('utf8') : ''; setImmediate(() => { c.stdout.emit('data', Buffer.from(`https://github.com/acme/app/issues/${++n}\n`)); c.emit('close', 0); }); } });
+    return c;
+  };
+  const infos = []; const warns = [];
+  const b = await startGhBroker({ socketPath: join(dir, 's.sock'), scope, issueCap: 2, logger: { info: (l) => infos.push(l), warn: (l) => warns.push(l) }, audit: { jobKey: 'J', elementInstanceKey: 'E7', origin: 'https://github.com/acme/app/pull/9' }, _spawn: fakeSpawn, _cwdContext: () => ({ cwd: '/agent/ws', cwdRepos: ['acme/app'], cwdBranch: 'feat/x' }) });
+  try {
+    let out = '';
+    const code = await ghBrokerRequest(join(dir, 's.sock'), { argv: ['issue', 'create', '-t', 'Follow up', '-b', 'Body text'], cwd: '/agent/ws' }, { onOut: (d) => { out += d; } });
+    assert.equal(code, 0);
+    assert.match(out, /issues\/1/);
+    assert.deepEqual(calls[0].args, ['issue', 'create', '-R', 'acme/app', '--title', 'Follow up', '--body-file', '-']);
+    assert.match(calls[0].stdin, /^Body text\n\n---\nFiled by nano job E7 on https:\/\/github\.com\/acme\/app\/pull\/9/);
+    assert.ok(infos.some((l) => /ISSUE CREATED acme\/app https:\/\/github\.com\/acme\/app\/issues\/1 title="Follow up"/.test(l) && /job J/.test(l)), infos.join('\n'));
+    const c2 = await ghBrokerRequest(join(dir, 's.sock'), { argv: ['api', 'repos/acme/app/issues', '-f', 'title=Two', '-F', 'body=@-'], cwd: '/agent/ws', stdin: Buffer.from('from stdin').toString('base64') });
+    assert.equal(c2, 0);
+    assert.match(calls[1].stdin, /^from stdin\n\n---\nFiled by nano job E7/);
+    const c3 = await ghBrokerRequest(join(dir, 's.sock'), { argv: ['issue', 'create', '-t', 'Three', '-b', 'x'], cwd: '/agent/ws' });
+    assert.equal(c3, 1);
+    assert.equal(calls.length, 2);
+    assert.ok(warns.some((l) => /DENY .*cap reached/.test(l)));
   } finally { await b.close(); rmSync(dir, { recursive: true, force: true }); }
 });

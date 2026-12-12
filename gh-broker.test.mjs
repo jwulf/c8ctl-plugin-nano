@@ -145,7 +145,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
   try {
     // A fake "real gh" that echoes argv/stdin and proves it got the HOST token.
     const fake = join(root, 'fake-gh');
-    writeFileSync(fake, '#!/bin/sh\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\nif [ "$3" = "boom" ]; then echo bad >&2; exit 3; fi\ncat\n');
+    writeFileSync(fake, '#!/bin/sh\nif [ "$2" = "repos/acme/app/pulls" ]; then echo \'[{"number":7,"title":"a"},{"number":8,"title":"b"}]\'; exit 0; fi\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\ncase " $* " in *" boom "*) echo bad >&2; exit 3;; esac\ncat\n');
     chmodSync(fake, 0o755);
     const ws = join(root, 'ws');
     execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
@@ -172,7 +172,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
 
     const ok = await run(['issue', 'view', '433', '--comments']);
     assert.equal(ok.status, 0, ok.stderr);
-    assert.match(ok.stdout, /argv:issue view 433 --comments$/m);
+    assert.match(ok.stdout, /argv:issue view (-R acme\/app )?433 --comments$/m);
     assert.match(ok.stdout, /token:host-secret/); // the REAL gh (worker side) has the credential
 
     const body = join(ws, 'body.md'); writeFileSync(body, 'hello from file');
@@ -214,10 +214,27 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     assert.equal(fail.status, 3);
     assert.match(fail.stderr, /bad/);
 
+    // #443: `gh auth` is answered by the shim itself (no credential in the sandbox).
     const tok = await run(['auth', 'token']);
     assert.equal(tok.status, 1);
-    assert.match(tok.stderr, /refused — .*prints the credential/);
+    assert.match(tok.stderr, /gh auth is not available/);
     assert.doesNotMatch(tok.stdout + tok.stderr, /host-secret/);
+
+    // #443 (1): --jq / --template are stripped and applied locally to the brokered output.
+    const jq = await run(['api', 'repos/acme/app/pulls', '--jq', '.[].number']);
+    assert.equal(jq.status, 0, jq.stderr);
+    assert.equal(jq.stdout, '7\n8\n');
+    const tpl = await run(['api', 'repos/acme/app/pulls', '-t', '{{range .}}#{{.number}} {{.title}}{{"\\n"}}{{end}}']);
+    assert.equal(tpl.status, 0, tpl.stderr);
+    assert.equal(tpl.stdout, '#7 a\n#8 b\n');
+    // #443 (2): api -F key=@file is read in the sandbox and sent inline.
+    const at = await run(['api', 'repos/acme/app/issues/1/comments', '-X', 'POST', '-F', `body=@${body}`]);
+    assert.equal(at.status, 0, at.stderr);
+    assert.match(at.stdout, /argv:api repos\/acme\/app\/issues\/1\/comments -X POST -f body=hello from file/);
+    // #443 (3): no -R → inferred from the cwd remote (the broker still pins/checks it).
+    const inf = await run(['pr', 'view', '5']);
+    assert.equal(inf.status, 0, inf.stderr);
+    assert.match(inf.stdout, /-R acme\/app/);
 
     // #449: previously denied commands now pass through.
     const create = await run(['issue', 'create', '-t', 'follow-up', '-b', 'b', '-R', 'other/repo']);
@@ -226,8 +243,8 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
 
     // The shim itself carries no credential.
     assert.doesNotMatch(readFileSync(join(root, 'bin', 'gh'), 'utf8'), /host-secret/);
-    assert.ok(lines.some((l) => /ALLOW\(pass-through acme\/app\) gh issue view 433/.test(l) && /job J1 \(eik E1\)/.test(l)));
-    assert.ok(lines.some((l) => /DENY gh auth token/.test(l)));
+    assert.ok(lines.some((l) => /ALLOW\(pass-through acme\/app\) gh issue view .*433/.test(l) && /job J1 \(eik E1\)/.test(l)));
+    assert.ok(!lines.some((l) => /gh auth token/.test(l)));
     await broker.close();
     rmSync(sockDir, { recursive: true, force: true });
   } finally { rmSync(root, { recursive: true, force: true }); }
@@ -529,4 +546,92 @@ test('round-6: repo-valued flags are host-checked; attestation host-path flags d
   assert.equal(evaluateGhPolicy(['issue', 'develop', '1', '--issue-repo', 'acme/app', '--list'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['issue', 'develop', '1', '--branch-repo', 'acme/fork', '-n', 'b'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['attestation', 'trusted-root'], null, {}).allow, true);
+});
+
+// ── issue #443: shim-side preparation ──────────────────────────────────────
+import { shimPrepare, renderGoTemplate, applyShimFilter, withGhBrokerNote, cwdGitRepo } from './gh-broker.mjs';
+test('#443 shimPrepare strips --jq/--template (not create/edit -t titles)', () => {
+  const io = { cwdRepo: () => 'acme/app' };
+  const a = shimPrepare(['api', 'repos/acme/app/pulls', '--jq', '.[].number'], io);
+  assert.deepEqual(a.argv, ['api', 'repos/acme/app/pulls']);
+  assert.deepEqual(a.filter, { kind: 'jq', expr: '.[].number' });
+  const b = shimPrepare(['pr', 'view', '1', '--json', 'title', '-q', '.title', '-R', 'acme/app'], io);
+  assert.deepEqual(b.argv, ['pr', 'view', '1', '--json', 'title', '-R', 'acme/app']);
+  const c = shimPrepare(['pr', 'list', '--json', 'number', '--template', '{{.}}'], io);
+  assert.equal(c.filter.kind, 'template');
+  const d = shimPrepare(['pr', 'create', '-t', 'My title', '-b', 'x', '-R', 'acme/app'], io);
+  assert.deepEqual(d.argv, ['pr', 'create', '-t', 'My title', '-b', 'x', '-R', 'acme/app']);
+  assert.equal(d.filter, null);
+  assert.ok(shimPrepare(['api', 'x', '-q', '.a', '--jq', '.b'], io).error);
+});
+test('#443 shimPrepare inlines api -F key=@file (not @-) and fails on unreadable files', () => {
+  const io = { readFile: (p) => (p === '/w/b.md' ? 'BODY' : (() => { throw new Error('ENOENT'); })()) };
+  assert.deepEqual(shimPrepare(['api', 'e', '-F', 'body=@/w/b.md', '-F', 'n=1'], io).argv, ['api', 'e', '-f', 'body=BODY', '-F', 'n=1']);
+  assert.deepEqual(shimPrepare(['api', 'graphql', '--field=query=@/w/b.md'], io).argv, ['api', 'graphql', '-f', 'query=BODY']);
+  const s = shimPrepare(['api', 'e', '-F', 'body=@-'], io);
+  assert.deepEqual(s.argv, ['api', 'e', '-F', 'body=@-']); assert.equal(s.stdin, true);
+  assert.match(shimPrepare(['api', 'e', '-F', 'body=@/nope'], io).error, /cannot read/);
+});
+test('#443 shimPrepare infers -R from the cwd remote only when no repo is given', () => {
+  const io = { cwdRepo: () => 'acme/app', env: {} };
+  assert.deepEqual(shimPrepare(['pr', 'create', '--title', 't', '--', 'x'], io).argv, ['pr', 'create', '-R', 'acme/app', '--title', 't', '--', 'x']);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1', '--repo=o/r'], io).argv, ['issue', 'view', '1', '--repo=o/r']);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1'], { ...io, env: { GH_REPO: 'o/r' } }).argv, ['issue', 'view', '1']);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1'], { cwdRepo: () => null }).argv, ['issue', 'view', '1']);
+  assert.deepEqual(shimPrepare(['api', 'user'], io).argv, ['api', 'user']);
+  assert.equal(shimPrepare(['auth', 'token'], io).local.code, 1);
+});
+test('#443 cwdGitRepo prefers origin and normalizes', () => {
+  const run = (a) => (a.length === 1 ? 'upstream\norigin\n' : a[2] === 'origin' ? 'git@github.com:acme/app.git\n' : 'https://github.com/x/y\n');
+  assert.equal(cwdGitRepo('/w', run), 'acme/app');
+  assert.equal(cwdGitRepo('/w', () => { throw new Error('no'); }), null);
+});
+test('#443 renderGoTemplate subset + applyShimFilter', () => {
+  assert.equal(renderGoTemplate('{{.a.b}}-{{if .c}}y{{else}}n{{end}}', { a: { b: 1 }, c: [] }), '1-n');
+  assert.equal(renderGoTemplate('{{range .}}{{.n}} {{- "," -}} {{end}}', [{ n: 1 }, { n: 2 }]), '1,2,');
+  assert.throws(() => renderGoTemplate('{{len .}}', []), /unsupported/);
+  assert.equal(renderGoTemplate('{{"}}"}}', {}), '}}');
+  assert.equal(renderGoTemplate('a{{"x}}\\"}}"}}b', {}), 'ax}}"}}b');
+  assert.equal(renderGoTemplate('{{if .a}}{{"}}"}}{{end}}', { a: 1 }), '}}');
+  assert.throws(() => renderGoTemplate('{{"}}', {}), /unsupported/);
+  assert.equal(applyShimFilter(Buffer.from('[{"n":1}][{"n":2}]'), { kind: 'template', expr: '{{range .}}{{.n}}{{end}}' }).toString(), '12');
+  assert.equal(applyShimFilter(Buffer.from('{"a":"x"}'), { kind: 'jq', expr: '.a' }).toString(), 'x\n');
+  assert.throws(() => applyShimFilter(Buffer.from('nope'), { kind: 'template', expr: '{{.}}' }), /JSON/);
+});
+test('#443 the broker still denies the raw forms if they reach it', () => {
+  const sc = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] });
+  assert.equal(evaluateGhPolicy(['api', 'repos/acme/app/pulls', '--jq', '.[]'], sc, {}).allow, false);
+  assert.equal(evaluateGhPolicy(['api', 'repos/acme/app/issues/1/comments', '-X', 'POST', '-F', 'body=@/etc/passwd'], sc, {}).allow, false);
+  // #449 pass-through: a repo-less call is allowed (the agent repo reaches gh as GH_REPO).
+  assert.equal(evaluateGhPolicy(['pr', 'view', '1'], sc, { cwdRepos: [] }).allow, true);
+  assert.equal(evaluateGhPolicy(['auth', 'token'], sc, {}).allow, false);
+});
+test('#443 withGhBrokerNote appends the broker note once', () => {
+  const e = withGhBrokerNote({ task: { prompt: 'P' } });
+  assert.match(e.task.prompt, /^P\n\n## gh through the broker/);
+  assert.equal(withGhBrokerNote(e), e);
+  assert.equal(withGhBrokerNote(null), null);
+});
+
+test('#443 applyShimFilter splits paginated JSON docs string-aware', async () => {
+  const { splitJsonDocs } = await import('./gh-broker.mjs');
+  const text = '[{"body":"left][right"}]\n[{"body":"next"}]';
+  assert.deepEqual(splitJsonDocs(text).map((d) => JSON.parse(d)), [[{ body: 'left][right' }], [{ body: 'next' }]]);
+  assert.equal(String(applyShimFilter(Buffer.from(text), { kind: 'template', expr: '{{range .}}{{.body}}|{{end}}' })), 'left][right|next|');
+  assert.equal(String(applyShimFilter(Buffer.from('{"a":"}{\\"x"}{"a":"y"}'), { kind: 'template', expr: '{{.a}};' })), '}{"x;y;');
+  assert.throws(() => applyShimFilter(Buffer.from('[1] junk'), { kind: 'template', expr: '{{.}}' }), /needs JSON/);
+  assert.throws(() => applyShimFilter(Buffer.from('[1'), { kind: 'template', expr: '{{.}}' }), /needs JSON/);
+});
+
+test('#443 renderGoTemplate supports {{else if}} chains and rejects other else forms', () => {
+  const t = '{{if .open}}open{{else if .merged}}merged{{end}}';
+  assert.equal(renderGoTemplate(t, { open: false, merged: false }), '');
+  assert.equal(renderGoTemplate(t, { open: false, merged: true }), 'merged');
+  assert.equal(renderGoTemplate(t, { open: true, merged: true }), 'open');
+  const t3 = '{{if .a}}A{{else if .b}}B{{else}}C{{end}}!';
+  assert.equal(renderGoTemplate(t3, {}), 'C!');
+  assert.equal(renderGoTemplate(t3, { b: 1 }), 'B!');
+  assert.throws(() => renderGoTemplate('{{if .a}}A{{else with .b}}B{{end}}', {}), /unsupported/);
+  assert.throws(() => renderGoTemplate('{{range .a}}A{{else if .b}}B{{end}}', {}), /unsupported/);
+  assert.throws(() => renderGoTemplate('{{if .a}}A', {}), /unterminated/);
 });

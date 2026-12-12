@@ -10112,7 +10112,9 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     // An unqualified destination is qualified the way git would for the source kind.
     if (!dst.startsWith('refs/')) dst = `${isTag ? 'refs/tags/' : 'refs/heads/'}${dst}`;
     const sha = String(r.stdout).trim();
-    shaSpecs.push({ spec: `${force}${sha}:${dst}`, src, sha, dst, b: dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : null });
+    // Capture the local branch HEAD names NOW (for -u): the agent may switch branches mid-push.
+    const local = src === 'HEAD' || src === '@' ? String(localGit(['symbolic-ref', '-q', '--short', 'HEAD']).stdout || '').trim() : (src.startsWith('refs/heads/') ? src.slice('refs/heads/'.length) : null);
+    shaSpecs.push({ spec: `${force}${sha}:${dst}`, src, sha, dst, local, b: dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : null });
   }
   for (const { b } of shaSpecs) {
     if (!b || !trackingRemote) continue;
@@ -10129,18 +10131,15 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
   if (res?.status === 0 && !pinPushArgsDryRun(pinned.pushArgs)) {
     // Mirror a named-remote push: advance the tracking refs to the SENT sha (drop them for a
     // deleted branch), and record the upstream on -u. A push to a bare URL has no tracking remote.
-    for (const { src, sha, dst, b } of shaSpecs) {
+    for (const { src, sha, dst, b, local } of shaSpecs) {
       if (!trackingRemote || !dst.startsWith('refs/heads/')) continue;
       const tb = dst.slice('refs/heads/'.length);
       if (!src) { localGit(['update-ref', '-d', `refs/remotes/${trackingRemote}/${tb}`]); continue; }
       if (!b || !sha) continue;
       localGit(['update-ref', `refs/remotes/${trackingRemote}/${b}`, sha]);
-      if (pinned.upstream && /^(HEAD|@|refs\/heads\/.+|[^/].*)$/.test(src)) {
-        const local = src === 'HEAD' || src === '@' ? String(localGit(['symbolic-ref', '-q', '--short', 'HEAD']).stdout || '').trim() : src.replace(/^refs\/heads\//, '');
-        if (local) {
-          localGit(['config', `branch.${local}.remote`, trackingRemote]);
-          localGit(['config', `branch.${local}.merge`, `refs/heads/${b}`]);
-        }
+      if (pinned.upstream && local) {
+        localGit(['config', `branch.${local}.remote`, trackingRemote]);
+        localGit(['config', `branch.${local}.merge`, `refs/heads/${b}`]);
       }
     }
   }

@@ -8,5 +8,6 @@ const sock = process.env[GH_BROKER_SOCKET_ENV];
 if (!sock) { process.stderr.write('git (nano broker): the broker socket is unset; git push is brokered by the nano supervisor\n'); process.exit(1); }
 const { argv, cwd } = shimGitArgv(process.argv.slice(2), process.cwd());
 ghBrokerRequest(sock, { kind: GIT_PUSH_REQUEST, argv, cwd }, { onOut: (d) => process.stdout.write(d), onErr: (d) => process.stderr.write(d) })
-  .then((code) => process.stdout.write('', () => process.exit(code)))
-  .catch((e) => { process.stderr.write(`git (nano broker): cannot reach the supervisor broker (${e.message})\n`); process.exit(1); });
+  // exitCode (not exit()) lets Node drain BOTH stdout and stderr before exiting.
+  .then((code) => { process.exitCode = code; })
+  .catch((e) => { process.stderr.write(`git (nano broker): cannot reach the supervisor broker (${e.message})\n`); process.exitCode = 1; });

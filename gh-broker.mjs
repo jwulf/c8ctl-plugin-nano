@@ -19,7 +19,7 @@
 import { createServer, connect } from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync, realpathSync, accessSync, statSync, constants as fsConstants } from 'node:fs';
-import { dirname, join, resolve, sep, delimiter } from 'node:path';
+import { dirname, join, resolve, sep, delimiter, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const GH_BROKER_SOCKET_ENV = 'NANO_GH_BROKER_SOCK';
@@ -938,7 +938,8 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
 /** Find the real `git` on PATH (never inside `excludeDir`, so the shim can't recurse). */
 export function resolveRealGit(basePath = process.env.PATH || '', excludeDir = null) {
   for (const d of basePath.split(delimiter)) {
-    if (!d || (excludeDir && resolve(d) === resolve(excludeDir))) continue;
+    // A relative (cwd-dependent) entry would resolve differently from the job's cwd: skip it.
+    if (!d || !isAbsolute(d) || (excludeDir && resolve(d) === resolve(excludeDir))) continue;
     const p = join(d, 'git');
     try { accessSync(p, fsConstants.X_OK); if (statSync(p).isFile()) return p; } catch { /* next */ }
   }

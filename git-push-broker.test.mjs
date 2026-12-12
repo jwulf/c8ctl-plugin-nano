@@ -522,3 +522,34 @@ test('finalization drains the push broker first (finalizeGit is the last writer)
   assert.match(pre, /brokerPushQueues\.get\(provisioned\.workspaceDir\)/);
   assert.match(pre, /abortSignal\?\.aborted === true\) \{[\s\S]*?return;/);
 });
+
+// ── round 8: relative PATH, -u captured before the push, shim drains stderr ──
+
+test('resolveRealGit ignores relative (cwd-dependent) PATH entries', { skip: process.platform === 'win32' }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-relgit-'));
+  try {
+    mkdirSync(join(root, 'tools'), { recursive: true });
+    writeFileSync(join(root, 'tools', 'git'), '#!/bin/sh\n', { mode: 0o755 });
+    const prev = process.cwd();
+    process.chdir(root);
+    try { assert.equal(resolveRealGit('tools'), null); } finally { process.chdir(prev); }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('brokered -u records the branch HEAD named BEFORE the push, even if the agent switches mid-push', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    git(f.ws, 'branch', 'side');
+    const runner = async () => { git(f.ws, 'checkout', '-q', 'side'); return { status: 0, stdout: '', stderr: '' }; };
+    const r = await brokeredAgentPush({ pushArgs: ['-u', 'origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null, _runner: runner });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(git(f.ws, 'config', 'branch.feat/x.merge'), 'refs/heads/feat/x');
+    assert.throws(() => git(f.ws, 'config', 'branch.side.merge'));
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('git shim client sets exitCode (drains stderr) instead of process.exit', () => {
+  const src = readFileSync(new URL('./git-broker-shim.mjs', import.meta.url), 'utf8');
+  assert.doesNotMatch(src.slice(src.indexOf('ghBrokerRequest(sock')), /process\.exit\(/);
+});

@@ -181,7 +181,10 @@ export async function publishPackages({
         // npm's spam-detection heuristic (E403) blocks a brand-new name pending
         // manual review: defer it rather than fail the release (a re-run at the
         // same version publishes it once cleared).
-        if (/triggered spam detection/i.test(combined)) {
+        // Never for the root package: a rejected root must fail the release so
+        // no GitHub release is cut for an uninstallable version.
+        const isRoot = holdLast && i === packages.length - 1;
+        if (!isRoot && /triggered spam detection/i.test(combined)) {
           log.warn(
             `::warning::deferring ${p.pkg}@${version}: npm rejected the package name (E403 spam detection). ` +
               `Re-run this workflow after npm support clears the name to publish it at the same version.`,
@@ -192,7 +195,9 @@ export async function publishPackages({
         // A transient failure may still have landed on the registry: check on
         // EVERY transient failure (including the last attempt); the attempt
         // limit only bounds retrying.
-        if (isTransientPublishError(combined) && alreadyPublished(p.pkg)) {
+        // Also after a NON-transient failure on a retry: an earlier 5xx'd attempt
+        // may have landed, and the retry then fails with npm's duplicate-version error.
+        if ((isTransientPublishError(combined) || attempt > 1) && alreadyPublished(p.pkg)) {
           published.push(p.pkg);
           break;
         }

@@ -151,3 +151,46 @@ test('a v* tag that pointed at HEAD before this run is never deleted', () => {
   assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => false, preexisting: ['v3.0.0'], log: quiet }), []);
   assert.equal(g('tag', '--points-at', 'HEAD'), 'v3.0.0');
 });
+
+test('root spam-detection rejection fails the release (platform ones are deferred)', async () => {
+  const packages = pkgs();
+  const spam = 'npm error 403 Package name triggered spam detection';
+  const { npm } = fakeRegistry(packages, (pkg) => (pkg === 'root' || pkg === 'b' ? spam : null));
+  await assert.rejects(publishPackages({ ...base, packages, npm, holdLast: true }));
+  const p2 = pkgs();
+  const r2 = fakeRegistry(p2, (pkg) => (pkg === 'b' ? spam : null));
+  const r = await publishPackages({ ...base, packages: p2, npm: r2.npm });
+  assert.deepEqual(r.deferred, ['b']);
+});
+
+test('a non-transient retry failure after a landed 5xx counts as published', async () => {
+  const packages = pkgs();
+  const reg = fakeRegistry(packages);
+  let n = 0;
+  const npm = (args, opts) => {
+    if (args[0] === 'publish' && opts.cwd === packages[1].dir) {
+      n++;
+      if (n === 1) throw Object.assign(new Error('x'), { stderr: TLOG }); // not visible yet
+      reg.registry.add('b@1.0.0');
+      throw Object.assign(new Error('x'), { stderr: 'npm error code E403 cannot publish over the previously published versions' });
+    }
+    return reg.npm(args, opts);
+  };
+  const r = await publishPackages({ ...base, packages, npm });
+  assert.deepEqual(r.published, ['a', 'b', 'c', 'root']);
+});
+
+test('hasRelease queries the push destination; only a 404 means no release', async () => {
+  const { makeHasRelease, githubRepoOf } = await import('./scripts/release-cleanup-tag.mjs');
+  assert.equal(githubRepoOf('https://github.com/o/r.git'), 'o/r');
+  assert.equal(githubRepoOf('git@github.com:o/r.git'), 'o/r');
+  assert.equal(githubRepoOf('https://example.com/o/r.git'), null);
+  const seen = [];
+  const err = (stderr) => () => { throw Object.assign(new Error('x'), { stderr }); };
+  assert.equal(makeHasRelease('o/r', (a) => { seen.push(a); return '{}'; })('v1.0.0'), true);
+  assert.deepEqual(seen, [['api', 'repos/o/r/releases/tags/v1.0.0']]);
+  assert.equal(makeHasRelease('o/r', err('gh: Not Found (HTTP 404)'))('v1'), false);
+  assert.equal(makeHasRelease('o/r', err('release not found'))('v1'), true);
+  assert.equal(makeHasRelease('o/r', err('HTTP 502'))('v1'), true);
+  assert.equal(makeHasRelease(null, () => '')('v1'), true);
+});

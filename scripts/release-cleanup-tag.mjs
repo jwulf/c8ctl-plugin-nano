@@ -21,19 +21,36 @@ function git(args, cwd) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 
-function defaultHasRelease(tag) {
-  try {
-    execFileSync('gh', ['release', 'view', tag, '--json', 'tagName'], { stdio: 'pipe' });
-    return true;
-  } catch (err) {
-    const out = `${err.stdout || ''}${err.stderr || ''}`;
-    if (/release not found|not found/i.test(out)) return false;
-    // Unknown state (network/auth): fail safe — keep the tag.
-    return true;
-  }
+/** `owner/name` of a github.com remote URL, or null when it is not one. */
+export function githubRepoOf(url) {
+  const m = /^(?:https:\/\/(?:[^@/]+@)?github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/.exec(String(url || '').trim());
+  return m ? `${m[1]}/${m[2]}` : null;
 }
 
-export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease = defaultHasRelease, preexisting = [], log = console } = {}) {
+/**
+ * Query the push destination's release for `tag` directly via the REST API.
+ * Only an explicit HTTP 404 means "no release"; anything else (unknown repo,
+ * network/auth error) is uncertain and keeps the tag (fail safe).
+ */
+export function makeHasRelease(repo, run = (args) => execFileSync('gh', args, { stdio: 'pipe', encoding: 'utf8' })) {
+  return (tag) => {
+    if (!repo) return true;
+    try {
+      run(['api', `repos/${repo}/releases/tags/${encodeURIComponent(tag)}`]);
+      return true;
+    } catch (err) {
+      const out = `${err.stdout || ''}${err.stderr || ''}`;
+      return !/\(HTTP 404\)/.test(out);
+    }
+  };
+}
+
+export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease, preexisting = [], log = console } = {}) {
+  if (!hasRelease) {
+    let url = '';
+    try { url = git(['remote', 'get-url', remote], cwd); } catch { /* unknown remote: keep everything */ }
+    hasRelease = makeHasRelease(githubRepoOf(url));
+  }
   const keep = new Set(preexisting);
   const tags = git(['tag', '--points-at', 'HEAD', '--list', 'v*'], cwd)
     .split('\n')

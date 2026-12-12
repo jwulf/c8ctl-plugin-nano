@@ -17,7 +17,10 @@ on:
         default: ''
 
 concurrency:
-  group: c8ctl-plugin-nano-release-${{ github.ref_name }}
+  # One lock for every release run (normal, cleanup and publish_tag recovery):
+  # a recovery may target a tag from another branch, so keying on the dispatch
+  # ref would let cleanup and recovery race on the same tag.
+  group: c8ctl-plugin-nano-release
   cancel-in-progress: false
 
 permissions:
@@ -122,7 +125,9 @@ jobs:
           #
           # Provenance requires this repo to be public + OIDC (id-token: write).
           NPM_CONFIG_PROVENANCE: true
-        run: npx semantic-release
+        # Bounded well inside the 30-minute job timeout so a stalled npm/Sigstore
+        # exits nonzero and the cleanup step below still gets to run.
+        run: timeout --kill-after=60s 22m npx semantic-release
 
       # semantic-release pushes the tag BEFORE publishing. If publishing failed,
       # delete that orphan tag (only when no GitHub release exists for it) so a
@@ -211,5 +216,7 @@ jobs:
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists"
           else
-            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG"
+            # Never promote a recovered (possibly older/maintenance) tag to the
+            # repository's latest release implicitly.
+            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" --latest=false
           fi

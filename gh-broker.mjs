@@ -67,7 +67,7 @@ export function buildGhScope({ primaryUrl = null, repoUrls = [], branches = [] }
 
 // Flags that take a value, per command (so positionals can be told from values).
 const VALUE_FLAGS = {
-  common: ['-R', '--repo', '--hostname', '-q', '--jq', '-t', '--template', '--json'],
+  common: ['-R', '--repo', '--hostname', '-q', '--jq', '-t', '--template', '--json', '--format'],
   'issue view': [],
   'auth status': ['-h', '--hostname'],
   'auth token': ['-h', '--hostname', '-u', '--user'],
@@ -349,7 +349,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (cmd === 'auth' && sub === 'status' && hasFlag(flags, '-t', '--show-token')) return deny('gh auth status --show-token prints the credential');
   // gh's jq/template evaluators can read the credentialed environment; the shim applies them sandbox-side.
   if (hasFlag(flags, '-q', '--jq')) return deny('-q/--jq must not reach the host (gh jq can read the credentialed environment); pipe the output to jq instead');
-  if (hasFlag(flags, '--template', '-t') && (isApi || hasFlag(flags, '--json'))) return deny('-t/--template must not reach the host (templates can read the credentialed environment); format the output in your sandbox');
+  if (hasFlag(flags, '--template', '-t') && (isApi || hasFlag(flags, '--json', '--format'))) return deny('-t/--template must not reach the host (templates can read the credentialed environment); format the output in your sandbox');
   // Foreign hosts would receive the credential.
   for (const h of flagValues(flags, '--hostname', ...(keyValueFlags.includes('-h') ? ['-h'] : []))) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
   for (const r of flagValues(flags, '-R', '--repo', ...(own(REPO_VALUE_FLAGS, key) || []))) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
@@ -520,9 +520,9 @@ export function shimPrepare(argv, io = {}) {
   const key = cmd === 'api' ? 'api' : `${cmd} ${sub}`;
   const titleT = (cmd === 'pr' || cmd === 'issue') && TITLE_T_SUBS.has(sub);
   const parsed = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
-  // `-t/--template` is an OUTPUT template only for `api` or alongside `--json`; elsewhere
+  // `-t/--template` is an OUTPUT template only for `api` or alongside `--json`/`--format` (project commands); elsewhere
   // (`release create -t`, `repo create --template`) it is a command argument and stays.
-  const outputTemplate = cmd === 'api' || parsed.flags.some((f) => f.name === '--json');
+  const outputTemplate = cmd === 'api' || parsed.flags.some((f) => f.name === '--json' || f.name === '--format');
   const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
   const out = argv.slice(0, head);
   let filter = null;

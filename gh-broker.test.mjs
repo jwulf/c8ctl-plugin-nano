@@ -646,6 +646,14 @@ test('PR #451 round: command-aware -t/--template, --follow boolean, --fill denie
   assert.equal(evaluateGhPolicy(['release', 'create', 'v1', '-t', 'Title', '-n', 'x'], null, {}).allow, true);
   assert.equal(shimPrepare(['pr', 'list', '--json', 'number', '--template', '{{.}}'], io).filter.kind, 'template');
   assert.equal(evaluateGhPolicy(['pr', 'list', '--json', 'number', '--template', '{{.}}'], null, {}).allow, false);
+  // project commands emit JSON via --format (AddFormatFlags): templates are output templates there too.
+  for (const fmt of [['--format', 'json'], ['--format=json']]) {
+    assert.equal(evaluateGhPolicy(['project', 'list', ...fmt, '--template', '{{.}}'], null, {}).allow, false);
+    assert.equal(evaluateGhPolicy(['project', 'list', ...fmt, '-t', '{{.}}'], null, {}).allow, false);
+    const sp = shimPrepare(['project', 'list', ...fmt, '--template', '{{.}}'], io);
+    assert.equal(sp.filter.kind, 'template');
+    assert.ok(!sp.argv.includes('--template'));
+  }
   // --follow is boolean: it must not swallow a host --from-file.
   assert.equal(evaluateGhPolicy(['agent-task', 'create', '--follow', '--from-file=/home/op/.config/gh/hosts.yml', '-R', 'acme/app'], null, {}).allow, false);
   assert.equal(evaluateGhPolicy(['agent-task', 'create', '--follow', '-F', '/etc/passwd', '-R', 'acme/app'], null, {}).allow, false);

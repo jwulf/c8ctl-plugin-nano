@@ -76,6 +76,11 @@ export function buildGhScope({ primaryUrl = null, repoUrls = [], branches = [] }
 
 // ── argv parsing ────────────────────────────────────────────────────────────
 
+// Common value flags that are BOOLEAN for a specific command in gh (e.g. `workflow run --json`
+// reads JSON inputs from stdin). Treating them as value flags would let them swallow — and hide
+// from policy — the next option, so every parser goes through valueFlagsFor().
+const BOOLEAN_OVERRIDES = { 'workflow run': ['--json'] };
+
 // Flags that take a value, per command (so positionals can be told from values).
 const VALUE_FLAGS = {
   common: ['-R', '--repo', '--hostname', '-q', '--jq', '-t', '--template', '--json', '--format'],
@@ -221,6 +226,11 @@ const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'repo deploy-key 
 /** Host file/dir flags per command (read or write a host path regardless of value). */
 const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'], 'attestation trusted-root': ['--tuf-root'], 'attestation verify': ['-b', '--bundle', '--custom-trusted-root'] };
 /** Flags whose value names a repository (possibly HOST/OWNER/REPO) besides -R/--repo. */
+function valueFlagsFor(key) {
+  const bool = Object.hasOwn(BOOLEAN_OVERRIDES, key) ? BOOLEAN_OVERRIDES[key] : [];
+  const extra = Object.hasOwn(VALUE_FLAGS, key) && key !== 'common' ? VALUE_FLAGS[key] : [];
+  return [...VALUE_FLAGS.common, ...extra].filter((f) => !bool.includes(f));
+}
 const REPO_VALUE_FLAGS = { 'issue develop': ['-i', '--issue-repo', '--branch-repo'], 'repo create': ['-p', '--template'] };
 /** Flags that read a host file (the shim inlines readable files as stdin first). */
 const HOST_FILE_FLAGS = new Set(['-F', '--from-file', '--body-file', '--input', '--env-file', '--notes-file', '--template-file']);
@@ -380,7 +390,7 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   const path = argv.slice(0, depth);
   const rest = argv.slice(depth);
   const keyValueFlags = own(VALUE_FLAGS, key) || [];
-  const { flags, positionals, items, missingOperand } = parseArgs(rest, [...VALUE_FLAGS.common, ...keyValueFlags]);
+  const { flags, positionals, items, missingOperand } = parseArgs(rest, valueFlagsFor(key));
   // Help is recognized value-aware (a `-b --help` body is an operand, not a help request) and
   // canonicalized to `gh <path> --help` with every other argument dropped.
   const helpFlags = flags.filter((f) => f.name === '--help' || (f.name === '-h' && !keyValueFlags.includes('-h')));
@@ -471,7 +481,7 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
  * Returns { argv, at } (the insertion index).
  */
 export function insertFlags(argv, add) {
-  const vf = new Set([...VALUE_FLAGS.common, ...(VALUE_FLAGS[`${argv[0]} ${argv[1]}`] || [])]);
+  const vf = new Set(valueFlagsFor(`${argv[0]} ${argv[1]}`));
   let at = argv.length;
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i];
@@ -491,9 +501,9 @@ export function shimRewriteFiles(argv) {
   if ((cmd === 'gist' && (argv[1] === 'create' || argv[1] === 'edit') && argv.slice(2).includes('-'))
     || ((cmd === 'ssh-key' || cmd === 'gpg-key') && argv[1] === 'add' && argv.slice(2).includes('-'))
     || (cmd === 'repo' && argv[1] === 'deploy-key' && argv[2] === 'add' && argv.slice(3).includes('-'))
-    || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => (f.name === '-f' || f.name === '--env-file') && f.value === '-'))
-    || (cmd === 'release' && argv[1] === 'create' && parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS['release create']]).flags.some((f) => (f.name === '-F' || f.name === '--notes-file') && f.value === '-'))
-    || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
+    || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && parseArgs(argv.slice(2), valueFlagsFor(`${cmd} set`)).flags.some((f) => (f.name === '-f' || f.name === '--env-file') && f.value === '-'))
+    || (cmd === 'release' && argv[1] === 'create' && parseArgs(argv.slice(2), valueFlagsFor('release create')).flags.some((f) => (f.name === '-F' || f.name === '--notes-file') && f.value === '-'))
+    || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), valueFlagsFor(`${cmd} set`)).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
     return { argv: [...argv], file: null, stdin: true };
   }
   const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file']
@@ -501,7 +511,7 @@ export function shimRewriteFiles(argv) {
   if (!fileFlags.length) return { argv: [...argv], file: null, stdin: false };
   const head = cmd === 'api' ? 1 : 2;
   const key = cmd === 'api' ? 'api' : `${cmd} ${argv[1]}`;
-  const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
+  const { items } = parseArgs(argv.slice(head), valueFlagsFor(key));
   const out = argv.slice(0, head);
   let file = null;
   // Every argument that consumes the single stdin stream: a real file (inlined as
@@ -575,11 +585,11 @@ function shimPrepareCanonical(argv, io) {
   const head = cmd === 'api' ? 1 : 2;
   const key = cmd === 'api' ? 'api' : `${cmd} ${sub}`;
   const titleT = (cmd === 'pr' || cmd === 'issue') && TITLE_T_SUBS.has(sub);
-  const parsed = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
+  const parsed = parseArgs(argv.slice(head), valueFlagsFor(key));
   // `-t/--template` is an OUTPUT template only for `api` or alongside `--json`/`--format` (project commands); elsewhere
   // (`release create -t`, `repo create --template`) it is a command argument and stays.
   const outputTemplate = cmd === 'api' || parsed.flags.some((f) => f.name === '--json' || f.name === '--format');
-  const { items } = parseArgs(argv.slice(head), [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
+  const { items } = parseArgs(argv.slice(head), valueFlagsFor(key));
   const out = argv.slice(0, head);
   let filter = null;
   let hasRepo = false;

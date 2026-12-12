@@ -768,3 +768,14 @@ test('#451 r4: value flags, gist hosts, sandbox file flags, auth status, -R befo
   assert.equal(f.file, 'body.md');
   assert.equal(evaluateGhPolicy(f.argv, scope, {}).allow, true);
 });
+
+test('workflow run --json is boolean: it cannot hide a following host-file or foreign-repo option (#449)', () => {
+  const a = (argv) => evaluateGhPolicy(argv, null, {}).allow;
+  assert.equal(a(['workflow', 'run', 'w', '--json', '--field=payload=@/home/op/.config/gh/hosts.yml', '--json=false', '-R', 'acme/app']), false);
+  assert.equal(a(['workflow', 'run', 'w', '--json', '-F', 'payload=@/etc/passwd', '-R', 'acme/app']), false);
+  assert.equal(a(['workflow', 'run', 'w', '--json', '--repo=ghe.corp/acme/app']), false);
+  assert.equal(a(['workflow', 'run', 'w', '--json', '--json', '-R', 'ghe.corp/acme/app']), false);
+  assert.equal(a(['workflow', 'run', 'w', '--json', '-R', 'acme/app']), true);
+  // --json still takes a value on other commands.
+  assert.equal(a(['pr', 'list', '--json', 'number', '-R', 'acme/app']), true);
+});

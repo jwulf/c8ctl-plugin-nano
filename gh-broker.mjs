@@ -5,17 +5,19 @@
 // operator's token. So the worker puts a credential-less `gh` SHIM first on the
 // harness PATH. The shim forwards argv + stdin + cwd over a per-job unix socket
 // (inside the job's private TMPDIR, which every sandbox already lets the job
-// write/connect to) to the WORKER (supervisor side), which evaluates a policy and
-// — only when allowed — runs the real `gh` with the host's credentials, streaming
-// stdout/stderr/exit code back. Every call is audit-logged.
+// write/connect to) to the WORKER (supervisor side), which runs the real `gh` with
+// the host's credentials, streaming stdout/stderr/exit code back. Every call is
+// audit-logged.
 //
-//   evaluateGhPolicy  — pure policy kernel (argv + job scope → allow/deny + reason)
+// Issue #449: the broker is PASS-THROUGH. Its job is credential isolation, not
+// restricting what agents do: every built-in gh command runs, except a short
+// deny-list of credential-exfiltration / host-code-execution / host-file forms.
+//
+//   evaluateGhPolicy  — pure deny-list kernel (argv → allow/deny + reason)
 //   startGhBroker     — the per-job socket server (impure; spawns the real gh)
 //   installGhShim     — writes `<binDir>/gh` (+ the node client) for one job
 //
-// `git push` stays the supervisor's (`finalizeGit`): no push proxy and no git
-// credential helper is installed — an agent push fails (no credential) and the
-// prompt contract already tells agents the supervisor pushes their branch.
+// `git push` brokering is separate (issue #438 / PR #440).
 import { createServer, connect } from 'node:net';
 import { spawn, execFile } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync, realpathSync } from 'node:fs';
@@ -24,7 +26,6 @@ import { fileURLToPath } from 'node:url';
 
 export const GH_BROKER_SOCKET_ENV = 'NANO_GH_BROKER_SOCK';
 export const GH_BROKER_ENABLE_ENV = 'NANO_GH_BROKER';
-export const SUPERVISOR_OWNS = 'the nano supervisor owns this action; it is not available to agents (this is expected — do not escalate it)';
 
 // ── repo scope helpers ──────────────────────────────────────────────────────
 
@@ -69,6 +70,7 @@ const VALUE_FLAGS = {
   common: ['-R', '--repo', '--hostname', '-q', '--jq', '-t', '--template', '--json'],
   'issue view': [],
   'issue list': ['-a', '--assignee', '-A', '--author', '-l', '--label', '-L', '--limit', '--mention', '-m', '--milestone', '-S', '--search', '-s', '--state', '--app'],
+  'issue create': ['-a', '--assignee', '-b', '--body', '-F', '--body-file', '-l', '--label', '-m', '--milestone', '-p', '--project', '-T', '--template', '-t', '--title'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
   'pr view': [],
   'pr diff': ['--color'],
@@ -78,6 +80,12 @@ const VALUE_FLAGS = {
   'pr review': ['-b', '--body', '-F', '--body-file'],
   'pr create': ['-a', '--assignee', '-B', '--base', '-b', '--body', '-F', '--body-file', '-H', '--head', '-l', '--label', '-m', '--milestone', '-p', '--project', '-r', '--reviewer', '-T', '--template', '-t', '--title'],
   'pr edit': ['--add-assignee', '--add-label', '--add-project', '--add-reviewer', '-B', '--base', '-b', '--body', '-F', '--body-file', '-m', '--milestone', '--remove-assignee', '--remove-label', '--remove-project', '--remove-reviewer', '-t', '--title'],
+  'pr merge': ['-A', '--author-email', '-b', '--body', '-F', '--body-file', '--match-head-commit', '-t', '--subject'],
+  'pr close': ['-c', '--comment'],
+  'pr reopen': ['-c', '--comment'],
+  'secret set': ['-a', '--app', '-b', '--body', '-e', '--env', '-f', '--env-file', '-o', '--org', '-r', '--repos', '-v', '--visibility'],
+  'variable set': ['-b', '--body', '-e', '--env', '-f', '--env-file', '-o', '--org', '-r', '--repos', '-v', '--visibility'],
+  'release create': ['-n', '--notes', '-F', '--notes-file', '--target', '-t', '--title', '--discussion-category', '--notes-start-tag'],
   'run view': ['-a', '--attempt', '-j', '--job'],
   'run list': ['-b', '--branch', '-c', '--commit', '--created', '-e', '--event', '-L', '--limit', '-s', '--status', '-u', '--user', '-w', '--workflow'],
   'run watch': ['-i', '--interval'],
@@ -89,14 +97,6 @@ const VALUE_FLAGS = {
 };
 
 const own = (obj, k) => (typeof k === 'string' && Object.hasOwn(obj, k) ? obj[k] : undefined);
-
-const ALLOWED = {
-  issue: { view: 'read', list: 'read', comment: 'write' },
-  pr: { view: 'read', diff: 'read', checks: 'read', list: 'read', comment: 'write', review: 'write', create: 'write', edit: 'write' },
-  run: { view: 'read', list: 'read', watch: 'read' },
-  search: { issues: 'read', prs: 'read', commits: 'read', code: 'read' },
-};
-const ALWAYS_DENIED = new Set(['auth', 'secret', 'variable', 'ssh-key', 'gpg-key', 'release', 'workflow', 'extension', 'ext', 'alias', 'config', 'codespace', 'cs', 'gist', 'attestation', 'cache', 'ruleset', 'org', 'project', 'label', 'repo', 'browse', 'status', 'copilot', 'agent-task']);
 
 /**
  * Split argv into { flags: [{name, value, raw[]}], positionals, items } using a value-flag table.
@@ -139,173 +139,140 @@ export function parseArgs(tokens, valueFlags) {
   return { flags, positionals, items, missingOperand };
 }
 
-const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
+// ── policy (issue #449: pass-through, deny-list) ───────────────────────────
+//
+// The broker keeps the GitHub credential on the host; it does NOT restrict what agents do
+// with GitHub. Any built-in gh command runs with the host credential, except the few forms
+// that could hand the credential to the agent or run host code / read host files.
 
+export const DENY_HINT = 'denied by the nano gh broker (credential isolation); everything else in gh works normally';
+
+/** gh built-in top-level commands. Anything else is an alias or extension (host code) — denied. */
+const GH_BUILTINS = new Set(['agent-task', 'api', 'attestation', 'auth', 'browse', 'cache', 'codespace', 'completion', 'config', 'gist', 'gpg-key', 'issue', 'label', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset', 'run', 'search', 'secret', 'ssh-key', 'status', 'variable', 'workflow']);
+
+/** Whole commands (or `cmd sub`) denied: credential exfiltration, host code execution, host filesystem I/O. */
+const DENIED = new Map([
+  ['auth token', 'prints the credential'],
+  ['auth login', 'changes the host credential'],
+  ['auth logout', 'changes the host credential'],
+  ['auth refresh', 'changes the host credential'],
+  ['auth setup-git', 'changes the host git credential helper'],
+  ['auth switch', 'changes the host credential'],
+  ['extension', 'extensions run code on the host'],
+  ['ext', 'extensions run code on the host'],
+  ['extensions', 'extensions run code on the host'],
+  ['alias', 'aliases can run shell commands on the host'],
+  ['config set', 'changes the host gh configuration'],
+  ['config clear-cache', 'changes the host gh configuration'],
+  ['copilot', 'runs a downloaded program on the host'],
+  ['codespace', 'opens host ssh/editor sessions and copies host files'],
+  ['cs', 'opens host ssh/editor sessions and copies host files'],
+  ['browse', 'opens a browser on the host'],
+  ['co', 'checks out into a host directory; use git in your workspace'],
+  ['pr checkout', 'checks out into a host directory; use git in your workspace'],
+  ['repo clone', 'clones into a host directory; use git in your workspace'],
+  ['release download', 'writes files on the host'],
+  ['release upload', 'reads host files'],
+  ['run download', 'writes files on the host'],
+  ['attestation download', 'writes files on the host'],
+  ['gist clone', 'clones into a host directory'],
+]);
+
+/** Commands where a bare positional names a host file (only stdin `-` is allowed). */
+const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'gpg-key add']);
+/** Flags that read a host file (the shim inlines readable files as stdin first). */
+const HOST_FILE_FLAGS = new Set(['-F', '--body-file', '--input', '--env-file', '--notes-file', '--template-file', '--signer-workflow']);
+const FILE_FLAG_CMDS = { '-F': new Set(['issue', 'pr', 'release', 'discussion']) };
+
+const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${DENY_HINT}`, ...extra });
+const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
 const flagValues = (flags, ...names) => flags.filter((f) => names.includes(f.name)).map((f) => f.value);
 const hasFlag = (flags, ...names) => flags.some((f) => names.includes(f.name));
+const isGithubHost = (h) => /^(www\.)?github\.com$/i.test(String(h).trim());
 
-const JQ_DENY = '-q/--jq is not available through the broker (gh jq can read the credentialed environment); pipe the output to jq instead';
-const ATTACH_DENY = 'attachments are not available through the broker (the file would be opened on the host)';
-const deny = (reason, extra = {}) => ({ allow: false, reason, ...extra });
-
-/** File references the WORKER would resolve on the host (sandbox bypass) — only stdin (`-`) is allowed; the shim inlines real files first. */
-function hostFileRefs(flags) {
-  for (const f of flags) {
-    // gh's jq evaluator exposes the process env (`env.GH_TOKEN`): never on a credentialed route.
-    if (f.name === '-q' || f.name === '--jq') return `JQ:${f.name}`;
-    // Attachments are opened by the host gh (a sandbox symlink could point at host credentials).
-    if (/attach/i.test(f.name)) return `ATTACH:${f.name}`;
-    if (['-F', '--body-file', '--input'].includes(f.name) && f.value !== '-') return `${f.name} ${f.value}`;
-  }
+/** A `-R/--repo` value naming a non-github.com host. */
+function foreignRepoHost(value) {
+  const s = String(value).trim();
+  const ssh = /^(?:ssh:\/\/)?git@([^:/]+)[:/]/.exec(s);
+  if (ssh) return isGithubHost(ssh[1]) ? null : ssh[1];
+  if (/^[a-z]+:\/\//i.test(s)) { try { const h = new URL(s).hostname; return isGithubHost(h) ? null : h; } catch { return s; } }
+  const parts = s.split('/');
+  if (parts.length >= 3) return isGithubHost(parts[0]) ? null : parts[0];
   return null;
 }
 
-/** Search text that could widen a repo-scoped query (GitHub ORs extra repo qualifiers; grouping escapes gh's wrapping). */
-function searchQueryProblem(queries) {
-  if (queries.some((q) => /[()]/.test(q))) return 'search grouping syntax ( ) is not allowed through the broker';
-  if (queries.some((q) => /(^|[\s"'+-])(repo|org|user|owner):/i.test(q))) return 'search qualifiers repo:/org:/user: are not allowed; use --repo';
-  return null;
-}
+// PR commands whose default selector is "the current branch" — the real gh runs from a
+// neutral cwd, so the broker fills in the agent's branch.
+const PR_SELECTOR_CMDS = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment', 'pr review', 'pr edit', 'pr merge', 'pr ready', 'pr close', 'pr reopen', 'pr update-branch', 'pr lock', 'pr unlock']);
 
 /**
- * Pure policy kernel.
- *   argv     — the agent's gh argv (without `gh`)
- *   scope    — buildGhScope(...)
- *   ctx      — { env: { GH_REPO, GH_HOST } forwarded by the shim, cwdRepos: string[] (all remotes of the agent cwd, normalised), cwdBranch }
- * Returns { allow, reason, kind, repo, argv (to execute), needsPrHeadCheck? }.
+ * Pure policy kernel (deny-list).
+ *   argv  — the agent's gh argv (without `gh`)
+ *   scope — buildGhScope(...) (unused by the policy; kept for the caller contract)
+ *   ctx   — { env: { GH_REPO, GH_HOST }, cwdRepos, cwdBranch }
+ * Returns { allow, reason, kind, repo, argv (to execute), env (extra exec env) }.
  */
 export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string')) return deny('malformed argv');
   const env = ctx.env || {};
-  if (env.GH_HOST && String(env.GH_HOST).toLowerCase() !== 'github.com') return deny(`GH_HOST=${env.GH_HOST}: only github.com is brokered`);
+  if (env.GH_HOST && !isGithubHost(env.GH_HOST)) return deny(`GH_HOST=${env.GH_HOST}: only github.com is brokered`);
   if (argv.length === 0) return deny('no command');
-  const [cmd, sub, ...rest0] = argv;
-  if (cmd === '--version' || cmd === 'version') return { allow: true, kind: 'read', reason: 'version', repo: null, argv: ['--version'] };
-  if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { allow: true, kind: 'read', reason: 'help', repo: null, argv: ['--help'] }; // fixed: never forward trailing args
+  const [cmd, sub] = argv;
+  if (cmd === '--version' || cmd === 'version') return { allow: true, kind: 'read', reason: 'version', repo: null, argv: ['--version'], env: {} };
+  if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { allow: true, kind: 'read', reason: 'help', repo: null, argv: ['--help'], env: {} };
   if (cmd.startsWith('-')) return deny(`global flag ${cmd} before the command is not supported by the broker; put the command first`);
-  if (ALWAYS_DENIED.has(cmd)) return deny(`gh ${cmd}: ${SUPERVISOR_OWNS}`);
-  if (cmd === 'api') return evaluateApi(argv.slice(1), scope, ctx);
-  const table = own(ALLOWED, cmd);
-  if (!table) return deny(`gh ${cmd}: not in the broker allowlist (aliases and extensions are not brokered)`);
-  if (sub === 'merge' && cmd === 'pr') return deny(`gh pr merge: ${SUPERVISOR_OWNS} (the PR gate merges)`);
-  const kind = own(table, sub);
-  if (!kind) return deny(`gh ${cmd} ${sub ?? ''}`.trim() + `: not in the broker allowlist${cmd === 'pr' || cmd === 'issue' ? ` (${SUPERVISOR_OWNS})` : ''}`);
-  const key = `${cmd} ${sub}`;
-  const { flags, positionals, items, missingOperand } = parseArgs(rest0, [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
+  const whole = DENIED.get(cmd) ?? (typeof sub === 'string' ? DENIED.get(`${cmd} ${sub}`) : undefined);
+  if (whole) return deny(`gh ${DENIED.has(cmd) ? cmd : `${cmd} ${sub}`}: ${whole}`);
+  if (!GH_BUILTINS.has(cmd)) return deny(`gh ${cmd}: not a built-in gh command (aliases and extensions run host code)`);
+  const isApi = cmd === 'api';
+  const key = isApi ? 'api' : `${cmd} ${sub}`;
+  const rest = argv.slice(isApi ? 1 : 2);
+  const { flags, positionals, items, missingOperand } = parseArgs(rest, [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
   if (missingOperand) return deny(MISSING_OPERAND_DENY(missingOperand));
-  for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
-  // -w/-e are --web/--editor only where they are boolean (run list: --workflow/--event take values).
-  if (hasFlag(flags, '--web', '--editor') || flags.some((f) => (f.name === '-w' || f.name === '-e') && f.value === true)) return deny('interactive/browser flags (--web/--editor) are not available through the broker');
-  // --delete-last/--edit-last act on the AUTHENTICATED user's (the operator's) existing comment.
-  if (sub === 'comment' && hasFlag(flags, '--delete-last', '--edit-last', '--create-if-none')) return deny(`gh ${cmd} comment --delete-last/--edit-last: would modify the operator's existing comments (${SUPERVISOR_OWNS})`);
-  const fileRef = hostFileRefs(flags);
-  if (fileRef && fileRef.startsWith('JQ:')) return deny(JQ_DENY);
-  if (fileRef && fileRef.startsWith('ATTACH:')) return deny(ATTACH_DENY);
-  if (fileRef) return deny(`${fileRef}: file arguments must be piped on stdin ('-'); the shim inlines readable files automatically`);
 
-  // ── repo resolution ──
-  let repo;
-  if (cmd === 'search') {
-    const repoVals = flagValues(flags, '-R', '--repo');
-    if (repoVals.length === 0) return deny(`gh search ${sub}: pass --repo <owner/repo> (search is scoped to the job's repositories)`);
-    const checked = [];
-    for (const r of repoVals) {
-      // gh parses --repo as a comma-separated list: check EVERY element, then forward only the
-      // checked canonical names (never the raw value, whose URL/query could smuggle another repo).
-      for (const part of String(r).split(',')) {
-        const n = normalizeRepo(part.trim());
-        if (!n || !scope.repos.has(n)) return deny(`repo ${r} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`);
-        if (!checked.includes(n)) checked.push(n);
-      }
+  // Credential exfiltration.
+  if (cmd === 'auth' && sub === 'status' && hasFlag(flags, '-t', '--show-token')) return deny('gh auth status --show-token prints the credential');
+  // gh's jq/template evaluators can read the credentialed environment; the shim applies them sandbox-side.
+  if (hasFlag(flags, '-q', '--jq')) return deny('-q/--jq must not reach the host (gh jq can read the credentialed environment); pipe the output to jq instead');
+  if (hasFlag(flags, '--template') || (hasFlag(flags, '-t') && (isApi || hasFlag(flags, '--json')))) return deny('-t/--template must not reach the host (templates can read the credentialed environment); format the output in your sandbox');
+  // Foreign hosts would receive the credential.
+  for (const h of flagValues(flags, '--hostname')) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
+  for (const r of flagValues(flags, '-R', '--repo')) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
+  // Host code / browser / editor.
+  if (hasFlag(flags, '--web', '--editor') || flags.some((f) => (f.name === '-w' || f.name === '-e') && f.value === true)) return deny('--web/--editor would open a browser/editor on the host');
+  // Host file reads (the shim inlines sandbox files as stdin, so only `-` reaches here legitimately).
+  for (const f of flags) {
+    if (/attach/i.test(f.name)) return deny(`${f.name}: attachments would be opened on the host`);
+    if (HOST_FILE_FLAGS.has(f.name) && (f.name !== '-F' || (!isApi && FILE_FLAG_CMDS['-F'].has(cmd))) && f.value !== '-') return deny(`${f.name} ${f.value}: the broker never opens a host path; pipe the content on stdin ('-') — the shim inlines readable files automatically`);
+    if ((f.name === '-f' && cmd === 'secret' || f.name === '-f' && cmd === 'variable') && typeof f.value === 'string' && f.value !== '-') return deny(`${f.name} ${f.value}: the broker never opens a host path`);
+  }
+  if (isApi) {
+    for (const v of flagValues(flags, '-F', '--field')) if (/^[^=]*=@/.test(String(v)) && !/^[^=]*=@-$/.test(String(v))) return deny(`gh api -F ${v}: @file references are resolved on the host; inline the value or use @-`);
+    const ep = positionals[0];
+    if (typeof ep === 'string' && /^https?:\/\//i.test(ep)) {
+      let u; try { u = new URL(ep); } catch { return deny('gh api: bad URL'); }
+      if (!/^api\.github\.com$/i.test(u.hostname) && !isGithubHost(u.hostname)) return deny(`gh api: host ${u.hostname} is not brokered (only github.com)`);
     }
-    if (hasFlag(flags, '--owner')) return deny('gh search --owner widens the scope beyond the job repositories');
-    // Grouping syntax can break gh's keyword wrapping and escape the repo restriction.
-    const bad = searchQueryProblem(positionals);
-    if (bad) return deny(bad);
-    // Checked repo flags are inserted BEFORE any `--` terminator (insertFlags): after it gh
-    // would read them as query text, i.e. an unscoped search.
-    const rebuilt = [cmd, sub];
-    for (const it of items) { if (it.flag && (it.flag.name === '-R' || it.flag.name === '--repo')) continue; rebuilt.push(...it.raw); }
-    return { allow: true, kind, reason: `${key} in scope`, repo: checked[0], argv: insertFlags(rebuilt, checked.flatMap((n) => ['--repo', n])).argv };
   }
-  // issue/pr list -S/--search reach the same search API: same qualifier/grouping guard.
-  { const bad = searchQueryProblem(flagValues(flags, '-S', '--search').map(String)); if (bad) return deny(bad); }
-  const repoVals = flagValues(flags, '-R', '--repo');
-  if (repoVals.length > 1) return deny('multiple --repo flags');
-  const explicit = repoVals[0] ?? env.GH_REPO;
-  if (explicit !== undefined && explicit !== null && explicit !== '') {
-    repo = normalizeRepo(String(explicit));
-    if (!repo || !scope.repos.has(repo)) return deny(`repo ${explicit} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`);
-  } else {
-    const remotes = (ctx.cwdRepos || []).filter(Boolean);
-    if (remotes.length === 0) return deny('cannot determine the repository from the current directory; pass -R <owner/repo>');
-    const bad = remotes.find((r) => !scope.repos.has(r));
-    if (bad) return deny(`the current directory has a remote outside this job's scope (${bad}); pass -R <owner/repo> explicitly`);
-    repo = remotes[0];
+  if (FILE_POSITIONAL.has(key) && positionals.some((p) => p !== '-')) return deny(`gh ${key}: file arguments are read on the host; pipe the content on stdin ('-')`);
+
+  // Repo context: the real gh runs from a neutral cwd, so pass the agent's repo as GH_REPO.
+  const execEnv = {};
+  let repo = null;
+  const explicit = flagValues(flags, '-R', '--repo')[0];
+  if (explicit) repo = normalizeRepo(String(explicit));
+  else if (env.GH_REPO) { repo = normalizeRepo(String(env.GH_REPO)); execEnv.GH_REPO = String(env.GH_REPO); }
+  else {
+    const origin = (ctx.cwdRepos || []).find((r) => r && !r.startsWith('!foreign:'));
+    if (origin) { repo = origin; execEnv.GH_REPO = origin; }
   }
-  // Always execute with an explicit -R (strip the agent's own repo flags, value-aware) so
-  // the real gh can never resolve a different repo than the one we checked. URL selectors
-  // carry their own repo (gh gives it precedence over -R): validate + rewrite to a number.
-  const rewritten = [];
-  let selIndex = -1;
-  for (const it of items) {
-    if (it.flag) { if (it.flag.name === '-R' || it.flag.name === '--repo') continue; rewritten.push(...it.raw); continue; }
-    if (selIndex < 0 && it.raw[0] !== '--') selIndex = 2 + rewritten.length;
-    else if (selIndex < 0 && it.raw.length > 1) selIndex = 2 + rewritten.length + 1;
-    const conv = it.raw.map((p) => (p === '--' ? p : urlSelector(p)));
-    const bad = conv.find((c) => c && c.error);
-    if (bad) return deny(bad.error);
-    const badRepo = conv.find((c) => c && typeof c === 'object' && c.repo !== repo);
-    if (badRepo) return deny(`selector ${badRepo.raw} names a repository outside the checked one (${repo})`);
-    rewritten.push(...conv.map((c, k) => (c && typeof c === 'object' ? c.number : it.raw[k])));
-  }
-  const selPositionals = positionals.map((p) => { const c = urlSelector(p); return c && typeof c === 'object' ? c.number : p; });
-  // Broker-added flags are inserted BEFORE any `--` terminator (after it gh reads them as
-  // positionals): shift the selector index when it sits past the insertion point.
-  const ins = insertFlags([cmd, sub, ...rewritten], ['-R', repo]);
-  let out = ins.argv;
-  if (selIndex >= ins.at) selIndex += 2;
-  const selectorCmds = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment', 'pr review', 'pr edit']);
-  if (selectorCmds.has(key) && positionals.length === 0) {
-    // `-R` makes gh require an explicit selector; default to the agent's branch.
-    if (!ctx.cwdBranch) return deny(`gh ${key}: pass a PR number/branch (cannot infer it from the current directory)`);
-    out = insertFlags([cmd, sub, ctx.cwdBranch, ...rewritten], ['-R', repo]).argv;
-    selIndex = 2;
-  }
-  if (key === 'pr review') {
-    if (hasFlag(flags, '-a', '--approve', '-r', '--request-changes')) return deny(`gh pr review --approve/--request-changes: ${SUPERVISOR_OWNS}; use --comment`);
-    if (!hasFlag(flags, '-c', '--comment')) return deny('gh pr review: only --comment reviews are brokered');
-  }
-  // PR writes are pinned to the job's WORKING repository (repository.url): a same-named
-  // branch in another scoped repo (task.repos / variables.repo) is not this job's branch.
-  if ((key === 'pr create' || key === 'pr edit') && (!scope.primary || repo !== scope.primary)) {
-    return deny(`gh ${key}: PR writes are limited to the job's working repository (${scope.primary || 'none'}), not ${repo}`);
-  }
-  if (key === 'pr create') {
-    if (scope.branches.length === 0) return deny(`gh pr create: this job has no known working branch; ${SUPERVISOR_OWNS}`);
-    const heads = flagValues(flags, '-H', '--head');
-    let head = heads.length ? String(heads[heads.length - 1]) : ctx.cwdBranch;
-    if (head && head.includes(':')) return deny(`gh pr create: owner-qualified head '${head}' is not brokered (its fork/owner cannot be verified); use the bare branch name`);
-    if (!head || !scope.branches.includes(head)) return deny(`gh pr create: head '${head || '(unknown)'}' is not this job's branch (${scope.branches.join(', ')})`);
-    if (!heads.length) out = insertFlags(out, ['--head', head]).argv;
-    // The real gh runs from a neutral cwd (BROKER_EXEC_CWD), so it cannot derive a title/body
-    // from local commits: refuse --fill* and require an explicit title and body up front.
-    if (hasFlag(flags, '-f', '--fill', '--fill-first', '--fill-verbose')) return deny('gh pr create: --fill/--fill-first/--fill-verbose are not brokered (the broker cannot read your local commits); pass --title and --body');
-    if (!hasFlag(flags, '-t', '--title') || !hasFlag(flags, '-b', '--body', '-F', '--body-file')) return deny('gh pr create: pass both --title and --body (--body-file) explicitly; defaults computed from local commits are not brokered');
-  }
-  if (key === 'pr edit') {
-    if (scope.branches.length === 0) return deny(`gh pr edit: this job has no known working branch; ${SUPERVISOR_OWNS}`);
-    const sel = selPositionals[0] ?? ctx.cwdBranch;
-    // Both a branch and a number selector are resolved by the broker, which checks the PR's
-    // head repository AND branch (a fork PR can share the branch name) and then pins the
-    // executed argv to the verified PR number.
-    if (sel && (scope.branches.includes(sel) || /^#?\d+$/.test(sel)) && selIndex >= 2) {
-      const selector = /^#?\d+$/.test(sel) ? /(\d+)$/.exec(sel)[1] : sel;
-      return { allow: true, kind, reason: 'pr edit (head verified by broker)', repo, argv: out, needsPrHeadCheck: { number: selector, branches: scope.branches, selIndex } };
-    }
-    return deny(`gh pr edit: '${sel ?? '(none)'}' is not this job's PR/branch (${scope.branches.join(', ')})`);
-  }
-  return { allow: true, kind, reason: `${key} in scope`, repo, argv: out };
+  let out = [...argv];
+  // `gh pr <x>` with no selector means "this branch's PR": supply the agent's branch.
+  if (PR_SELECTOR_CMDS.has(key) && positionals.length === 0 && ctx.cwdBranch) out = [cmd, sub, ctx.cwdBranch, ...rest];
+  // `gh pr create` without --head would infer it from the (neutral) cwd.
+  if (key === 'pr create' && !hasFlag(flags, '-H', '--head') && ctx.cwdBranch) out = insertFlags(out, ['--head', ctx.cwdBranch]).argv;
+  void items; void scope; // eslint: kept for the caller contract
+  return { allow: true, kind: 'pass-through', reason: key, repo, argv: out, env: execEnv };
 }
 
 /**
@@ -322,144 +289,6 @@ export function insertFlags(argv, add) {
     if (vf.has(a)) i++; // `--flag value` / `-f value` (attached/`=` forms are one token)
   }
   return { argv: [...argv.slice(0, at), ...add, ...argv.slice(at)], at };
-}
-
-/**
- * A positional that is a URL selector → { repo, number, raw } (gh resolves the repo from it,
- * ignoring -R), { error } for any other URL shape, null for non-URL positionals.
- */
-function urlSelector(p) {
-  if (typeof p !== 'string' || !/^[a-z][a-z0-9+.-]*:\/\/|^(www\.)?github\.com\//i.test(p)) return null;
-  let u; try { u = new URL(/:\/\//.test(p) ? p : `https://${p}`); } catch { return { error: `selector ${p}: unparseable URL` }; }
-  if (!/^https?:$/.test(u.protocol) || !/^(www\.)?github\.com$/i.test(u.hostname)) return { error: `selector ${p}: only github.com URLs are brokered` };
-  const m = /^\/([^/]+)\/([^/]+)\/(?:issues|pull)\/(\d+)(?:\/.*)?$/.exec(u.pathname);
-  if (!m) return { error: `selector ${p}: only .../issues/<n> or .../pull/<n> URLs are brokered; pass the number` };
-  const repo = normalizeRepo(`${m[1]}/${m[2]}`);
-  if (!repo) return { error: `selector ${p}: unparseable repository` };
-  return { repo, number: m[3], raw: p };
-}
-
-const API_WRITE_ALLOW = [
-  /^repos\/[^/]+\/[^/]+\/issues\/\d+\/comments$/,
-  /^repos\/[^/]+\/[^/]+\/pulls\/\d+\/comments$/,
-  /^repos\/[^/]+\/[^/]+\/pulls\/\d+\/comments\/\d+\/replies$/,
-  /^repos\/[^/]+\/[^/]+\/pulls\/\d+\/reviews$/,
-];
-
-function evaluateApi(tokens, scope, ctx) {
-  const { flags, positionals, missingOperand } = parseArgs(tokens, [...VALUE_FLAGS.common, ...VALUE_FLAGS.api]);
-  if (missingOperand) return deny(MISSING_OPERAND_DENY(missingOperand));
-  for (const h of flagValues(flags, '--hostname')) if (String(h).toLowerCase() !== 'github.com') return deny(`--hostname ${h}: only github.com is brokered`);
-  if (positionals.length !== 1) return deny('gh api: exactly one endpoint is required');
-  const apiRef = hostFileRefs(flags.filter((f) => f.name !== '-F'));
-  if (apiRef && apiRef.startsWith('JQ:')) return deny(JQ_DENY);
-  if (apiRef && apiRef.startsWith('ATTACH:')) return deny(ATTACH_DENY);
-  for (const h of flagValues(flags, '-H', '--header')) if (/^\s*x-http-method-override\s*:/i.test(String(h))) return deny('gh api: X-HTTP-Method-Override is not allowed');
-  if (hasFlag(flags, '--input') && flagValues(flags, '--input').some((v) => v !== '-')) return deny('gh api --input: pipe the body on stdin (--input -)');
-  const fields = [...flagValues(flags, '-f', '--raw-field').map((v) => ({ v: String(v), typed: false })), ...flagValues(flags, '-F', '--field').map((v) => ({ v: String(v), typed: true }))];
-  for (const f of fields) if (f.typed && /^[^=]*=@/.test(f.v) && !/^[^=]*=@-$/.test(f.v)) return deny(`gh api -F ${f.v}: @file references are resolved on the host; inline the value or use @-`);
-  const methods = flagValues(flags, '-X', '--method').map((m) => String(m).toUpperCase());
-  const method = methods.length ? methods[methods.length - 1] : (fields.length || hasFlag(flags, '--input') ? 'POST' : 'GET');
-  let endpoint = String(positionals[0]);
-  if (/^https?:\/\//i.test(endpoint)) {
-    let u; try { u = new URL(endpoint); } catch { return deny('gh api: bad URL'); }
-    if (u.hostname.toLowerCase() !== 'api.github.com') return deny(`gh api: host ${u.hostname} is not brokered`);
-    endpoint = u.pathname + u.search;
-  }
-  endpoint = endpoint.replace(/^\/+/, '');
-  // gh resolves {owner}/{repo} from the repo context; we substitute ours.
-  let ctxRepo = null;
-  if (/\{(owner|repo|branch)\}/.test(endpoint)) {
-    const r = ctx.env?.GH_REPO ? normalizeRepo(String(ctx.env.GH_REPO)) : (ctx.cwdRepos || [])[0];
-    if (!r || !scope.repos.has(r)) return deny('gh api: cannot resolve {owner}/{repo} to an in-scope repository; spell the path out');
-    ctxRepo = r;
-    const [o, n] = r.split('/');
-    endpoint = endpoint.replace(/\{owner\}/g, o).replace(/\{repo\}/g, n);
-    if (endpoint.includes('{branch}')) { if (!ctx.cwdBranch) return deny('gh api: cannot resolve {branch}'); endpoint = endpoint.replace(/\{branch\}/g, encodeURIComponent(ctx.cwdBranch)); }
-  }
-  const path = endpoint.split('?')[0];
-  let decoded; try { decoded = decodeURIComponent(path); } catch { return deny('gh api: bad endpoint encoding'); }
-  if (decoded.split('/').some((seg) => seg === '..' || seg === '.') || decoded.includes('\\')) return deny('gh api: path traversal is not allowed');
-  const rest = stripApiFlagsForExec(tokens, positionals[0], endpoint);
-  if (path === 'graphql') {
-    if (methods.length && methods.some((m) => m !== 'POST')) return deny('gh api graphql: method override is not allowed');
-    const q = fields.filter((f) => /^query=/.test(f.v));
-    if (q.length !== 1) return deny('gh api graphql: exactly one inline query= field is required');
-    if (q[0].typed && /^query=@/.test(q[0].v)) return deny('gh api graphql: the query must be inline (no @file)');
-    if (hasFlag(flags, '--input')) return deny('gh api graphql: --input is not allowed (mutations cannot be verified)');
-    // Conservative: scan the ORIGINAL document (no comment stripping, which a string or
-    // CR-terminated comment could defeat). Any occurrence of the keywords is refused.
-    const body = q[0].v.slice('query='.length);
-    if (/mutation|subscription/i.test(body)) {
-      // Issue #441: the one mutation agents may run is resolving a review thread on their
-      // own PR. The document must match the strict shape below; the broker then checks the
-      // thread's PR (repository, head repository and branch) before running it.
-      const threadId = parseResolveReviewThread(body, fields);
-      if (!threadId) return deny(`gh api graphql mutations: ${SUPERVISOR_OWNS} (only \`mutation { resolveReviewThread(input: {threadId: "PRRT_…"}) { thread { isResolved } } }\` on this job's PR is brokered)`);
-      if (!scope.primary || scope.branches.length === 0) return deny(`gh api graphql resolveReviewThread: this job has no known working branch; ${SUPERVISOR_OWNS}`);
-      return { allow: true, kind: 'write', reason: 'resolveReviewThread (thread PR verified by broker)', repo: scope.primary, argv: ['api', ...rest], needsThreadCheck: { threadId, branches: scope.branches } };
-    }
-    return { allow: true, kind: 'read', reason: 'graphql query', repo: null, argv: ['api', ...rest] };
-  }
-  const m = /^repos\/([^/]+)\/([^/]+)(\/|$)/.exec(path);
-  const repo = m ? normalizeRepo(`${m[1]}/${m[2]}`) : null;
-  if (!repo) return deny(`gh api ${path}: only repos/<owner>/<repo>/… endpoints of this job's repositories are brokered`);
-  if (!scope.repos.has(repo)) return deny(`gh api: repo ${repo} is outside this job's scope (${[...scope.repos].join(', ') || 'none'})`);
-  if (method === 'GET' || method === 'HEAD') return { allow: true, kind: 'read', reason: 'api GET in scope', repo: repo || ctxRepo, argv: ['api', ...rest] };
-  if (method === 'POST' && API_WRITE_ALLOW.some((re) => re.test(path))) {
-    if (/\/reviews$/.test(path)) {
-      // --input would replace the request body (fields then go to the query string).
-      if (hasFlag(flags, '--input')) return deny(`gh api reviews: --input is not allowed (the review event cannot be verified; ${SUPERVISOR_OWNS})`);
-      const ev = fields.filter((f) => /^event=/.test(f.v));
-      if (ev.length !== 1 || ev[0].v !== 'event=COMMENT') return deny(`gh api reviews: only event=COMMENT reviews are brokered (${SUPERVISOR_OWNS})`);
-    }
-    return { allow: true, kind: 'write', reason: 'api allowlisted write', repo, argv: ['api', ...rest] };
-  }
-  return deny(`gh api ${method} ${path}: ${SUPERVISOR_OWNS}`);
-}
-
-// Issue #441: `resolveReviewThread` is the only brokered GraphQL mutation. The document is
-// matched whole: one optional operation name, at most one `$var: ID!`, a single top-level
-// `resolveReviewThread(input: {threadId: …})` field, and a selection of plain field names and
-// braces only (no arguments, aliases, fragments, directives, strings or comments), so no
-// second top-level mutation can hide in it.
-const RESOLVE_THREAD_RE = /^\s*mutation(?:\s+[A-Za-z_]\w*)?(?:\s*\(\s*\$([A-Za-z_]\w*)\s*:\s*ID!\s*\))?\s*\{\s*resolveReviewThread\s*\(\s*input\s*:\s*\{\s*threadId\s*:\s*(?:"([^"\\]*)"|\$([A-Za-z_]\w*))\s*\}\s*\)\s*(\{[\sA-Za-z0-9_{}]*\})\s*\}\s*$/;
-const RESOLVE_THREAD_MAX_CHARS = 4096;
-const THREAD_ID_RE = /^PRRT_[A-Za-z0-9_-]{1,200}$/;
-
-/** The thread id of a brokerable `resolveReviewThread` mutation (issue #441), or null. `fields` are the -f/-F values. */
-export function parseResolveReviewThread(body, fields) {
-  // Bound the input: a legitimate resolve mutation is tiny, and capping it keeps any
-  // residual regex backtracking on a hostile body bounded (the parse runs synchronously).
-  const text = String(body);
-  if (text.length > RESOLVE_THREAD_MAX_CHARS) return null;
-  const m = RESOLVE_THREAD_RE.exec(text);
-  if (!m) return null;
-  const [, declared, literal, used, selection] = m;
-  // The selection's braces must balance and only close at its end.
-  let depth = 0;
-  for (let i = 0; i < selection.length; i++) {
-    if (selection[i] === '{') depth++;
-    else if (selection[i] === '}' && --depth === 0 && i !== selection.length - 1) return null;
-  }
-  if (depth !== 0 || !/[A-Za-z_]/.test(selection)) return null;
-  const others = fields.filter((f) => !/^query=/.test(f.v));
-  if (literal !== undefined) {
-    if (declared || others.length) return null;
-    return THREAD_ID_RE.test(literal) ? literal : null;
-  }
-  if (!declared || used !== declared || others.length !== 1) return null;
-  const eq = others[0].v.indexOf('=');
-  if (others[0].v.slice(0, eq) !== declared) return null;
-  const id = others[0].v.slice(eq + 1);
-  return THREAD_ID_RE.test(id) ? id : null;
-}
-
-function stripApiFlagsForExec(tokens, rawEndpoint, endpoint) {
-  const i = tokens.indexOf(rawEndpoint);
-  const out = [...tokens];
-  if (i >= 0) out[i] = endpoint;
-  return out;
 }
 
 /**
@@ -604,23 +433,6 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       // same host; executed from a neutral cwd with executable git config disabled, so the
       // agent-writable repo's .git/config (core.fsmonitor, hooks…) never runs credentialed.
       const runEnv = brokerExecEnv(env);
-      if (decision.allow && decision.needsPrHeadCheck) {
-        const chk = decision.needsPrHeadCheck;
-        const head = await ghPrHead(_spawn, ghBin, runEnv, decision.repo, chk.number, { children, own: mine, timeoutMs: Math.min(timeoutMs, 30_000) });
-        if (closing) return finish(1, 'gh (nano broker): the job has ended');
-        if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
-        const verdict = verifyPrHead(head, decision.repo, chk.branches);
-        if (verdict) Object.assign(decision, { allow: false, reason: `gh pr edit: PR ${chk.number}: ${verdict}` });
-        else { decision.argv = [...decision.argv]; decision.argv[chk.selIndex] = String(head.number); }
-      }
-      if (decision.allow && decision.needsThreadCheck) {
-        const chk = decision.needsThreadCheck;
-        const out = await ghJson(_spawn, ghBin, runEnv, ['api', 'graphql', '-f', `query=${THREAD_PR_QUERY}`, '-f', `id=${chk.threadId}`], { children, own: mine, timeoutMs: Math.min(timeoutMs, 30_000) });
-        if (closing) return finish(1, 'gh (nano broker): the job has ended');
-        if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
-        const verdict = verifyThreadPr(out?.data?.node?.pullRequest, decision.repo, chk.branches);
-        if (verdict) Object.assign(decision, { allow: false, reason: `gh api graphql resolveReviewThread ${chk.threadId}: ${verdict}` });
-      }
       if (!decision.allow) {
         // The reason can echo caller values (a -R/GH_HOST/selector): redact it for BOTH sinks.
         const reason = redactText(decision.reason, secretVals);
@@ -631,7 +443,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
       let child;
-      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
+      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: { ...runEnv, ...(decision.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
       children.add(child); mine.add(child);
       if (callerGone) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
       const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
@@ -676,45 +488,6 @@ export function brokerExecEnv(env) {
   out.GIT_CONFIG_COUNT = String(GIT_SAFE_CONFIG.length);
   GIT_SAFE_CONFIG.forEach(([k, v], i) => { out[`GIT_CONFIG_KEY_${i}`] = k; out[`GIT_CONFIG_VALUE_${i}`] = v; });
   return out;
-}
-
-/** null when the PR head is this job's branch in the checked repo; else a reason. */
-export function verifyPrHead(head, repo, branches) {
-  if (!head || typeof head !== 'object' || !Number.isInteger(head.number)) return 'could not verify its head';
-  const headRepo = head.headRepository && head.headRepositoryOwner
-    ? normalizeRepo(`${head.headRepositoryOwner.login}/${head.headRepository.name}`) : null;
-  if (head.isCrossRepository !== false || headRepo !== repo) return `head repository '${headRepo || '?'}' is not ${repo}`;
-  if (!branches.includes(head.headRefName)) return `head '${head.headRefName || '?'}' is not this job's branch`;
-  return null;
-}
-
-/** null when a review thread's PR is in `repo` with this job's head repository and branch; else a reason. */
-export function verifyThreadPr(pr, repo, branches) {
-  if (!pr || typeof pr !== 'object') return 'could not find the thread\'s pull request';
-  const prRepo = typeof pr.repository?.nameWithOwner === 'string' ? normalizeRepo(pr.repository.nameWithOwner) : null;
-  if (prRepo !== repo) return `the thread is on ${prRepo || 'an unknown repository'}, not this job's repository ${repo}`;
-  const v = verifyPrHead(pr, repo, branches);
-  return v ? `PR ${Number.isInteger(pr.number) ? pr.number : '?'}: ${v}` : null;
-}
-
-const THREAD_PR_QUERY = 'query($id: ID!) { node(id: $id) { ... on PullRequestReviewThread { pullRequest { number headRefName isCrossRepository headRepository { name } headRepositoryOwner { login } repository { nameWithOwner } } } } }';
-
-function ghPrHead(_spawn, ghBin, env, repo, number, opts = {}) {
-  return ghJson(_spawn, ghBin, env, ['pr', 'view', String(number), '-R', repo, '--json', 'number,headRefName,headRepository,headRepositoryOwner,isCrossRepository'], opts);
-}
-
-/** Run a credentialed gh lookup and parse its JSON stdout; null on any failure or timeout. */
-function ghJson(_spawn, ghBin, env, args, { children = new Set(), own = new Set(), timeoutMs = 30_000 } = {}) {
-  return new Promise((res) => {
-    const chunks = [];
-    let c; try { c = _spawn(ghBin, args, { cwd: BROKER_EXEC_CWD, env, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return res(null); }
-    children.add(c); own.add(c);
-    const timer = setTimeout(() => { try { c.kill('SIGKILL'); } catch { /* gone */ } res(null); }, timeoutMs);
-    const done = (v) => { clearTimeout(timer); children.delete(c); own.delete(c); res(v); };
-    c.stdout.on('data', (d) => { chunks.push(Buffer.from(d)); });
-    c.on('error', () => done(null));
-    c.on('close', (code) => { if (code !== 0) return done(null); try { done(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch { done(null); } });
-  });
 }
 
 // ── shim install ────────────────────────────────────────────────────────────

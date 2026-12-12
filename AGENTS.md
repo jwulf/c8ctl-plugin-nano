@@ -175,23 +175,22 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `PATH` via `lockedEnv` (all runners: nano-coder, copilot, claude, goose). The shim sends
   argv + stdin + cwd over a per-job unix socket (`<job TMPDIR>/ghb.sock`, the short aliased
   TMPDIR every sandbox may already use) to the WORKER, which runs the real `gh` with the
-  host credentials only if `evaluateGhPolicy` (pure, table-tested) allows it, streaming
-  stdout/stderr/exit back. Policy: repo scope = `repository.url` + `variables.repo` +
-  `task.repos` (a `-R`/`--repo`/`GH_REPO`, else ALL cwd remotes, must be in scope; the
-  executed argv is always pinned with `-R`); allowlist `issue view/list/comment`,
-  `pr view/diff/checks/list/comment`, `pr review --comment`, `pr create/edit` for the
-  job's branch only (`provisioned.workingBranch`/`branch.create`), `run view/list/watch`,
-  `search` with an in-scope `--repo` (caller `-q/--jq` and attachments are refused everywhere: gh's jq reads the credentialed env, and the host gh would open an attachment path; `pr edit` is resolved by the broker and must have the job's head repo AND branch, then is pinned to the PR number; once provisioned only `provisioned.workingBranch` is authorized), `api` GET on `repos/<in-scope>/…`, a few POST
-  comment/reply/`event=COMMENT` review endpoints, and `api graphql` queries. The only
-  brokered mutation is `resolveReviewThread` (issue #441): `parseResolveReviewThread` matches
-  the whole document (one top-level field, a `PRRT_…` id inline or as one `ID!` variable, a
-  selection of plain field names), and the broker then looks the thread's PR up and runs it
-  only when `verifyThreadPr` passes (job's working repository, same head repo, job branch). Everything else (`auth`, `secret`, `variable`, keys, `repo`, `release`,
-  `workflow`, `pr merge`, aliases/extensions, foreign `--hostname`/`GH_HOST`, method
-  overrides, host `@file`/`--input`/`--body-file` paths — the shim inlines readable files
-  as stdin instead) is refused with a "the nano supervisor owns this action" message.
-  `pr create`/`pr edit` are limited to the job's working repository (`repository.url`, `scope.primary`). The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`, never the agent workspace) with `brokerExecEnv` (`GH_HOST` pinned to github.com, no caller `GH_REPO`/`GIT_DIR`, search `( )` grouping refused, help canonicalized to `--help`, git `core.fsmonitor`/hooks neutralized), and the `pr edit` head lookup uses the same env. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` stays
-  `finalizeGit`'s: no push proxy / credential helper (decision recorded in PR).
+  host credentials, streaming stdout/stderr/exit back. Policy (issue #449): **pass-through —
+  the broker isolates the credential, it does not restrict what agents do.** Every built-in gh
+  command and every `gh api` method/path runs; `evaluateGhPolicy` (pure, table-tested) denies only
+  credential exfiltration (`auth token`, `auth status -t/--show-token`, `auth login/logout/refresh/
+  setup-git/switch`), host code execution (`extension`/`ext`, `alias` and any non-built-in command
+  i.e. an alias/extension invocation, `copilot`, `codespace`, `browse`, `--web`/`--editor`), host
+  configuration (`config set`), host filesystem I/O (`pr checkout`/`co`, `repo clone`, release/run
+  downloads, `release upload`, `--attach*`, host `@file`/`--input`/`--body-file`/`-F` paths and
+  file positionals — the shim inlines sandbox files as stdin), caller `-q/--jq` and `-t/--template`
+  (gh's evaluators can read the credentialed env), and foreign hosts (`--hostname`, `GH_HOST`, a
+  host-qualified `-R`, `gh api` URLs) — every deny names the reason and says "credential isolation".
+  The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`) with `brokerExecEnv` (`GH_HOST` pinned
+  to github.com, prompts off, git config neutralized); the agent's repo reaches it as `GH_REPO`
+  (the shim's `GH_REPO`, else the cwd's github.com `origin`), and a selector-less `gh pr <x>` /
+  `pr create` gets the agent's branch. No other agent env passes through. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` brokering is
+  issue #438 / PR #440 (same deny-list approach, per #449).
   When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise
   variants and the resolved `authRef` secret are stripped from the harness env
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for

@@ -33,12 +33,19 @@ function defaultHasRelease(tag) {
   }
 }
 
-export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease = defaultHasRelease, log = console } = {}) {
+export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease = defaultHasRelease, preexisting = [], log = console } = {}) {
+  const keep = new Set(preexisting);
   const tags = git(['tag', '--points-at', 'HEAD', '--list', 'v*'], cwd)
     .split('\n')
     .filter(Boolean);
   const deleted = [];
   for (const tag of tags) {
+    // Only this run's own tag may be deleted: a tag that already pointed at HEAD
+    // before semantic-release ran was not created by this attempt.
+    if (keep.has(tag)) {
+      log.log(`keep ${tag} (existed before this run)`);
+      continue;
+    }
     if (hasRelease(tag)) {
       log.log(`keep ${tag} (GitHub release exists)`);
       continue;
@@ -58,5 +65,7 @@ export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasR
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const i = process.argv.indexOf('--remote');
-  cleanupOrphanTags({ remote: i > 0 ? process.argv[i + 1] : 'origin' });
+  const j = process.argv.indexOf('--preexisting');
+  const preexisting = j > 0 ? String(process.argv[j + 1] || '').split(/[\s,]+/).filter(Boolean) : [];
+  cleanupOrphanTags({ remote: i > 0 ? process.argv[i + 1] : 'origin', preexisting });
 }

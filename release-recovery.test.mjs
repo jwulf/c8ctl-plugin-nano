@@ -125,3 +125,29 @@ test('publish forwards the dist-tag (stable channels must not move latest)', asy
   await publishPackages({ ...base, packages, npm, distTag: '1-stable' });
   assert.deepEqual(seen, [['publish', '--access', 'public', '--tag', '1-stable']]);
 });
+
+test('final-attempt transient failure that actually landed counts as published', async () => {
+  const packages = pkgs();
+  const reg = fakeRegistry(packages);
+  const npm = (args, opts) => {
+    if (args[0] === 'publish' && opts.cwd === packages[1].dir) {
+      reg.registry.add('b@1.0.0'); // landed, but the response was a 5xx
+      throw Object.assign(new Error('publish failed'), { stderr: TLOG });
+    }
+    return reg.npm(args, opts);
+  };
+  const r = await publishPackages({ ...base, packages, npm, attempts: 1 });
+  assert.deepEqual(r.published, ['a', 'b', 'c', 'root']);
+});
+
+test('a v* tag that pointed at HEAD before this run is never deleted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reltag3-'));
+  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  g('init', '-q');
+  g('config', 'user.email', 't@t');
+  g('config', 'user.name', 't');
+  g('commit', '-q', '--allow-empty', '-m', 'x');
+  g('tag', 'v3.0.0');
+  assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => false, preexisting: ['v3.0.0'], log: quiet }), []);
+  assert.equal(g('tag', '--points-at', 'HEAD'), 'v3.0.0');
+});

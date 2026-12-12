@@ -189,12 +189,14 @@ export async function publishPackages({
           deferred.push(p.pkg);
           break;
         }
+        // A transient failure may still have landed on the registry: check on
+        // EVERY transient failure (including the last attempt); the attempt
+        // limit only bounds retrying.
+        if (isTransientPublishError(combined) && alreadyPublished(p.pkg)) {
+          published.push(p.pkg);
+          break;
+        }
         if (isTransientPublishError(combined) && attempt < attempts) {
-          // The failed attempt may still have landed on the registry.
-          if (alreadyPublished(p.pkg)) {
-            published.push(p.pkg);
-            break;
-          }
           const delay = Math.min(baseDelayMs * 2 ** (attempt - 1), 60000);
           log.warn(
             `::warning::transient Sigstore/registry failure publishing ${p.pkg}@${version} ` +

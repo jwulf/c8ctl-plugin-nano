@@ -677,3 +677,31 @@ test('brokered https push: the askpass answers only the pinned nonce URL (a URL 
     for (const p of ["Password for 'https://evil.example': ", "Password for 'https://github.com': ", `Password for ${only.slice(0, -1)}.evil.example': `]) assert.equal(ask(p), null, p);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('ssh push: the connection gate refuses a remote URL changed after validation (TOCTOU)', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush, runGitAsyncForPush } = await import('./c8ctl-plugin.js');
+  const { sshPushGateAllows } = await import('./gh-broker.mjs');
+  assert.equal(sshPushGateAllows(['-o', 'SendEnv=GIT_PROTOCOL', 'git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app'), true);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack '/acme/app'"], 'acme/app'), true);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack 'evil/app.git'"], 'acme/app'), false);
+  assert.equal(sshPushGateAllows(['git@evil.com', "git-receive-pack 'acme/app.git'"], 'acme/app'), false);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-upload-pack 'acme/app.git'"], 'acme/app'), false);
+  assert.equal(sshPushGateAllows(['-o', 'ProxyCommand=x', 'git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app'), false);
+  const f = fixture();
+  const bin = mkdtempSync(join(tmpdir(), 'fake-ssh-'));
+  try {
+    const log = join(bin, 'calls');
+    writeFileSync(join(bin, 'ssh'), `#!/bin/sh\necho "$@" >> ${log}\nexit 1\n`, { mode: 0o755 });
+    const env = { ...process.env, PATH: `${bin}${delimiter}${process.env.PATH}`, GIT_CONFIG_GLOBAL: '/dev/null' };
+    const push = (race) => brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: f.ws, repo: 'acme/app', transport: 'ssh', _hostCa: {}, gitEnv: env, token: null,
+      _runner: (args, opts) => { if (race) git(f.ws, 'remote', 'set-url', 'origin', 'git@github.com:evil/app.git'); return runGitAsyncForPush(args, opts); } });
+    git(f.ws, 'remote', 'set-url', 'origin', 'git@github.com:acme/app.git');
+    await push(false);
+    assert.match(readFileSync(log, 'utf8'), /git@github\.com git-receive-pack 'acme\/app\.git'/);
+    rmSync(log);
+    const r = await push(true);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /destination changed after validation/);
+    assert.throws(() => readFileSync(log)); // the real ssh never ran
+  } finally { rmSync(f.root, { recursive: true, force: true }); rmSync(bin, { recursive: true, force: true }); }
+});

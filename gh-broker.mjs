@@ -1388,3 +1388,38 @@ export const GIT_PUSH_BROKER_ENABLE_ENV = 'NANO_GIT_PUSH_BROKER';
 export function gitPushBrokerEnabled(env = process.env, platform = process.platform) {
   return ghBrokerEnabled(env, platform) && !/^(off|0|false|no)$/i.test(String(env[GIT_PUSH_BROKER_ENABLE_ENV] ?? '').trim());
 }
+
+/**
+ * SSH connection gate for a brokered push (adversarial review, round 13): git resolves the
+ * destination remote again at push time from agent-writable config, so a remote URL changed
+ * between policy evaluation and the push could send the host SSH key to another repository. The
+ * HTTPS path is gated at connection time by the askpass nonce; this is the SSH equivalent:
+ * `core.sshCommand` runs this check, which allows only `git@github.com` + `git-receive-pack` of
+ * exactly the validated `repo`, then execs the real ssh. Pure and table-tested.
+ * `argv` = the arguments git hands the ssh command.
+ */
+export function sshPushGateAllows(argv, repo) {
+  if (!Array.isArray(argv) || argv.length < 2 || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return false;
+  const cmd = String(argv[argv.length - 1]);
+  const host = String(argv[argv.length - 2]);
+  // Only the options git itself passes (-o SendEnv=GIT_PROTOCOL, -p <port>, -4/-6) may precede.
+  for (let i = 0; i < argv.length - 2; i++) {
+    const a = String(argv[i]);
+    if (a === '-4' || a === '-6') continue;
+    if ((a === '-o' && String(argv[i + 1]) === 'SendEnv=GIT_PROTOCOL') || a === '-p') { i++; continue; }
+    return false;
+  }
+  if (host.toLowerCase() !== 'git@github.com') return false;
+  const m = /^git-receive-pack '\/?([^']+?)(?:\.git)?\/?'$/.exec(cmd);
+  return !!m && m[1].toLowerCase() === repo.toLowerCase();
+}
+
+/** Source of the gate script (`node <file> <ssh args…>`); env NANO_SSH_ONLY_REPO = validated repo. */
+export function sshPushGateScript() {
+  return `const { spawnSync } = require('node:child_process');\n`
+    + `const allows = ${sshPushGateAllows.toString()};\n`
+    + `const argv = process.argv.slice(2);\n`
+    + `if (!allows(argv, process.env.NANO_SSH_ONLY_REPO || '')) { process.stderr.write('git (nano broker): refused — the push destination changed after validation\\n'); process.exit(128); }\n`
+    + `const r = spawnSync('ssh', argv, { stdio: 'inherit' });\n`
+    + `process.exit(r.status == null ? 128 : r.status);\n`;
+}

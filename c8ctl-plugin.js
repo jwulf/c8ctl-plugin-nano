@@ -96,7 +96,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, sshPushGateScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -10165,11 +10165,37 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
   // never rewritten to it, so it would get no credential).
   const nonceUser = /^(https:\/\/nano-[0-9a-f]+@github\.com)\//.exec(url)?.[1];
   if (nonceUser) pushEnv.NANO_ASKPASS_ONLY = `'${nonceUser}'`;
-  const outcome = await runPushAsync(pushWithAuthRecovery({
-    pushArgs, workspaceDir, gitEnv: pushEnv, token, credentialSource,
-    timeoutMs: () => timeoutMs, log: logger, label,
-  }), runner);
-  return outcome.push;
+  // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
+  // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
+  // repo (sshPushGateAllows), whatever URL the config names by then.
+  let gateDir = null;
+  const sshRepo = /^git@github\.com:(.+?)(?:\.git)?$/.exec(url)?.[1];
+  if (sshRepo) {
+    try {
+      gateDir = mkdtempSync(join(tmpdir(), 'nano-sshgate-'));
+      const gate = join(gateDir, 'gate.cjs');
+      writeFileSync(gate, sshPushGateScript(), { mode: 0o600 });
+      const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+      const n = Object.keys(pushEnv).filter((k) => /^GIT_CONFIG_KEY_\d+$/.test(k)).length;
+      pushEnv[`GIT_CONFIG_KEY_${n}`] = 'core.sshCommand';
+      pushEnv[`GIT_CONFIG_VALUE_${n}`] = `${q(process.execPath)} ${q(gate)}`;
+      pushEnv.GIT_CONFIG_COUNT = String(n + 1);
+      pushEnv.GIT_SSH_VARIANT = 'ssh';
+      pushEnv.NANO_SSH_ONLY_REPO = sshRepo;
+    } catch (e) {
+      if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      return refuse(`could not install the ssh destination gate (${e?.message || e})`);
+    }
+  }
+  try {
+    const outcome = await runPushAsync(pushWithAuthRecovery({
+      pushArgs, workspaceDir, gitEnv: pushEnv, token, credentialSource,
+      timeoutMs: () => timeoutMs, log: logger, label,
+    }), runner);
+    return outcome.push;
+  } finally {
+    if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
 }
 
 function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null }) {

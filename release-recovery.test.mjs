@@ -238,17 +238,25 @@ test('only the tag this run created is deleted, with a lease on its object', asy
   assert.equal(execFileSync('git', ['--git-dir', remote, 'tag', '--list'], { encoding: 'utf8' }).trim(), 'v5.0.0,other');
 });
 
-test('a tag pushed before "Created tag" was logged is still a cleanup candidate', async () => {
-  const { newLocalTagsAtHead } = await import('./scripts/release-cleanup-tag.mjs');
-  const dir = mkdtempSync(join(tmpdir(), 'reltag5-'));
-  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
-  g('init', '-q');
-  g('config', 'user.email', 't@t');
-  g('config', 'user.name', 't');
-  g('commit', '-q', '--allow-empty', '-m', 'x');
-  g('tag', 'v0.9.0');
-  g('tag', 'v1.0.0');
-  assert.deepEqual(newLocalTagsAtHead(dir, ['v0.9.0']), ['v1.0.0']);
+test('the cleanup CLI infers no tags from HEAD and needs a snapshot', async () => {
+  const mod = await import('./scripts/release-cleanup-tag.mjs');
+  assert.equal(mod.newLocalTagsAtHead, undefined);
+});
+
+test('every staged manifest is validated before any upload', async () => {
+  const { stagedMismatches } = await import('./scripts/publish-platform-packages.mjs');
+  const { writeFileSync, mkdirSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'relstage-'));
+  const mk = (n, name, version) => { const d = join(root, n); mkdirSync(d); writeFileSync(join(d, 'package.json'), JSON.stringify({ name, version })); return d; };
+  const ok = mk('a', 'pkg-a', '1.2.3');
+  const stale = mk('b', 'pkg-b', '1.2.2');
+  const wrong = mk('c', 'other', '1.2.3');
+  assert.deepEqual(stagedMismatches([{ pkg: 'pkg-a', dir: ok }], '1.2.3'), []);
+  const errs = stagedMismatches([{ pkg: 'pkg-a', dir: ok }, { pkg: 'pkg-b', dir: stale }, { pkg: 'pkg-c', dir: wrong }, { pkg: 'pkg-d', dir: join(root, 'none') }], '1.2.3');
+  assert.equal(errs.length, 3);
+  assert.match(errs[0], /version is 1\.2\.2/);
+  assert.match(errs[1], /name is other/);
+  assert.match(errs[2], /cannot read/);
 });
 
 test('--with-root refuses a root manifest that is not the requested version', async () => {

@@ -218,19 +218,29 @@ export async function publishPackages({
 }
 
 /**
- * Why the root manifest can't be published as `version` (npm publishes whatever
- * package.json says), or null when its name and version match.
+ * Why the staged manifest in `dir` can't be published as `name@version` (npm
+ * publishes whatever its package.json says, while the skip check queries the
+ * requested version), or null when its name and version match.
  */
-export function rootManifestMismatch(dir, version) {
+export function manifestMismatch(dir, name, version) {
   let pkg;
   try { pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8')); } catch (e) {
-    return `cannot read root package.json: ${e.message}`;
+    return `cannot read ${name} package.json in ${dir}: ${e.message}`;
   }
-  if (pkg.name !== ROOT_PKG) return `root package.json name is ${pkg.name}, expected ${ROOT_PKG}`;
+  if (pkg.name !== name) return `${dir}/package.json name is ${pkg.name}, expected ${name}`;
   if (pkg.version !== version) {
-    return `root package.json version is ${pkg.version}, expected ${version}; stamp it first (npm version ${version} --no-git-tag-version --allow-same-version)`;
+    return `${name} package.json version is ${pkg.version}, expected ${version}; restage/stamp it first`;
   }
   return null;
+}
+
+export function rootManifestMismatch(dir, version) {
+  return manifestMismatch(dir, ROOT_PKG, version);
+}
+
+/** Every mismatch across `packages` (validated before ANY upload starts). */
+export function stagedMismatches(packages, version) {
+  return packages.map((p) => manifestMismatch(p.dir, p.pkg, version)).filter(Boolean);
 }
 
 async function main() {
@@ -251,14 +261,15 @@ async function main() {
   // The root meta-package is published LAST (after every platform package), and
   // through the same idempotent skip-if-exists + retry path, so a re-run or a
   // `publish_tag` dispatch can finish a partial release (issue #437).
-  if (withRoot) {
-    const err = rootManifestMismatch(repoRoot, version);
-    if (err) {
-      console.error(`::error::${err}`);
-      process.exit(1);
-    }
-  }
   if (withRoot) packages.push({ pkg: ROOT_PKG, dir: repoRoot });
+  // Validate EVERY staged manifest before the first upload: a stale build would
+  // otherwise publish a different version than the one checked on the registry,
+  // and the root would ship exact-version deps that are missing from npm.
+  const mismatches = stagedMismatches(packages, version);
+  if (mismatches.length) {
+    for (const m of mismatches) console.error(`::error::${m}`);
+    process.exit(1);
+  }
   const r = await publishPackages({ version, packages, distTag, holdLast: withRoot });
   if (r.missingTrustedPublisher.length) {
     console.error(

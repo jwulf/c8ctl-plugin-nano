@@ -227,6 +227,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: scripts/fetch-binaries.sh "${{ github.repository }}" nanobpmn-binary.json binaries
 
+      - name: Recovery tag still points at the tested commit
+        env:
+          TAG: ${{ inputs.publish_tag }}
+          WANT: ${{ needs.resolve.outputs.sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          got=$(git ls-remote "$REPO_URL" "refs/tags/$TAG^{}" "refs/tags/$TAG" | awk -v t="refs/tags/$TAG" '$2==t"^{}"{p=$1} $2==t{l=$1} END{print (p?p:l)}')
+          if [ "$got" != "$WANT" ]; then
+            echo "::error::tag $TAG now resolves to '${got:-<missing>}', not the tested $WANT; refusing (tag moved). Re-run the recovery."; exit 1
+          fi
+
       - name: Stage and publish missing packages (idempotent)
         env:
           NPM_CONFIG_PROVENANCE: true
@@ -240,6 +252,18 @@ jobs:
           node scripts/build-platform-packages.mjs "$version" ./binaries
           node scripts/publish-platform-packages.mjs "$version" --with-root --tag "$DIST_TAG"
 
+      - name: Recovery tag still points at the tested commit
+        env:
+          TAG: ${{ inputs.publish_tag }}
+          WANT: ${{ needs.resolve.outputs.sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          got=$(git ls-remote "$REPO_URL" "refs/tags/$TAG^{}" "refs/tags/$TAG" | awk -v t="refs/tags/$TAG" '$2==t"^{}"{p=$1} $2==t{l=$1} END{print (p?p:l)}')
+          if [ "$got" != "$WANT" ]; then
+            echo "::error::tag $TAG now resolves to '${got:-<missing>}', not the tested $WANT; refusing (tag moved). Re-run the recovery."; exit 1
+          fi
+
       - name: Create GitHub release if missing
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -249,6 +273,12 @@ jobs:
           name=$(node -p "require('./package.json').name")
           if [ "$(npm view "$name@${TAG#v}" version 2>/dev/null)" != "${TAG#v}" ]; then
             echo "::error::$name@${TAG#v} is not on npm; not creating the GitHub release"; exit 1
+          fi
+          # Pin the release to the tested commit: if the tag moved after the check
+          # above, the tag-name release would otherwise point elsewhere.
+          rel_sha=$(git ls-remote "${{ github.server_url }}/${{ github.repository }}.git" "refs/tags/$TAG^{}" "refs/tags/$TAG" | awk -v t="refs/tags/$TAG" '$2==t"^{}"{p=$1} $2==t{l=$1} END{print (p?p:l)}')
+          if [ "$rel_sha" != "${{ needs.resolve.outputs.sha }}" ]; then
+            echo "::error::tag $TAG moved off the tested commit; not creating the release"; exit 1
           fi
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists"

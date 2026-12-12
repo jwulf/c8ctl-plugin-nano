@@ -15,7 +15,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -70,20 +70,6 @@ export function pushRepoOf(remote, cwd) {
   return urls.length === 1 ? githubRepoOf(urls[0]) : null;
 }
 
-/**
- * `v*` tags at HEAD that were not there before semantic-release ran. semantic-release
- * creates the tag LOCALLY before pushing it, so this records the tag even when the
- * run dies after the push but before it logs `Created tag` (e.g. a git-notes push
- * failure). The release lock serialises every release run, and each candidate is
- * still gated by the release check and a lease on the local object id.
- */
-export function newLocalTagsAtHead(cwd, preexisting = []) {
-  const keep = new Set(preexisting);
-  let out;
-  try { out = git(['tag', '--points-at', 'HEAD', '--list', 'v*'], cwd); } catch { return []; }
-  return out.split('\n').filter((t) => t && !keep.has(t));
-}
-
 export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease, created = [], preexisting = [], log = console } = {}) {
   if (!hasRelease) {
     hasRelease = makeHasRelease(pushRepoOf(remote, cwd));
@@ -126,7 +112,17 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   const arg = (name) => { const i = process.argv.indexOf(name); return i > 0 ? process.argv[i + 1] : undefined; };
   const read = (f) => { try { return f ? readFileSync(f, 'utf8') : ''; } catch { return ''; } };
   // Newline-separated snapshot file: tag names may contain any non-newline char.
-  const preexisting = read(arg('--preexisting-file')).split('\n').filter(Boolean);
-  const created = [...createdTagsFromLog(read(arg('--semrel-log'))), ...newLocalTagsAtHead(process.cwd(), preexisting)];
-  cleanupOrphanTags({ remote: arg('--remote') || 'origin', created, preexisting });
+  // Only a tag this run's semantic-release LOGGED creating is a candidate, and
+  // only with a readable pre-run snapshot. Tags merely present at HEAD (possibly
+  // fetched by semantic-release from someone else) are never inferred as ours;
+  // without either record nothing is deleted (fail safe: a re-run via
+  // publish_tag recovers the partial release instead).
+  const snap = arg('--preexisting-file');
+  if (!snap || !existsSync(snap)) {
+    console.warn('::warning::no pre-run tag snapshot; keeping every tag');
+  } else {
+    const preexisting = read(snap).split('\n').filter(Boolean);
+    const created = createdTagsFromLog(read(arg('--semrel-log')));
+    cleanupOrphanTags({ remote: arg('--remote') || 'origin', created, preexisting });
+  }
 }

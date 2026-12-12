@@ -830,3 +830,26 @@ test('#443 withGhBrokerNote appends the broker note once', () => {
   assert.equal(withGhBrokerNote(e), e);
   assert.equal(withGhBrokerNote(null), null);
 });
+
+test('#443 applyShimFilter splits paginated JSON docs string-aware', async () => {
+  const { splitJsonDocs } = await import('./gh-broker.mjs');
+  const text = '[{"body":"left][right"}]\n[{"body":"next"}]';
+  assert.deepEqual(splitJsonDocs(text).map((d) => JSON.parse(d)), [[{ body: 'left][right' }], [{ body: 'next' }]]);
+  assert.equal(String(applyShimFilter(Buffer.from(text), { kind: 'template', expr: '{{range .}}{{.body}}|{{end}}' })), 'left][right|next|');
+  assert.equal(String(applyShimFilter(Buffer.from('{"a":"}{\\"x"}{"a":"y"}'), { kind: 'template', expr: '{{.a}};' })), '}{"x;y;');
+  assert.throws(() => applyShimFilter(Buffer.from('[1] junk'), { kind: 'template', expr: '{{.}}' }), /needs JSON/);
+  assert.throws(() => applyShimFilter(Buffer.from('[1'), { kind: 'template', expr: '{{.}}' }), /needs JSON/);
+});
+
+test('#443 renderGoTemplate supports {{else if}} chains and rejects other else forms', () => {
+  const t = '{{if .open}}open{{else if .merged}}merged{{end}}';
+  assert.equal(renderGoTemplate(t, { open: false, merged: false }), '');
+  assert.equal(renderGoTemplate(t, { open: false, merged: true }), 'merged');
+  assert.equal(renderGoTemplate(t, { open: true, merged: true }), 'open');
+  const t3 = '{{if .a}}A{{else if .b}}B{{else}}C{{end}}!';
+  assert.equal(renderGoTemplate(t3, {}), 'C!');
+  assert.equal(renderGoTemplate(t3, { b: 1 }), 'B!');
+  assert.throws(() => renderGoTemplate('{{if .a}}A{{else with .b}}B{{end}}', {}), /unsupported/);
+  assert.throws(() => renderGoTemplate('{{range .a}}A{{else if .b}}B{{end}}', {}), /unsupported/);
+  assert.throws(() => renderGoTemplate('{{if .a}}A', {}), /unterminated/);
+});

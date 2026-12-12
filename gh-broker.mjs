@@ -596,7 +596,7 @@ export function applyJqFilter(stdout, expr, { jqBin = 'jq' } = {}) {
 
 /**
  * Minimal Go text/template subset for gh `--template`: `{{.a.b}}`, `{{.}}`, string literals,
- * `{{range .x}}…{{end}}`, `{{if .x}}…{{else}}…{{end}}`, `{{-`/`-}}` trim markers. Anything
+ * `{{range .x}}…{{end}}`, `{{if .x}}…{{else if .y}}…{{else}}…{{end}}`, `{{-`/`-}}` trim markers. Anything
  * else throws (the shim then suggests --jq).
  */
 export function renderGoTemplate(tpl, data) {
@@ -612,6 +612,23 @@ export function renderGoTemplate(tpl, data) {
   toks.push({ text: tpl.slice(last) });
   for (let i = 0; i < toks.length; i++) if (toks[i].trimRight && toks[i + 1]?.text !== undefined) toks[i + 1].text = toks[i + 1].text.replace(/^\s+/, '');
   let pos = 0;
+  // Parses from just after `{{if|range ARG}}` through its `{{end}}`; `{{else if C}}` chains nest
+  // as an `if` node in the alt branch (sharing the single `{{end}}`), anything else after
+  // `else` is rejected rather than silently treated as a plain `{{else}}`.
+  const parseBranch = (kind, arg) => {
+    const body = parseBlock(['end', 'else']);
+    let alt = [];
+    if (body.stop === 'else') {
+      const rest = toks[pos].act.slice(4).trim();
+      pos++;
+      if (rest === '') alt = parseBlock(['end']).nodes;
+      else if (kind === 'if' && /^if\s/.test(rest)) return { kind, arg, body: body.nodes, alt: [parseBranch('if', rest.slice(2).trim())] };
+      else throw new Error(`unsupported template action {{else ${rest}}}`);
+    }
+    if (pos >= toks.length) throw new Error('unterminated {{range}}/{{if}}');
+    pos++;
+    return { kind, arg, body: body.nodes, alt };
+  };
   const parseBlock = (stops) => {
     const nodes = [];
     while (pos < toks.length) {
@@ -622,11 +639,7 @@ export function renderGoTemplate(tpl, data) {
       pos++;
       if (word === 'range' || word === 'if') {
         const arg = t.act.slice(word.length).trim();
-        const body = parseBlock(['end', 'else']);
-        let alt = [];
-        if (body.stop === 'else') { pos++; alt = parseBlock(['end']).nodes; }
-        pos++;
-        nodes.push({ kind: word, arg, body: body.nodes, alt });
+        nodes.push(parseBranch(word, arg));
         continue;
       }
       nodes.push({ kind: 'expr', arg: t.act });
@@ -654,6 +667,37 @@ export function renderGoTemplate(tpl, data) {
   return render(nodes, data);
 }
 
+/**
+ * Split concatenated top-level JSON documents (gh `api --paginate` output) with a JSON-aware
+ * scanner: tracks string/escape state and bracket depth, so `][` inside a string is never a
+ * boundary. Throws on unbalanced input or stray text between documents.
+ */
+export function splitJsonDocs(text) {
+  const docs = [];
+  let depth = 0; let inStr = false; let esc = false; let start = -1;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') inStr = false;
+      continue;
+    }
+    if (depth === 0) {
+      if (/\s/.test(c)) continue;
+      if (c !== '[' && c !== '{') throw new Error('not a sequence of JSON arrays/objects');
+      start = i;
+    }
+    if (c === '"') inStr = true;
+    else if (c === '[' || c === '{') depth++;
+    else if (c === ']' || c === '}') {
+      depth--;
+      if (depth < 0) throw new Error('unbalanced JSON');
+      if (depth === 0) docs.push(text.slice(start, i + 1));
+    }
+  }
+  if (depth !== 0 || inStr) throw new Error('unterminated JSON');
+  return docs;
+}
+
 /** Apply a shim filter to the brokered stdout. Paginated api output may be several JSON docs. */
 export function applyShimFilter(stdout, filter, opts = {}) {
   if (!filter) return stdout;
@@ -661,7 +705,8 @@ export function applyShimFilter(stdout, filter, opts = {}) {
   const text = Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout);
   let docs;
   try { docs = [JSON.parse(text)]; } catch {
-    try { docs = JSON.parse(`[${text.replace(/\]\s*\[/g, '],[').replace(/\}\s*\{/g, '},{')}]`); } catch { throw new Error('--template needs JSON output (add --json <fields>)'); }
+    try { docs = splitJsonDocs(text).map((d) => JSON.parse(d)); } catch { docs = null; }
+    if (!docs || !docs.length) throw new Error('--template needs JSON output (add --json <fields>)');
   }
   return Buffer.from(docs.map((d) => renderGoTemplate(filter.expr, d)).join(''));
 }

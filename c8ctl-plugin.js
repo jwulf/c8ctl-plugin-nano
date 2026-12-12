@@ -10093,8 +10093,10 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     const sp = force ? raw.slice(1) : raw;
     let src = sp.slice(0, sp.indexOf(':')); let dst = sp.slice(sp.indexOf(':') + 1);
     if (!src && !sp.includes('*')) {
-      // Delete: an unqualified destination is the branch of that name (delete a tag via refs/tags/<t>).
-      if (!dst.startsWith('refs/')) dst = `refs/heads/${dst}`;
+      // Delete: an unqualified destination is left for git to resolve against the REMOTE's refs
+      // (tag-only names delete the tag; a branch+tag clash is git's ambiguity error). Only a
+      // tracking ref of that name is dropped after a successful push either way (a stale one is
+      // only a cache; the next fetch restores it if git deleted a same-named tag instead).
       shaSpecs.push({ spec: `${force}:${dst}`, src: null, sha: null, dst, b: null }); continue;
     }
     if (sp.includes('*')) { shaSpecs.push({ spec: raw, src: null, sha: null, dst: '', b: null }); continue; }
@@ -10121,7 +10123,8 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     const r = localGit(['rev-parse', '--verify', '-q', `refs/remotes/${trackingRemote}/${b}`]);
     tracking[b] = r.status === 0 ? String(r.stdout).trim() : '';
   }
-  const pinned = pinPushArgsToUrl([...pushArgs.slice(0, oi), 'origin', ...shaSpecs.map((x) => x.spec)], url, tracking);
+  let pinned;
+  try { pinned = pinPushArgsToUrl([...pushArgs.slice(0, oi), 'origin', ...shaSpecs.map((x) => x.spec)], url, tracking); } catch (e) { return { status: 1, stdout: '', stderr: `git (nano broker): refused — ${e.message}\n` }; }
   const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
   const outcome = await runPushAsync(pushWithAuthRecovery({
     pushArgs: pinned.pushArgs, workspaceDir, gitEnv: brokerPushEnv(baseEnv, brokerPushUrlConfig(url, ca)), token, credentialSource,
@@ -10132,8 +10135,8 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     // Mirror a named-remote push: advance the tracking refs to the SENT sha (drop them for a
     // deleted branch), and record the upstream on -u. A push to a bare URL has no tracking remote.
     for (const { src, sha, dst, b, local } of shaSpecs) {
-      if (!trackingRemote || !dst.startsWith('refs/heads/')) continue;
-      const tb = dst.slice('refs/heads/'.length);
+      if (!trackingRemote || !dst || (dst.startsWith('refs/') && !dst.startsWith('refs/heads/')) || (src && !dst.startsWith('refs/heads/'))) continue;
+      const tb = dst.startsWith('refs/heads/') ? dst.slice('refs/heads/'.length) : dst;
       if (!src) { localGit(['update-ref', '-d', `refs/remotes/${trackingRemote}/${tb}`]); continue; }
       if (!b || !sha) continue;
       localGit(['update-ref', `refs/remotes/${trackingRemote}/${b}`, sha]);

@@ -581,3 +581,10 @@ test('round 9: tag leases stay fully qualified', () => {
   const r = pinPushArgsToUrl(['--force-with-lease=feat/x:abc', 'origin', 'abc:refs/heads/feat/x'], 'https://github.com/a/b.git');
   assert.ok(r.pushArgs.includes('--force-with-lease=refs/heads/feat/x:abc'));
 });
+
+test('pinPushArgsToUrl refuses a bare lease it cannot pin for non-branch destinations', () => {
+  const U = 'https://github.com/o/r.git';
+  assert.throws(() => pinPushArgsToUrl(['--force', '--force-with-lease', 'origin', 'abc:refs/tags/v1'], U), /cannot be honored/);
+  assert.throws(() => pinPushArgsToUrl(['--force-with-lease', 'origin', ':v1'], U), /cannot be honored/);
+  assert.deepEqual(pinPushArgsToUrl(['--force-with-lease=refs/tags/v1:abc', 'origin', 'def:refs/tags/v1'], U).pushArgs, ['--force-with-lease=refs/tags/v1:abc', U, 'def:refs/tags/v1']);
+});

@@ -1087,6 +1087,12 @@ export function pinPushArgsToUrl(pushArgs, url, tracking = {}) {
   const branches = specs.map((s) => s.slice(s.indexOf(':') + 1)).filter((d) => d.startsWith('refs/heads/')).map((d) => d.slice('refs/heads/'.length));
   if (lease) {
     const named = [...leased].filter((b) => b.startsWith('?')).map((b) => b.slice(1));
+    // A bare lease protects EVERY updated ref, but only branch destinations have a tracking ref
+    // to pin against; refuse rather than send an unprotected tag/other-ref/delete update.
+    if (!named.length) {
+      const other = specs.map((s) => s.slice(s.indexOf(':') + 1)).filter((d) => !d.startsWith('refs/heads/'));
+      if (other.length) throw new Error(`--force-with-lease without a value cannot be honored for ${other.join(', ')}; use --force-with-lease=<ref>:<expect>`);
+    }
     for (const b of (named.length ? named : branches)) {
       if (leased.has(b)) continue;
       flags.push(`--force-with-lease=${b.startsWith('refs/') ? b : `refs/heads/${b}`}:${tracking[b] || ''}`);

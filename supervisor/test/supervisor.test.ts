@@ -278,6 +278,48 @@ test("reconcile wiring: explicit --job-type extras survive the auto reconcile re
   );
 });
 
+test("reconcile wiring: a PARTIAL pass keeps the worker's startup types until a complete pass (PR #450 review)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: () => Effect.never as never });
+      const runner = makeRunner(0);
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto", ["agent:startup"], 1); // discovered at startup
+      const base = makeReader([["k1", "k2"]], { k1: "alpha", k2: "agent:startup" });
+      let failK2 = true;
+      const reader = {
+        ...base,
+        getProcessDefinitionXml: (key: string) =>
+          key === "k2" && failK2
+            ? Effect.fail(new SupervisorError("boom"))
+            : base.getProcessDefinitionXml(key),
+      };
+      const sup = yield* makeSupervisor({ engine, runner, registry: reg, reconcileReader: reader, scan, autoWorkerId: "auto", logger: noopLogger });
+
+      yield* sup.reconcileOnce; // k2 fails: startup type must survive
+      assert.deepEqual([...(yield* reg.pollTypes)].sort(), ["agent:startup", "alpha"]);
+      failK2 = false;
+      yield* sup.reconcileOnce;
+      assert.deepEqual([...(yield* reg.pollTypes)].sort(), ["agent:startup", "alpha"]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
+test("reconcile wiring: a COMPLETE pass drops types no longer deployed", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: () => Effect.never as never });
+      const runner = makeRunner(0);
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto", ["agent:stale"], 1);
+      const reader = makeReader([["k1"]], { k1: "alpha" });
+      const sup = yield* makeSupervisor({ engine, runner, registry: reg, reconcileReader: reader, scan, autoWorkerId: "auto", logger: noopLogger });
+      yield* sup.reconcileOnce;
+      assert.deepEqual([...(yield* reg.pollTypes)], ["alpha"]);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
 test("homogeneous fan-out: N idle workers on one type fill in a SINGLE activation round", async () => {
   await Effect.runPromise(
     Effect.gen(function* () {

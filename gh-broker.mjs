@@ -92,6 +92,12 @@ const VALUE_FLAGS = {
   'issue close': ['-c', '--comment', '-r', '--reason'],
   'repo deploy-key add': ['-t', '--title'],
   'repo view': ['-b', '--branch'],
+  'repo edit': ['-d', '--description', '--default-branch', '-h', '--homepage', '--add-topic', '--remove-topic', '--visibility'],
+  'secret list': ['-a', '--app', '-e', '--env', '-o', '--org'],
+  'secret delete': ['-a', '--app', '-e', '--env', '-o', '--org'],
+  'variable list': ['-e', '--env', '-o', '--org'],
+  'variable get': ['-e', '--env', '-o', '--org'],
+  'variable delete': ['-e', '--env', '-o', '--org'],
   'issue develop': ['-i', '--issue-repo', '--branch-repo', '-b', '--base', '-n', '--name'],
   'repo create': ['-p', '--template', '-d', '--description', '--homepage', '-t', '--team', '-g', '--gitignore', '-l', '--license', '-s', '--source', '-r', '--remote'],
   'attestation trusted-root': ['--tuf-root', '--tuf-url', '--hostname'],
@@ -396,7 +402,7 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   for (const r of flagValues(flags, '-R', '--repo', ...(own(REPO_VALUE_FLAGS, key) || []))) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
   // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
   if (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key)) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
-  if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
+  if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h && !(cmd === 'gist' && /^gist\.github\.com$/i.test(h))) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
   if (env.GH_REPO) { const h = foreignRepoHost(env.GH_REPO); if (h) return deny(`GH_REPO=${env.GH_REPO}: host ${h} is not brokered (only github.com)`); }
   if (key === 'config get' && positionals.some((p) => /token/i.test(p))) return deny('gh config get oauth_token prints the credential');
   // Host code / browser / editor.
@@ -490,7 +496,8 @@ export function shimRewriteFiles(argv) {
     || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
     return { argv: [...argv], file: null, stdin: true };
   }
-  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file'] : [];
+  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file']
+    : (cmd === 'release' && argv[1] === 'create') ? ['-F', '--notes-file'] : ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set') ? ['-f', '--env-file'] : [];
   if (!fileFlags.length) return { argv: [...argv], file: null, stdin: false };
   const head = cmd === 'api' ? 1 : 2;
   const key = cmd === 'api' ? 'api' : `${cmd} ${argv[1]}`;
@@ -548,11 +555,21 @@ const TITLE_T_SUBS = new Set(['create', 'edit']); // `-t` is --title there, not 
  * Returns { argv, file, stdin, filter: null | { kind: 'jq'|'template', expr }, local?: { code, stderr }, error? }.
  */
 export function shimPrepare(argv, io = {}) {
-  const env = io.env || {};
   if (!Array.isArray(argv) || argv.length === 0) return { argv: [...(argv || [])], file: null, stdin: false, filter: null };
+  // Resolve the command path first (`gh pr -R o/r comment …`): parse on the canonical order, but
+  // forward the agent's original argv when nothing was rewritten.
+  const hoisted = hoistRepoFlag(argv);
+  const r = shimPrepareCanonical(hoisted, io);
+  if (hoisted !== argv && Array.isArray(r.argv) && r.argv.length === hoisted.length && r.argv.every((a, i) => a === hoisted[i])) return { ...r, argv: [...argv] };
+  return r;
+}
+
+function shimPrepareCanonical(argv, io) {
+  const env = io.env || {};
   if (argv[0] !== 'api' && typeof argv[1] === 'string' && Object.hasOwn(SUB_ALIASES, argv[1])) argv = [argv[0], SUB_ALIASES[argv[1]], ...argv.slice(2)];
   const [cmd, sub] = argv;
-  if (cmd === 'auth') {
+  // `gh auth status` reaches the broker (which pins the host and denies -t); every other auth verb is answered here.
+  if (cmd === 'auth' && sub !== 'status') {
     return { argv: [], file: null, stdin: false, filter: null, local: { code: 1, stderr: `gh (nano broker): gh auth is not available — there is no GitHub credential in this sandbox by design; the nano supervisor brokers gh and pushes your branch\n` } };
   }
   const head = cmd === 'api' ? 1 : 2;

@@ -745,3 +745,26 @@ test('#455 corpus e2e: byte-exact argv and stdin forwarding', { skip: !posix }, 
     await broker.close();
   } finally { rmSync(sockDir, { recursive: true, force: true }); rmSync(root, { recursive: true, force: true }); }
 });
+test('#451 r4: value flags, gist hosts, sandbox file flags, auth status, -R before subcommand', () => {
+  const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app' });
+  const ok = (a) => { const d = evaluateGhPolicy(a, scope, {}); assert.equal(d.allow, true, `${a.join(' ')}: ${d.reason}`); };
+  ok(['repo', 'edit', 'acme/app', '--default-branch', 'feature/a/b']);
+  for (const a of [['secret', 'list', '-e', 'production'], ['secret', 'delete', 'X', '-e', 'prod'], ['variable', 'list', '-e', 'prod'], ['variable', 'get', 'X', '-e', 'prod'], ['variable', 'delete', 'X', '--env', 'prod']]) ok(a);
+  assert.equal(evaluateGhPolicy(['secret', 'list', '-e'], scope, {}).allow, false);
+  ok(['gist', 'view', 'https://gist.github.com/octo/abc123']);
+  assert.equal(evaluateGhPolicy(['gist', 'view', 'https://gist.ghe.corp/octo/abc'], scope, {}).allow, false);
+  assert.equal(evaluateGhPolicy(['issue', 'view', 'https://gist.github.com/a/b/issues/1'], scope, {}).allow, false);
+  const io = { cwdRepo: () => null, env: {} };
+  assert.deepEqual(shimPrepare(['release', 'create', 'v1', '-F', 'notes.md'], io), { argv: ['release', 'create', 'v1', '-F', '-'], file: 'notes.md', stdin: false, filter: null });
+  assert.equal(shimPrepare(['secret', 'set', '-f', 'vars.env'], io).file, 'vars.env');
+  assert.deepEqual(shimPrepare(['variable', 'set', '--env-file', 'vars.env'], io).argv, ['variable', 'set', '--env-file', '-']);
+  ok(['variable', 'set', '--env-file', '-']);
+  assert.equal(shimPrepare(['auth', 'status'], io).local, undefined);
+  assert.equal(shimPrepare(['auth', 'login'], io).local.code, 1);
+  const c = shimPrepare(['pr', '-R', 'acme/app', 'comment', '1', '--body-file', '-'], io);
+  assert.equal(c.stdin, true);
+  assert.deepEqual(c.argv, ['pr', '-R', 'acme/app', 'comment', '1', '--body-file', '-']);
+  const f = shimPrepare(['pr', '-R', 'acme/app', 'comment', '1', '--body-file', 'body.md'], io);
+  assert.equal(f.file, 'body.md');
+  assert.equal(evaluateGhPolicy(f.argv, scope, {}).allow, true);
+});

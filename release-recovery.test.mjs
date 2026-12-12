@@ -314,6 +314,12 @@ test('release.yml resolve: refuses a tag not reachable from a release branch', a
   g(src, 'checkout', '-q', '-b', 'stable/2', 'v1.0.0');
   g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'd');
   g(src, 'tag', 'v2.0.1');
+  g(src, 'checkout', '-q', '-b', 'stable/foo', 'v1.0.0');
+  g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'e');
+  g(src, 'tag', 'v8.8.8');
+  g(src, 'checkout', '-q', '-b', 'stable/1.2', 'v1.0.0');
+  g(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'f');
+  g(src, 'tag', 'v1.2.1');
   g(src, 'checkout', '-q', 'main');
   const run = (tag) => {
     const work = mkdtempSync(join(root, 'w-'));
@@ -330,4 +336,8 @@ test('release.yml resolve: refuses a tag not reachable from a release branch', a
   assert.equal(run('v7.7.7'), null);
   // single-level stable/2 is: accepted
   assert.match(run('v2.0.1'), /^sha=[0-9a-f]{40}$/m);
+  // stable/foo is not a valid maintenance range (foo.x): refused
+  assert.equal(run('v8.8.8'), null);
+  // stable/1.2 (range 1.2.x) is valid: accepted
+  assert.match(run('v1.2.1'), /^sha=[0-9a-f]{40}$/m);
 });

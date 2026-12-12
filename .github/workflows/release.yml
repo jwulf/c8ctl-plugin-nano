@@ -59,9 +59,12 @@ jobs:
             '+refs/heads/main:refs/remotes/origin/main' '+refs/heads/stable/*:refs/remotes/origin/stable/*'
           ok=
           for b in $(git for-each-ref --format='%(refname)' refs/remotes/origin/); do
-            # The fetch glob also matches nested stable/a/b, but semantic-release's
-            # `stable/*` branch is one level only: accept main and stable/<name> only.
-            case "${b#refs/remotes/origin/}" in main) ;; stable/*/*) continue ;; stable/?*) ;; *) continue ;; esac
+            # Accept only branches semantic-release would release from: main, and
+            # stable/<N> or stable/<N>.<M> (release.config.cjs maps the suffix to the
+            # maintenance range `<suffix>.x`, which must be N.x or N.M.x). Nested or
+            # invalid-suffix stable/* branches are ignored.
+            n=${b#refs/remotes/origin/}
+            [ "$n" = main ] || [[ "$n" =~ ^stable/[0-9]+(\.[0-9]+)?$ ]] || continue
             if git merge-base --is-ancestor "$sha" "$b"; then ok=$b; break; fi
           done
           if [ -z "$ok" ]; then

@@ -248,11 +248,18 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           ),
           Effect.flatMap(() =>
             deps.autoWorkerId
-              ? deps.registry.setTypes(
-                  deps.autoWorkerId,
-                  deps.autoExtraTypes && deps.autoExtraTypes.length > 0
-                    ? Array.from(new Set([...res.cache.jobTypes, ...deps.autoExtraTypes]))
-                    : res.cache.jobTypes,
+              ? deps.registry.get.pipe(
+                  Effect.flatMap((state) => {
+                    // An INCOMPLETE pass (some XML not fetched) only ADDS types: the
+                    // worker's current set (e.g. startup discoveries) is kept until a
+                    // complete pass can prove a type stale (PR #450 review).
+                    const current =
+                      res.failedKeys.length > 0 ? [...(state.workers.get(deps.autoWorkerId!)?.types ?? [])] : [];
+                    return deps.registry.setTypes(
+                      deps.autoWorkerId!,
+                      Array.from(new Set([...current, ...res.cache.jobTypes, ...(deps.autoExtraTypes ?? [])])),
+                    );
+                  }),
                 )
               : Effect.void,
           ),

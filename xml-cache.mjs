@@ -36,8 +36,9 @@ function fileFor(dir, key) {
 
 /** Create a disk XML cache rooted at `dir`: `{ dir, get(key), put(key, xml) }`. */
 export function createDiskXmlCache(dir) {
-  let made = null;
-  const ensureDir = () => (made ??= mkdir(dir, { recursive: true, mode: 0o700 }).catch((err) => { made = null; throw err; }));
+  // mkdir on EVERY write (cheap, idempotent): a memoized promise would leave a live
+  // worker unable to repopulate the cache after `nano clean` deletes it (PR #450 review).
+  const ensureDir = () => mkdir(dir, { recursive: true, mode: 0o700 });
   return {
     dir,
     async get(key) {

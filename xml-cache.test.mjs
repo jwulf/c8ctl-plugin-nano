@@ -145,3 +145,17 @@ test('resolveAutoJobTypes keeps completed discoveries when the startup deadline 
   assert.equal(partial.total, 3);
   assert.equal(partial.failed, 2);
 });
+
+test('a live cache repopulates after its directory is purged (PR #450 review)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'xmlc-purge-'));
+  try {
+    const dir = join(root, 'eng');
+    const cache = createDiskXmlCache(dir);
+    await cache.put('1', '<a/>');
+    rmSync(dir, { recursive: true, force: true });
+    await cache.put('2', '<b/>');
+    assert.equal(await cache.get('2'), '<b/>');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

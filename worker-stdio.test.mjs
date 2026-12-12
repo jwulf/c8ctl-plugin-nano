@@ -86,3 +86,31 @@ test('#459: EPIPE on stdout detaches instead of crashing (no retarget seen)', ()
   assert.ok(written.some((x) => x === 'after\n'));
   assert.equal(h.detach(), false, 'idempotent');
 });
+
+test('#459: no ringed log path (direct-file stdio) — upgrade detach keeps the original writes', () => {
+  const orig = () => true;
+  const out = { write: orig, on() {} };
+  const s = installDaemonStdioDetach({ logFile: null, streams: [out] });
+  assert.equal(s.detach('daemon upgrade'), false);
+  assert.equal(out.write, orig);
+  assert.equal(s.detached(), false);
+});
+
+test('#459: two rings sharing a log path follow each other\'s rotation (no writes into a dead inode)', async () => {
+  const { createLogRing } = await import('./supervisor-log-ring.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'nano-459r-'));
+  const f = join(dir, 'w.log');
+  try {
+    const a = createLogRing(f, 64);
+    const b = createLogRing(f, 64);
+    for (let i = 0; i < 20; i++) { a.write(`a${i}-xxxxxxxx\n`); b.write(`b${i}-xxxxxxxx\n`); }
+    a.write('A-LAST\n'); b.write('B-LAST\n');
+    // Both last lines must be in the live pair (primary + .1), never in a
+    // renamed-away inode that a later rotation deleted.
+    const live = readFileSync(f, 'utf8') + (existsSync(`${f}.1`) ? readFileSync(`${f}.1`, 'utf8') : '');
+    assert.match(live, /A-LAST/);
+    assert.match(live, /B-LAST/);
+    assert.match(readFileSync(f, 'utf8'), /B-LAST/);
+    a.close(); b.close();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

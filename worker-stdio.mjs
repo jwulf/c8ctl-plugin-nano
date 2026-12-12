@@ -48,8 +48,13 @@ export function installDaemonStdioDetach(opts = {}) {
     return true;
   };
 
-  const detach = (reason = 'daemon upgrade') => {
+  const detach = (reason = 'daemon upgrade', { pipeGone = false } = {}) => {
     if (detachedReason) return false;
+    // No ringed log path (e.g. NANO_SUPERVISOR_LOG_MAX_BYTES<=0): the daemon gave
+    // this worker direct append-file stdio, which already survives the handoff.
+    // Replacing it with a ring-less sink would silently drop every later line, so
+    // only a genuinely dead pipe (EPIPE safety net) may swap in the discard sink.
+    if (!logFile && !pipeGone) return false;
     detachedReason = reason;
     if (logFile) {
       try { ring = createRing(logFile, maxBytes); } catch { ring = null; /* drop output rather than die */ }
@@ -67,7 +72,7 @@ export function installDaemonStdioDetach(opts = {}) {
     // Safety net: a pipe whose reader died must never take the worker down.
     s.on('error', (err) => {
       const code = err && err.code;
-      if (PIPE_GONE_CODES.has(code)) detach(`stdio pipe closed (${code})`);
+      if (PIPE_GONE_CODES.has(code)) detach(`stdio pipe closed (${code})`, { pipeGone: true });
     });
   }
 

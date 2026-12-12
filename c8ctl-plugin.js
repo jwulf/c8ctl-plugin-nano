@@ -16511,7 +16511,8 @@ async function workAgent(req, flags, ctx) {
               // #438: broker the agent's `git push` over the same socket — only for a
               // provisioned workspace whose task allows pushing, through the SAME push
               // implementation finalizeGit uses (credentials stay on the host).
-              const pushBrokered = !!(provisioned?.workspaceDir && provisioned.workingBranch && gitPushBrokerEnabled());
+              // Only a GitHub primary clone's credential may be reused for a GitHub push (mirrors brokerGhEnv).
+              const pushBrokered = !!(scope.primary && provisioned?.workspaceDir && provisioned.workingBranch && gitPushBrokerEnabled());
               scope.pushAllowed = envelope?.branch?.push !== false;
               // Informational only since #449 (pass-through push policy): GitHub branch
               // protection, not the broker, guards protected branches.

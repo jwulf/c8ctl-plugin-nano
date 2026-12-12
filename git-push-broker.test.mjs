@@ -596,3 +596,14 @@ test('pinPushArgsToUrl refuses a bare lease mixed with a named lease (bare would
     assert.throws(() => pinPushArgsToUrl([named, '--force-with-lease', 'origin', 'HEAD:refs/heads/feat/x'], U), /cannot be combined/);
   }
 });
+
+test('filesystem-path destinations are never treated as GitHub repos (#438)', async () => {
+  for (const dest of ['local/backup', 'acme/app', 'github.com/acme/app', './acme/app']) {
+    assert.equal(pol(['push', dest, 'HEAD:refs/heads/x']).allow, false, dest);
+  }
+  assert.equal(pol(['push', 'https://github.com/acme/app.git', 'HEAD:refs/heads/x']).allow, true);
+  const out = async (_c, a) => (a[0] === 'remote' ? 'acme/app\n' : '');
+  assert.equal(await originPushRepo('/x', out), null);
+  const out2 = async () => 'git@github.com:acme/app.git\n';
+  assert.equal(await originPushRepo('/x', out2), 'acme/app');
+});

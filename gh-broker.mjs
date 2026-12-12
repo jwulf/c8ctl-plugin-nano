@@ -51,6 +51,15 @@ export function normalizeRepo(value) {
   return `${parts[0]}/${parts[1]}`.toLowerCase();
 }
 
+/** Git destination → github.com repo ONLY for a network remote (scheme URL or scp-style `user@host:path`).
+ * A bare `owner/repo` or `github.com/o/r` is a filesystem path to git, never a GitHub repo. */
+export function normalizeGitRemoteRepo(value) {
+  if (typeof value !== 'string') return null;
+  const s = value.trim();
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s) && !/^[^/@:]+@[^/:]+:/.test(s)) return null;
+  return normalizeRepo(s);
+}
+
 /** Build the job scope: { repos: Set<owner/repo>, branches: string[], primary }. */
 export function buildGhScope({ primaryUrl = null, repoUrls = [], branches = [] } = {}) {
   const repos = new Set();
@@ -478,7 +487,7 @@ export async function pushWorktreeOf(cwd, pushRoots, _gitOut = gitOut) {
 export async function originPushRepo(cwd, _gitOut = gitOut, remote = 'origin') {
   const urls = String(await _gitOut(cwd, ['remote', 'get-url', '--push', '--all', remote])).split('\n').map((u) => u.trim()).filter(Boolean);
   if (!urls.length) return null;
-  const repos = new Set(urls.map((u) => normalizeRepo(u)));
+  const repos = new Set(urls.map((u) => normalizeGitRemoteRepo(u)));
   return repos.size === 1 && !repos.has(null) && !repos.has(undefined) ? [...repos][0] : null;
 }
 
@@ -908,7 +917,7 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   const remote = repoOpt ?? (pos.length ? pos.shift() : 'origin');
   let repo; let trackingRemote = null;
   if (isUrlRemote(remote)) {
-    repo = normalizeRepo(remote);
+    repo = normalizeGitRemoteRepo(remote);
     if (!repo) return deny(`'${remote}' is not a github.com repository URL; only github.com destinations are brokered`);
   } else {
     const repos = ctx.remoteRepos || { origin: ctx.originRepo ?? null };

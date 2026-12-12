@@ -28,10 +28,15 @@ module.exports = {
         prepareCmd:
           'node scripts/stamp-optional-deps.mjs ${nextRelease.version} && ' +
           'node scripts/build-platform-packages.mjs ${nextRelease.version} ./binaries',
-        publishCmd: 'node scripts/publish-platform-packages.mjs ${nextRelease.version}',
+        // Publishes every platform package AND the root meta-package (last),
+        // idempotently (skip pkg@version already on npm) with retry/backoff on
+        // Sigstore/Rekor 5xx, so a re-run can finish a partial release (#437).
+        publishCmd: 'node scripts/publish-platform-packages.mjs ${nextRelease.version} --with-root',
       },
     ],
-    ['@semantic-release/npm', { npmPublish: true }],
+    // npmPublish:false — @semantic-release/npm still bumps package.json's
+    // version (prepare); the publish itself is the idempotent exec step above.
+    ['@semantic-release/npm', { npmPublish: false }],
     '@semantic-release/github',
   ],
 };

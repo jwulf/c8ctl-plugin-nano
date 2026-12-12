@@ -1,0 +1,62 @@
+#!/usr/bin/env node
+/**
+ * Delete an orphan release tag left by a failed publish (issue #437).
+ *
+ *   node scripts/release-cleanup-tag.mjs [--remote origin]
+ *
+ * semantic-release pushes the `v<version>` tag BEFORE its publish step. If a
+ * publish then fails (e.g. a Sigstore/Rekor 500), the tag stays on HEAD and the
+ * next run sees HEAD as already released and does nothing. Run from the release
+ * job on failure: every `v*` tag that points at HEAD and has NO GitHub release is
+ * deleted locally and on the remote, so a plain re-run recomputes the same
+ * version and the idempotent publish finishes the partial release. A tag that
+ * already has a GitHub release is a completed release and is never touched.
+ */
+
+import { execFileSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+function git(args, cwd) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+}
+
+function defaultHasRelease(tag) {
+  try {
+    execFileSync('gh', ['release', 'view', tag, '--json', 'tagName'], { stdio: 'pipe' });
+    return true;
+  } catch (err) {
+    const out = `${err.stdout || ''}${err.stderr || ''}`;
+    if (/release not found|not found/i.test(out)) return false;
+    // Unknown state (network/auth): fail safe — keep the tag.
+    return true;
+  }
+}
+
+export function cleanupOrphanTags({ cwd = process.cwd(), remote = 'origin', hasRelease = defaultHasRelease, log = console } = {}) {
+  const tags = git(['tag', '--points-at', 'HEAD', '--list', 'v*'], cwd)
+    .split('\n')
+    .filter(Boolean);
+  const deleted = [];
+  for (const tag of tags) {
+    if (hasRelease(tag)) {
+      log.log(`keep ${tag} (GitHub release exists)`);
+      continue;
+    }
+    log.warn(`::warning::deleting orphan tag ${tag} (publish failed before the GitHub release); re-run Release to finish it`);
+    try {
+      git(['push', remote, `:refs/tags/${tag}`], cwd);
+    } catch (err) {
+      log.warn(`::warning::could not delete remote tag ${tag}: ${err.stderr || err.message}`);
+      continue;
+    }
+    git(['tag', '-d', tag], cwd);
+    deleted.push(tag);
+  }
+  return deleted;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const i = process.argv.indexOf('--remote');
+  cleanupOrphanTags({ remote: i > 0 ? process.argv[i + 1] : 'origin' });
+}

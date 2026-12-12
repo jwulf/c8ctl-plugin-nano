@@ -4,7 +4,10 @@
  *
  *   node scripts/publish-platform-packages.mjs <version>
  *
- * Run after build-platform-packages.mjs. Publishes each npm-platforms/<pkg> at
+ *   node scripts/publish-platform-packages.mjs <version> --with-root
+ *
+ * Run after build-platform-packages.mjs. With --with-root the root meta-package
+ * (repo root) is published last through the same idempotent, retrying path. Publishes each npm-platforms/<pkg> at
  * <version>. Idempotent: if a package@version is already on the registry it is
  * skipped (so a re-run after a partial failure is safe).
  *
@@ -23,18 +26,12 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PLATFORMS } from '../platforms.mjs';
+import { PLATFORMS, ROOT_PKG } from '../platforms.mjs';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
 const outRoot = join(repoRoot, 'npm-platforms');
 const OFFICIAL_REGISTRY = 'https://registry.npmjs.org/';
-
-const version = process.argv[2];
-if (!version) {
-  console.error('usage: publish-platform-packages.mjs <version>');
-  process.exit(1);
-}
 
 // Trusted publishing (OIDC): npm's built-in auto-OIDC does not fire for these
 // plain `npm publish` subprocesses (they exit ENEEDAUTH even with no token and a
@@ -91,86 +88,149 @@ function setAuthToken(token) {
   writeFileSync(npmrc, lines.filter((l) => l !== '').join('\n') + '\n');
 }
 
-function alreadyPublished(pkg) {
-  try {
-    execFileSync('npm', ['view', `${pkg}@${version}`, 'version'], { stdio: 'pipe' });
-    return true;
-  } catch {
-    return false;
-  }
+// Sigstore / Rekor (transparency log) outages surface from `npm publish` as
+// TLOG_CREATE_ENTRY_ERROR or a 5xx from the signing services (issue #437). They
+// are transient failures of an EXTERNAL service, so retry the publish call with
+// backoff instead of failing the whole release half-way through.
+export function isTransientPublishError(output) {
+  const s = String(output || '');
+  return (
+    /TLOG_CREATE_ENTRY_ERROR/i.test(s) ||
+    /(sigstore|rekor|fulcio|tlog)[^\n]*\b5\d\d\b/i.test(s) ||
+    /\b5\d\d\b[^\n]*(sigstore|rekor|fulcio|tlog)/i.test(s) ||
+    /\bE(500|502|503|504)\b/.test(s)
+  );
 }
 
-const deferred = [];
-const missingTrustedPublisher = [];
-for (const p of PLATFORMS) {
-  const dir = join(outRoot, p.pkg);
-  if (!existsSync(dir)) {
-    console.error(`staged package missing: ${dir} (run build-platform-packages.mjs first)`);
-    process.exit(1);
-  }
-  if (alreadyPublished(p.pkg)) {
-    console.log(`skip ${p.pkg}@${version} (already published)`);
-    continue;
-  }
-  const auth = await npmOidcToken(p.pkg);
-  if (auth.mode === 'missing') {
-    // No Trusted Publisher for this package yet. Don't die on the first one:
-    // record it and keep going so a single run surfaces every package that
-    // still needs configuring (and publishes the ones that are ready).
-    missingTrustedPublisher.push(p.pkg);
-    continue;
-  }
-  console.log(`publishing ${p.pkg}@${version} ...`);
-  if (auth.mode === 'oidc') {
-    setAuthToken(auth.token);
-    console.log(`  authenticated ${p.pkg} via OIDC trusted publishing`);
-  }
-  try {
-    const out = execFileSync('npm', ['publish', '--access', 'public'], {
-      cwd: dir,
-      encoding: 'utf8',
-      stdio: ['inherit', 'pipe', 'pipe'],
-    });
-    if (out) process.stdout.write(out);
-  } catch (err) {
-    const combined = `${err.stdout || ''}${err.stderr || ''}`;
-    if (combined) process.stdout.write(combined);
-    // npm's spam-detection heuristic (E403 "Package name triggered spam
-    // detection") blocks a brand-new package name pending a manual npm support
-    // review. Don't fail the whole release over it: publish the platforms npm
-    // accepted plus the meta-package, so the plugin works everywhere npm let us
-    // in. The meta-package lists every platform as an optionalDependency at this
-    // exact version, so once the name is cleared a re-run publishes the deferred
-    // package and installs pick it up automatically. Any other error is fatal.
-    if (/triggered spam detection/i.test(combined)) {
-      console.warn(
-        `::warning::deferring ${p.pkg}@${version}: npm rejected the package name (E403 spam detection). ` +
-          `Re-run this workflow after npm support clears the name to publish it at the same version.`,
-      );
-      deferred.push(p.pkg);
+function defaultNpm(args, opts = {}) {
+  return execFileSync('npm', args, {
+    cwd: opts.cwd,
+    encoding: 'utf8',
+    stdio: ['inherit', 'pipe', 'pipe'],
+  });
+}
+
+const defaultSleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Publish every package in `packages` ({ pkg, dir }) at `version`, in order.
+ * Idempotent: a pkg@version already on the registry is skipped, so a re-run
+ * after a mid-publish failure resumes where it left off. Seams (`npm`,
+ * `getAuth`, `sleep`, `log`) are injectable for tests.
+ */
+export async function publishPackages({
+  version,
+  packages,
+  npm = defaultNpm,
+  getAuth = npmOidcToken,
+  applyAuth = setAuthToken,
+  sleep = defaultSleep,
+  attempts = 5,
+  baseDelayMs = 5000,
+  log = console,
+}) {
+  const alreadyPublished = (pkg) => {
+    try {
+      npm(['view', `${pkg}@${version}`, 'version']);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const published = [];
+  const skipped = [];
+  const deferred = [];
+  const missingTrustedPublisher = [];
+  for (const p of packages) {
+    if (!existsSync(p.dir)) {
+      throw new Error(`staged package missing: ${p.dir} (run build-platform-packages.mjs first)`);
+    }
+    if (alreadyPublished(p.pkg)) {
+      log.log(`skip ${p.pkg}@${version} (already published)`);
+      skipped.push(p.pkg);
       continue;
     }
-    throw err;
+    for (let attempt = 1; ; attempt++) {
+      const auth = await getAuth(p.pkg);
+      if (auth.mode === 'missing') {
+        // No Trusted Publisher for this package yet: record it and keep going
+        // so a single run surfaces every package that still needs configuring.
+        missingTrustedPublisher.push(p.pkg);
+        break;
+      }
+      log.log(`publishing ${p.pkg}@${version} ...`);
+      if (auth.mode === 'oidc') applyAuth(auth.token);
+      try {
+        const out = npm(['publish', '--access', 'public'], { cwd: p.dir });
+        if (out) log.log(String(out).trimEnd());
+        published.push(p.pkg);
+        break;
+      } catch (err) {
+        const combined = `${err.stdout || ''}${err.stderr || ''}${err.message || ''}`;
+        if (combined) log.log(combined.trimEnd());
+        // npm's spam-detection heuristic (E403) blocks a brand-new name pending
+        // manual review: defer it rather than fail the release (a re-run at the
+        // same version publishes it once cleared).
+        if (/triggered spam detection/i.test(combined)) {
+          log.warn(
+            `::warning::deferring ${p.pkg}@${version}: npm rejected the package name (E403 spam detection). ` +
+              `Re-run this workflow after npm support clears the name to publish it at the same version.`,
+          );
+          deferred.push(p.pkg);
+          break;
+        }
+        if (isTransientPublishError(combined) && attempt < attempts) {
+          // The failed attempt may still have landed on the registry.
+          if (alreadyPublished(p.pkg)) {
+            published.push(p.pkg);
+            break;
+          }
+          const delay = Math.min(baseDelayMs * 2 ** (attempt - 1), 60000);
+          log.warn(
+            `::warning::transient Sigstore/registry failure publishing ${p.pkg}@${version} ` +
+              `(attempt ${attempt}/${attempts}); retrying in ${delay}ms`,
+          );
+          await sleep(delay);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+  return { published, skipped, deferred, missingTrustedPublisher };
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const withRoot = args.includes('--with-root');
+  const version = args.find((a) => !a.startsWith('--'));
+  if (!version) {
+    console.error('usage: publish-platform-packages.mjs <version> [--with-root]');
+    process.exit(1);
+  }
+  const packages = PLATFORMS.map((p) => ({ pkg: p.pkg, dir: join(outRoot, p.pkg) }));
+  // The root meta-package is published LAST (after every platform package), and
+  // through the same idempotent skip-if-exists + retry path, so a re-run or a
+  // `publish_tag` dispatch can finish a partial release (issue #437).
+  if (withRoot) packages.push({ pkg: ROOT_PKG, dir: repoRoot });
+  const r = await publishPackages({ version, packages });
+  if (r.missingTrustedPublisher.length) {
+    console.error(
+      `::error::No npm Trusted Publisher configured for ${r.missingTrustedPublisher.length} package(s): ` +
+        `${r.missingTrustedPublisher.join(', ')}. Configure each on npmjs.com ` +
+        `(repo jwulf/c8ctl-plugin-nano, workflow release.yml) and re-run this release. ` +
+        `Packages that were ready have already been published at ${version}.`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (r.deferred.length) {
+    console.warn(`packages published with ${r.deferred.length} deferred: ${r.deferred.join(', ')}.`);
+  } else {
+    console.log('packages published.');
   }
 }
 
-if (missingTrustedPublisher.length) {
-  console.error(
-    `::error::No npm Trusted Publisher configured for ${missingTrustedPublisher.length} package(s): ` +
-      `${missingTrustedPublisher.join(', ')}. Configure each on npmjs.com ` +
-      `(repo jwulf/c8ctl-plugin-nano, workflow release.yml) and re-run this release. ` +
-      `Packages that were ready have already been published at ${version}.`,
-  );
-  // Fail the run so semantic-release does NOT publish the root meta-package or
-  // create a GitHub release while some platform packages are still missing.
-  process.exitCode = 1;
-}
-
-if (deferred.length) {
-  console.warn(
-    `platform packages published with ${deferred.length} deferred: ${deferred.join(', ')}. ` +
-      `Re-run after the npm name(s) are cleared.`,
-  );
-} else {
-  console.log('platform packages published.');
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await main();
 }

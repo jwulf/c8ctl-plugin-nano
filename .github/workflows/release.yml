@@ -6,6 +6,11 @@ on:
       - main
       - 'stable/**'
   workflow_dispatch:
+    inputs:
+      publish_tag:
+        description: 'Re-publish an EXISTING tag (e.g. v1.96.0) idempotently: publishes any missing platform/root packages and creates the GitHub release if absent. Leave empty for a normal release.'
+        required: false
+        default: ''
 
 concurrency:
   group: c8ctl-plugin-nano-release-${{ github.ref_name }}
@@ -47,6 +52,7 @@ jobs:
   publish:
     name: Version & Publish (${{ github.ref_name }})
     needs: test
+    if: ${{ !inputs.publish_tag }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -109,3 +115,72 @@ jobs:
           # Provenance requires this repo to be public + OIDC (id-token: write).
           NPM_CONFIG_PROVENANCE: true
         run: npx semantic-release
+
+      # semantic-release pushes the tag BEFORE publishing. If publishing failed,
+      # delete that orphan tag (only when no GitHub release exists for it) so a
+      # plain re-run recomputes the same version and the idempotent publish
+      # finishes the partial release (issue #437).
+      - name: Delete orphan release tag on failure
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node scripts/release-cleanup-tag.mjs
+
+  publish-tag:
+    name: Publish existing tag (${{ inputs.publish_tag }})
+    needs: test
+    if: ${{ inputs.publish_tag }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.publish_tag }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          registry-url: 'https://registry.npmjs.org'
+          cache: 'npm'
+
+      - name: Upgrade npm for OIDC trusted publishing
+        run: npm install -g npm@latest
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Use OIDC for plain npm publish (remove setup-node placeholder token)
+        run: |
+          set -euo pipefail
+          npmrc="${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}"
+          [ -f "$npmrc" ] && sed -i '/_authToken/d' "$npmrc" || true
+          echo "NODE_AUTH_TOKEN=" >> "$GITHUB_ENV"
+
+      - name: Download and verify prebuilt binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: scripts/fetch-binaries.sh "${{ github.repository }}" nanobpmn-binary.json binaries
+
+      - name: Stage and publish missing packages (idempotent)
+        env:
+          NPM_CONFIG_PROVENANCE: true
+          TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          npm version "$version" --no-git-tag-version --allow-same-version
+          node scripts/stamp-optional-deps.mjs "$version"
+          node scripts/build-platform-packages.mjs "$version" ./binaries
+          node scripts/publish-platform-packages.mjs "$version" --with-root
+
+      - name: Create GitHub release if missing
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.publish_tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG already exists"
+          else
+            gh release create "$TAG" --verify-tag --generate-notes --title "$TAG"
+          fi

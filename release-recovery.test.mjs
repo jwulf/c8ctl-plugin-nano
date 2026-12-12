@@ -1,0 +1,105 @@
+// Issue #437: a failed publish must leave the release re-runnable.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { publishPackages, isTransientPublishError } from './scripts/publish-platform-packages.mjs';
+import { cleanupOrphanTags } from './scripts/release-cleanup-tag.mjs';
+
+const quiet = { log() {}, warn() {} };
+const TLOG = 'npm error code TLOG_CREATE_ENTRY_ERROR\nnpm error error creating tlog entry - (500) internal error';
+
+function fakeRegistry(packages, failFor = () => null) {
+  const registry = new Set();
+  const calls = [];
+  const npm = (args, opts = {}) => {
+    if (args[0] === 'view') {
+      if (registry.has(args[1])) return '1.0.0';
+      throw new Error('E404');
+    }
+    const pkg = packages.find((p) => p.dir === opts.cwd).pkg;
+    calls.push(pkg);
+    const fail = failFor(pkg, calls.filter((c) => c === pkg).length);
+    if (fail) throw Object.assign(new Error('publish failed'), { stderr: fail });
+    registry.add(`${pkg}@1.0.0`);
+    return '';
+  };
+  return { registry, calls, npm };
+}
+
+function pkgs() {
+  const root = mkdtempSync(join(tmpdir(), 'rel-'));
+  return ['a', 'b', 'c', 'root'].map((n) => {
+    const dir = join(root, n);
+    mkdirSync(dir);
+    return { pkg: n, dir };
+  });
+}
+
+const base = { version: '1.0.0', getAuth: async () => ({ mode: 'ambient' }), sleep: async () => {}, log: quiet };
+
+test('classifies Sigstore/Rekor 5xx as transient', () => {
+  assert.ok(isTransientPublishError(TLOG));
+  assert.ok(!isTransientPublishError('npm error code E403 forbidden'));
+});
+
+test('retries a transient Sigstore failure then succeeds', async () => {
+  const packages = pkgs();
+  const reg = fakeRegistry(packages, (pkg, n) => (pkg === 'b' && n < 3 ? TLOG : null));
+  const r = await publishPackages({ ...base, packages, npm: reg.npm });
+  assert.deepEqual(r.published, ['a', 'b', 'c', 'root']);
+  assert.equal(reg.calls.filter((c) => c === 'b').length, 3);
+});
+
+test('mid-publish failure is resumable: re-run publishes only the missing packages', async () => {
+  const packages = pkgs();
+  let outage = true;
+  const reg = fakeRegistry(packages, (pkg) => (outage && pkg === 'c' ? TLOG : null));
+  await assert.rejects(publishPackages({ ...base, packages, npm: reg.npm, attempts: 2 }));
+  assert.deepEqual([...reg.registry].sort(), ['a@1.0.0', 'b@1.0.0']);
+  outage = false;
+  reg.calls.length = 0;
+  const r = await publishPackages({ ...base, packages, npm: reg.npm });
+  assert.deepEqual(r.skipped, ['a', 'b']);
+  assert.deepEqual(r.published, ['c', 'root']);
+  assert.deepEqual(reg.calls, ['c', 'root']);
+});
+
+test('failed publish: orphan tag is deleted so HEAD is re-releasable; released tags are kept', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reltag-'));
+  const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', stdio: 'pipe' }).trim();
+  const remote = join(dir, 'remote.git');
+  const work = join(dir, 'work');
+  g(dir, 'init', '-q', '--bare', remote);
+  g(dir, 'init', '-q', work);
+  g(work, 'config', 'user.email', 't@t');
+  g(work, 'config', 'user.name', 't');
+  writeFileSync(join(work, 'f'), '1');
+  g(work, 'add', '.');
+  g(work, 'commit', '-qm', 'one');
+  g(work, 'tag', 'v1.0.0');
+  writeFileSync(join(work, 'f'), '2');
+  g(work, 'commit', '-qam', 'two');
+  g(work, 'tag', 'v1.1.0'); // pushed by semantic-release before the failed publish
+  g(work, 'remote', 'add', 'origin', remote);
+  g(work, 'push', '-q', 'origin', 'HEAD:refs/heads/main', '--tags');
+
+  const deleted = cleanupOrphanTags({ cwd: work, hasRelease: (t) => t === 'v1.0.0', log: quiet });
+  assert.deepEqual(deleted, ['v1.1.0']);
+  assert.equal(g(work, 'tag', '--points-at', 'HEAD'), '');
+  assert.equal(execFileSync('git', ['--git-dir', remote, 'tag', '--list'], { encoding: 'utf8' }).trim(), 'v1.0.0');
+});
+
+test('a tag with a GitHub release at HEAD is never deleted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'reltag2-'));
+  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  g('init', '-q');
+  g('config', 'user.email', 't@t');
+  g('config', 'user.name', 't');
+  g('commit', '-q', '--allow-empty', '-m', 'x');
+  g('tag', 'v2.0.0');
+  assert.deepEqual(cleanupOrphanTags({ cwd: dir, hasRelease: () => true, log: quiet }), []);
+  assert.equal(g('tag', '--points-at', 'HEAD'), 'v2.0.0');
+});

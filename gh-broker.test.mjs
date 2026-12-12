@@ -474,3 +474,24 @@ test('round-3 review: git-credential, agent-task --from-file, new aliases, inter
   assert.deepEqual(evaluateGhPolicy(['auth', 'status', '-h', 'github.com'], null, {}).argv, ['auth', 'status', '-h', 'github.com']);
   assert.deepEqual(shimRewriteFiles(['agent-task', 'create', '--from-file', 'task.md']).file, 'task.md');
 });
+
+test('round-4 review: nested groups through their leaf, deploy-key host files, single-label hosts, value-aware help', () => {
+  const denied = [
+    ['repo', 'autolink', 'local'], ['repo', 'deploy-key', 'mine'], ['repo', 'autolink', '-R', 'a/b', 'local'], ['repo', 'gitignore', 'x', '--help'],
+    ['repo', 'deploy-key', 'add', '/home/operator/.ssh/id.pub', '-R', 'acme/app'], ['repo', 'deploy-key', 'new', '/etc/passwd'],
+    ['repo', 'view', 'intranet/acme/app'], ['repo', 'clone', 'ghe/acme/app'], ['label', 'clone', 'intranet/acme/app'],
+    ['issue', 'create', '-t', 'x', '-b', 'y', '--help=false'],
+  ];
+  for (const a of denied) assert.equal(evaluateGhPolicy(a, null, {}).allow, false, a.join(' '));
+  const body = evaluateGhPolicy(['issue', 'create', '-t', 'Docs', '-b', '--help'], null, {});
+  assert.equal(body.allow, true); assert.deepEqual(body.argv, ['issue', 'create', '-t', 'Docs', '-b', '--help']);
+  assert.equal(evaluateGhPolicy(['issue', 'create', '-t', 'Docs', '-b', '--help=false'], null, {}).allow, true);
+  assert.deepEqual(evaluateGhPolicy(['repo', 'autolink', 'ls', '--help'], null, {}).argv, ['repo', 'autolink', 'list', '--help']);
+  assert.equal(evaluateGhPolicy(['repo', 'autolink', 'list', '-R', 'acme/app'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['repo', 'deploy-key', 'add', '-', '-t', 'k'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['repo', 'view', 'acme/app'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['repo', 'view', 'github.com/acme/app'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['pr', 'view', 'feat/a/b'], null, {}).allow, true);
+  assert.equal(shimRewriteFiles(['repo', 'deploy-key', 'add', '-']).stdin, true);
+  assert.equal(shimRewriteFiles(['ssh-key', 'add', '-']).stdin, true);
+});

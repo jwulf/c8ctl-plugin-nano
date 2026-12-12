@@ -69,8 +69,17 @@ export function buildGhScope({ primaryUrl = null, repoUrls = [], branches = [] }
 const VALUE_FLAGS = {
   common: ['-R', '--repo', '--hostname', '-q', '--jq', '-t', '--template', '--json'],
   'issue view': [],
+  'auth status': ['-h', '--hostname'],
+  'auth token': ['-h', '--hostname', '-u', '--user'],
+  'auth logout': ['-h', '--hostname', '-u', '--user'],
+  'auth switch': ['-h', '--hostname', '-u', '--user'],
+  'auth refresh': ['-h', '--hostname', '-s', '--scopes', '-r', '--remove-scopes'],
+  'auth login': ['-h', '--hostname', '-p', '--git-protocol', '-s', '--scopes'],
   'issue list': ['-a', '--assignee', '-A', '--author', '-l', '--label', '-L', '--limit', '--mention', '-m', '--milestone', '-S', '--search', '-s', '--state', '--app'],
   'issue create': ['-a', '--assignee', '-b', '--body', '-F', '--body-file', '-l', '--label', '-m', '--milestone', '-p', '--project', '-T', '--template', '-t', '--title'],
+  'issue edit': ['--add-assignee', '--add-label', '--add-project', '-b', '--body', '-F', '--body-file', '-m', '--milestone', '--remove-assignee', '--remove-label', '--remove-project', '-t', '--title'],
+  'issue close': ['-c', '--comment', '-r', '--reason'],
+  'repo deploy-key add': ['-t', '--title'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
   'pr view': [],
   'pr diff': ['--color'],
@@ -185,7 +194,7 @@ const DENIED = new Map([
 ]);
 
 /** Commands where a bare positional names a host file (only stdin `-` is allowed). */
-const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'gpg-key add', 'attestation verify']);
+const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'repo deploy-key add', 'gpg-key add', 'attestation verify']);
 /** Host file/dir flags per command (read or write a host path regardless of value). */
 const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'] };
 /** Flags that read a host file (the shim inlines readable files as stdin first). */
@@ -224,6 +233,15 @@ const GH_SUBCOMMANDS = {
 /** gh's built-in subcommand aliases → canonical name (so every guard keys on one name). */
 const SUB_ALIASES = { new: 'create', ls: 'list', co: 'checkout', remove: 'delete', rm: 'delete' };
 const HELP_RE = /^(--help|-h)(=.*)?$/;
+/** Nested built-in groups → their executable leaves (unknown leaves are aliases: fail closed). */
+const GH_NESTED = {
+  'repo autolink': ['create', 'delete', 'list', 'view'],
+  'repo deploy-key': ['add', 'delete', 'list'],
+  'repo gitignore': ['list', 'view'],
+  'repo license': ['list', 'view'],
+};
+/** Commands whose positional operand is a repository ([HOST/]OWNER/REPO, any host label). */
+const REPO_OPERAND_CMDS = new Set(['repo', 'label clone']);
 
 const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${DENY_HINT}`, ...extra });
 const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
@@ -273,30 +291,50 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   if (cmd === 'help' || cmd === '--help' || cmd === '-h') return { allow: true, kind: 'read', reason: 'help', repo: null, argv: ['--help'], env: {} };
   if (cmd.startsWith('-')) return deny(`global flag ${cmd} before the command is not supported by the broker; put the command first`);
   const isGroup = GH_BUILTINS.has(cmd) && !GH_LEAF_CMDS.has(cmd);
-  // Help requests are canonicalized to `gh <cmd> [<sub>] --help` with every other argument
-  // dropped: an interleaved `--help=false` would otherwise disable help and run the command.
-  if (argv.slice(1).some((a) => /^--help(=.*)?$/.test(a)) || (isGroup && argv[1] === '-h')) {
-    if (argv.some((a) => /^--help=/.test(a) || /^-h=/.test(a))) return deny('--help=<value> is not supported by the broker; use plain --help');
-    if (!GH_BUILTINS.has(cmd)) return deny(`gh ${cmd}: not a built-in gh command (aliases and extensions run host code)`);
-    const s = argv[1];
-    const canon = isGroup && typeof s === 'string' && !s.startsWith('-') ? (SUB_ALIASES[s] ?? s) : null;
-    if (canon && !GH_SUBCOMMANDS[cmd]?.includes(canon)) return deny(`gh ${cmd} ${s}: not a built-in gh subcommand (aliases run host code)`);
-    return { allow: true, kind: 'read', reason: 'help', repo: null, argv: [cmd, ...(canon ? [canon] : []), '--help'], env: {} };
+  if (DENIED.has(cmd)) return deny(`gh ${cmd}: ${DENIED.get(cmd)}`);
+  if (!GH_BUILTINS.has(cmd)) return deny(`gh ${cmd}: not a built-in gh command (aliases and extensions run host code)`);
+  // Group help (`gh pr --help`, `gh auth -h token …`): canonicalized, every other argument dropped.
+  if (isGroup && typeof argv[1] === 'string' && HELP_RE.test(argv[1])) {
+    if (argv[1].includes('=')) return deny('--help=<value> is not supported by the broker; use plain --help');
+    return { allow: true, kind: 'read', reason: 'help', repo: null, argv: [cmd, '--help'], env: {} };
   }
   // gh accepts flags between command names (`gh pr -R x checkout 1`): resolve the command path
   // strictly — a group's subcommand must come right after it, or the deny-list could be evaded.
   if (isGroup && typeof argv[1] === 'string' && argv[1].startsWith('-')) return deny(`flag ${argv[1]} before the gh ${cmd} subcommand is not supported by the broker; put the subcommand first`);
   // Normalize built-in subcommand aliases (`gist new` → `gist create`) so every guard applies.
   if (isGroup && typeof argv[1] === 'string' && Object.hasOwn(SUB_ALIASES, argv[1])) argv = [cmd, SUB_ALIASES[argv[1]], ...argv.slice(2)];
-  const sub = argv[1];
+  let sub = argv[1];
+  if (isGroup && typeof sub === 'string' && !GH_SUBCOMMANDS[cmd]?.includes(sub)) return deny(`gh ${cmd} ${sub}: not a built-in gh subcommand (aliases beneath built-in groups run host code)`);
+  // Nested groups (`repo autolink <leaf>`): verify the path through its executable leaf — gh
+  // registers operator aliases beneath nested groups too.
+  let depth = isGroup ? 2 : 1;
+  const nestedKey = `${cmd} ${sub}`;
+  if (isGroup && Object.hasOwn(GH_NESTED, nestedKey)) {
+    let leaf = argv[2];
+    if (typeof leaf === 'string' && HELP_RE.test(leaf)) {
+      if (leaf.includes('=')) return deny('--help=<value> is not supported by the broker; use plain --help');
+      return { allow: true, kind: 'read', reason: 'help', repo: null, argv: [cmd, sub, '--help'], env: {} };
+    }
+    if (typeof leaf === 'string' && leaf.startsWith('-')) return deny(`flag ${leaf} before the gh ${nestedKey} subcommand is not supported by the broker; put the subcommand first`);
+    if (typeof leaf === 'string' && Object.hasOwn(SUB_ALIASES, leaf)) { leaf = SUB_ALIASES[leaf]; argv = [cmd, sub, leaf, ...argv.slice(3)]; }
+    if (typeof leaf === 'string' && !GH_NESTED[nestedKey].includes(leaf)) return deny(`gh ${nestedKey} ${leaf}: not a built-in gh subcommand (aliases beneath built-in groups run host code)`);
+    if (typeof leaf === 'string') { sub = `${sub} ${leaf}`; depth = 3; }
+  }
+  const isApi = cmd === 'api';
+  const key = isApi ? 'api' : (isGroup ? `${cmd} ${sub}` : cmd);
+  const path = argv.slice(0, depth);
+  const rest = argv.slice(depth);
+  const keyValueFlags = own(VALUE_FLAGS, key) || [];
+  const { flags, positionals, items, missingOperand } = parseArgs(rest, [...VALUE_FLAGS.common, ...keyValueFlags]);
+  // Help is recognized value-aware (a `-b --help` body is an operand, not a help request) and
+  // canonicalized to `gh <path> --help` with every other argument dropped.
+  const helpFlags = flags.filter((f) => f.name === '--help' || (f.name === '-h' && !keyValueFlags.includes('-h')));
+  if (helpFlags.length) {
+    if (helpFlags.some((f) => f.value !== true)) return deny('--help=<value> is not supported by the broker; use plain --help');
+    return { allow: true, kind: 'read', reason: 'help', repo: null, argv: [...path, '--help'], env: {} };
+  }
   const whole = DENIED.get(cmd) ?? (typeof sub === 'string' ? DENIED.get(`${cmd} ${sub}`) : undefined);
   if (whole) return deny(`gh ${DENIED.has(cmd) ? cmd : `${cmd} ${sub}`}: ${whole}`);
-  if (!GH_BUILTINS.has(cmd)) return deny(`gh ${cmd}: not a built-in gh command (aliases and extensions run host code)`);
-  if (isGroup && typeof sub === 'string' && !GH_SUBCOMMANDS[cmd]?.includes(sub)) return deny(`gh ${cmd} ${sub}: not a built-in gh subcommand (aliases beneath built-in groups run host code)`);
-  const isApi = cmd === 'api';
-  const key = isApi ? 'api' : `${cmd} ${sub}`;
-  const rest = argv.slice(isApi ? 1 : 2);
-  const { flags, positionals, items, missingOperand } = parseArgs(rest, [...VALUE_FLAGS.common, ...(own(VALUE_FLAGS, key) || [])]);
   if (missingOperand) return deny(MISSING_OPERAND_DENY(missingOperand));
 
   // Credential exfiltration.
@@ -308,6 +346,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   for (const h of flagValues(flags, '--hostname')) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
   for (const r of flagValues(flags, '-R', '--repo')) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
   // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
+  if (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key)) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
   if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
   if (env.GH_REPO) { const h = foreignRepoHost(env.GH_REPO); if (h) return deny(`GH_REPO=${env.GH_REPO}: host ${h} is not brokered (only github.com)`); }
   if (key === 'config get' && positionals.some((p) => /token/i.test(p))) return deny('gh config get oauth_token prints the credential');
@@ -348,7 +387,7 @@ export function evaluateGhPolicy(argv, scope, ctx = {}) {
   }
   let out = [...argv];
   // `gh pr <x>` with no selector means "this branch's PR": supply the agent's branch.
-  if (PR_SELECTOR_CMDS.has(key) && positionals.length === 0 && ctx.cwdBranch) out = [cmd, sub, ctx.cwdBranch, ...rest];
+  if (PR_SELECTOR_CMDS.has(key) && positionals.length === 0 && ctx.cwdBranch) out = [...path, ctx.cwdBranch, ...rest];
   // `gh pr create` without --head would infer it from the (neutral) cwd.
   if (key === 'pr create' && !hasFlag(flags, '-H', '--head') && ctx.cwdBranch) out = insertFlags(out, ['--head', ctx.cwdBranch]).argv;
   // `gh api …{branch}…` resolves {branch} from local git in the (neutral) cwd: substitute it.
@@ -384,6 +423,8 @@ export function shimRewriteFiles(argv) {
   const cmd = argv[0];
   // Commands whose content comes from stdin (no file flag): forward the caller's stdin.
   if ((cmd === 'gist' && (argv[1] === 'create' || argv[1] === 'edit') && argv.slice(2).includes('-'))
+    || ((cmd === 'ssh-key' || cmd === 'gpg-key') && argv[1] === 'add' && argv.slice(2).includes('-'))
+    || (cmd === 'repo' && argv[1] === 'deploy-key' && argv[2] === 'add' && argv.slice(3).includes('-'))
     || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), [...VALUE_FLAGS.common, ...VALUE_FLAGS[`${cmd} set`]]).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
     return { argv: [...argv], file: null, stdin: true };
   }

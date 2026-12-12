@@ -25,6 +25,7 @@ import {
   closeSync as fsCloseSync,
   fstatSync as fsFstatSync,
   renameSync as fsRenameSync,
+  statSync as fsStatSync,
 } from 'node:fs';
 
 /** Default per-worker log cap: 10 MB. */
@@ -102,6 +103,7 @@ export function createLogRing(logFile, maxBytes, io = {}) {
   const closeSync = io.closeSync || fsCloseSync;
   const fstatSync = io.fstatSync || fsFstatSync;
   const renameSync = io.renameSync || fsRenameSync;
+  const statSync = io.statSync || (io.openSync ? null : fsStatSync);
 
   const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
   const rotatedFile = `${logFile}${ROTATED_SUFFIX}`;
@@ -137,11 +139,34 @@ export function createLogRing(logFile, maxBytes, io = {}) {
     }
   };
 
+  // #459: two writers can share one log path (a draining adopted worker's own
+  // ring + the successor daemon's ring for its replacement). When the OTHER
+  // writer rotates, our fd still points at the renamed (or since-replaced) file.
+  // Follow the path: if it no longer names our open file, reopen it and reseed
+  // the size from the shared file, so neither writer appends into a dead inode.
+  const followPath = () => {
+    if (!statSync) return;
+    let cur = null;
+    try { cur = statSync(logFile); } catch { cur = null; }
+    let mine = null;
+    try { mine = fstatSync(fd); } catch { mine = null; }
+    if (cur && mine && (cur.ino === undefined || (cur.ino === mine.ino && cur.dev === mine.dev))) {
+      size = cur.size;
+      return;
+    }
+    try { closeSync(fd); } catch { /* ignore */ }
+    try {
+      fd = openSync(logFile, 'a');
+      try { size = fstatSync(fd).size; } catch { size = 0; }
+    } catch { /* write() swallows the fallout */ }
+  };
+
   return {
     write(chunk) {
       if (closed) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       if (buf.length === 0) return;
+      followPath();
       // Rotate BEFORE writing when the primary already holds bytes and this
       // chunk would tip it over the cap — this bounds each file at <= cap + the
       // final chunk (pipe chunks are small), and never splits a chunk mid-line.

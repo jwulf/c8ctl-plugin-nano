@@ -806,3 +806,26 @@ test('repo edit --template is boolean: a foreign repo after it is the positional
   // repo create --template still takes a (scope-checked) repo value.
   assert.equal(a(['repo', 'create', 'x', '--template', 'ghe.corp/acme/app']), false);
 });
+
+// #477: only a resolved `pr create` command path is recorded as the agent's PR attempt.
+import { isPrCreateDecision as _isPrCreate, evaluateGhPolicy as _evalPol, buildGhScope as _scope } from './gh-broker.mjs';
+test('#477 isPrCreateDecision matches only the resolved pr create path', () => {
+  const scope = _scope({ primaryUrl: 'https://github.com/o/r.git', branches: ['b'] });
+  const d = (argv) => _evalPol(argv, scope, { cwdBranch: 'b', env: {} });
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B'])), true);
+  assert.equal(_isPrCreate(d(['pr', '-R', 'o/r', 'create', '-t', 'T', '-b', 'B'])), true);
+  assert.equal(_isPrCreate(d(['issue', 'create', '-t', 'x', '-b', 'y', '-l', 'pr'])), false);
+  assert.equal(_isPrCreate(d(['pr', 'comment', '5', '-b', 'create'])), false);
+  assert.equal(_isPrCreate(d(['api', 'repos/o/r/issues', '-f', 'q=pr', '-f', 'x=create'])), false);
+  assert.equal(_isPrCreate(null), false);
+  // A --dry-run preview is not a publish intent (last value wins).
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run'])), false);
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run=true'])), false);
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run', '--dry-run=false'])), true);
+  // A title/body OPERAND that reads like the flag is not a preview.
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '--body', '--dry-run'])), true);
+  assert.equal(_isPrCreate(d(['pr', 'create', '--title', '--dry-run', '-b', 'B'])), true);
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--', '--dry-run'])), true);
+  // The executed argv carries the broker-inferred head (recorded for recovery).
+  assert.deepEqual(d(['pr', 'create', '-t', 'T', '-b', 'B']).argv.slice(-2), ['--head', 'b']);
+});

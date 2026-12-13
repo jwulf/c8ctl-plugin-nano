@@ -76,6 +76,7 @@ import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
 import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
+import { buildRecoveredPrContent, agentSucceeded, parsePrCreateAttempt, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
 // the single agentic import surface. `acpUpdateToTranscriptChunk(update)` maps one
 // raw ACP `session/update` to the exact transcript-chunk bytes the cockpit decodes,
@@ -9295,12 +9296,12 @@ function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, lo
 // by the prompt). Uses gh with the resolved token so it works headless. Reports
 // the PR's ACTUAL author login in `openedBy` (null when unknown/not found) —
 // gh returns whatever PR is open for the head branch, which may not be ours.
-function reconcileAgentPr({ workspaceDir, token, branch, provider }) {
+function reconcileAgentPr({ workspaceDir, token, branch, provider, timeoutMs = 30_000, repo = null }) {
   if (provider && provider !== 'github') return { openedBy: null, found: false, error: `PR reconcile unsupported for provider "${provider}"` };
   const env = ghAuthEnv(token, workspaceDir);
   try {
-    const r = spawnSync('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,isDraft,title,author', '--limit', '1'],
-      { cwd: workspaceDir, env, encoding: 'utf8', timeout: 30_000 });
+    const r = spawnSync('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,isDraft,title,author', '--limit', '1', ...(repo ? ['--repo', repo] : [])],
+      { cwd: workspaceDir, env, encoding: 'utf8', timeout: Math.max(1, Math.min(30_000, Number(timeoutMs) || 30_000)) });
     if (r.error) return { openedBy: null, found: false, error: `gh not runnable: ${redactToken(r.error.message, token).trim().slice(0, 200)}` };
     if (r.status !== 0) return { openedBy: null, found: false, error: redactToken(r.stderr, token).trim().slice(0, 200) || `gh pr list failed (exit ${r.status ?? 'null'}${r.signal ? `, signal ${r.signal}` : ''})` };
     const arr = JSON.parse((r.stdout || '[]').trim() || '[]');
@@ -9309,6 +9310,38 @@ function reconcileAgentPr({ workspaceDir, token, branch, provider }) {
     return { openedBy: pr.author?.login || null, found: true, number: pr.number, url: pr.url, state: pr.state, isDraft: !!pr.isDraft, title: pr.title };
   } catch (err) {
     return { openedBy: null, found: false, error: err.message };
+  }
+}
+
+// #477: `[{ subject, body }]` for the given commit SHAs (oldest first), best-effort.
+// Bounded by `deadline` (finalization's netDeadline; 0 = none): stops reading once it passes.
+function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = {}) {
+  const outList = [];
+  for (const sha of shas.slice(0, 50)) {
+    const left = deadline ? deadline - Date.now() : 10_000;
+    if (left <= 0) break;
+    const r = runGit(['log', '-1', '--format=%s%x00%b', sha], { cwd: workspaceDir, env: gitEnv, timeoutMs: Math.min(10_000, left) });
+    if (r.status !== 0) continue;
+    const [subject, body = ''] = (r.stdout || '').split('\0');
+    outList.push({ subject: subject.trim(), body: body.trim() });
+  }
+  return outList;
+}
+
+// #477: open the recovered-delivery PR with the agent's own title/body (body on stdin,
+// never argv-interpolated into a shell). Ready unless `draft`.
+function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false, timeoutMs = 30_000, repo = null }) {
+  // Pinned to the validated job repo: an inherited GH_REPO must never redirect it.
+  const args = ['pr', 'create', '--head', branch, '--title', title, '--body-file', '-', ...(repo ? ['--repo', repo] : [])];
+  if (base) args.push('--base', base);
+  if (draft) args.push('--draft');
+  try {
+    const r = spawnSync('gh', args, { cwd: workspaceDir, env: ghAuthEnv(token, workspaceDir), input: body, encoding: 'utf8', timeout: Math.max(1, Math.min(30_000, timeoutMs)) });
+    if (r.error) return { ok: false, error: redactToken(r.error.message, token) };
+    if (r.status !== 0) return { ok: false, error: redactToken(r.stderr || '', token).trim().slice(0, 300) || `gh pr create failed (exit ${r.status})` };
+    return { ok: true, url: (r.stdout || '').trim() };
+  } catch (err) {
+    return { ok: false, error: err.message };
   }
 }
 
@@ -9358,6 +9391,10 @@ function ghAuthEnv(token, workspaceDir) {
   // be invalid/expired, in which case gh would otherwise try to prompt.
   env.GH_PROMPT_DISABLED = '1';
   env.GH_NO_UPDATE_NOTIFIER = '1';
+  // Job repositories are github.com only: never let an ambient GH_HOST/GH_REPO
+  // redirect lookups, PR creation or attribution to another host/repo (#477).
+  env.GH_HOST = 'github.com';
+  delete env.GH_REPO;
   if (token) {
     env.GH_TOKEN = token;
     return env;
@@ -9390,10 +9427,15 @@ const ATTRIBUTION_MARKER = '<!-- nano-agent-attribution -->';
 // operator's identity. Idempotent via a hidden marker so convergence's repeated
 // rounds don't spam the thread. Gated off with NANO_AGENT_ATTRIBUTION=0. Best
 // effort: never throws; returns a small status object.
-function postAgentAttribution({ workspaceDir, token, number, agentName = AGENT_ATTRIBUTION_NAME }) {
+function postAgentAttribution({ workspaceDir, token, number, repo = null, agentName = AGENT_ATTRIBUTION_NAME, deadline = 0 }) {
   if (!coerceBool(process.env.NANO_AGENT_ATTRIBUTION, true)) return { posted: false, reason: 'disabled' };
   if (!number) return { posted: false, reason: 'no-pr' };
+  // Bounded by the caller's lease deadline (0 = none): each gh call gets at most
+  // what remains (capped at 30s), and the step is skipped once under 1s is left.
+  const stepTimeout = () => (deadline ? Math.min(30_000, deadline - Date.now()) : 30_000);
+  if (stepTimeout() < 1000) return { posted: false, reason: 'deadline' };
   const env = ghAuthEnv(token, workspaceDir);
+  const repoArgs = repo ? ['-R', repo] : [];
   try {
     // Ask jq for a single boolean ("marker present?") rather than streaming every
     // comment body back through stdout. On PRs with many/large comments the full
@@ -9401,8 +9443,8 @@ function postAgentAttribution({ workspaceDir, token, number, agentName = AGENT_A
     // surfacing as existing.error and wedging attribution forever; a lone
     // true/false keeps output tiny while preserving idempotency.
     const markerFilter = `any((.comments // [])[].body; contains(${JSON.stringify(ATTRIBUTION_MARKER)}))`;
-    const existing = spawnSync('gh', ['pr', 'view', String(number), '--json', 'comments', '--jq', markerFilter],
-      { cwd: workspaceDir, env, encoding: 'utf8', timeout: 30_000 });
+    const existing = spawnSync('gh', ['pr', 'view', String(number), ...repoArgs, '--json', 'comments', '--jq', markerFilter],
+      { cwd: workspaceDir, env, encoding: 'utf8', timeout: stepTimeout() });
     // Idempotency hinges on reliably reading the existing comments: if we cannot
     // verify whether the marker is already present (transient gh failure — rate
     // limit, auth glitch, timeout), do NOT post. Posting blind would let repeated
@@ -9420,8 +9462,9 @@ function postAgentAttribution({ workspaceDir, token, number, agentName = AGENT_A
       + `🤖 The changes in this PR were produced by **${agentName}**, an autonomous agent. `
       + `Commits are authored under the operator's own git identity when one is resolvable (the human running the fleet), so they can satisfy CLA/DCO requirements; `
       + `this note records that the work was generated by the agent.`;
-    const r = spawnSync('gh', ['pr', 'comment', String(number), '--body', body],
-      { cwd: workspaceDir, env, encoding: 'utf8', timeout: 30_000 });
+    if (stepTimeout() < 1000) return { posted: false, reason: 'deadline' };
+    const r = spawnSync('gh', ['pr', 'comment', String(number), ...repoArgs, '--body', body],
+      { cwd: workspaceDir, env, encoding: 'utf8', timeout: stepTimeout() });
     if (r.error) {
       return { posted: false, error: `gh not runnable: ${redactToken(r.error.message, token).trim().slice(0, 200)}` };
     }
@@ -10501,7 +10544,7 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
   }
 }
 
-function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null }) {
+function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
   // unpushedBranchCommits / final stranded) AND the remote-tip VERIFICATION calls
@@ -11087,11 +11130,45 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
   // envelope + completion note carry only the `pushFailed`/`strandedCommits`
   // recovery signal, not a misleading PR reference.
   if (workingBranch && envelope.task?.allowPr && !out.pushFailed) {
-    out.pr = reconcilePr({ workspaceDir, token, branch: workingBranch, provider: envelope.repository?.provider || 'github' });
+    // Pin to the job's own repository (never an inherited GH_REPO).
+    const jobRepo = githubRepoOfUrl(envelope.repository?.url);
+    out.pr = reconcilePr({ workspaceDir, token, branch: workingBranch, provider: envelope.repository?.provider || 'github', repo: jobRepo });
+    // #477: the agent's own `gh pr create` failed (its push had not reached the remote)
+    // and this finalize pushed the branch — open the PR with the agent's own title/body
+    // (or its commits + final report) instead of leaving a generic recovered-delivery PR.
+    const provider = envelope.repository?.provider || 'github';
+    // An attempt for ANOTHER repo/head (the broker passes `-R x/y --head z` through) is
+    // never replayed onto this job's branch; then only the report can request publication.
+    const attempt = prCreateAttempt && attemptTargetsJob(prCreateAttempt, { branch: workingBranch, jobRepo }) ? prCreateAttempt : null;
+    const wantsPr = !!attempt || agentReport?.status === 'opened' || agentReport?.status === 'escalated';
+    // The recovery calls share finalization's network deadline (lease safety): skip
+    // when it has expired and bound every call by what remains.
+    const remaining = () => (netDeadline ? netDeadline - Date.now() : Infinity);
+    if (provider === 'github' && out.pr && !out.pr.found && !out.pr.error && out.pushed && out.commits.length && wantsPr && remaining() > 1000) {
+      try {
+        // The attempt already supplies the content: no commit reads needed.
+        const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, out.commits.slice().reverse(), { deadline: netDeadline });
+        const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentSucceeded(agentReport, { harnessOk: agentHarnessOk }) });
+        if (content && remaining() > 1000) {
+          const base = attempt?.base || effectiveBase || envelope.branch?.base || envelope.repository?.baseRef || null;
+          const opened = (_openPr || openRecoveredPr)({ workspaceDir, token, branch: workingBranch, base, ...content, repo: jobRepo, timeoutMs: netTimeoutMs() });
+          if (opened?.ok) {
+            log.info?.(`git finalize: opened the recovered-delivery PR for '${workingBranch}' from the agent's ${content.source === 'gh-pr-create' ? 'last gh pr create attempt' : 'commits and final report'}${content.draft ? ' (draft)' : ''}${cs}`);
+            out.pr = remaining() > 1000 ? reconcilePr({ workspaceDir, token, branch: workingBranch, provider, repo: jobRepo, timeoutMs: Math.min(30_000, remaining()) }) : null;
+            if (!out.pr?.found) out.pr = { found: true, url: opened.url || null, openedBy: null };
+            out.pr.recovered = content.source;
+          } else {
+            log.warn?.(`git finalize: could not open the recovered-delivery PR for '${workingBranch}' — ${oneLineLog(opened?.error || 'unknown')}${cs}`);
+          }
+        }
+      } catch (err) {
+        log.warn?.(`git finalize: recovered-delivery PR failed — ${oneLineLog(redactToken(err?.message || String(err), token))}${cs}`);
+      }
+    }
     // Record the agent's authorship on the PR (commits carry the operator's
     // identity now, so this preserves the machine-generated provenance).
     if (out.pr?.found && out.pr.number && (envelope.repository?.provider || 'github') === 'github') {
-      out.attribution = postAttribution({ workspaceDir, token, number: out.pr.number });
+      out.attribution = postAttribution({ workspaceDir, token, number: out.pr.number, repo: jobRepo, deadline: netDeadline });
     }
   }
   // Surface a mid-finalize credential rotation (the push auth-failure recovery
@@ -16786,6 +16863,7 @@ async function workAgent(req, flags, ctx) {
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
+        let lastPrCreateAttempt = null; // #477
         let ghBroker = null; // #433: per-job gh broker (shim on PATH, real gh in the worker)
         let ghBrokerEnv = {};
         let ghStripEnv = []; // #433: token env names removed from a brokered harness
@@ -17446,7 +17524,7 @@ async function workAgent(req, flags, ctx) {
           // half-finished workspace.
           // #438: stop the push broker (abort + drain in-flight brokered pushes and their
           // tracking-ref updates) BEFORE finalization, so finalizeGit is the last writer.
-          if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
+          if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } try { const raw = ghBroker.lastPrCreate?.(); const parsed = raw ? parsePrCreateAttempt(raw.argv, raw.stdinText) : null; lastPrCreateAttempt = parsed ? { ...parsed, resolvedRepo: raw.repo || null, exitCode: raw.exitCode } : null; } catch { /* none */ } ghBroker = null; }
           if (provisioned?.workspaceDir) { try { await brokerPushQueues.get(provisioned.workspaceDir); } catch { /* drained */ } }
           // The drain awaits above can span a lease loss / force-stop: re-check before
           // publishing so a lost activation never runs finalizeGit or settles the job.
@@ -17500,6 +17578,12 @@ async function workAgent(req, flags, ctx) {
                 // base snapshot exists, so finalizeGit must NOT fall back to a live
                 // (post-harness) read for its staleness count (advisory 4764).
                 provisioned: true,
+                // #477: the agent's own PR text, for a recovered-delivery PR.
+                prCreateAttempt: lastPrCreateAttempt,
+                // Same selection as settlement (pickAgentResult): an empty result file never shadows a stdout report.
+                agentReport: (() => { try { return pickAgentResult(() => readAgentResultFile(resultFile), () => parseResultFromStdout(result.stdout)); } catch { return null; } })(),
+                // #477: a crashed/timed-out harness is unfinished — keep a recovered PR draft.
+                agentHarnessOk: !!result?.ok,
               });
             } catch (err) {
               gitResult = { remote: provisioned.remote, branch: provisioned.workingBranch, baseSha: provisioned.startSha || null, commits: [], pushed: false, error: redactToken(err.message, repoToken) };

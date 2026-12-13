@@ -316,6 +316,22 @@ const PR_SELECTOR_CMDS = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment
  *   ctx   — { env: { GH_REPO, GH_HOST }, cwdRepos, cwdBranch }
  * Returns { allow, reason, kind, repo, argv (to execute), env (extra exec env) }.
  */
+/** #477: true only when the policy RESOLVED the command path to exactly `pr create` (not any argv mentioning both words). */
+export function isPrCreateDecision(decision) {
+  if (!decision || decision.allow !== true || decision.command !== 'pr create') return false;
+  // A `--dry-run` preview is not an intent to publish (last value wins, like gh). Parsed
+  // value-aware so a title/body OPERAND that reads `--dry-run` is never taken for the flag.
+  const argv = Array.isArray(decision.argv) ? decision.argv : [];
+  const at = argv.findIndex((a, i) => a === 'create' && argv.slice(0, i).includes('pr'));
+  const { flags } = parseArgs(at >= 0 ? argv.slice(at + 1) : argv, valueFlagsFor('pr create'));
+  let dry = false;
+  for (const f of flags) {
+    if (f.name !== '--dry-run') continue;
+    dry = f.value === true ? true : !/^(false|0|f|no)$/i.test(String(f.value));
+  }
+  return !dry;
+}
+
 export function evaluateGhPolicy(argv, scope, ctx = {}) {
   // gh accepts its persistent `-R/--repo` between command names (`gh pr -R o/r view 1`).
   // Policy is evaluated on the canonical order (flag after the subcommand path), but a decision
@@ -472,7 +488,7 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
     })];
   }
   void scope; // eslint: kept for the caller contract
-  return { allow: true, kind: 'pass-through', reason: key, repo, argv: out, env: execEnv };
+  return { allow: true, kind: 'pass-through', reason: key, command: key, repo, argv: out, env: execEnv };
 }
 
 /**
@@ -869,6 +885,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   let closing = false;
   const activePushes = new Set();
   const pushAborts = new Set();
+  let lastPrCreate = null; // #477: the agent's last `gh pr create` attempt (title/body), for a recovered PR
   const secretVals = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'].map((k) => env?.[k]).filter(Boolean);
   const tag = `[gh-broker] job ${audit.jobKey ?? '-'} (eik ${audit.elementInstanceKey ?? '-'})`;
   const server = createServer((sock) => {
@@ -954,6 +971,17 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv, secretVals)}`);
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
+      // #477: record the accepted attempt BEFORE spawning (a shutdown that kills the child
+      // must not lose it; a slower older attempt must not overwrite a newer one) — its close
+      // handler only updates THIS record's exit code.
+      let attemptRec = null;
+      if (isPrCreateDecision(decision)) {
+        let stdinText = '';
+        try { stdinText = req.stdin ? Buffer.from(req.stdin, 'base64').toString('utf8') : ''; } catch { /* none */ }
+        // The EXECUTED argv: it carries the head the broker inferred from the caller's cwd.
+        attemptRec = { argv: (Array.isArray(decision.argv) ? decision.argv : argv).slice(), stdinText, exitCode: null, repo: decision.repo || null };
+        lastPrCreate = attemptRec;
+      }
       let child;
       try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: { ...runEnv, ...(decision.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
       children.add(child); mine.add(child);
@@ -962,7 +990,14 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       child.stdout.on('data', (d) => send({ t: 'out', d: d.toString('base64') }));
       child.stderr.on('data', (d) => send({ t: 'err', d: d.toString('base64') }));
       child.on('error', (e) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); });
-      child.on('close', (code, signal) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(code ?? (signal ? 128 : 1)); });
+      child.on('close', (code, signal) => {
+        clearTimeout(timer); children.delete(child); mine.delete(child);
+        const exitCode = code ?? (signal ? 128 : 1);
+        // Raw record only (this file is copied beside the shim, so no extra imports);
+        // the worker parses it with recovered-pr.mjs `parsePrCreateAttempt`.
+        if (attemptRec) attemptRec.exitCode = exitCode;
+        finish(exitCode);
+      });
       child.stdin.on('error', () => {});
       try { child.stdin.end(req.stdin ? Buffer.from(req.stdin, 'base64') : undefined); } catch { /* closed */ }
     };
@@ -986,7 +1021,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     if (signal.aborted) close();
     else signal.addEventListener('abort', () => { close(); }, { once: true });
   }
-  return { socketPath, close };
+  return { socketPath, close, lastPrCreate: () => lastPrCreate };
 }
 
 // gh runs from here (never the agent's workspace); every call is pinned with -R.

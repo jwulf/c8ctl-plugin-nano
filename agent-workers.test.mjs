@@ -5928,6 +5928,20 @@ test('resolveAssignInputs: positional name with only --capabilities (no capabili
   assert.equal(incomingRaw, 'docs');
 });
 
+test('ghAuthEnv: pins GH_HOST to github.com and drops ambient GH_REPO on both paths (#477)', () => {
+  const prev = { GH_HOST: process.env.GH_HOST, GH_REPO: process.env.GH_REPO };
+  process.env.GH_HOST = 'ghe.corp';
+  process.env.GH_REPO = 'x/y';
+  try {
+    for (const env of [ghAuthEnv('t', '/tmp/does-not-matter'), ghAuthEnv(undefined, mkdtempSync(join(tmpdir(), 'gha-')))]) {
+      assert.equal(env.GH_HOST, 'github.com');
+      assert.equal(env.GH_REPO, undefined);
+    }
+  } finally {
+    for (const k of ['GH_HOST', 'GH_REPO']) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+});
+
 test('ghAuthEnv: token path sets the job token and non-interactive flags', () => {
   const prev = { GH_TOKEN: process.env.GH_TOKEN, GITHUB_TOKEN: process.env.GITHUB_TOKEN };
   process.env.GH_TOKEN = 'ambient-operator';

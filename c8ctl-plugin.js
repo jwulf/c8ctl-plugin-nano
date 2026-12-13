@@ -7045,12 +7045,14 @@ function formatMissingSecretsMessage(missing, resolver, { ghAuthReason = null } 
 // Issue #467: resolve the secrets a worker needs BEFORE leasing. GITHUB_TOKEN
 // falls back to `gh auth token` (a forced async read — off the job path) like
 // resolveJobSecrets. Returns { missing, reason } with a plain-words reason.
-async function checkWorkerSecrets(resolver, names, { refreshGh = () => refreshGhAuthTokenAsync({ force: true }) } = {}) {
+// `strict` (a Set) names secrets a job needs from env/secrets file ONLY (an
+// explicit secretRef / authRef): they never take the gh fallback (#467 review).
+async function checkWorkerSecrets(resolver, names, { refreshGh = () => refreshGhAuthTokenAsync({ force: true }), strict = new Set() } = {}) {
   const missing = [];
   let reason = '';
   for (const name of names) {
     if (resolver.resolve(name) !== undefined) continue;
-    if (name === 'GITHUB_TOKEN') {
+    if (name === 'GITHUB_TOKEN' && !strict.has(name)) {
       let tok = null;
       try { tok = (await refreshGh())?.token || null; } catch { tok = null; }
       if (tok) continue;
@@ -7064,11 +7066,11 @@ async function checkWorkerSecrets(resolver, names, { refreshGh = () => refreshGh
 // Issue #467: the synchronous pre-activation counterpart of checkWorkerSecrets —
 // resolver (env/secrets file) plus the CACHED gh token only (never a gh spawn on
 // the activation path). Returns the missing names.
-function quickCheckWorkerSecrets(resolver, names, { cachedGhToken = () => (ghAuthTokenCache === GH_AUTH_TOKEN_UNSET ? null : ghAuthTokenCache?.token || null) } = {}) {
+function quickCheckWorkerSecrets(resolver, names, { cachedGhToken = () => (ghAuthTokenCache === GH_AUTH_TOKEN_UNSET ? null : ghAuthTokenCache?.token || null), strict = new Set() } = {}) {
   const missing = [];
   for (const name of names) {
     if (resolver.resolve(name) !== undefined) continue;
-    if (name === 'GITHUB_TOKEN' && cachedGhToken()) continue;
+    if (name === 'GITHUB_TOKEN' && !strict.has(name) && cachedGhToken()) continue;
     missing.push(name);
   }
   return missing;
@@ -7159,6 +7161,9 @@ async function resolveJobSecrets(resolver, envelope, { ghAuthToken = ghAuthToken
   for (const n of envelope.setup?.secretRefs || []) if (n) names.add(n);
   const resolved = {};
   const missing = [];
+  // #467 review: names that were given the gh-CLI fallback (a DEFAULT github
+  // credential). Every other missing name is STRICT (env/secrets file only).
+  const ghFallback = [];
   for (const name of names) {
     const v = resolver.resolve(name);
     if (v === undefined) missing.push(name);
@@ -7201,6 +7206,7 @@ async function resolveJobSecrets(resolver, envelope, { ghAuthToken = ghAuthToken
           // credential (Copilot review on #294). Priming the cache here also
           // feeds provisioning's own re-resolve the same fresh token. A
           // custom/invalid authRef reports source 'none' and still fails strict.
+          ghFallback.push(ghAuthRef);
           const fresh = await forceRefreshGhAuthToken();
           if (fresh) {
             resolved[ghAuthRef] = fresh;
@@ -7214,7 +7220,7 @@ async function resolveJobSecrets(resolver, envelope, { ghAuthToken = ghAuthToken
       }
     }
   }
-  return { resolved, missing, names: [...names] };
+  return { resolved, missing, names: [...names], ghFallback };
 }
 
 // ---- Disk hygiene (container sandboxes only) -------------------------------
@@ -16144,7 +16150,7 @@ async function workAgent(req, flags, ctx) {
         // from the SAME read, so a mid-setup rotation can't split them.
         const jobSecretResolver = snapshotSecretResolver(secretResolver);
         const activationCredValues = [primedGhAuthTokenValue()].filter(Boolean);
-        const { resolved, missing, names } = await resolveJobSecrets(jobSecretResolver, envelope);
+        const { resolved, missing, names, ghFallback = [] } = await resolveJobSecrets(jobSecretResolver, envelope);
         // #470 review: retain activation-time credentials across later rotation.
         // Only the GitHub credential names + authRef: other secretRefs (e.g. a
         // model API key) must survive the scrub.
@@ -16161,7 +16167,7 @@ async function workAgent(req, flags, ctx) {
           const msg = formatMissingSecretsMessage(missing, secretResolver);
           logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
           // #467: stop leasing until the secret resolves again (preflight).
-          if (typeof onMissingSecrets === 'function') { try { onMissingSecrets(missing, msg); } catch { /* best effort */ } }
+          if (typeof onMissingSecrets === 'function') { try { onMissingSecrets(missing, missing.filter((n) => !ghFallback.includes(n))); } catch { /* best effort */ } }
           return failProvisioningJob(settleJob, { errorMessage: msg, retries }, { logger, label: `[${jobType}] job ${job.jobKey}` });
         }
 
@@ -17838,14 +17844,19 @@ async function workAgent(req, flags, ctx) {
   if (secretPreflightEnabled() && roleProtocol !== 'decide' && !isContainer) {
     secretPreflight = createSecretPreflight({
       names: requiredPreflightSecrets(),
-      check: (names) => checkWorkerSecrets(secretResolver, names),
-      quickCheck: (names) => quickCheckWorkerSecrets(secretResolver, names),
+      check: (names, strict) => checkWorkerSecrets(secretResolver, names, { strict }),
+      quickCheck: (names, strict) => quickCheckWorkerSecrets(secretResolver, names, { strict }),
       setPaused: (on) => SupervisorEffect.runSync(workerRegistry.quiesce(on)),
       isDraining: () => preflightDraining,
       onChange: () => { try { writeActivity(); } catch { /* best effort */ } },
       logger,
     });
-    onMissingSecrets = (missing) => secretPreflight.reportMissing(missing, ghAuthLastReadFailureReason());
+    // The gh diagnostic only explains a missing gh-fallback GITHUB_TOKEN (#467 review).
+    onMissingSecrets = (missing, strictNames = []) => secretPreflight.reportMissing(
+      missing,
+      missing.includes('GITHUB_TOKEN') && !strictNames.includes('GITHUB_TOKEN') ? ghAuthLastReadFailureReason() : '',
+      { strict: strictNames },
+    );
     await secretPreflight.start();
     process.once('exit', () => secretPreflight.stop());
   }

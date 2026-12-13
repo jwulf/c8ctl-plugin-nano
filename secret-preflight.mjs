@@ -65,6 +65,8 @@ export function createSecretPreflight({
   now = Date.now,
 } = {}) {
   let watched = new Set(watchableSecretNames(names));
+  // Names a job needs from env/secrets file only (no gh fallback) — #467 review.
+  const strict = new Set();
   let gen = 0; // bumped by reportMissing: an in-flight check older than it is stale
   let blocked = null; // { reason, missing, sinceMs }
   let backoff = minBackoffMs;
@@ -106,7 +108,7 @@ export function createSecretPreflight({
     const startGen = gen;
     checking = (async () => {
       let res;
-      try { res = await check([...watched]); } catch (err) { res = { missing: [], reason: '', error: err }; }
+      try { res = await check([...watched], new Set(strict)); } catch (err) { res = { missing: [], reason: '', error: err }; }
       if (stopped) return state();
       if (startGen !== gen) {
         // A newer missing-secret report landed while this check was in flight: its
@@ -137,9 +139,10 @@ export function createSecretPreflight({
     /** Run the startup check (gates leasing BEFORE the first activation). */
     start: () => runCheck(),
     /** A job just failed for missing secrets: block now and re-check on backoff. */
-    reportMissing(missing, detail) {
+    reportMissing(missing, detail, { strict: strictNames = [] } = {}) {
       const names = watchableSecretNames(missing);
       if (stopped || !names.length) return;
+      for (const n of watchableSecretNames(strictNames)) if (names.includes(n)) strict.add(n);
       missing = names;
       gen += 1;
       backoff = minBackoffMs;
@@ -159,7 +162,7 @@ export function createSecretPreflight({
       if (blocked) return false;
       if (typeof quickCheck !== 'function') return true;
       let missing = [];
-      try { missing = watchableSecretNames(quickCheck([...watched])); } catch { return true; }
+      try { missing = watchableSecretNames(quickCheck([...watched], new Set(strict))); } catch { return true; }
       if (missing.length === 0) return true;
       gen += 1;
       backoff = minBackoffMs;

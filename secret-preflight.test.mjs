@@ -264,3 +264,29 @@ test('#467 review: supervisorStatusSignature changes when a worker blocks/unbloc
   const b = supervisorStatusSignature([{ ...w, blocked: { reason: 'missing secret X', sinceMs: 5 } }]);
   assert.notEqual(a, b);
 });
+
+test('#467 review: a strict GITHUB_TOKEN (explicit secretRef/authRef) never takes the gh fallback', async () => {
+  const resolver = { resolve: () => undefined };
+  const strict = new Set(['GITHUB_TOKEN']);
+  assert.deepEqual(quickCheckWorkerSecrets(resolver, ['GITHUB_TOKEN'], { cachedGhToken: () => 'tok', strict }), ['GITHUB_TOKEN']);
+  let spawned = false;
+  const r = await checkWorkerSecrets(resolver, ['GITHUB_TOKEN'], { refreshGh: async () => { spawned = true; return { token: 't' }; }, strict });
+  assert.deepEqual(r.missing, ['GITHUB_TOKEN']);
+  assert.equal(spawned, false);
+});
+
+test('#467 review: reportMissing passes strict names to both checks', async () => {
+  const timers = manualTimers();
+  const seen = [];
+  const pf = createSecretPreflight({
+    check: async (names, strict) => { seen.push(['check', [...strict]]); return { missing: strict.has('GITHUB_TOKEN') ? ['GITHUB_TOKEN'] : [] }; },
+    quickCheck: (names, strict) => { seen.push(['quick', [...strict]]); return []; },
+    setPaused: () => {}, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
+  });
+  pf.reportMissing(['GITHUB_TOKEN', 'API_KEY'], '', { strict: ['GITHUB_TOKEN'] });
+  assert.equal(pf.state().reason, 'missing secret GITHUB_TOKEN, API_KEY');
+  await pf.recheck();
+  assert.deepEqual(seen.at(-1), ['check', ['GITHUB_TOKEN']]);
+  assert.equal(pf.state().blocked, true, 'gh auth does not reopen a strict requirement');
+  pf.stop();
+});

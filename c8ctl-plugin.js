@@ -97,7 +97,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
@@ -12810,8 +12810,11 @@ export async function runDecideJob(profile, job, opts = {}) {
   // #470: decide harnesses are host harnesses too — strip credential env and
   // refuse to spawn if a credential value still leaks.
   const decideEnv = { ...process.env, ...env, ...baseAgentEnv(profile, job) };
-  const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled() });
-  const credValues = stripNames.length ? credentialValuesFor(stripNames) : [];
+  const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
+  // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
+  const credValues = stripNames.length
+    ? collectCredentialValues(stripNames, [env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames))
+    : [];
   scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
   const leak = credentialSentinel(decideEnv, credValues);
   if (leak) {
@@ -12935,8 +12938,14 @@ function runAgentJob(profile, job, opts = {}) {
     // #433: the gh broker is only a boundary if the harness can't hold the token itself.
     // #470: also drop any variable carrying a stripped credential VALUE, then refuse
     // to spawn if one still leaks (spawn-time sentinel).
-    scrubCredentialEnv(harnessEnv, { stripNames: Array.isArray(stripEnv) ? stripEnv : [], secretValues: credentialValues });
-    const credentialLeak = credentialSentinel(harnessEnv, credentialValues);
+    // Collect stripped-name values from EVERY input layer, including ones a later
+    // layer overrides (a profile GITHUB_PAT aliased as COPY must not survive).
+    const stripList = Array.isArray(stripEnv) ? stripEnv : [];
+    const allCredentialValues = stripList.length
+      ? collectCredentialValues(stripList, [process.env, gitBaseEnv, normalizeEnvMap(profileEnv), normalizeEnvMap(envelope?.setup?.env), staticEnv, lockedEnv, secretEnv, agentEnv, extraEnv], credentialValues)
+      : (credentialValues || []);
+    scrubCredentialEnv(harnessEnv, { stripNames: stripList, secretValues: allCredentialValues });
+    const credentialLeak = credentialSentinel(harnessEnv, allCredentialValues);
     if (credentialLeak) {
       return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: credentialLeak, truncated: false, stderrTruncated: false });
     }
@@ -18869,7 +18878,8 @@ function formatSupervisorStatus(status) {
   // Computed in the daemon (the env workers inherit); an older daemon that
   // doesn't report it is shown as unknown rather than guessed from this shell.
   const iso = status?.credentialIsolation;
-  if (iso && typeof iso.effective === 'boolean') lines.push(`Credential isolation: ${iso.effective ? 'effective' : 'NOT effective'} — ${String(iso.reason ?? '')}`);
+  if (iso && iso.unknown) lines.push(`Credential isolation: unknown — ${String(iso.reason ?? '')}`);
+  else if (iso && typeof iso.effective === 'boolean') lines.push(`Credential isolation: ${iso.effective ? 'effective' : 'NOT effective'} — ${String(iso.reason ?? '')}`);
   else lines.push('Credential isolation: unknown — supervisor daemon did not report it (restart it on this version)');
   return lines.join('\n');
 }
@@ -21350,7 +21360,10 @@ async function runSupervisorDaemon() {
     pluginVersion: (() => { try { return pluginPackage().version; } catch { return daemonVersion; } })(),
     // #470: credential isolation as the WORKERS see it — computed from the
     // daemon env they inherit, not the env of the CLI rendering the status.
-    credentialIsolation: credentialIsolationStatus(),
+    // Workers adopted across `supervisor upgrade` keep the predecessor's code/env,
+    // so the fleet status is unknown until they are reloaded (incl. retiring ones).
+    credentialIsolation: fleetCredentialIsolation(credentialIsolationStatus(),
+      [...workers.values()].filter((w) => (w.adopted && (w.pid || w.child)) || (Array.isArray(w.retiring) && w.retiring.some((r) => r?.adopted))).map((w) => w.id)),
     // Live rolling-reload progress so `supervisor status` (and the attach
     // view) show a roll that was detached or started by someone else.
     // `inProgress` is the latch; `current` is the worker being drained

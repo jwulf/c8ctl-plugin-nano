@@ -177,3 +177,21 @@ test('runDecideJob strips host GitHub credentials from the harness env (#470)', 
     for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
   }
 }));
+
+test('runDecideJob strips a custom authRef and credentials supplied only via env/profile (#470 review)', () => withStub(async ({ dir, stub }) => {
+  const keys = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'NANO_GH_BROKER', 'MY_REPO_TOKEN'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  writeFileSync(stub, `#!/bin/sh\ncat >/dev/null\nenv > "${dir}/env.txt"\necho '{"answers":{},"attempts":1}'\n`);
+  chmodSync(stub, 0o755);
+  try {
+    for (const k of keys) delete process.env[k];
+    const env2 = { ...envelope, repository: { provider: 'github', url: 'https://github.com/o/r.git', authRef: 'MY_REPO_TOKEN' } };
+    const p = { ...profile(stub), env: { GH_PAT: 'ghp_profileleak77777777', ALIAS2: 'ghp_profileleak77777777' } };
+    const s = await runDecideJob(p, job(), { envelope: env2, env: { MY_REPO_TOKEN: 'ghp_customref55555555', GITHUB_PAT: 'ghp_envonly66666666', COPY: 'ghp_envonly66666666' } });
+    assert.equal(s.kind, 'complete');
+    const out = readFileSync(join(dir, 'env.txt'), 'utf8');
+    assert.doesNotMatch(out, /ghp_(customref|envonly|profileleak)/);
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}));

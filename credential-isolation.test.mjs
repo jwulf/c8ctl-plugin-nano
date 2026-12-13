@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus } from './c8ctl-plugin.js';
-import { brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, findSecretLeaks, credentialIsolationStatus } from './gh-broker.mjs';
+import { brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, findSecretLeaks, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation } from './gh-broker.mjs';
 
 const FAKE = 'gho_FAKEtoken470abcdefghijklmnop';
 const DUMP = `node -e "require('fs').writeFileSync(process.env.AGENT_RESULT_FILE, JSON.stringify({ env: process.env }))"`;
@@ -64,4 +64,35 @@ test('credentialIsolationStatus + supervisor status line', () => {
   // No daemon-reported value: never guess from the CLI's own env.
   const old = formatSupervisorStatus({ daemon: { pid: 1 }, workers: [{ id: 'a', state: 'running', startedAtMs: Date.now(), uptimeMs: 0, activity: null, restarts: 0 }] });
   assert.match(old, /Credential isolation: unknown/);
+});
+
+test('runAgentJob (host): stripped-name values from profile/setup env are collected, even when overridden (#470 review)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cred-iso-'));
+  try {
+    const resultFile = join(dir, 'r.json');
+    const P = 'ghp_profileonly4701111111', S = 'ghp_setuponly4702222222';
+    const result = await runAgentJob({ name: 'p', rank: 'senior', command: DUMP, model: '', capabilities: [] }, { jobKey: 'k', variables: {}, customHeaders: {} }, {
+      sandbox: 'none',
+      envelope: normalizeTaskEnvelope({ setup: { env: { GITHUB_PAT: S, COPY2: S } } }, {}),
+      timeoutMs: 20_000,
+      resultFile,
+      profileEnv: { GITHUB_PAT: P, COPY: P },
+      stripEnv: brokerTokenStripNames({ brokerActive: true, env: {} }),
+      credentialValues: [],
+    });
+    assert.equal(result.ok, true, result.error || result.stderr);
+    const env = JSON.parse(readFileSync(resultFile, 'utf8')).env;
+    assert.deepEqual(Object.entries(env).filter(([, v]) => String(v).includes(P) || String(v).includes(S)).map(([k]) => k), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('collectCredentialValues + fleetCredentialIsolation (#470 review)', () => {
+  assert.deepEqual(collectCredentialValues(['A'], [{ A: 'x' }, { A: 'y', B: 'z' }, null], ['w']).sort(), ['w', 'x', 'y']);
+  const ok = credentialIsolationStatus({}, 'linux');
+  assert.equal(fleetCredentialIsolation(ok, []), ok);
+  const f = fleetCredentialIsolation(ok, ['w1', 'w1']);
+  assert.equal(f.unknown, true); assert.deepEqual(f.staleWorkers, ['w1']);
+  assert.match(formatSupervisorStatus({ daemon: { pid: 1 }, workers: [{ id: 'w1', state: 'running', startedAtMs: Date.now(), uptimeMs: 0, activity: null, restarts: 0 }], credentialIsolation: f }), /Credential isolation: unknown — worker\(s\) w1/);
+  const off = { effective: false, reason: 'off' };
+  assert.equal(fleetCredentialIsolation(off, ['w1']), off);
 });

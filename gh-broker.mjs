@@ -1080,6 +1080,31 @@ export function credentialSentinel(env, secretValues) {
 }
 
 /**
+ * Every value a stripped credential NAME carries in ANY input env layer
+ * (issue #470): profile/setup/secret/worker layers are merged later, so a layer a
+ * later one overrides must still be collected — otherwise its value survives
+ * under an alias (`COPY=<token>`) and also passes the sentinel. Returns a deduped
+ * list merged with `base`.
+ */
+export function collectCredentialValues(names, layers = [], base = []) {
+  const out = new Set((base || []).filter((v) => typeof v === 'string' && v));
+  for (const n of names || []) for (const l of layers || []) { const v = l?.[n]; if (typeof v === 'string' && v) out.add(v); }
+  return [...out];
+}
+
+/**
+ * Fleet credential-isolation status (issue #470): the daemon's own view, but
+ * UNKNOWN while any live (or retiring) worker was adopted from a previous daemon
+ * across `supervisor upgrade` — it keeps its old code and env, which this daemon
+ * cannot vouch for. `staleWorkerIds` lists them; reloading them clears it.
+ */
+export function fleetCredentialIsolation(daemonStatus, staleWorkerIds = []) {
+  const ids = [...new Set((staleWorkerIds || []).filter(Boolean).map(String))];
+  if (!ids.length || !daemonStatus?.effective) return daemonStatus;
+  return { effective: null, unknown: true, staleWorkers: ids, reason: `worker(s) ${ids.join(', ')} were adopted from a previous supervisor daemon and keep its code/env; run \`supervisor reload\` to verify` };
+}
+
+/**
  * Whether credential isolation is effective on this host (issue #470): the gh
  * broker is on (credential env stripped from every host harness) and no
  * NANO_GH_BROKER_KEEP_TOKEN opt-out. Pure; for `nano doctor`/`supervisor status`.

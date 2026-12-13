@@ -12800,7 +12800,7 @@ export function providerTimeoutWarning(env, idleTimeoutMs) {
  * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
  */
 export async function runDecideJob(profile, job, opts = {}) {
-  const { envelope, args, env = {}, timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const { envelope, args, env = {}, credentialEnvLayers = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
   const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
   const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
   if (!req.ok) {
@@ -12813,7 +12813,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
   // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
   const credValues = stripNames.length
-    ? collectCredentialValues(stripNames, [env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames))
+    ? collectCredentialValues(stripNames, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames))
     : [];
   scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
   const leak = credentialSentinel(decideEnv, credValues);
@@ -12850,7 +12850,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 function runAgentJob(profile, job, opts = {}) {
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -12942,7 +12942,7 @@ function runAgentJob(profile, job, opts = {}) {
     // layer overrides (a profile GITHUB_PAT aliased as COPY must not survive).
     const stripList = Array.isArray(stripEnv) ? stripEnv : [];
     const allCredentialValues = stripList.length
-      ? collectCredentialValues(stripList, [process.env, gitBaseEnv, normalizeEnvMap(profileEnv), normalizeEnvMap(envelope?.setup?.env), staticEnv, lockedEnv, secretEnv, agentEnv, extraEnv], credentialValues)
+      ? collectCredentialValues(stripList, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), process.env, gitBaseEnv, normalizeEnvMap(profileEnv), normalizeEnvMap(envelope?.setup?.env), staticEnv, lockedEnv, secretEnv, agentEnv, extraEnv], credentialValues)
       : (credentialValues || []);
     scrubCredentialEnv(harnessEnv, { stripNames: stripList, secretValues: allCredentialValues });
     const credentialLeak = credentialSentinel(harnessEnv, allCredentialValues);
@@ -16005,6 +16005,8 @@ async function workAgent(req, flags, ctx) {
           settlement = await runDecideJob(profile, job, {
             envelope,
             args: effectiveArgs,
+            // #470 review: unmerged layers so setup/resolved overrides can't hide an aliased credential.
+            credentialEnvLayers: [profile.env, workEnv, envelope?.setup?.env, resolved],
             env: {
               ...providerTimeoutEnv(effectiveIdleTimeoutMs),
               ...normalizeEnvMap(profileEnv),
@@ -16752,6 +16754,9 @@ async function workAgent(req, flags, ctx) {
               return { stripEnv: names, credentialValues: names.length ? credentialValuesFor(names, { resolved, repoToken }) : [] };
             })(),
             profileEnv,
+            // #470 review: the UNMERGED layers too, so a work-time override can't hide a
+            // persisted credential value aliased under another name.
+            credentialEnvLayers: [profile.env, workEnv],
             // #283: the provisioning git env — runAgentJob layers it UNDER
             // profile/setup env (minus the credential keys) so the harness's
             // own git commands get the non-interactive editor no-ops while an
@@ -21173,7 +21178,7 @@ async function runSupervisorDaemon() {
     if (w.child && w.pid && isPidAlive(w.pid)) {
       const oldChild = w.child;
       const oldPid = w.pid;
-      old = { child: oldChild, pid: oldPid, activityFile: w.activityFile || supervisorWorkerActivityFile(w.id), sinceMs: Date.now(), exited: false, drainSignalledAt: null, stoppingIdle: null, adoptTimer: w.adoptTimer || null };
+      old = { child: oldChild, pid: oldPid, activityFile: w.activityFile || supervisorWorkerActivityFile(w.id), sinceMs: Date.now(), exited: false, drainSignalledAt: null, stoppingIdle: null, adoptTimer: w.adoptTimer || null, adopted: !!w.adopted };
       old.exitPromise = new Promise((resolve) => {
         const done = () => {
           if (old.exited) return;
@@ -21242,6 +21247,8 @@ async function runSupervisorDaemon() {
     w.pid = old.pid;
     w.activityFile = old.activityFile;
     if (old.adoptTimer) { w.adoptTimer = old.adoptTimer; old.adoptTimer = null; }
+    // #470 review: the restored child is still the predecessor's adopted process.
+    w.adopted = !!old.adopted;
     old.exited = true; // detach the retiring watcher
     // #347: clear the retirement pid poll and drop the retiring exit listener —
     // `done` would early-return forever, leaking one interval per failed reload.

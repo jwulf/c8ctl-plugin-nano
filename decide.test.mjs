@@ -195,3 +195,24 @@ test('runDecideJob strips a custom authRef and credentials supplied only via env
     for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
   }
 }));
+
+test('runDecideJob: an overridden work-env credential aliased elsewhere is still scrubbed (#470 review r3)', () => withStub(async ({ dir, stub }) => {
+  const keys = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'NANO_GH_BROKER'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  writeFileSync(stub, `#!/bin/sh\ncat >/dev/null\nenv > "${dir}/env.txt"\necho '{"answers":{},"attempts":1}'\n`);
+  chmodSync(stub, 0o755);
+  try {
+    for (const k of keys) delete process.env[k];
+    // work --env GITHUB_PAT=A --env COPY=A, then setup.env GITHUB_PAT=B: the merged env only shows B.
+    const s = await runDecideJob(profile(stub), job(), {
+      envelope,
+      credentialEnvLayers: [{ GITHUB_PAT: 'ghp_workvalueAAAAAAAA', COPY: 'ghp_workvalueAAAAAAAA' }, { GITHUB_PAT: 'ghp_setupvalueBBBBBBB' }],
+      env: { GITHUB_PAT: 'ghp_setupvalueBBBBBBB', COPY: 'ghp_workvalueAAAAAAAA' },
+    });
+    assert.equal(s.kind, 'complete');
+    const out = readFileSync(join(dir, 'env.txt'), 'utf8');
+    assert.doesNotMatch(out, /ghp_(workvalue|setupvalue)/);
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}));

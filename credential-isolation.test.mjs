@@ -139,3 +139,10 @@ test('#470 review: harness --version probe env is credential-scrubbed', async ()
   const off = agentCliProbeEnv({ GITHUB_TOKEN: tok }, {}, { brokerActive: false });
   assert.equal(off.GITHUB_TOKEN, tok);
 });
+
+test('credentialValuesFor retains activation-time values across token rotation (#470 review)', () => {
+  const A = 'ghp_' + 'A'.repeat(36), B = 'ghp_' + 'B'.repeat(36);
+  const vals = credentialValuesFor(['GITHUB_TOKEN'], { env: {}, resolved: { GITHUB_TOKEN: B }, repoToken: B, extraValues: [A] });
+  assert.ok(vals.includes(A) && vals.includes(B));
+  assert.ok(!credentialValuesFor(['GITHUB_TOKEN'], { env: {}, resolved: { GITHUB_TOKEN: B }, repoToken: B }).includes(A));
+});

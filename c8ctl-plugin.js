@@ -7017,8 +7017,11 @@ export function readSecretsFileMaps(secretsFile = null) {
 
 // `fileSnapshot` (#470 review): file maps captured at activation (snapshotSecretResolver),
 // unioned with a fresh read so a rotation between activation and spawn can't drop a value.
-export function credentialValuesFor(names, { resolved = {}, repoToken = null, env = process.env, secretsFile = null, fileSnapshot = [] } = {}) {
+export function credentialValuesFor(names, { resolved = {}, repoToken = null, env = process.env, secretsFile = null, fileSnapshot = [], extraValues = [] } = {}) {
   const out = new Set();
+  // #470 review: activation-time values (pre-rotation cache/resolved/repo token) are
+  // unioned in so a mid-setup rotation A→B can't drop A from scrubbing.
+  for (const v of Array.isArray(extraValues) ? extraValues : []) if (typeof v === 'string' && v) out.add(v);
   const fileMaps = [...(Array.isArray(fileSnapshot) ? fileSnapshot : []), ...readSecretsFileMaps(secretsFile)];
   for (const n of names) for (const src of [env, resolved, ...fileMaps]) { const v = src?.[n]; if (typeof v === 'string' && v) out.add(v); }
   if (typeof repoToken === 'string' && repoToken) out.add(repoToken);
@@ -12837,7 +12840,7 @@ export function providerTimeoutWarning(env, idleTimeoutMs) {
  * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
  */
 export async function runDecideJob(profile, job, opts = {}) {
-  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
   const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
   const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
   if (!req.ok) {
@@ -12850,7 +12853,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
   // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
   const credValues = stripNames.length
-    ? collectCredentialValues(stripNames, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames, { secretsFile, fileSnapshot }))
+    ? collectCredentialValues(stripNames, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames, { secretsFile, fileSnapshot, extraValues: activationCredValues }))
     : [];
   scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
   const leak = credentialSentinel(decideEnv, credValues);
@@ -15982,7 +15985,10 @@ async function workAgent(req, flags, ctx) {
         // harness-forwarded secrets and provisioning's clone token must come
         // from the SAME read, so a mid-setup rotation can't split them.
         const jobSecretResolver = snapshotSecretResolver(secretResolver);
+        const activationCredValues = [primedGhAuthTokenValue()].filter(Boolean);
         const { resolved, missing, names } = await resolveJobSecrets(jobSecretResolver, envelope);
+        // #470 review: retain activation-time credentials across later rotation.
+        for (const v of [primedGhAuthTokenValue(), ...Object.values(resolved)]) if (typeof v === 'string' && v) activationCredValues.push(v);
         // #222: recheck after the awaited secret resolution (stage: secrets) —
         // resolveJobSecrets AWAITS the gh-cache-miss forced refresh, so a
         // force-stop / lease loss can win DURING that await. Gate BEFORE the
@@ -16046,6 +16052,7 @@ async function workAgent(req, flags, ctx) {
             credentialEnvLayers: [profile.env, workEnv, envelope?.setup?.env, resolved],
             secretsFile: jobSecretResolver?.filePath,
             fileSnapshot: jobSecretResolver?.fileSnapshot,
+            activationCredValues,
             env: {
               ...providerTimeoutEnv(effectiveIdleTimeoutMs),
               ...normalizeEnvMap(profileEnv),
@@ -16307,6 +16314,7 @@ async function workAgent(req, flags, ctx) {
           // custom authRef; Copilot review on #293).
           const cred = githubCloneTokenWithSource({ provider, authRef, secretResolver: jobSecretResolver });
           repoToken = cred.token; // absent → anonymous clone
+          if (typeof repoToken === 'string' && repoToken) activationCredValues.push(repoToken);
           repoCredentialSource = cred.source;
           try {
             mkdirSync(workerNsDir, { recursive: true });
@@ -16790,7 +16798,7 @@ async function workAgent(req, flags, ctx) {
                 : (ghBrokerEnabled() && !CONTAINER_SANDBOXES.has(sandbox)
                   ? brokerTokenStripNames({ brokerActive: true, authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) })
                   : []);
-              return { stripEnv: names, credentialValues: names.length ? credentialValuesFor(names, { resolved, repoToken, secretsFile: jobSecretResolver?.filePath, fileSnapshot: jobSecretResolver?.fileSnapshot }) : [] };
+              return { stripEnv: names, credentialValues: names.length ? credentialValuesFor(names, { resolved, repoToken, secretsFile: jobSecretResolver?.filePath, fileSnapshot: jobSecretResolver?.fileSnapshot, extraValues: activationCredValues }) : [] };
             })(),
             profileEnv,
             // #470 review: the UNMERGED layers too, so a work-time override can't hide a

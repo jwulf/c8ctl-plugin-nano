@@ -290,3 +290,19 @@ test('#467 review: reportMissing passes strict names to both checks', async () =
   assert.equal(pf.state().blocked, true, 'gh auth does not reopen a strict requirement');
   pf.stop();
 });
+
+test('#467 review: strictness is consumed by one re-check, so a later gh-resolved check reopens admission', async () => {
+  const timers = manualTimers();
+  const pf = createSecretPreflight({
+    check: async (names, strict) => ({ missing: strict.has('GITHUB_TOKEN') ? ['GITHUB_TOKEN'] : [] }),
+    quickCheck: (names, strict) => (strict.has('GITHUB_TOKEN') ? ['GITHUB_TOKEN'] : []),
+    setPaused: () => {}, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
+  });
+  pf.reportMissing(['GITHUB_TOKEN'], '', { strict: ['GITHUB_TOKEN'] });
+  await pf.recheck();
+  assert.equal(pf.state().blocked, true, 'the reported failure\'s re-check is strict');
+  await pf.recheck();
+  assert.equal(pf.state().blocked, false, 'later checks may use the gh fallback again');
+  assert.equal(pf.admit(), true, 'admitPoll quickCheck is no longer strict');
+  pf.stop();
+});

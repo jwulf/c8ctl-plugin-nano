@@ -128,3 +128,14 @@ test('credentialValuesFor keeps values from the activation-time file snapshot af
     assert.ok(vals.includes('rotated-value-xyz'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('#470 review: harness --version probe env is credential-scrubbed', async () => {
+  const { agentCliProbeEnv } = await import('./c8ctl-plugin.js');
+  const tok = 'ghp_' + 'x'.repeat(36);
+  const env = agentCliProbeEnv({ PATH: '/bin', GITHUB_TOKEN: tok, GH_TOKEN: tok }, { ALIAS: tok, FOO: 'bar', GITHUB_PAT: 'other-secret-value-123' }, { brokerActive: true });
+  assert.equal(env.PATH, '/bin');
+  assert.equal(env.FOO, 'bar');
+  for (const k of ['GITHUB_TOKEN', 'GH_TOKEN', 'ALIAS', 'GITHUB_PAT']) assert.equal(env[k], undefined, k);
+  const off = agentCliProbeEnv({ GITHUB_TOKEN: tok }, {}, { brokerActive: false });
+  assert.equal(off.GITHUB_TOKEN, tok);
+});

@@ -3197,6 +3197,22 @@ export function extractVersionToken(text) {
 // is simply omitted). Meant to be called ONCE per worker process (the command is fixed
 // per profile), so it never taxes the activation hot path. Disable via
 // NANO_AGENT_CLI_PROBE=off. The spawner is injected for deterministic testing.
+/**
+ * Worker-static env for the harness `--version` probe (issue #470 review): the
+ * probe runs the harness binary too, so while the gh broker is on it gets the same
+ * credential scrub as a job spawn (credential names + any alias carrying their values).
+ */
+export function agentCliProbeEnv(baseEnv = process.env, profileEnv = undefined, { brokerActive = ghBrokerEnabled() } = {}) {
+  const base = baseEnv || {};
+  const prof = normalizeEnvMap(profileEnv);
+  const env = { ...base, ...prof };
+  if (!brokerActive) return env;
+  const stripNames = brokerTokenStripNames({ brokerActive: true, authRefName: null });
+  const values = collectCredentialValues(stripNames, [base, prof]);
+  scrubCredentialEnv(env, { stripNames, secretValues: values });
+  return env;
+}
+
 function probeAgentCliVersion(command, { timeoutMs = 1500, run = spawnSync, env = undefined } = {}) {
   if (typeof command !== 'string' || command.trim() === '') return null;
   if (String(process.env.NANO_AGENT_CLI_PROBE || '').trim().toLowerCase() === 'off') return null;
@@ -15081,10 +15097,7 @@ async function workAgent(req, flags, ctx) {
     agentCliProbed = true;
     try {
       agentCliVersion = probeAgentCliVersion(profile?.command, {
-        env: {
-          ...process.env,
-          ...normalizeEnvMap(profileEnv),
-        },
+        env: agentCliProbeEnv(process.env, profileEnv),
       });
     } catch { /* best effort */ }
   };

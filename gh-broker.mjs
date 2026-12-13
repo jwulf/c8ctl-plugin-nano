@@ -1498,7 +1498,7 @@ export function gitPushBrokerEnabled(env = process.env, platform = process.platf
  * SSH connection gate for a brokered push (adversarial review, round 13): git resolves the
  * destination remote again at push time from agent-writable config, so a remote URL changed
  * between policy evaluation and the push could send the host SSH key to another repository. The
- * HTTPS path is gated at connection time by the askpass nonce; this is the SSH equivalent:
+ * HTTPS path is gated at connection time by the repo-scoped credential helper; this is the SSH equivalent:
  * `core.sshCommand` runs this check, which allows only `git@github.com` + `git-receive-pack` of
  * exactly the validated `repo`, then execs the real ssh. Pure and table-tested.
  * `argv` = the arguments git hands the ssh command.
@@ -1527,4 +1527,61 @@ export function sshPushGateScript() {
     + `if (!allows(argv, process.env.NANO_SSH_ONLY_REPO || '')) { process.stderr.write('git (nano broker): refused — the push destination changed after validation\\n'); process.exit(128); }\n`
     + `const r = spawnSync('ssh', argv, { stdio: 'inherit' });\n`
     + `process.exit(r.status == null ? 128 : r.status);\n`;
+}
+
+/**
+ * Issue #472: the brokered HTTPS push gets its token from a credential helper scoped to the exact
+ * validated repository, never from a URL-username-gated askpass. git 2.56 strips the userinfo from
+ * the URL it hands `send-pack`, so the receive-pack POST prompts a bare `Username for
+ * 'https://github.com'` that names neither the nonce user nor the repo. A credential helper gets
+ * structured protocol/host/path fields on every git version (with `credential.useHttpPath=true`),
+ * so the gate keys on the repo path instead. `scope` = { protocol, host, path } of the validated
+ * push URL; `fields` = the parsed `key=value` request git sends the helper. Pure.
+ */
+export function brokerCredentialAllows(fields, scope) {
+  if (!fields || !scope) return false;
+  const norm = (p) => String(p || '').replace(/^\/+/, '').replace(/\/+$/, '').replace(/\.git$/i, '').toLowerCase();
+  const want = norm(scope.path);
+  return !!want && String(fields.protocol || '') === String(scope.protocol || '')
+    && String(fields.host || '').toLowerCase() === String(scope.host || '').toLowerCase()
+    && norm(fields.path) === want;
+}
+
+/** The scope a push URL authorises: { protocol, host, path } (userinfo dropped), or null. Pure. */
+export function brokerCredentialScope(url) {
+  let u;
+  try { u = new URL(String(url)); } catch { return null; }
+  const protocol = u.protocol.replace(/:$/, '');
+  const path = u.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+  if (!/^https?$/.test(protocol) || !u.host || !path) return null;
+  return { protocol, host: u.host, path };
+}
+
+/**
+ * Config pins for the scoped helper: clear every inherited helper (`credential.helper=` is read
+ * last, so it resets repo/global helpers), add ours only under the exact repo URL, and send the
+ * path to helpers. `helperCmd` is the shell command git runs (`!`-prefixed by the caller).
+ */
+export function brokerCredentialConfig(scope, helperCmd) {
+  const scoped = `${scope.protocol}://${scope.host}/${scope.path}`;
+  return [['credential.helper', ''], ['credential.useHttpPath', 'true'], [`credential.${scoped}.helper`, ''], [`credential.${scoped}.helper`, helperCmd]];
+}
+
+/** Source of the helper (`node <file> get|store|erase`); env NANO_CRED_SCOPE = JSON scope, GIT_TOKEN = token. */
+export function brokerCredentialHelperScript() {
+  return `const allows = ${brokerCredentialAllows.toString()};\n`
+    + `const op = process.argv[2];\n`
+    + `if (op !== 'get') process.exit(0);\n`
+    + `let input = '';\n`
+    + `process.stdin.on('data', (d) => { input += d; });\n`
+    + `process.stdin.on('end', () => {\n`
+    + `  const fields = {};\n`
+    + `  for (const line of input.split('\\n')) { const i = line.indexOf('='); if (i > 0) fields[line.slice(0, i)] = line.slice(i + 1); }\n`
+    + `  let scope = null; try { scope = JSON.parse(process.env.NANO_CRED_SCOPE || 'null'); } catch {}\n`
+    + `  const where = (fields.protocol || '?') + '://' + (fields.host || '?') + '/' + (fields.path || '');\n`
+    + `  if (!allows(fields, scope)) { process.stderr.write('nano credential helper: refused ' + JSON.stringify(where) + ' (answers only the validated push repository)\\n'); process.exit(0); }\n`
+    + `  const tok = process.env.GIT_TOKEN;\n`
+    + `  if (!tok || /[\\r\\n]/.test(tok)) { process.stderr.write('nano credential helper: no usable GIT_TOKEN for ' + JSON.stringify(where) + '\\n'); process.exit(0); }\n`
+    + `  process.stdout.write('username=x-access-token\\npassword=' + tok + '\\n');\n`
+    + `});\n`;
 }

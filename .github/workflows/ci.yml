@@ -87,3 +87,29 @@ jobs:
       - name: Dump user journal on failure
         if: failure()
         run: journalctl --user --no-pager -n 400 || true
+
+  # Issue #472: a REAL brokered `git push` against a local authenticated smart-HTTP server, on an
+  # old git (Ubuntu 24.04 apt, 2.43) and a current one (Arch, 2.5x). git 2.56 strips the URL user
+  # before send-pack, which broke the old nonce-user askpass gate; this keeps it from regressing.
+  git-push-broker-it:
+    name: Brokered push over HTTP (${{ matrix.image }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['ubuntu:24.04', 'archlinux:latest']
+    container: ${{ matrix.image }}
+    steps:
+      - name: Install git
+        run: |
+          if command -v apt-get >/dev/null; then apt-get update -q && apt-get install -yq git ca-certificates; else pacman -Syu --noconfirm git; fi
+          git --version
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+      - name: Install deps
+        run: npm ci
+      - name: Brokered push integration test
+        run: node --test git-push-broker-http.test.mjs

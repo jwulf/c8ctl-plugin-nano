@@ -97,7 +97,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript, brokerCredentialScope, brokerCredentialConfig, brokerCredentialHelperScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
@@ -7531,13 +7531,23 @@ function describeGitFailure(action, result, { token, timeoutMs } = {}) {
 // shim: git can't exec a POSIX `.sh` on Windows, and a raw `.cmd` would let
 // cmd.exe re-parse token metacharacters (&, |, ^). The shim keeps the token in
 // env only and never expands it in a shell.
+const ASKPASS_JS_SOURCE = [
+  'const only = process.env.NANO_ASKPASS_ONLY;',
+  'const prompt = String(process.argv[2] || "");',
+  'if (only && !prompt.includes(only)) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (answers only " + only + "); the push URL lost its per-push nonce user\\n"); process.exit(1); }',
+  'if (!process.env.GIT_TOKEN) { process.stderr.write("nano askpass: no GIT_TOKEN in the environment for prompt " + JSON.stringify(prompt) + "\\n"); process.exit(1); }',
+  'process.stdout.write(process.env.GIT_TOKEN);',
+  '',
+].join('\n');
 function writeAskpass(dir, token) {
   if (!token) return null;
   const js = join(dir, 'askpass.js');
   // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
   // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
   // its config after validation (no nonce) gets no token.
-  writeFileSync(js, 'const only = process.env.NANO_ASKPASS_ONLY; if (only && !String(process.argv[2] || "").includes(only)) process.exit(1);\nprocess.stdout.write(process.env.GIT_TOKEN || "");\n', { mode: 0o600 });
+  // Issue #472: every refusal is LOUD on stderr (git relays it; the broker logs it), so an
+  // "unable to read askpass response" names its cause. The prompt never carries a secret.
+  writeFileSync(js, ASKPASS_JS_SOURCE, { mode: 0o600 });
   // Launch via this process's own Node (process.execPath) rather than bare
   // `node`, which may not be on PATH when Node was invoked by absolute path.
   const node = process.execPath;
@@ -7580,7 +7590,10 @@ class ProvisionError extends Error {}
 // token to disk. GIT_ASKPASS supplies the secret directly, so no helper is
 // needed. Combined with GIT_TERMINAL_PROMPT=0 this keeps tokens ephemeral and
 // an absent-token clone genuinely anonymous.
-function credArgs() {
+// Issue #472: a brokered push carries its OWN reset + repo-scoped helper in GIT_CONFIG_* (marked by
+// NANO_CRED_SCOPE); a command-line `-c credential.helper=` is read after those and would clear it.
+function credArgs(env = null) {
+  if (env && env.NANO_CRED_SCOPE) return [];
   return ['-c', 'credential.helper='];
 }
 
@@ -10200,7 +10213,7 @@ function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credenti
   // inside the worktree) and restores global config; the env is rebound to the
   // fresh credential whenever the retry ran; a failed retry is the reported one.
   const pushTimeout = timeoutMs();
-  let push = yield { args: [...credArgs(), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
+  let push = yield { args: [...credArgs(gitEnv), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
   let pushFailureToken = token;
   let pushFailureTimeout = pushTimeout;
   if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
@@ -10216,7 +10229,7 @@ function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credenti
         }
       }
       const retryTimeout = timeoutMs();
-      const retry = yield { args: [...credArgs(), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
+      const retry = yield { args: [...credArgs(retryEnv), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
       gitEnv = retryEnv;
       token = fresh;
       push = retry;
@@ -10313,6 +10326,29 @@ function hostGitHttp(url, env) {
 // Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
 // time, so an older push that returns late can never overwrite a newer recorded remote tip.
 const brokerPushQueues = new Map();
+// Issue #472: worker-log diagnostics for a failed brokered push — exit status and the last
+// stderr line (token redacted), plus any askpass refusal line, so it is diagnosable without
+// the agent transcript.
+function brokeredPushFailureSummary(push, token) {
+  // Accepts one token or a list (original + an auth-recovery rotated token): redact every one.
+  const toks = (Array.isArray(token) ? token : [token]).filter((t) => typeof t === 'string' && t);
+  const red = (t) => toks.reduce((acc, k) => acc.split(k).join('***'), String(t));
+  const lines = red(push?.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const parts = [`exit ${push?.status ?? 'null'}`];
+  if (push?.signal) parts.push(`signal ${push.signal}`);
+  if (push?.timedOut) parts.push(`timed out after ${push.timeoutMs}ms`);
+  const askpass = lines.find((l) => /askpass/i.test(l) && l !== lines[lines.length - 1]);
+  if (askpass) parts.push(`askpass: ${askpass.slice(0, 300)}`);
+  parts.push(`last stderr: ${lines.length ? lines[lines.length - 1].slice(0, 300) : '(none)'}`);
+  return parts.join('; ');
+}
+const TRANSIENT_PUSH_RE = /remote end hung up unexpectedly|unexpected disconnect while reading sideband|early EOF|RPC failed|Connection reset by peer|was not closed cleanly/i;
+function isTransientPushDisconnect(push, token) {
+  if (!push || push.status === 0 || push.timedOut) return false;
+  const err = String(push.stderr || '');
+  if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass:|nano credential helper:|unable to read askpass response|git \(nano broker\): refused/.test(err)) return false;
+  return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
+}
 function brokeredAgentPush(opts) {
   const key = opts?.workspaceDir || '';
   const prev = brokerPushQueues.get(key) || Promise.resolve();
@@ -10386,11 +10422,38 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
   const pins = [...brokerPushUrlConfig(url, ca)];
   for (const raw of raws) if (raw !== url) pins.push([`url.${url}.insteadOf`, raw], [`url.${url}.pushInsteadOf`, raw]);
   if (trackingRemote) pins.push([`remote.${trackingRemote}.proxy`, ca.hostProxy || '']);
+  // Issue #472: hand the token out through a credential helper scoped to the validated repo path
+  // (protocol + host + path), never through a URL-username-gated askpass: git 2.56 drops the
+  // nonce user from the URL it passes send-pack, so the receive-pack POST asks a bare
+  // `Username for 'https://github.com'` that no prompt gate can safely answer. Any other repo,
+  // host or protocol (e.g. a URL added to repo config after the audit) gets no credential.
+  let credDir = null;
+  let credEnv = null;
+  const credScope = /^https?:\/\//.test(url) ? brokerCredentialScope(url) : null;
+  if (credScope) {
+    try {
+      credDir = mkdtempSync(join(tmpdir(), 'nano-cred-'));
+      const helper = join(credDir, 'cred.cjs');
+      writeFileSync(helper, brokerCredentialHelperScript(), { mode: 0o600 });
+      // The askpass is a loud refuser, so nothing outside the helper's scope can prompt a token
+      // (and pushWithAuthRecovery's anonymous recovery never mints an unscoped askpass).
+      const refuser = join(credDir, 'askpass.sh');
+      writeFileSync(refuser, '#!/bin/sh\necho "nano askpass: refused prompt \\"$1\\" (brokered pushes get the token only from the repo-scoped credential helper)" >&2\nexit 1\n', { mode: 0o700 });
+      const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+      pins.push(...brokerCredentialConfig(credScope, `!${q(process.execPath)} ${q(helper)}`));
+      credEnv = { GIT_ASKPASS: refuser, NANO_CRED_SCOPE: JSON.stringify(credScope) };
+    } catch (e) {
+      if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      return refuse(`could not install the scoped credential helper (${e?.message || e})`);
+    }
+  }
   const pushEnv = brokerPushEnv(baseEnv, pins);
-  // Hand the token only to the pinned nonce URL (a URL added to repo config after the audit is
-  // never rewritten to it, so it would get no credential).
-  const nonceUser = /^(https:\/\/nano-[0-9a-f]+@github\.com)\//.exec(url)?.[1];
-  if (nonceUser) pushEnv.NANO_ASKPASS_ONLY = `'${nonceUser}'`;
+  if (credScope) {
+    Object.assign(pushEnv, credEnv);
+    delete pushEnv.SSH_ASKPASS;
+    delete pushEnv.NANO_ASKPASS_ONLY;
+    if (token) pushEnv.GIT_TOKEN = token;
+  }
   // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
   // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
   // repo (sshPushGateAllows), whatever URL the config names by then.
@@ -10410,17 +10473,31 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
       pushEnv.NANO_SSH_ONLY_REPO = sshRepo;
     } catch (e) {
       if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
       return refuse(`could not install the ssh destination gate (${e?.message || e})`);
     }
   }
   try {
-    const outcome = await runPushAsync(pushWithAuthRecovery({
-      pushArgs, workspaceDir, gitEnv: pushEnv, token, credentialSource,
+    // A transport retry reuses any credential the first attempt's auth recovery refreshed, so it
+    // never re-pushes with the known-stale token (nor re-reads gh auth for it).
+    const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
+      pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource,
       timeoutMs: () => timeoutMs, log: logger, label,
     }), runner);
+    let outcome = await attempt();
+    // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
+    // retry ONCE so the agent's own push (and its `gh pr create`) does not fail on a blip.
+    if (outcome.push.status !== 0 && !signal?.aborted && isTransientPushDisconnect(outcome.push, outcome.pushFailureToken ?? token)) {
+      logger?.warn?.(`${label}: push failed with a transport disconnect (${brokeredPushFailureSummary(outcome.push, [token, outcome.pushFailureToken])}); retrying once`);
+      const first = outcome;
+      outcome = await attempt(first.gitEnv || pushEnv, first.token ?? token);
+      if (outcome.pushFailureToken == null) outcome.pushFailureToken = first.pushFailureToken;
+    }
+    if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.token, outcome.pushFailureToken])}`);
     return outcome.push;
   } finally {
     if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
   }
 }
 
@@ -28045,6 +28122,9 @@ export {
   runPushSync,
   runPushAsync,
   brokeredAgentPush,
+  brokeredPushFailureSummary,
+  isTransientPushDisconnect,
+  ASKPASS_JS_SOURCE,
   writeAskpass,
   brokerProtectedBranches,
   isSshRemoteUrl,

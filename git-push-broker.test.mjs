@@ -292,10 +292,10 @@ test('broker without a gitPush handler refuses pushes with a reason', { skip: pr
 test('finalizeGit and the broker share ONE push implementation (pushWithAuthRecovery)', async () => {
   const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
   // The only `git push` invocations in the plugin are inside the shared generator.
-  const pushSites = [...src.matchAll(/credArgs\(\), 'push'/g)].length;
+  const pushSites = [...src.matchAll(/credArgs\(\w*\), 'push'/g)].length;
   assert.equal(pushSites, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');
   const gen = src.slice(src.indexOf('function* pushWithAuthRecovery'), src.indexOf('function runPushSync'));
-  assert.equal([...gen.matchAll(/credArgs\(\), 'push'/g)].length, 2);
+  assert.equal([...gen.matchAll(/credArgs\(\w*\), 'push'/g)].length, 2);
   assert.match(src.slice(src.indexOf('function finalizeGit(')), /runPushSync\(pushWithAuthRecovery\(/);
   assert.match(src.slice(src.indexOf('async function brokeredAgentPush')), /runPushAsync\(pushWithAuthRecovery\(/);
 
@@ -315,7 +315,9 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
   // The SAME invocation as the agent's own push (git resolves everything); only the connection is
   // pinned: the remote's raw URL is rewritten to the validated URL at command-line precedence.
-  assert.deepEqual(viaBroker[0].args, ['-c', 'credential.helper=', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
+  // Issue #472: the helper reset + repo-scoped helper ride GIT_CONFIG_* instead of `-c`.
+  assert.deepEqual(viaBroker[0].args, ['push', 'origin', 'HEAD:refs/heads/feat/x']);
+  assert.ok(envPins(viaBroker[0].opts.env).some(([k, v]) => k === 'credential.helper' && v === ''));
   const pins = envPins(viaBroker[0].opts.env);
   assert.ok(pins.some(([k, v]) => k === 'url.https://u@github.com/acme/app.git.pushInsteadOf' && v === 'https://github.com/acme/app.git'));
   assert.equal(viaBroker[0].opts.env.GIT_CONFIG_KEY_0, 'core.hooksPath');
@@ -675,20 +677,25 @@ test('every documented push deny is enforced', { skip: process.platform === 'win
   for (const [id] of PUSH_DENY_DOCS) await checks[id]();
 });
 
-test('brokered https push: the askpass answers only the pinned nonce URL (a URL added after validation gets no token)', { skip: process.platform === 'win32' }, async () => {
-  const { brokeredAgentPush, writeAskpass } = await import('./c8ctl-plugin.js');
+test('brokered https push: the token comes only from the repo-scoped credential helper; the askpass refuses every prompt (issue #472)', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
   const f = fixture();
   try {
     const seen = [];
-    await brokeredAgentPush({ pushArgs: ['origin', 'HEAD'], workspaceDir: f.ws, repo: 'acme/app', _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: 'tok', _runner: async (a, o) => { seen.push(o.env); return { status: 0 }; } });
-    const only = seen[0].NANO_ASKPASS_ONLY;
-    const m = /^'(https:\/\/nano-[0-9a-f]+@github\.com)'$/.exec(only);
-    assert.ok(m, only);
-    assert.ok(envPins(seen[0]).some(([k, v]) => k === `url.${m[1]}/acme/app.git.pushInsteadOf` && v === 'https://github.com/acme/app.git'));
-    const ap = writeAskpass(f.root, 'tok');
-    const ask = (prompt) => { try { return execFileSync(ap, [prompt], { env: { ...process.env, GIT_TOKEN: 'tok', NANO_ASKPASS_ONLY: only }, encoding: 'utf8' }); } catch { return null; } };
-    assert.equal(ask(`Password for ${only}: `), 'tok');
-    for (const p of ["Password for 'https://evil.example': ", "Password for 'https://github.com': ", `Password for ${only.slice(0, -1)}.evil.example': `]) assert.equal(ask(p), null, p);
+    const ask = (ap, prompt) => { try { readFileSync(ap); } catch { return 'missing'; } try { return execFileSync(ap, [prompt], { env: { ...process.env, GIT_TOKEN: 'tok' }, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }); } catch { return null; } };
+    await brokeredAgentPush({ pushArgs: ['origin', 'HEAD'], workspaceDir: f.ws, repo: 'acme/app', _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: 'tok', _runner: async (a, o) => { seen.push({ args: a, env: o.env, asks: ["Username for 'https://github.com': ", "Password for 'https://nano-1@github.com': "].map((p) => ask(o.env.GIT_ASKPASS, p)) }); return { status: 0 }; } });
+    const { args, env, asks } = seen[0];
+    assert.deepEqual(asks, [null, null]);
+    assert.equal(env.NANO_ASKPASS_ONLY, undefined);
+    assert.deepEqual(JSON.parse(env.NANO_CRED_SCOPE), { protocol: 'https', host: 'github.com', path: 'acme/app.git' });
+    assert.ok(!args.includes('credential.helper='), 'no command-line reset after the scoped helper');
+    const pins = envPins(env);
+    const nonce = pins.find(([k, v]) => /^url\.https:\/\/nano-[0-9a-f]+@github\.com\/acme\/app\.git\.pushInsteadOf$/.test(k) && v === 'https://github.com/acme/app.git');
+    assert.ok(nonce);
+    const helperPins = pins.filter(([k]) => /^credential\./.test(k) && /helper$/.test(k));
+    assert.deepEqual(helperPins[helperPins.length - 1][0], 'credential.https://github.com/acme/app.git.helper');
+    assert.ok(pins.findLastIndex(([k, v]) => k === 'credential.helper' && v === '') < pins.findLastIndex(([k]) => k === 'credential.https://github.com/acme/app.git.helper'));
+    assert.deepEqual(pins.findLast(([k]) => k === 'credential.useHttpPath'), ['credential.useHttpPath', 'true']);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 

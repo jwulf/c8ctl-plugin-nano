@@ -271,8 +271,15 @@ test('formatMissingSecretsMessage explains GITHUB_TOKEN failure and gives action
       const msg = formatMissingSecretsMessage(['GITHUB_TOKEN'], resolver);
       assert.match(msg, /missing secret\(s\): GITHUB_TOKEN \(resolver: host\)/);
       assert.match(msg, /GITHUB_TOKEN env unset/);
-      assert.match(msg, /gh auth token unavailable\/keyring locked/);
+      assert.match(msg, /gh auth login/);
       assert.match(msg, /c8ctl nano supervisor secret set GITHUB_TOKEN/);
+      assert.match(msg, /GITHUB_TOKEN=YOUR_PAT/);
+      assert.doesNotMatch(msg, /[<>]/);
+      assert.ok(msg.length <= 500);
+      // #467: the real cause is named, not a blanket "keyring locked".
+      const notFound = formatMissingSecretsMessage(['GITHUB_TOKEN'], resolver, { ghAuthReason: 'gh not found on PATH (PATH=/usr/bin:/bin)' });
+      assert.match(notFound, /gh not found on PATH \(PATH=\/usr\/bin:\/bin\)/);
+      assert.doesNotMatch(notFound, /keyring locked/);
 
       const otherMsg = formatMissingSecretsMessage(['CUSTOM_API_KEY'], resolver);
       assert.equal(otherMsg, 'missing secret(s): CUSTOM_API_KEY (resolver: host)');

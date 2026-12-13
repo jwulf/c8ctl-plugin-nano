@@ -23,6 +23,7 @@
     "c8ctl-plugin.js",
     "agent-instance.mjs",
     "c8ctl-isolation.mjs",
+    "secret-preflight.mjs",
     "gh-broker.mjs",
     "gh-broker-shim.mjs",
     "git-broker-shim.mjs",

@@ -74,3 +74,8 @@ test('failure summary redacts both the original and an auth-recovery rotated tok
   const a = brokeredPushFailureSummary({ status: 1, stderr: 'x old-TOK\nfatal: new-TOK\n' }, ['old-TOK', 'new-TOK']);
   assert.doesNotMatch(a, /TOK/);
 });
+
+test('askpass credential failures with a disconnect are not transient (#478 review)', () => {
+  assert.equal(isTransientPushDisconnect({ status: 128, stderr: 'nano askpass: no GIT_TOKEN in the environment for prompt "x"\nfatal: the remote end hung up unexpectedly\n' }), false);
+  assert.equal(isTransientPushDisconnect({ status: 128, stderr: "error: unable to read askpass response from '/x/askpass.sh'\nfatal: the remote end hung up unexpectedly\n" }), false);
+});

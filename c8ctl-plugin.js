@@ -10343,7 +10343,7 @@ const TRANSIENT_PUSH_RE = /remote end hung up unexpectedly|unexpected disconnect
 function isTransientPushDisconnect(push, token) {
   if (!push || push.status === 0 || push.timedOut) return false;
   const err = String(push.stderr || '');
-  if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass: refused|git \(nano broker\): refused/.test(err)) return false;
+  if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass:|unable to read askpass response|git \(nano broker\): refused/.test(err)) return false;
   return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
 }
 function brokeredAgentPush(opts) {
@@ -10447,8 +10447,10 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     }
   }
   try {
-    const attempt = () => runPushAsync(pushWithAuthRecovery({
-      pushArgs, workspaceDir, gitEnv: pushEnv, token, credentialSource,
+    // A transport retry reuses any credential the first attempt's auth recovery refreshed, so it
+    // never re-pushes with the known-stale token (nor re-reads gh auth for it).
+    const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
+      pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource,
       timeoutMs: () => timeoutMs, log: logger, label,
     }), runner);
     let outcome = await attempt();
@@ -10456,9 +10458,11 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     // retry ONCE so the agent's own push (and its `gh pr create`) does not fail on a blip.
     if (outcome.push.status !== 0 && !signal?.aborted && isTransientPushDisconnect(outcome.push, outcome.pushFailureToken ?? token)) {
       logger?.warn?.(`${label}: push failed with a transport disconnect (${brokeredPushFailureSummary(outcome.push, [token, outcome.pushFailureToken])}); retrying once`);
-      outcome = await attempt();
+      const first = outcome;
+      outcome = await attempt(first.gitEnv || pushEnv, first.token ?? token);
+      if (outcome.pushFailureToken == null) outcome.pushFailureToken = first.pushFailureToken;
     }
-    if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.pushFailureToken])}`);
+    if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.token, outcome.pushFailureToken])}`);
     return outcome.push;
   } finally {
     if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }

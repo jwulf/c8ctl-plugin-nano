@@ -5704,6 +5704,22 @@ function sdkCredentialsAllowedFor(camunda, targetUrl) {
   }
 }
 
+// The profile's NANOBPM_API_TOKEN is a profile credential too: when a profile
+// restAddress is known, only send it same-origin (an override to another host
+// must not receive it). With no known profile address (standalone discovery)
+// there is nothing to compare, so it is allowed.
+function profileTokenAllowedFor(camunda, targetUrl) {
+  if (targetUrl === undefined || targetUrl === null) return true;
+  let restAddress;
+  try {
+    restAddress = camunda && typeof camunda.getConfig === 'function' ? camunda.getConfig()?.restAddress : undefined;
+  } catch {
+    return false;
+  }
+  if (typeof restAddress !== 'string' || !restAddress.trim()) return true;
+  return sameOrigin(String(targetUrl), restAddress);
+}
+
 function createEngineAuthResolver({ camunda, token, authHeaders, targetUrl } = {}) {
   if (typeof authHeaders === 'function') {
     return async () => {
@@ -5754,7 +5770,7 @@ async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env = proces
   const profile = createEngineAuthResolver({ camunda, targetUrl });
   let h = profile ? await profile() : undefined;
   if (hasAuthz(h)) return h;
-  const apiToken = typeof env.NANOBPM_API_TOKEN === 'string' ? env.NANOBPM_API_TOKEN.trim() : '';
+  const apiToken = profileTokenAllowedFor(camunda, targetUrl) && typeof env.NANOBPM_API_TOKEN === 'string' ? env.NANOBPM_API_TOKEN.trim() : '';
   const fallback = apiToken || (resolveBrokerRestConfig(env, { baseUrl: targetUrl }).token || '');
   if (fallback) h = { ...(h && typeof h === 'object' ? h : {}), Authorization: `Bearer ${fallback}` };
   return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;

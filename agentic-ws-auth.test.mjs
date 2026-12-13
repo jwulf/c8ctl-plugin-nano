@@ -321,3 +321,18 @@ test('#463 automatic discovery sends NANOBPM_API_TOKEN on the projects fetch', a
   assert.ok(p, 'projects fetched');
   assert.equal(p.auth, 'Bearer api');
 });
+
+test('#463 NANOBPM_API_TOKEN is NOT sent to an override origin foreign to the profile', async () => {
+  const camunda = { getConfig: () => ({ restAddress: 'https://engine.example/v2' }) };
+  const other = 'https://other.example';
+  const ws = 'wss://other.example/console/app-view/W/agentic';
+  await withHome({}, { nanoUrl: other }, async () => {
+    const env = { NANOBPM_API_TOKEN: 'api', NANO_REST_URL: other };
+    const h = await resolveAgenticWsAuthHeaders(ws, { camunda, env });
+    assert.ok(!h || !JSON.stringify(h).includes('api'), `leaked: ${JSON.stringify(h)}`);
+    // same-origin still gets it
+    const same = await resolveAgenticWsAuthHeaders('wss://engine.example/console/app-view/W/agentic',
+      { camunda, env: { NANOBPM_API_TOKEN: 'api', NANO_REST_URL: 'https://engine.example' } });
+    assert.deepEqual(same, { Authorization: 'Bearer api' });
+  });
+});

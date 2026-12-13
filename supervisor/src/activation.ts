@@ -93,6 +93,7 @@ const activateType = (
   cfg: ActivationConfig,
   onPollError: PollErrorHandler,
   onPollSuccess: Effect.Effect<void>,
+  mayPoll: Effect.Effect<boolean>,
 ): Effect.Effect<ReadonlyArray<ActivatedJob>> =>
   // A poll ERROR must never end this loop. `raceAll` only fails once EVERY branch
   // has failed, so a branch that exits on error silently drops its type from the
@@ -105,6 +106,10 @@ const activateType = (
   Effect.gen(function* () {
     let consecutiveFailures = 0;
     while (true) {
+      // Issue #467: re-check the admission gate before EVERY poll and retry, so a
+      // worker that becomes blocked (drain latch, secret preflight) mid-round ends
+      // the round with an empty batch instead of polling on and leasing jobs.
+      if (!(yield* mayPoll)) return [];
       const startedAt = yield* Clock.currentTimeMillis;
       const result = yield* engine
         .activate({
@@ -154,11 +159,12 @@ export const activateWinner = (
   cfg: ActivationConfig,
   onPollError: PollErrorHandler = () => {},
   onPollSuccess: Effect.Effect<void> = Effect.void,
+  mayPoll: Effect.Effect<boolean> = Effect.succeed(true),
 ): Effect.Effect<ReadonlyArray<ActivatedJob>, SupervisorError> => {
   if (targets.length === 0) {
     return Effect.die(new Error("activateWinner: no serviceable-with-capacity types to poll"));
   }
   return Effect.raceAll(
-    targets.map((t) => activateType(engine, t.type, batchSizeFor(t.freeSlots, cfg), cfg, onPollError, onPollSuccess)),
+    targets.map((t) => activateType(engine, t.type, batchSizeFor(t.freeSlots, cfg), cfg, onPollError, onPollSuccess, mayPoll)),
   );
 };

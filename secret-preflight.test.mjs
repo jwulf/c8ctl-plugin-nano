@@ -3,11 +3,15 @@ import './test-support/hermetic-service.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import { createSecretPreflight, formatBlockedReason, secretPreflightEnabled } from './secret-preflight.mjs';
+import { createSecretPreflight, formatBlockedReason, secretPreflightEnabled, watchableSecretNames, requiredPreflightSecrets } from './secret-preflight.mjs';
 import {
   sanitizeJobErrorMessage,
   failProvisioningJob,
   checkWorkerSecrets,
+  quickCheckWorkerSecrets,
+  readGhAuthTokenAsync,
+  ghAuthLastReadFailureReason,
+  supervisorStatusSignature,
   describeGhAuthReadOutcome,
   withGhOnPath,
   ghPathNotice,
@@ -167,4 +171,96 @@ test('withGhOnPath adds the gh directory to a headless PATH', () => {
   assert.equal(miss.ghPath, null);
   assert.equal(ghPathNotice(miss, { PATH: '/usr/bin' }).level, 'warn');
   assert.equal(withGhOnPath({ PATH: '/x' }, { exists: (f) => f === '/x/gh' }).addedDir, null);
+});
+
+test('#467 review: an invalid secret name (blank authRef sentinel) is never watched or blocking', async () => {
+  assert.deepEqual(watchableSecretNames(['repository.authRef', 'API_KEY', '', null, 'API_KEY']), ['API_KEY']);
+  const timers = manualTimers();
+  let paused = null;
+  const checked = [];
+  const pf = createSecretPreflight({
+    names: [], check: async (n) => { checked.push([...n]); return { missing: [] }; },
+    setPaused: (on) => { paused = on; }, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
+  });
+  pf.reportMissing(['repository.authRef'], 'blank');
+  assert.equal(pf.state().blocked, false);
+  assert.equal(paused, null);
+  await pf.recheck();
+  assert.deepEqual(checked.at(-1), []);
+  pf.stop();
+});
+
+test('#467 review: required secrets are configurable (empty = nothing up front)', () => {
+  assert.deepEqual(requiredPreflightSecrets({}), ['GITHUB_TOKEN']);
+  assert.deepEqual(requiredPreflightSecrets({ NANO_SECRET_PREFLIGHT_REQUIRE: '' }), []);
+  assert.deepEqual(requiredPreflightSecrets({ NANO_SECRET_PREFLIGHT_REQUIRE: 'A, B ,bad.name' }), ['A', 'B']);
+});
+
+test('#467 review: an in-flight check superseded by reportMissing never reopens admission', async () => {
+  const timers = manualTimers();
+  let release;
+  let paused = null;
+  let n = 0;
+  const pf = createSecretPreflight({
+    names: ['GITHUB_TOKEN'],
+    check: (names) => { n += 1; if (n === 1) return new Promise((r) => { release = () => r({ missing: [] }); }); return Promise.resolve({ missing: names.includes('API_KEY') ? ['API_KEY'] : [] }); },
+    setPaused: (on) => { paused = on; }, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer, minBackoffMs: 5,
+  });
+  const p = pf.start();
+  pf.reportMissing(['API_KEY'], 'job said so');
+  release();
+  await p;
+  assert.equal(pf.state().blocked, true, 'stale OK result must not unblock');
+  assert.equal(paused, true);
+  await timers.fire();
+  assert.equal(pf.state().blocked, true, 'fresh check covers API_KEY');
+  assert.deepEqual(pf.state().missing, ['API_KEY']);
+  pf.stop();
+});
+
+test('#467 review: admit() checks secrets before every activation', async () => {
+  const timers = manualTimers();
+  let present = true;
+  let paused = null;
+  const pf = createSecretPreflight({
+    names: ['GITHUB_TOKEN'], check: async (n) => ({ missing: present ? [] : n }),
+    quickCheck: (n) => (present ? [] : n),
+    setPaused: (on) => { paused = on; }, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
+  });
+  await pf.start();
+  assert.equal(pf.admit(), true);
+  present = false;
+  assert.equal(pf.admit(), false, 'secret vanished between timer checks');
+  assert.equal(paused, true);
+  assert.equal(pf.state().blocked, true);
+  present = true;
+  assert.equal(pf.admit(), false, 'stays shut until the async re-check');
+  await timers.fire();
+  assert.equal(pf.admit(), true);
+  pf.stop();
+});
+
+test('#467 review: quickCheckWorkerSecrets uses resolver + cached gh token, never spawns', () => {
+  const resolver = { resolve: (n) => (n === 'A' ? 'v' : undefined) };
+  assert.deepEqual(quickCheckWorkerSecrets(resolver, ['A', 'B', 'GITHUB_TOKEN'], { cachedGhToken: () => 'tok' }), ['B']);
+  assert.deepEqual(quickCheckWorkerSecrets(resolver, ['GITHUB_TOKEN'], { cachedGhToken: () => null }), ['GITHUB_TOKEN']);
+});
+
+test('#467 review: a close after a spawn error keeps the missing-executable diagnostic', async () => {
+  const { EventEmitter } = await import('node:events');
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => {};
+  const p = readGhAuthTokenAsync({ _spawn: () => child });
+  const e = Object.assign(new Error('spawn gh ENOENT'), { code: 'ENOENT' });
+  child.emit('error', e);
+  child.emit('close', -2);
+  await p;
+  assert.match(ghAuthLastReadFailureReason(), /gh not found on PATH/);
+});
+
+test('#467 review: supervisorStatusSignature changes when a worker blocks/unblocks', () => {
+  const w = { id: 'w', state: 'running', pid: 1, activity: null };
+  const a = supervisorStatusSignature([w]);
+  const b = supervisorStatusSignature([{ ...w, blocked: { reason: 'missing secret X', sinceMs: 5 } }]);
+  assert.notEqual(a, b);
 });

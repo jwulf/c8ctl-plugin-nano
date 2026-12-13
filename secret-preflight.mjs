@@ -18,6 +18,27 @@ export function secretPreflightEnabled(env = process.env) {
   return !(v === 'off' || v === '0' || v === 'false');
 }
 
+// A secret NAME as the resolvers accept it (env-var shaped). Anything else — e.g.
+// the `repository.authRef` sentinel resolveJobSecrets reports for a blank authRef
+// (a malformed envelope, not a secret) — is never watched: it could never
+// resolve, so watching it would block the worker forever (#467 review).
+const SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export function watchableSecretNames(names) {
+  return [...new Set((Array.isArray(names) ? names : []).filter((n) => typeof n === 'string' && SECRET_NAME_RE.test(n)))];
+}
+
+/**
+ * The secrets a worker requires up front. Default GITHUB_TOKEN (the agentic job
+ * types clone/push/open PRs — issue #467); `NANO_SECRET_PREFLIGHT_REQUIRE` (comma
+ * list) overrides it, and an empty value requires nothing up front (the worker
+ * then blocks only on a secret a job actually reported missing).
+ */
+export function requiredPreflightSecrets(env = process.env) {
+  const raw = env.NANO_SECRET_PREFLIGHT_REQUIRE;
+  if (raw === undefined) return ['GITHUB_TOKEN'];
+  return watchableSecretNames(String(raw).split(',').map((s) => s.trim()));
+}
+
 /** Plain one-line blocked reason for status: `missing secret GITHUB_TOKEN (gh not found on PATH)`. */
 export function formatBlockedReason(missing, detail) {
   const names = (missing || []).join(', ');
@@ -29,6 +50,9 @@ export function formatBlockedReason(missing, detail) {
 export function createSecretPreflight({
   names = [],
   check,
+  // Optional SYNCHRONOUS, cheap check (env/file + cached gh token) run before
+  // every activation poll via admit(): `(names) => string[]` of missing names.
+  quickCheck = null,
   setPaused,
   isDraining = () => false,
   onChange = () => {},
@@ -40,7 +64,8 @@ export function createSecretPreflight({
   clearTimer = clearTimeout,
   now = Date.now,
 } = {}) {
-  let watched = new Set(names.filter(Boolean));
+  let watched = new Set(watchableSecretNames(names));
+  let gen = 0; // bumped by reportMissing: an in-flight check older than it is stale
   let blocked = null; // { reason, missing, sinceMs }
   let backoff = minBackoffMs;
   let timer = null;
@@ -55,7 +80,7 @@ export function createSecretPreflight({
   };
 
   const block = (missing, detail) => {
-    for (const n of missing) watched.add(n);
+    for (const n of watchableSecretNames(missing)) watched.add(n);
     const reason = formatBlockedReason(missing, detail);
     const was = blocked;
     blocked = { reason, missing: [...missing], sinceMs: was ? was.sinceMs : now() };
@@ -78,10 +103,18 @@ export function createSecretPreflight({
   async function runCheck() {
     if (stopped) return state();
     if (checking) return checking;
+    const startGen = gen;
     checking = (async () => {
       let res;
       try { res = await check([...watched]); } catch (err) { res = { missing: [], reason: '', error: err }; }
       if (stopped) return state();
+      if (startGen !== gen) {
+        // A newer missing-secret report landed while this check was in flight: its
+        // result may not cover that secret, so never reopen admission from it.
+        // Re-check (with the newer watch set) on the short backoff instead.
+        schedule(minBackoffMs);
+        return state();
+      }
       const missing = Array.isArray(res?.missing) ? res.missing : [];
       if (missing.length > 0) {
         block(missing, res.reason);
@@ -105,13 +138,36 @@ export function createSecretPreflight({
     start: () => runCheck(),
     /** A job just failed for missing secrets: block now and re-check on backoff. */
     reportMissing(missing, detail) {
-      if (stopped || !missing?.length) return;
+      const names = watchableSecretNames(missing);
+      if (stopped || !names.length) return;
+      missing = names;
+      gen += 1;
       backoff = minBackoffMs;
       block(missing, detail);
       schedule(backoff);
       backoff = Math.min(maxBackoffMs, backoff * 2);
     },
     recheck: () => runCheck(),
+    /**
+     * Pre-activation gate (issue #467: check "before every activation"). Sync and
+     * cheap: false while blocked; otherwise runs quickCheck on the watched names
+     * and blocks at once (scheduling the full async re-check) if one is missing.
+     * A throwing quickCheck admits (the job-path check still catches it).
+     */
+    admit() {
+      if (stopped) return true;
+      if (blocked) return false;
+      if (typeof quickCheck !== 'function') return true;
+      let missing = [];
+      try { missing = watchableSecretNames(quickCheck([...watched])); } catch { return true; }
+      if (missing.length === 0) return true;
+      gen += 1;
+      backoff = minBackoffMs;
+      block(missing, 'unresolvable at activation');
+      schedule(backoff);
+      backoff = Math.min(maxBackoffMs, backoff * 2);
+      return false;
+    },
     state,
     stop() { stopped = true; if (timer) clearTimer(timer); timer = null; },
   };

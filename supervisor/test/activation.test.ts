@@ -291,3 +291,31 @@ test("a normal long-poll that outlasts minEmptyPollIntervalMs is re-issued immed
     }).pipe(Effect.provide(TestClock.layer())),
   );
 });
+
+test("#467: a closed admission gate ends the round before any poll; it is re-checked before every retry/empty re-poll", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      // Gate shut up front: no activateJobs at all.
+      const shut = makeEngine({ activate: () => Effect.succeed([]) });
+      const none = yield* activateWinner(shut, [{ type: "a", freeSlots: 1 }], defaultActivationConfig, () => {}, Effect.void, Effect.succeed(false));
+      assert.deepEqual(none, []);
+      assert.deepEqual(shut.activateCalls, []);
+
+      // Gate closes mid-round (after an empty poll and after a failed poll): the
+      // round ends instead of polling on.
+      for (const fail of [false, true]) {
+        let open = true;
+        const engine = makeEngine({
+          activate: () => Effect.suspend(() => { open = false; return fail ? Effect.fail(new SupervisorError("boom")) : Effect.succeed([]); }),
+        });
+        const fiber = yield* Effect.forkChild(
+          activateWinner(engine, [{ type: "a", freeSlots: 1 }], defaultActivationConfig, () => {}, Effect.void, Effect.sync(() => open)),
+        );
+        yield* TestClock.adjust(Duration.millis(60_000));
+        const out = yield* Fiber.join(fiber);
+        assert.deepEqual(out, []);
+        assert.equal(engine.activateCalls.length, 1, `exactly one poll (fail=${fail})`);
+      }
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});

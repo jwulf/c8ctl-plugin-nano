@@ -99,7 +99,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
 import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
-import { createSecretPreflight, secretPreflightEnabled } from './secret-preflight.mjs';
+import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
@@ -2601,7 +2601,19 @@ export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
   return lines;
 }
 
-async function statusCluster(req) {
+// #467 review: report blocked workers on EVERY status path (managed, external,
+// remote-engine/no-cluster) — the supervisor runs independently of the cluster.
+async function statusCluster(req, { blockedLines = supervisorBlockedStatusLines } = {}) {
+  try {
+    return await statusClusterBody(req);
+  } finally {
+    let lines = [];
+    try { lines = await blockedLines(); } catch { lines = []; }
+    for (const line of lines) console.log(line);
+  }
+}
+
+async function statusClusterBody(req) {
   try { printUnmanagedBuildCaches(); } catch { /* best effort */ }
   const state = readState();
 
@@ -2678,7 +2690,6 @@ async function statusCluster(req) {
     console.log(`  data:      ${getDataDir()}`);
   }
   for (const line of clusterTlsStatusLines(state)) console.log(line);
-  for (const line of await supervisorBlockedStatusLines()) console.log(line);
   console.log('');
   console.log('  NODE  PORT   PID       PROCESS   HEALTH    URL');
   for (const c of checks) {
@@ -6464,6 +6475,9 @@ async function createSupervisorDeps(opts = {}) {
     // `onFirstActivation` Effect. Used as the rolling-reload readiness handshake
     // (#253): stamping readiness only when the runtime is actually serving.
     onFirstActivation,
+    // #467: plain JS `() => boolean` admission check run before every activation
+    // poll/retry (the secret preflight); lifted into the runtime's `admitPoll`.
+    admitPoll,
   } = opts;
   if (!runner || typeof runner.run !== 'function') {
     throw new TypeError('createSupervisorDeps: `runner` must be a raw job runner `{ run(job): Promise<void> }`');
@@ -6527,6 +6541,8 @@ async function createSupervisorDeps(opts = {}) {
     // the same "monolith supplies plain JS, TS lifts it" seam as the other ports.
     onFirstActivation:
       typeof onFirstActivation === 'function' ? rt.Effect.sync(onFirstActivation) : undefined,
+    admitPoll:
+      typeof admitPoll === 'function' ? rt.Effect.sync(() => { try { return admitPoll() !== false; } catch { return true; } }) : undefined,
   });
 
   // The `settle` seam (issue #156, escalation answer (a)): the runner settles a
@@ -7043,6 +7059,19 @@ async function checkWorkerSecrets(resolver, names, { refreshGh = () => refreshGh
     missing.push(name);
   }
   return { missing, reason };
+}
+
+// Issue #467: the synchronous pre-activation counterpart of checkWorkerSecrets —
+// resolver (env/secrets file) plus the CACHED gh token only (never a gh spawn on
+// the activation path). Returns the missing names.
+function quickCheckWorkerSecrets(resolver, names, { cachedGhToken = () => (ghAuthTokenCache === GH_AUTH_TOKEN_UNSET ? null : ghAuthTokenCache?.token || null) } = {}) {
+  const missing = [];
+  for (const name of names) {
+    if (resolver.resolve(name) !== undefined) continue;
+    if (name === 'GITHUB_TOKEN' && cachedGhToken()) continue;
+    missing.push(name);
+  }
+  return missing;
 }
 
 // Issue #467: engine errorMessages must be short plain text — no angle brackets
@@ -7937,8 +7966,11 @@ function readGhAuthTokenAsync({ _spawn = spawn } = {}) {
     // definitive logout (gh's "no oauth token found" message) from a transient
     // nonzero failure that must preserve the cached credential.
     child.stderr?.on('data', (d) => { err += d; });
-    child.on('error', (e) => finish(classifyGhAuthRead({ error: e })));
-    child.on('close', (code) => finish(classifyGhAuthRead({ status: code, stdout: out, stderr: err })));
+    // #467 review: guard BEFORE classifying — classifyGhAuthRead records the
+    // failure reason, so a late `close` after a spawn `error` (or after the
+    // timeout) must not overwrite the earlier, more precise diagnostic.
+    child.on('error', (e) => { if (!settled) finish(classifyGhAuthRead({ error: e })); });
+    child.on('close', (code) => { if (!settled) finish(classifyGhAuthRead({ status: code, stdout: out, stderr: err })); });
   });
 }
 
@@ -17764,6 +17796,8 @@ async function workAgent(req, flags, ctx) {
     // `runFork` return (which only schedules the fiber) is NOT readiness.
     // Best-effort — a marker write never fails the worker.
     onFirstActivation: () => { readyAt = Date.now(); writeActivity(); },
+    // #467: the secret preflight's pre-activation check (before EVERY poll).
+    admitPoll: () => (secretPreflight ? secretPreflight.admit() : true),
     config: {
       activation: { requestTimeoutMs: pollTimeoutMs },
       dispatch: { recoveryWindowMs, extendIntervalMs: lockExtendIntervalMs },
@@ -17803,8 +17837,9 @@ async function workAgent(req, flags, ctx) {
   let preflightDraining = false;
   if (secretPreflightEnabled() && roleProtocol !== 'decide' && !isContainer) {
     secretPreflight = createSecretPreflight({
-      names: ['GITHUB_TOKEN'],
+      names: requiredPreflightSecrets(),
       check: (names) => checkWorkerSecrets(secretResolver, names),
+      quickCheck: (names) => quickCheckWorkerSecrets(secretResolver, names),
       setPaused: (on) => SupervisorEffect.runSync(workerRegistry.quiesce(on)),
       isDraining: () => preflightDraining,
       onChange: () => { try { writeActivity(); } catch { /* best effort */ } },
@@ -18676,6 +18711,9 @@ function supervisorStatusSignature(workers) {
       // change is a real transition that must repaint attached consoles (#99).
       w.engine ?? '',
       w.agentic ? (w.agentic.status ?? '') : null,
+      // #467: the secret-preflight block (stable reason + sinceMs) — a block or
+      // recovery on an otherwise-idle worker must repaint attached consoles.
+      w.blocked ? `${w.blocked.reason ?? ''}\u0000${w.blocked.sinceMs ?? ''}` : null,
       // #293: the gh credential IDENTITY — presence, fingerprint, scopes, and the
       // token's `since` epoch. A token rotation / scope change / logout on an
       // otherwise-idle worker is a real transition the attached console must
@@ -27874,6 +27912,7 @@ export {
   sanitizeJobErrorMessage,
   failProvisioningJob,
   checkWorkerSecrets,
+  quickCheckWorkerSecrets,
   describeGhAuthReadOutcome,
   classifyGhAuthRead,
   ghAuthLastReadFailureReason,

@@ -246,7 +246,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   quiesced (no activateJobs), the activity marker carries `blocked: { reason, sinceMs }`, and
   `supervisor status` shows STATE `blocked` + the reason (also `nano status`). It re-checks on
   a backoff (5s → 120s) and resumes without a restart; a drain keeps the gate shut.
-  `NANO_SECRET_PREFLIGHT=off` disables it. The missing-secret message names the real cause
+  `NANO_SECRET_PREFLIGHT=off` disables it. Required up front: GITHUB_TOKEN, or the comma list in `NANO_SECRET_PREFLIGHT_REQUIRE` (empty = only secrets a job reported missing; invalid names such as the blank-`authRef` sentinel are never watched). The supervisor's `admitPoll` dep re-runs a sync check (resolver + cached gh token) before EVERY activation poll/retry and a closed gate (or drain latch) ends the activation round; a check superseded by a newer missing-secret report never reopens admission. The missing-secret message names the real cause
   (`describeGhAuthReadOutcome`: "gh not found on PATH (PATH=…)" vs "gh auth token failed:
   stderr"), points at `gh auth login`, and every provisioning `errorMessage` goes through
   `sanitizeJobErrorMessage` (no angle brackets, max 500 chars) and `failProvisioningJob`

@@ -54,7 +54,15 @@ export function attemptTargetsJob(attempt, { branch, jobRepo = null } = {}) {
     if (!jobRepo || norm(r) !== norm(jobRepo)) return false;
   }
   if (attempt.head != null && attempt.head !== '') {
-    const h = String(attempt.head).includes(':') ? String(attempt.head).split(':').slice(1).join(':') : String(attempt.head);
+    const raw = String(attempt.head);
+    let h = raw;
+    if (raw.includes(':')) {
+      // An owner-qualified head must name the job repository's owner (another fork fails closed).
+      const owner = raw.slice(0, raw.indexOf(':')).trim().toLowerCase();
+      const jobOwner = jobRepo ? norm(jobRepo).split('/')[0] : '';
+      if (!owner || !jobOwner || owner !== jobOwner) return false;
+      h = raw.slice(raw.indexOf(':') + 1);
+    }
     if (!branch || h !== branch) return false;
   }
   return true;

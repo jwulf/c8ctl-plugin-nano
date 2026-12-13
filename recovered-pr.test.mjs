@@ -56,6 +56,11 @@ test('#477 review: attempts for another repo or head are never replayed', () => 
   assert.equal(attemptTargetsJob(a('--head', 'feat/x', '-R', 'O/R'), job), true);
   assert.equal(attemptTargetsJob(a('--head', 'o:feat/x'), job), true);
   assert.equal(attemptTargetsJob(a('--head', 'other'), job), false);
+  // An owner-qualified head must name the job repository's owner.
+  assert.equal(attemptTargetsJob(a('--head', 'O:feat/x'), job), true);
+  assert.equal(attemptTargetsJob(a('--head', 'someone-else:feat/x'), job), false);
+  assert.equal(attemptTargetsJob(a('--head', ':feat/x'), job), false);
+  assert.equal(attemptTargetsJob(a('--head', 'o:feat/x'), { branch: 'feat/x', jobRepo: null }), false);
   assert.equal(attemptTargetsJob(a('-R', 'x/y'), job), false);
   assert.equal(attemptTargetsJob(parsePrCreateAttempt(['-R', 'x/y', 'pr', 'create', '-t', 'T']), job), false);
   assert.equal(attemptTargetsJob({ ...a(), resolvedRepo: 'x/y' }, job), false);

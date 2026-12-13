@@ -9283,12 +9283,12 @@ function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, lo
 // by the prompt). Uses gh with the resolved token so it works headless. Reports
 // the PR's ACTUAL author login in `openedBy` (null when unknown/not found) —
 // gh returns whatever PR is open for the head branch, which may not be ours.
-function reconcileAgentPr({ workspaceDir, token, branch, provider }) {
+function reconcileAgentPr({ workspaceDir, token, branch, provider, timeoutMs = 30_000 }) {
   if (provider && provider !== 'github') return { openedBy: null, found: false, error: `PR reconcile unsupported for provider "${provider}"` };
   const env = ghAuthEnv(token, workspaceDir);
   try {
     const r = spawnSync('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,isDraft,title,author', '--limit', '1'],
-      { cwd: workspaceDir, env, encoding: 'utf8', timeout: 30_000 });
+      { cwd: workspaceDir, env, encoding: 'utf8', timeout: Math.max(1, Math.min(30_000, Number(timeoutMs) || 30_000)) });
     if (r.error) return { openedBy: null, found: false, error: `gh not runnable: ${redactToken(r.error.message, token).trim().slice(0, 200)}` };
     if (r.status !== 0) return { openedBy: null, found: false, error: redactToken(r.stderr, token).trim().slice(0, 200) || `gh pr list failed (exit ${r.status ?? 'null'}${r.signal ? `, signal ${r.signal}` : ''})` };
     const arr = JSON.parse((r.stdout || '[]').trim() || '[]');
@@ -11065,7 +11065,7 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
           const opened = (_openPr || openRecoveredPr)({ workspaceDir, token, branch: workingBranch, base, ...content, timeoutMs: netTimeoutMs() });
           if (opened?.ok) {
             log.info?.(`git finalize: opened the recovered-delivery PR for '${workingBranch}' from the agent's ${content.source === 'gh-pr-create' ? 'last gh pr create attempt' : 'commits and final report'}${content.draft ? ' (draft)' : ''}${cs}`);
-            out.pr = remaining() > 1000 ? reconcilePr({ workspaceDir, token, branch: workingBranch, provider }) : null;
+            out.pr = remaining() > 1000 ? reconcilePr({ workspaceDir, token, branch: workingBranch, provider, timeoutMs: Math.min(30_000, remaining()) }) : null;
             if (!out.pr?.found) out.pr = { found: true, url: opened.url || null, openedBy: null };
             out.pr.recovered = content.source;
           } else {

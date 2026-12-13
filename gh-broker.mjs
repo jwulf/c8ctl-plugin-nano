@@ -319,12 +319,15 @@ const PR_SELECTOR_CMDS = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment
 /** #477: true only when the policy RESOLVED the command path to exactly `pr create` (not any argv mentioning both words). */
 export function isPrCreateDecision(decision) {
   if (!decision || decision.allow !== true || decision.command !== 'pr create') return false;
-  // A `--dry-run` preview is not an intent to publish (last value wins, like gh).
+  // A `--dry-run` preview is not an intent to publish (last value wins, like gh). Parsed
+  // value-aware so a title/body OPERAND that reads `--dry-run` is never taken for the flag.
+  const argv = Array.isArray(decision.argv) ? decision.argv : [];
+  const at = argv.findIndex((a, i) => a === 'create' && argv.slice(0, i).includes('pr'));
+  const { flags } = parseArgs(at >= 0 ? argv.slice(at + 1) : argv, valueFlagsFor('pr create'));
   let dry = false;
-  for (const a of Array.isArray(decision.argv) ? decision.argv : []) {
-    if (a === '--') break;
-    if (a === '--dry-run') dry = true;
-    else if (a.startsWith('--dry-run=')) dry = !/^(false|0|f|no)$/i.test(a.slice(10));
+  for (const f of flags) {
+    if (f.name !== '--dry-run') continue;
+    dry = f.value === true ? true : !/^(false|0|f|no)$/i.test(String(f.value));
   }
   return !dry;
 }
@@ -975,7 +978,8 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if (isPrCreateDecision(decision)) {
         let stdinText = '';
         try { stdinText = req.stdin ? Buffer.from(req.stdin, 'base64').toString('utf8') : ''; } catch { /* none */ }
-        attemptRec = { argv: argv.slice(), stdinText, exitCode: null, repo: decision.repo || null };
+        // The EXECUTED argv: it carries the head the broker inferred from the caller's cwd.
+        attemptRec = { argv: (Array.isArray(decision.argv) ? decision.argv : argv).slice(), stdinText, exitCode: null, repo: decision.repo || null };
         lastPrCreate = attemptRec;
       }
       let child;

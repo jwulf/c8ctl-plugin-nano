@@ -822,4 +822,10 @@ test('#477 isPrCreateDecision matches only the resolved pr create path', () => {
   assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run'])), false);
   assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run=true'])), false);
   assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run', '--dry-run=false'])), true);
+  // A title/body OPERAND that reads like the flag is not a preview.
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '--body', '--dry-run'])), true);
+  assert.equal(_isPrCreate(d(['pr', 'create', '--title', '--dry-run', '-b', 'B'])), true);
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--', '--dry-run'])), true);
+  // The executed argv carries the broker-inferred head (recorded for recovery).
+  assert.deepEqual(d(['pr', 'create', '-t', 'T', '-b', 'B']).argv.slice(-2), ['--head', 'b']);
 });

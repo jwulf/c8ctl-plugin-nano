@@ -79,3 +79,8 @@ test('parsePrCreateAttempt consumes other value-taking flags before draft/dry-ru
   assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '--label=x', '--draft']).draft, true);
   assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '-l', 'x', '--dry-run']), null);
 });
+
+test('parsePrCreateAttempt strips the pflag `=` separator from attached short flags', () => {
+  const a = parsePrCreateAttempt(['-R=o/r', 'pr', 'create', '-t=T', '-b=B', '-B=main', '-H=feat', '-R=o/r']);
+  assert.deepEqual(a, { title: 'T', body: 'B', base: 'main', draft: false, head: 'feat', repo: 'o/r' });
+});

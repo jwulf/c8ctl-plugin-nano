@@ -25,7 +25,11 @@ function flagValue(argv, i, short, long) {
   const a = argv[i];
   if (a === short || a === long) return i + 1 < argv.length ? { value: argv[i + 1], next: i + 2 } : null;
   if (a.startsWith(`${long}=`)) return { value: a.slice(long.length + 1), next: i + 1 };
-  if (short && a.length > 2 && a.startsWith(short) && !a.startsWith('--')) return { value: a.slice(short.length), next: i + 1 };
+  if (short && a.length > 2 && a.startsWith(short) && !a.startsWith('--')) {
+    // pflag: `-t=foo` is the attached form with an `=` separator (value `foo`).
+    const v = a.slice(short.length);
+    return { value: v.startsWith('=') ? v.slice(1) : v, next: i + 1 };
+  }
   return null;
 }
 

@@ -7022,6 +7022,11 @@ export function credentialValuesFor(names, { resolved = {}, repoToken = null, en
   const fileMaps = [...(Array.isArray(fileSnapshot) ? fileSnapshot : []), ...readSecretsFileMaps(secretsFile)];
   for (const n of names) for (const src of [env, resolved, ...fileMaps]) { const v = src?.[n]; if (typeof v === 'string' && v) out.add(v); }
   if (typeof repoToken === 'string' && repoToken) out.add(repoToken);
+  // #470 review: the worker already knows the primed `gh auth token` cache value even
+  // when this job has no repo token (repo-less / decide jobs) — include it, read-only
+  // (never triggers a refresh), so an alias carrying it is still scrubbed.
+  const cached = primedGhAuthTokenValue();
+  if (cached) out.add(cached);
   return [...out];
 }
 
@@ -7518,6 +7523,11 @@ const GH_AUTH_TOKEN_MAX_DEFER_MS = Math.max(0, coerceInt(process.env.NANO_GH_TOK
 // keeps gh's upgrade check out of the captured output.
 const GH_NONINTERACTIVE_ENV = () => ({ ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' });
 let ghAuthTokenCache = GH_AUTH_TOKEN_UNSET;
+// #470 review: read-only view of the primed cache (no refresh, no spawn).
+export function primedGhAuthTokenValue() {
+  const c = ghAuthTokenCache;
+  return c && c !== GH_AUTH_TOKEN_UNSET && typeof c.token === 'string' && c.token ? c.token : null;
+}
 // A Promise while an ASYNC gh-token refresh (the periodic timer tick or the
 // `reload-credentials` SIGUSR1 handler) is actually spawning `gh` subprocesses;
 // null otherwise. This is the serialization point that keeps a refresh off the
@@ -15095,6 +15105,9 @@ async function workAgent(req, flags, ctx) {
   const maybeProbeAgentCliVersion = () => {
     if (agentCliProbed || !agentCliProbeEligible) return;
     agentCliProbed = true;
+    // #470 review: the probe can't see a job's authRef / pre-override layers, so
+    // while the broker isolates credentials skip this optional probe entirely.
+    if (ghBrokerEnabled()) return;
     try {
       agentCliVersion = probeAgentCliVersion(profile?.command, {
         env: agentCliProbeEnv(process.env, profileEnv),

@@ -463,6 +463,20 @@ the hub contract (it was accept-any, pure friction). It remains **optional** and
 forwarded only if still configured, for forward-compatibility with a future per-peer
 capability verifier.
 
+**Behind an authenticated gateway or proxy.** When the app is reached through an
+authenticated front door (the nano gateway's app-view proxy with remote-peer auth,
+or a Basic-auth reverse proxy), the worker sends the **same** `Authorization` header
+its Camunda client uses for REST on the agentic WebSocket handshake — both on the
+discovery probe and on the channel connect: `Basic …` for a BASIC profile,
+`Bearer <token>` for an OAuth/OIDC profile (re-resolved on every reconnect, so a
+refreshed token is used), and `Bearer $NANOBPM_API_TOKEN` when that is set and the
+profile supplies no credential. The header is sent **only** when the WebSocket target
+has the same origin (scheme, host, port) as the profile's engine REST address — never
+to another host. `?token=` (the agentic secret) is still sent as the app-level
+channel identity: the gateway authenticates the peer, the app authenticates the
+channel. So you no longer need to bind the app port to all interfaces or inject
+credentials in the proxy.
+
 To opt out entirely, set `NANO_AGENTIC=off` (or persisted `agentic: false`) — the
 worker then runs with **no visibility, no relay, nothing else changed**. In secure
 mode a matching secret connects; a wrong secret is rejected (unauthorized).

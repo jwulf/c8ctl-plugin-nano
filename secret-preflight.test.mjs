@@ -291,18 +291,23 @@ test('#467 review: reportMissing passes strict names to both checks', async () =
   pf.stop();
 });
 
-test('#467 review: strictness is consumed by one re-check, so a later gh-resolved check reopens admission', async () => {
+test('#467 review: strictness persists while the strict secret is missing and clears once env supplies it', async () => {
   const timers = manualTimers();
+  let envHas = false;
   const pf = createSecretPreflight({
-    check: async (names, strict) => ({ missing: strict.has('GITHUB_TOKEN') ? ['GITHUB_TOKEN'] : [] }),
-    quickCheck: (names, strict) => (strict.has('GITHUB_TOKEN') ? ['GITHUB_TOKEN'] : []),
+    check: async (names, strict) => ({ missing: strict.has('GITHUB_TOKEN') && !envHas ? ['GITHUB_TOKEN'] : [] }),
+    quickCheck: (names, strict) => (strict.has('GITHUB_TOKEN') && !envHas ? ['GITHUB_TOKEN'] : []),
     setPaused: () => {}, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
   });
   pf.reportMissing(['GITHUB_TOKEN'], '', { strict: ['GITHUB_TOKEN'] });
   await pf.recheck();
   assert.equal(pf.state().blocked, true, 'the reported failure\'s re-check is strict');
   await pf.recheck();
-  assert.equal(pf.state().blocked, false, 'later checks may use the gh fallback again');
-  assert.equal(pf.admit(), true, 'admitPoll quickCheck is no longer strict');
+  assert.equal(pf.state().blocked, true, 'gh fallback never reopens a still-missing strict secret');
+  envHas = true;
+  await pf.recheck();
+  assert.equal(pf.state().blocked, false, 'env supplies it: resumes');
+  envHas = false;
+  assert.equal(pf.admit(), true, 'strictness cleared once resolved; later checks may use gh again');
   pf.stop();
 });

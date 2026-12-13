@@ -111,11 +111,14 @@ export function createSecretPreflight({
       const strictNow = new Set(strict);
       try { res = await check([...watched], strictNow); } catch (err) { res = { missing: [], reason: '', error: err }; }
       if (stopped) return state();
-      // Strictness is scoped to the reported failure's re-check only: once a check
-      // has evaluated it, drop it so one job's explicit secretRef/authRef cannot
-      // keep the whole worker off the gh fallback forever (#467 review). A strict
-      // job that still can't resolve re-reports and re-blocks on its own.
-      if (startGen === gen) for (const n of strictNow) strict.delete(n);
+      // Strictness persists while the strict secret is still missing (else the
+      // gh fallback would reopen leasing that provisioning still rejects), and is
+      // dropped once a strict check resolved it from env/secrets file, so it never
+      // sticks to the worker past the failure it came from (#467 review).
+      if (startGen === gen && !res?.error) {
+        const stillMissing = new Set(Array.isArray(res?.missing) ? res.missing : []);
+        for (const n of strictNow) if (!stillMissing.has(n)) strict.delete(n);
+      }
       if (startGen !== gen) {
         // A newer missing-secret report landed while this check was in flight: its
         // result may not cover that secret, so never reopen admission from it.

@@ -7531,13 +7531,23 @@ function describeGitFailure(action, result, { token, timeoutMs } = {}) {
 // shim: git can't exec a POSIX `.sh` on Windows, and a raw `.cmd` would let
 // cmd.exe re-parse token metacharacters (&, |, ^). The shim keeps the token in
 // env only and never expands it in a shell.
+const ASKPASS_JS_SOURCE = [
+  'const only = process.env.NANO_ASKPASS_ONLY;',
+  'const prompt = String(process.argv[2] || "");',
+  'if (only && !prompt.includes(only)) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (answers only " + only + "); the push URL lost its per-push nonce user\\n"); process.exit(1); }',
+  'if (!process.env.GIT_TOKEN) { process.stderr.write("nano askpass: no GIT_TOKEN in the environment for prompt " + JSON.stringify(prompt) + "\\n"); process.exit(1); }',
+  'process.stdout.write(process.env.GIT_TOKEN);',
+  '',
+].join('\n');
 function writeAskpass(dir, token) {
   if (!token) return null;
   const js = join(dir, 'askpass.js');
   // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
   // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
   // its config after validation (no nonce) gets no token.
-  writeFileSync(js, 'const only = process.env.NANO_ASKPASS_ONLY; if (only && !String(process.argv[2] || "").includes(only)) process.exit(1);\nprocess.stdout.write(process.env.GIT_TOKEN || "");\n', { mode: 0o600 });
+  // Issue #472: every refusal is LOUD on stderr (git relays it; the broker logs it), so an
+  // "unable to read askpass response" names its cause. The prompt never carries a secret.
+  writeFileSync(js, ASKPASS_JS_SOURCE, { mode: 0o600 });
   // Launch via this process's own Node (process.execPath) rather than bare
   // `node`, which may not be on PATH when Node was invoked by absolute path.
   const node = process.execPath;
@@ -10313,6 +10323,27 @@ function hostGitHttp(url, env) {
 // Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
 // time, so an older push that returns late can never overwrite a newer recorded remote tip.
 const brokerPushQueues = new Map();
+// Issue #472: worker-log diagnostics for a failed brokered push — exit status and the last
+// stderr line (token redacted), plus any askpass refusal line, so it is diagnosable without
+// the agent transcript.
+function brokeredPushFailureSummary(push, token) {
+  const red = (t) => (token ? String(t).split(token).join('***') : String(t));
+  const lines = red(push?.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const parts = [`exit ${push?.status ?? 'null'}`];
+  if (push?.signal) parts.push(`signal ${push.signal}`);
+  if (push?.timedOut) parts.push(`timed out after ${push.timeoutMs}ms`);
+  const askpass = lines.find((l) => /askpass/i.test(l) && l !== lines[lines.length - 1]);
+  if (askpass) parts.push(`askpass: ${askpass.slice(0, 300)}`);
+  parts.push(`last stderr: ${lines.length ? lines[lines.length - 1].slice(0, 300) : '(none)'}`);
+  return parts.join('; ');
+}
+const TRANSIENT_PUSH_RE = /remote end hung up unexpectedly|unexpected disconnect while reading sideband|early EOF|RPC failed|Connection reset by peer|was not closed cleanly/i;
+function isTransientPushDisconnect(push, token) {
+  if (!push || push.status === 0 || push.timedOut) return false;
+  const err = String(push.stderr || '');
+  if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass: refused|git \(nano broker\): refused/.test(err)) return false;
+  return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
+}
 function brokeredAgentPush(opts) {
   const key = opts?.workspaceDir || '';
   const prev = brokerPushQueues.get(key) || Promise.resolve();
@@ -10414,10 +10445,18 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     }
   }
   try {
-    const outcome = await runPushAsync(pushWithAuthRecovery({
+    const attempt = () => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: pushEnv, token, credentialSource,
       timeoutMs: () => timeoutMs, log: logger, label,
     }), runner);
+    let outcome = await attempt();
+    // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
+    // retry ONCE so the agent's own push (and its `gh pr create`) does not fail on a blip.
+    if (outcome.push.status !== 0 && !signal?.aborted && isTransientPushDisconnect(outcome.push, token)) {
+      logger?.warn?.(`${label}: push failed with a transport disconnect (${brokeredPushFailureSummary(outcome.push, token)}); retrying once`);
+      outcome = await attempt();
+    }
+    if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, outcome.pushFailureToken ?? token)}`);
     return outcome.push;
   } finally {
     if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -28045,6 +28084,9 @@ export {
   runPushSync,
   runPushAsync,
   brokeredAgentPush,
+  brokeredPushFailureSummary,
+  isTransientPushDisconnect,
+  ASKPASS_JS_SOURCE,
   writeAskpass,
   brokerProtectedBranches,
   isSshRemoteUrl,

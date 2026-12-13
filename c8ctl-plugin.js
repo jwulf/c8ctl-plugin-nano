@@ -24203,17 +24203,20 @@ function launchdServiceTarget(uid, label) {
 // PATH. Returns { env, ghPath, addedDir }; ghPath null = not found (warn). Pure
 // apart from the injectable `exists` probe.
 const GH_FALLBACK_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin', '/usr/bin', '/snap/bin'];
-function withGhOnPath(env = process.env, { exists = (f) => { try { return statSync(f).isFile(); } catch { return false; } }, extraDirs = GH_FALLBACK_DIRS, home = homedir() } = {}) {
+function withGhOnPath(env = process.env, { exists = (f) => { try { return statSync(f).isFile(); } catch { return false; } }, extraDirs = GH_FALLBACK_DIRS, home = homedir(), platform = process.platform } = {}) {
+  // Windows installs gh as gh.exe (PATHEXT); probe it there in BOTH searches.
+  const names = platform === 'win32' ? ['gh.exe', 'gh'] : ['gh'];
+  const find = (d) => { for (const n of names) { const f = join(d, n); if (exists(f)) return f; } return null; };
   const pathDirs = String(env.PATH || '').split(delimiter).filter(Boolean);
   for (const d of pathDirs) {
     if (!isAbsolute(d)) continue;
-    const f = join(d, 'gh');
-    if (exists(f)) return { env, ghPath: f, addedDir: null };
+    const f = find(d);
+    if (f) return { env, ghPath: f, addedDir: null };
   }
   const candidates = [...extraDirs, home ? join(home, '.local', 'bin') : null, home ? join(home, 'bin') : null].filter(Boolean);
   for (const d of candidates) {
-    const f = join(d, 'gh');
-    if (exists(f)) {
+    const f = find(d);
+    if (f) {
       return { env: { ...env, PATH: [...pathDirs, d].join(delimiter) }, ghPath: f, addedDir: d };
     }
   }

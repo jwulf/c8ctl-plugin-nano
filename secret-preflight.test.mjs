@@ -2,6 +2,7 @@
 import './test-support/hermetic-service.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 
 import { createSecretPreflight, formatBlockedReason, secretPreflightEnabled, watchableSecretNames, requiredPreflightSecrets } from './secret-preflight.mjs';
 import {
@@ -310,4 +311,13 @@ test('#467 review: strictness persists while the strict secret is missing and cl
   envHas = false;
   assert.equal(pf.admit(), true, 'strictness cleared once resolved; later checks may use gh again');
   pf.stop();
+});
+
+test('withGhOnPath finds gh.exe on Windows in PATH and fallback dirs', () => {
+  const inPath = withGhOnPath({ PATH: '/w' }, { exists: (f) => f === join('/w', 'gh.exe'), platform: 'win32', home: '/h' });
+  assert.equal(inPath.ghPath, join('/w', 'gh.exe'));
+  assert.equal(inPath.addedDir, null);
+  const fb = withGhOnPath({ PATH: '/x' }, { exists: (f) => f === join('/fb', 'gh.exe'), extraDirs: ['/fb'], platform: 'win32', home: null });
+  assert.equal(fb.addedDir, '/fb');
+  assert.equal(withGhOnPath({ PATH: '/w' }, { exists: (f) => f === join('/w', 'gh.exe'), platform: 'linux', home: null, extraDirs: [] }).ghPath, null);
 });

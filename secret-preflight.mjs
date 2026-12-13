@@ -126,6 +126,19 @@ export function createSecretPreflight({
         schedule(minBackoffMs);
         return state();
       }
+      if (res?.error) {
+        // A check that THREW proves nothing: keep an existing block (never resume
+        // leasing without a successful resolution) and retry on the backoff; an
+        // unblocked worker stays open (fail-open, the job path still catches it).
+        logger.warn?.(`secret check failed: ${res.error?.message ?? res.error}`);
+        if (blocked) {
+          schedule(backoff);
+          backoff = Math.min(maxBackoffMs, backoff * 2);
+        } else {
+          schedule(minBackoffMs);
+        }
+        return state();
+      }
       const missing = Array.isArray(res?.missing) ? res.missing : [];
       if (missing.length > 0) {
         block(missing, res.reason);

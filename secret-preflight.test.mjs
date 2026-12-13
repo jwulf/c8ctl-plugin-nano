@@ -321,3 +321,33 @@ test('withGhOnPath finds gh.exe on Windows in PATH and fallback dirs', () => {
   assert.equal(fb.addedDir, '/fb');
   assert.equal(withGhOnPath({ PATH: '/w' }, { exists: (f) => f === join('/w', 'gh.exe'), platform: 'linux', home: null, extraDirs: [] }).ghPath, null);
 });
+
+test('#467 review: a throwing recheck keeps a blocked worker paused and retries on backoff', async () => {
+  const timers = manualTimers();
+  let paused = false;
+  let mode = 'throw';
+  const pf = createSecretPreflight({
+    check: async () => { if (mode === 'throw') throw new Error('boom'); return { missing: [] }; },
+    setPaused: (on) => { paused = on; }, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer,
+  });
+  pf.reportMissing(['API_KEY'], 'not set');
+  await pf.recheck();
+  assert.equal(paused, true);
+  assert.equal(pf.state().blocked, true);
+  assert.equal(timers.pending.length, 1);
+  mode = 'ok';
+  await timers.fire();
+  assert.equal(paused, false);
+  assert.equal(pf.state().blocked, false);
+  pf.stop();
+});
+
+test('#467 review: a throwing startup check does not block an unblocked worker', async () => {
+  const timers = manualTimers();
+  let paused = false;
+  const pf = createSecretPreflight({ check: async () => { throw new Error('boom'); }, setPaused: (on) => { paused = on; }, logger: quietLogger, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
+  await pf.start();
+  assert.equal(paused, false);
+  assert.equal(pf.state().blocked, false);
+  pf.stop();
+});

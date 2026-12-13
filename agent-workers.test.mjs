@@ -6285,3 +6285,9 @@ test('finalizeGit falls back to commit subject/body + report and never re-opens 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('#477: postAgentAttribution skips once the lease deadline is exhausted (no gh spawn)', async () => {
+  const { postAgentAttribution } = await import('./c8ctl-plugin.js');
+  const r = postAgentAttribution({ workspaceDir: '/nonexistent', token: null, number: 7, repo: 'a/b', deadline: Date.now() + 500 });
+  assert.deepEqual(r, { posted: false, reason: 'deadline' });
+});

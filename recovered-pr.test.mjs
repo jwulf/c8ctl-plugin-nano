@@ -1,7 +1,7 @@
 // Issue #477: recovered-delivery PR content.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parsePrCreateAttempt, buildRecoveredPrContent, RECOVERED_PR_FOOTER, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
+import { parsePrCreateAttempt, buildRecoveredPrContent, agentSucceeded, RECOVERED_PR_FOOTER, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 
 test('parsePrCreateAttempt reads title/body/base/draft from argv and stdin', () => {
   assert.deepEqual(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '-b', 'B', '-B', 'main']), { title: 'T', body: 'B', base: 'main', draft: false, head: null, repo: null });
@@ -11,12 +11,12 @@ test('parsePrCreateAttempt reads title/body/base/draft from argv and stdin', () 
 });
 
 test('attempt wins; footer appended; ready unless draft/escalated', () => {
-  const c = buildRecoveredPrContent({ attempt: { title: ' feat: x ', body: 'Body\n\nCloses #1' }, commits: [{ subject: 'other' }] });
+  const c = buildRecoveredPrContent({ attempt: { title: ' feat: x ', body: 'Body\n\nCloses #1' }, commits: [{ subject: 'other' }], succeeded: true });
   assert.equal(c.title, 'feat: x');
   assert.equal(c.body, `Body\n\nCloses #1\n\n---\n${RECOVERED_PR_FOOTER}`);
   assert.equal(c.draft, false);
   assert.equal(c.source, 'gh-pr-create');
-  assert.equal(buildRecoveredPrContent({ attempt: { title: 't', draft: true } }).draft, true);
+  assert.equal(buildRecoveredPrContent({ attempt: { title: 't', draft: true }, succeeded: true }).draft, true);
   assert.equal(buildRecoveredPrContent({ attempt: { title: 't' }, report: { status: 'escalated' } }).draft, true);
 });
 
@@ -83,4 +83,26 @@ test('parsePrCreateAttempt consumes other value-taking flags before draft/dry-ru
 test('parsePrCreateAttempt strips the pflag `=` separator from attached short flags', () => {
   const a = parsePrCreateAttempt(['-R=o/r', 'pr', 'create', '-t=T', '-b=B', '-B=main', '-H=feat', '-R=o/r']);
   assert.deepEqual(a, { title: 'T', body: 'B', base: 'main', draft: false, head: 'feat', repo: 'o/r' });
+});
+
+test('#477 review: a recovered PR stays draft unless the agent succeeded', () => {
+  for (const status of ['opened', 'done', 'completed', 'converged', 'addressed', ' Opened ']) {
+    assert.equal(agentSucceeded({ status }), true, status);
+  }
+  for (const status of ['blocked', 'needs_input', 'escalated', 'failed', 'error', 'waiting', 'unknown', '', undefined]) {
+    assert.equal(agentSucceeded({ status }), false, String(status));
+  }
+  assert.equal(agentSucceeded(null), false, 'no report = unfinished');
+  assert.equal(agentSucceeded('opened'), false, 'non-object report');
+  assert.equal(agentSucceeded({ status: 'opened' }, { harnessOk: false }), false, 'crashed/timed-out harness');
+  // Content builder: default (succeeded unspecified) is draft; each non-success outcome is draft.
+  assert.equal(buildRecoveredPrContent({ attempt: { title: 't' } }).draft, true);
+  assert.equal(buildRecoveredPrContent({ commits: [{ subject: 's' }] }).draft, true);
+  for (const status of ['blocked', 'needs_input', 'failed']) {
+    const report = { status };
+    assert.equal(buildRecoveredPrContent({ attempt: { title: 't' }, report, succeeded: agentSucceeded(report) }).draft, true, status);
+    assert.equal(buildRecoveredPrContent({ commits: [{ subject: 's' }], report, succeeded: agentSucceeded(report) }).draft, true, status);
+  }
+  const ok = { status: 'opened' };
+  assert.equal(buildRecoveredPrContent({ attempt: { title: 't' }, report: ok, succeeded: agentSucceeded(ok) }).draft, false);
 });

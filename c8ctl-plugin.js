@@ -76,7 +76,7 @@ import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
 import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
-import { buildRecoveredPrContent, parsePrCreateAttempt, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
+import { buildRecoveredPrContent, agentSucceeded, parsePrCreateAttempt, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
 // the single agentic import surface. `acpUpdateToTranscriptChunk(update)` maps one
 // raw ACP `session/update` to the exact transcript-chunk bytes the cockpit decodes,
@@ -10467,7 +10467,7 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
   }
 }
 
-function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, _openPr = null }) {
+function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
   // unpushedBranchCommits / final stranded) AND the remote-tip VERIFICATION calls
@@ -11071,7 +11071,7 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
       try {
         // The attempt already supplies the content: no commit reads needed.
         const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, out.commits.slice().reverse(), { deadline: netDeadline });
-        const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentReport?.status !== 'escalated' });
+        const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentSucceeded(agentReport, { harnessOk: agentHarnessOk }) });
         if (content && remaining() > 1000) {
           const base = attempt?.base || effectiveBase || envelope.branch?.base || envelope.repository?.baseRef || null;
           const opened = (_openPr || openRecoveredPr)({ workspaceDir, token, branch: workingBranch, base, ...content, repo: jobRepo, timeoutMs: netTimeoutMs() });
@@ -17505,6 +17505,8 @@ async function workAgent(req, flags, ctx) {
                 prCreateAttempt: lastPrCreateAttempt,
                 // Same selection as settlement (pickAgentResult): an empty result file never shadows a stdout report.
                 agentReport: (() => { try { return pickAgentResult(() => readAgentResultFile(resultFile), () => parseResultFromStdout(result.stdout)); } catch { return null; } })(),
+                // #477: a crashed/timed-out harness is unfinished — keep a recovered PR draft.
+                agentHarnessOk: !!result?.ok,
               });
             } catch (err) {
               gitResult = { remote: provisioned.remote, branch: provisioned.workingBranch, baseSha: provisioned.startSha || null, commits: [], pushed: false, error: redactToken(err.message, repoToken) };

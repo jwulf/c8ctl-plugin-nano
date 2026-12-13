@@ -259,7 +259,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   and no PR exists (and the agent attempted one or reported `opened`/`escalated`), it opens the PR
   itself (`openRecoveredPr`): title/body from that attempt (`parsePrCreateAttempt`), else the first
   commit subject + commit bodies + the report `summary`, keeping the commits' closing keyword
-  (`buildRecoveredPrContent`); ready unless the agent asked for a draft or escalated; always ends with
+  (`buildRecoveredPrContent`); ready only when the agent succeeded (`agentSucceeded`: clean harness exit + a success report status), else draft (blocked, needs_input, escalated, failed, crashed, timed out, no report) or when the agent asked for a draft; always ends with
   `RECOVERED_PR_FOOTER`. Tests: `recovered-pr.test.mjs`, `agent-workers.test.mjs` (#477).
 - **Adopted-worker stdio (issue #459, `worker-stdio.mjs`).** On the ringed log path a
   worker's stdout/stderr are pipes into the daemon that SPAWNED it; an upgrade successor

@@ -6242,6 +6242,48 @@ test('finalizeGit never replays an attempt aimed at another head; no report ⇒ 
   }
 });
 
+test('finalizeGit keeps a recovered PR draft for blocked/failed/unfinished runs (#477 review)', { skip: !gitOk }, () => {
+  const cases = [
+    ['blocked', { agentReport: { status: 'blocked', summary: 's' } }],
+    ['needs_input', { agentReport: { status: 'needs_input', summary: 's' } }],
+    ['failed', { agentReport: { status: 'failed', summary: 's' } }],
+    ['no report (unfinished)', { agentReport: null }],
+    ['harness crashed/timed out', { agentReport: { status: 'opened', summary: 's' }, agentHarnessOk: false }],
+    ['succeeded (control)', { agentReport: { status: 'opened', summary: 's' } }, false],
+  ];
+  for (const [name, extra, wantDraft = true] of cases) {
+    const { root, origin } = makeOriginRepo();
+    const runDir = mkdtempSync(join(root, 'run-'));
+    try {
+      const envelope = {
+        schemaVersion: 1,
+        repository: { provider: 'github', url: origin, ref: 'main', submodules: false },
+        branch: { base: 'main', create: 'feat/issue-11', push: true },
+        setup: { commands: [], env: {}, secretRefs: [] },
+        task: { allowPr: true },
+      };
+      const prov = provisionRepo({ envelope, token: null, runDir });
+      g(['config', 'user.name', 'agent'], prov.workspaceDir);
+      g(['config', 'user.email', 'agent@example.com'], prov.workspaceDir);
+      writeFileSync(join(prov.workspaceDir, 'z.txt'), 'z\n');
+      g(['add', '.'], prov.workspaceDir);
+      g(['commit', '-q', '-m', 'feat(z): z'], prov.workspaceDir);
+      const prCreateAttempt = { ...parsePrCreateAttempt(['pr', 'create', '--head', 'feat/issue-11', '--title', 'feat(z): z', '--body', 'b']), exitCode: 1 };
+      const opened = [];
+      finalizeGit({
+        ...prov, envelope, token: null, prCreateAttempt, ...extra,
+        _reconcilePr: () => ({ found: false, openedBy: null }),
+        _postAttribution: () => null,
+        _openPr: (a) => { opened.push(a); return { ok: true }; },
+      });
+      assert.equal(opened.length, 1, name);
+      assert.equal(opened[0].draft, wantDraft, name);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test('finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)', { skip: !gitOk }, () => {
   const { root, origin } = makeOriginRepo();
   const runDir = mkdtempSync(join(root, 'run-'));

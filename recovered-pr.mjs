@@ -138,6 +138,23 @@ function reportText(report) {
   return typeof report.summary === 'string' ? report.summary.trim() : '';
 }
 
+// Report statuses that mean the agent FINISHED its work successfully. Anything
+// else — blocked, needs_input, escalated, failed, waiting, unknown, or no report —
+// is a non-success outcome and the recovered PR stays a draft.
+export const SUCCESS_REPORT_STATUSES = Object.freeze(['opened', 'done', 'completed', 'success', 'succeeded', 'converged', 'addressed', 'merged']);
+
+/**
+ * True only when the agent succeeded: the harness exited cleanly (`harnessOk`
+ * not false — a crash, timeout or kill is unfinished) AND its report carries a
+ * success status. A missing/unparsable report is unfinished, never success.
+ */
+export function agentSucceeded(report, { harnessOk = true } = {}) {
+  if (harnessOk === false) return false;
+  if (!report || typeof report !== 'object') return false;
+  const status = typeof report.status === 'string' ? report.status.trim().toLowerCase() : '';
+  return SUCCESS_REPORT_STATUSES.includes(status);
+}
+
 /**
  * Build the recovered PR's `{ title, body, draft, source }`.
  * - `attempt`: the parsed last `gh pr create` attempt (or null).
@@ -147,7 +164,7 @@ function reportText(report) {
  *   agent itself asked for a draft, or the run did not succeed).
  * Returns null when there is nothing to build a title from.
  */
-export function buildRecoveredPrContent({ attempt = null, commits = [], report = null, succeeded = true } = {}) {
+export function buildRecoveredPrContent({ attempt = null, commits = [], report = null, succeeded = false } = {}) {
   const withFooter = (body) => {
     const b = String(body || '').trim().slice(0, MAX_BODY);
     return b ? `${b}\n\n---\n${RECOVERED_PR_FOOTER}` : RECOVERED_PR_FOOTER;

@@ -9283,11 +9283,11 @@ function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, lo
 // by the prompt). Uses gh with the resolved token so it works headless. Reports
 // the PR's ACTUAL author login in `openedBy` (null when unknown/not found) —
 // gh returns whatever PR is open for the head branch, which may not be ours.
-function reconcileAgentPr({ workspaceDir, token, branch, provider, timeoutMs = 30_000 }) {
+function reconcileAgentPr({ workspaceDir, token, branch, provider, timeoutMs = 30_000, repo = null }) {
   if (provider && provider !== 'github') return { openedBy: null, found: false, error: `PR reconcile unsupported for provider "${provider}"` };
   const env = ghAuthEnv(token, workspaceDir);
   try {
-    const r = spawnSync('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,isDraft,title,author', '--limit', '1'],
+    const r = spawnSync('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,isDraft,title,author', '--limit', '1', ...(repo ? ['--repo', repo] : [])],
       { cwd: workspaceDir, env, encoding: 'utf8', timeout: Math.max(1, Math.min(30_000, Number(timeoutMs) || 30_000)) });
     if (r.error) return { openedBy: null, found: false, error: `gh not runnable: ${redactToken(r.error.message, token).trim().slice(0, 200)}` };
     if (r.status !== 0) return { openedBy: null, found: false, error: redactToken(r.stderr, token).trim().slice(0, 200) || `gh pr list failed (exit ${r.status ?? 'null'}${r.signal ? `, signal ${r.signal}` : ''})` };
@@ -9317,8 +9317,9 @@ function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = {}) {
 
 // #477: open the recovered-delivery PR with the agent's own title/body (body on stdin,
 // never argv-interpolated into a shell). Ready unless `draft`.
-function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false, timeoutMs = 30_000 }) {
-  const args = ['pr', 'create', '--head', branch, '--title', title, '--body-file', '-'];
+function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false, timeoutMs = 30_000, repo = null }) {
+  // Pinned to the validated job repo: an inherited GH_REPO must never redirect it.
+  const args = ['pr', 'create', '--head', branch, '--title', title, '--body-file', '-', ...(repo ? ['--repo', repo] : [])];
   if (base) args.push('--base', base);
   if (draft) args.push('--draft');
   try {
@@ -11042,14 +11043,15 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
   // envelope + completion note carry only the `pushFailed`/`strandedCommits`
   // recovery signal, not a misleading PR reference.
   if (workingBranch && envelope.task?.allowPr && !out.pushFailed) {
-    out.pr = reconcilePr({ workspaceDir, token, branch: workingBranch, provider: envelope.repository?.provider || 'github' });
+    // Pin to the job's own repository (never an inherited GH_REPO).
+    const jobRepo = githubRepoOfUrl(envelope.repository?.url);
+    out.pr = reconcilePr({ workspaceDir, token, branch: workingBranch, provider: envelope.repository?.provider || 'github', repo: jobRepo });
     // #477: the agent's own `gh pr create` failed (its push had not reached the remote)
     // and this finalize pushed the branch — open the PR with the agent's own title/body
     // (or its commits + final report) instead of leaving a generic recovered-delivery PR.
     const provider = envelope.repository?.provider || 'github';
     // An attempt for ANOTHER repo/head (the broker passes `-R x/y --head z` through) is
     // never replayed onto this job's branch; then only the report can request publication.
-    const jobRepo = githubRepoOfUrl(envelope.repository?.url);
     const attempt = prCreateAttempt && attemptTargetsJob(prCreateAttempt, { branch: workingBranch, jobRepo }) ? prCreateAttempt : null;
     const wantsPr = !!attempt || agentReport?.status === 'opened' || agentReport?.status === 'escalated';
     // The recovery calls share finalization's network deadline (lease safety): skip
@@ -11062,10 +11064,10 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
         const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentReport?.status !== 'escalated' });
         if (content && remaining() > 1000) {
           const base = attempt?.base || effectiveBase || envelope.branch?.base || envelope.repository?.baseRef || null;
-          const opened = (_openPr || openRecoveredPr)({ workspaceDir, token, branch: workingBranch, base, ...content, timeoutMs: netTimeoutMs() });
+          const opened = (_openPr || openRecoveredPr)({ workspaceDir, token, branch: workingBranch, base, ...content, repo: jobRepo, timeoutMs: netTimeoutMs() });
           if (opened?.ok) {
             log.info?.(`git finalize: opened the recovered-delivery PR for '${workingBranch}' from the agent's ${content.source === 'gh-pr-create' ? 'last gh pr create attempt' : 'commits and final report'}${content.draft ? ' (draft)' : ''}${cs}`);
-            out.pr = remaining() > 1000 ? reconcilePr({ workspaceDir, token, branch: workingBranch, provider, timeoutMs: Math.min(30_000, remaining()) }) : null;
+            out.pr = remaining() > 1000 ? reconcilePr({ workspaceDir, token, branch: workingBranch, provider, repo: jobRepo, timeoutMs: Math.min(30_000, remaining()) }) : null;
             if (!out.pr?.found) out.pr = { found: true, url: opened.url || null, openedBy: null };
             out.pr.recovered = content.source;
           } else {

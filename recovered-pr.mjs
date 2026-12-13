@@ -18,6 +18,9 @@ export const RECOVERED_PR_FOOTER = '_Opened by the nano reconcile path: the agen
 const MAX_TITLE = 256;
 const MAX_BODY = 60_000;
 
+// `gh pr create` flags that take a value but are not otherwise interpreted here.
+const OTHER_VALUE_FLAGS = [['-a', '--assignee'], ['-l', '--label'], ['-m', '--milestone'], ['-p', '--project'], ['-r', '--reviewer'], ['-T', '--template'], [null, '--recover']];
+
 function flagValue(argv, i, short, long) {
   const a = argv[i];
   if (a === short || a === long) return i + 1 < argv.length ? { value: argv[i + 1], next: i + 2 } : null;
@@ -110,6 +113,9 @@ export function parsePrCreateAttempt(argv, stdinText = '') {
     if ((m = flagValue(argv, i, '-B', '--base'))) { out.base = m.value; i = m.next; continue; }
     if ((m = flagValue(argv, i, '-H', '--head'))) { out.head = m.value; i = m.next; continue; }
     if ((m = flagValue(argv, i, '-R', '--repo'))) { out.repo = m.value; i = m.next; continue; }
+    // Other value-taking flags: consume their operand so a value like `--label --draft`
+    // is never read as a draft/dry-run flag.
+    if (OTHER_VALUE_FLAGS.some(([sh, lo]) => (m = flagValue(argv, i, sh, lo)))) { i = m.next; continue; }
     let b;
     if ((b = boolFlag(a, '-d', '--draft')) !== null) { out.draft = b; i += 1; continue; }
     if ((b = boolFlag(a, null, '--dry-run')) !== null) { dryRun = b; i += 1; continue; }

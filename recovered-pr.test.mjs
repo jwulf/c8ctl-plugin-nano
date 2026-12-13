@@ -69,3 +69,13 @@ test('#477 review: attempts for another repo or head are never replayed', () => 
   assert.equal(githubRepoOfUrl('git@github.com:o/r.git'), 'o/r');
   assert.equal(githubRepoOfUrl('/tmp/origin'), null);
 });
+
+test('parsePrCreateAttempt consumes other value-taking flags before draft/dry-run (#477 review)', () => {
+  assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '--label', '--dry-run']).title, 'T');
+  assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '-l', '--draft']).draft, false);
+  for (const f of ['-a', '--assignee', '-m', '--milestone', '-p', '--project', '-r', '--reviewer', '-T', '--template', '--recover']) {
+    assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', f, '--draft']).draft, false, f);
+  }
+  assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '--label=x', '--draft']).draft, true);
+  assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '-l', 'x', '--dry-run']), null);
+});

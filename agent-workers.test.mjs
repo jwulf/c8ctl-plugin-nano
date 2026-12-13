@@ -9,6 +9,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, utimesSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
+import { parsePrCreateAttempt, RECOVERED_PR_FOOTER } from './recovered-pr.mjs';
 
 import {
   normalizeTaskEnvelope,
@@ -6145,5 +6146,95 @@ test('runAgentJob (container) #320 forwards only the mounted /nano-agent fence, 
     assert.match(out, /-e NANO_FENCE\b/);
   } finally {
     process.env.PATH = oldPath;
+  }
+});
+
+// Issue #477: a recorded history where the agent's `gh pr create` failed (branch not on
+// the remote) and finalizeGit pushed — the PR is opened with the agent's own title/body.
+test('finalizeGit opens the recovered-delivery PR from the agent\'s failed gh pr create (#477)', { skip: !gitOk }, () => {
+  const { root, origin } = makeOriginRepo();
+  const runDir = mkdtempSync(join(root, 'run-'));
+  try {
+    const envelope = {
+      schemaVersion: 1,
+      repository: { provider: 'github', url: origin, ref: 'main', submodules: false },
+      branch: { base: 'main', create: 'feat/issue-9', push: true },
+      setup: { commands: [], env: {}, secretRefs: [] },
+      task: { allowPr: true },
+    };
+    const prov = provisionRepo({ envelope, token: null, runDir });
+    g(['config', 'user.name', 'agent'], prov.workspaceDir);
+    g(['config', 'user.email', 'agent@example.com'], prov.workspaceDir);
+    writeFileSync(join(prov.workspaceDir, 'x.txt'), 'x\n');
+    g(['add', '.'], prov.workspaceDir);
+    g(['commit', '-q', '-m', 'feat(x): add x\n\nAdds x.\n\nCloses #9\n\nSigned-off-by: agent <agent@example.com>'], prov.workspaceDir);
+    // The recorded broker history: the agent's last attempt failed (exit 1).
+    const prCreateAttempt = { ...parsePrCreateAttempt(['pr', 'create', '--head', 'feat/issue-9', '--title', 'feat(x): add x', '--body-file', '-'], 'Adds x for the thing.\n\nCloses #9'), exitCode: 1 };
+    const opened = [];
+    let lookups = 0;
+    const out = finalizeGit({
+      ...prov, envelope, token: null, prCreateAttempt,
+      agentReport: { status: 'opened', summary: 'Added x' },
+      _reconcilePr: () => (++lookups === 1 ? { found: false, openedBy: null } : { found: true, number: 12, url: 'u', state: 'OPEN', isDraft: false }),
+      _postAttribution: () => null,
+      _openPr: (a) => { opened.push(a); return { ok: true }; },
+    });
+    assert.equal(out.pushed, true);
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].title, 'feat(x): add x');
+    assert.match(opened[0].body, /^Adds x for the thing\.\n\nCloses #9/);
+    assert.ok(opened[0].body.endsWith(RECOVERED_PR_FOOTER));
+    assert.doesNotMatch(opened[0].body, /implement-cell reconcile/);
+    assert.equal(opened[0].draft, false, 'ready for review');
+    assert.equal(opened[0].branch, 'feat/issue-9');
+    assert.equal(opened[0].base, 'main');
+    assert.equal(out.pr.found, true);
+    assert.equal(out.pr.recovered, 'gh-pr-create');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)', { skip: !gitOk }, () => {
+  const { root, origin } = makeOriginRepo();
+  const runDir = mkdtempSync(join(root, 'run-'));
+  try {
+    const envelope = {
+      schemaVersion: 1,
+      repository: { provider: 'github', url: origin, ref: 'main', submodules: false },
+      branch: { base: 'main', create: 'feat/issue-10', push: true },
+      setup: { commands: [], env: {}, secretRefs: [] },
+      task: { allowPr: true },
+    };
+    const prov = provisionRepo({ envelope, token: null, runDir });
+    g(['config', 'user.name', 'agent'], prov.workspaceDir);
+    g(['config', 'user.email', 'agent@example.com'], prov.workspaceDir);
+    writeFileSync(join(prov.workspaceDir, 'y.txt'), 'y\n');
+    g(['add', '.'], prov.workspaceDir);
+    g(['commit', '-q', '-m', 'fix(y): handle y\n\nPart of #10'], prov.workspaceDir);
+    const opened = [];
+    const out = finalizeGit({
+      ...prov, envelope, token: null,
+      agentReport: { status: 'opened', summary: 'Handled y' },
+      _reconcilePr: () => ({ found: false, openedBy: null }),
+      _postAttribution: () => null,
+      _openPr: (a) => { opened.push(a); return { ok: true }; },
+    });
+    assert.equal(opened.length, 1);
+    assert.equal(opened[0].title, 'fix(y): handle y');
+    assert.match(opened[0].body, /Handled y/);
+    assert.match(opened[0].body, /Part of #10/);
+    assert.ok(opened[0].body.endsWith(RECOVERED_PR_FOOTER));
+    assert.equal(opened[0].draft, false);
+    assert.equal(out.pushed, true);
+
+    // An existing PR is never duplicated.
+    const opened2 = [];
+    finalizeGit({ ...prov, envelope, token: null, agentReport: { status: 'opened' },
+      _reconcilePr: () => ({ found: true, number: 1 }), _postAttribution: () => null,
+      _openPr: (a) => { opened2.push(a); return { ok: true }; } });
+    assert.equal(opened2.length, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

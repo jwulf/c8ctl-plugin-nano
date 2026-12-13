@@ -869,6 +869,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
   let closing = false;
   const activePushes = new Set();
   const pushAborts = new Set();
+  let lastPrCreate = null; // #477: the agent's last `gh pr create` attempt (title/body), for a recovered PR
   const secretVals = ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'].map((k) => env?.[k]).filter(Boolean);
   const tag = `[gh-broker] job ${audit.jobKey ?? '-'} (eik ${audit.elementInstanceKey ?? '-'})`;
   const server = createServer((sock) => {
@@ -962,7 +963,18 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       child.stdout.on('data', (d) => send({ t: 'out', d: d.toString('base64') }));
       child.stderr.on('data', (d) => send({ t: 'err', d: d.toString('base64') }));
       child.on('error', (e) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); });
-      child.on('close', (code, signal) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(code ?? (signal ? 128 : 1)); });
+      child.on('close', (code, signal) => {
+        clearTimeout(timer); children.delete(child); mine.delete(child);
+        const exitCode = code ?? (signal ? 128 : 1);
+        if (decision.kind !== 'deny') {
+          let stdinText = '';
+          try { stdinText = req.stdin ? Buffer.from(req.stdin, 'base64').toString('utf8') : ''; } catch { /* none */ }
+          // Raw record only (this file is copied beside the shim, so no extra imports);
+          // the worker parses it with recovered-pr.mjs `parsePrCreateAttempt`.
+          if (argv.includes('pr') && argv.includes('create')) lastPrCreate = { argv: argv.slice(), stdinText, exitCode };
+        }
+        finish(exitCode);
+      });
       child.stdin.on('error', () => {});
       try { child.stdin.end(req.stdin ? Buffer.from(req.stdin, 'base64') : undefined); } catch { /* closed */ }
     };
@@ -986,7 +998,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     if (signal.aborted) close();
     else signal.addEventListener('abort', () => { close(); }, { once: true });
   }
-  return { socketPath, close };
+  return { socketPath, close, lastPrCreate: () => lastPrCreate };
 }
 
 // gh runs from here (never the agent's workspace); every call is pinned with -R.

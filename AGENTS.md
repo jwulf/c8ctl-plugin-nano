@@ -253,6 +253,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (a rejected failJob is logged as an error and retried once with a minimal message).
   `supervisor install`/`start` add the directory holding `gh` to the service/daemon PATH
   (`withGhOnPath`) and warn when gh is not found. Tests: `secret-preflight.test.mjs`.
+- **Recovered-delivery PRs (issue #477, `recovered-pr.mjs`).** The gh broker records the agent's
+  last `gh pr create` (raw argv + stdin; `lastPrCreate()` on the broker handle — `gh-broker.mjs` is
+  copied beside the shim, so it must not import other modules). When `finalizeGit` pushed the branch
+  and no PR exists (and the agent attempted one or reported `opened`/`escalated`), it opens the PR
+  itself (`openRecoveredPr`): title/body from that attempt (`parsePrCreateAttempt`), else the first
+  commit subject + commit bodies + the report `summary`, keeping the commits' closing keyword
+  (`buildRecoveredPrContent`); ready unless the agent asked for a draft or escalated; always ends with
+  `RECOVERED_PR_FOOTER`. Tests: `recovered-pr.test.mjs`, `agent-workers.test.mjs` (#477).
 - **Adopted-worker stdio (issue #459, `worker-stdio.mjs`).** On the ringed log path a
   worker's stdout/stderr are pipes into the daemon that SPAWNED it; an upgrade successor
   only adopts it and cannot inherit those pipe ends. The daemon passes the log path as

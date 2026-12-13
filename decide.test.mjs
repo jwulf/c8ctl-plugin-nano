@@ -157,3 +157,23 @@ test('--auto: a decide worker serves only decision tasks; other workers skip the
   assert.deepEqual(await readDeployedAgentJobTypes(memReader, { protocol: 'decide' }), ['decider:route']);
   assert.deepEqual(await resolveAutoJobTypes({ readerFactory: async () => memReader, protocol: 'pipe', timeoutMs: 0 }), ['senior:plan', 'decider:inert']);
 });
+
+test('runDecideJob strips host GitHub credentials from the harness env (#470)', () => withStub(async ({ dir, stub }) => {
+  const keys = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'NANO_GH_BROKER'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  writeFileSync(stub, `#!/bin/sh\ncat >/dev/null\nenv > "${dir}/env.txt"\necho '{"answers":{},"attempts":1}'\n`);
+  chmodSync(stub, 0o755);
+  try {
+    delete process.env.NANO_GH_BROKER;
+    process.env.GITHUB_TOKEN = 'ghp_decideleak1111111111';
+    process.env.GH_TOKEN = 'ghp_decideleak2222222222';
+    process.env.GITHUB_PAT = 'ghp_decideleak3333333333';
+    const s = await runDecideJob(profile(stub), job(), { envelope, env: { COPY: 'ghp_decideleak1111111111' } });
+    assert.equal(s.kind, 'complete');
+    const env = readFileSync(join(dir, 'env.txt'), 'utf8');
+    assert.doesNotMatch(env, /ghp_decideleak/);
+    assert.doesNotMatch(env, /^(GITHUB_TOKEN|GH_TOKEN|GITHUB_PAT|COPY)=/m);
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}));

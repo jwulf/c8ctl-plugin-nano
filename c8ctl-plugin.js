@@ -12807,12 +12807,23 @@ export async function runDecideJob(profile, job, opts = {}) {
     logger?.warn(`${logPrefix} decision input invalid — ${req.error}`);
     return { kind: 'fail', fail: { errorMessage: req.error.slice(0, 2000), retries: 0 } };
   }
+  // #470: decide harnesses are host harnesses too — strip credential env and
+  // refuse to spawn if a credential value still leaks.
+  const decideEnv = { ...process.env, ...env, ...baseAgentEnv(profile, job) };
+  const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled() });
+  const credValues = stripNames.length ? credentialValuesFor(stripNames) : [];
+  scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
+  const leak = credentialSentinel(decideEnv, credValues);
+  if (leak) {
+    logger?.warn(`${logPrefix} ${leak}`);
+    return { kind: 'fail', fail: { errorMessage: leak, retries: 0 } };
+  }
   const started = Date.now();
   const run = await spawnCaptureOneShot({
     command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
     shell: true,
     detached: process.platform !== 'win32',
-    env: { ...process.env, ...env, ...baseAgentEnv(profile, job) },
+    env: decideEnv,
     stdinData: req.input,
     timeoutMs,
     idleTimeoutMs,
@@ -18855,8 +18866,11 @@ function formatSupervisorStatus(status) {
   lines.push(...formatSupervisorDrainLines(workers));
   lines.push(...formatSupervisorLogsLines(status));
   // #470: is the host GitHub credential kept out of agent harness env?
-  const iso = status?.credentialIsolation ?? credentialIsolationStatus();
-  lines.push(`Credential isolation: ${iso.effective ? 'effective' : 'NOT effective'} — ${iso.reason}`);
+  // Computed in the daemon (the env workers inherit); an older daemon that
+  // doesn't report it is shown as unknown rather than guessed from this shell.
+  const iso = status?.credentialIsolation;
+  if (iso && typeof iso.effective === 'boolean') lines.push(`Credential isolation: ${iso.effective ? 'effective' : 'NOT effective'} — ${String(iso.reason ?? '')}`);
+  else lines.push('Credential isolation: unknown — supervisor daemon did not report it (restart it on this version)');
   return lines.join('\n');
 }
 
@@ -21334,6 +21348,9 @@ async function runSupervisorDaemon() {
     // i.e. a `supervisor reload` would adopt new worker code (and a daemon
     // restart new supervisor code). Best-effort; falls back to the daemon's own.
     pluginVersion: (() => { try { return pluginPackage().version; } catch { return daemonVersion; } })(),
+    // #470: credential isolation as the WORKERS see it — computed from the
+    // daemon env they inherit, not the env of the CLI rendering the status.
+    credentialIsolation: credentialIsolationStatus(),
     // Live rolling-reload progress so `supervisor status` (and the attach
     // view) show a roll that was detached or started by someone else.
     // `inProgress` is the latch; `current` is the worker being drained

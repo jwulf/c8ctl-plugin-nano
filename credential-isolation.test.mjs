@@ -61,4 +61,7 @@ test('credentialIsolationStatus + supervisor status line', () => {
   assert.equal(credentialIsolationStatus({}, 'win32').effective, false);
   const text = formatSupervisorStatus({ daemon: { pid: 1 }, workers: [{ id: 'a', state: 'running', startedAtMs: Date.now(), uptimeMs: 0, activity: null, restarts: 0 }], credentialIsolation: { effective: false, reason: 'r' } });
   assert.match(text, /Credential isolation: NOT effective — r/);
+  // No daemon-reported value: never guess from the CLI's own env.
+  const old = formatSupervisorStatus({ daemon: { pid: 1 }, workers: [{ id: 'a', state: 'running', startedAtMs: Date.now(), uptimeMs: 0, activity: null, restarts: 0 }] });
+  assert.match(old, /Credential isolation: unknown/);
 });

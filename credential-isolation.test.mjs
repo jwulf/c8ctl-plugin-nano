@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus } from './c8ctl-plugin.js';
+import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus, credentialValuesFor } from './c8ctl-plugin.js';
 import { brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, findSecretLeaks, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation } from './gh-broker.mjs';
 
 const FAKE = 'gho_FAKEtoken470abcdefghijklmnop';
@@ -95,4 +95,15 @@ test('collectCredentialValues + fleetCredentialIsolation (#470 review)', () => {
   assert.match(formatSupervisorStatus({ daemon: { pid: 1 }, workers: [{ id: 'w1', state: 'running', startedAtMs: Date.now(), uptimeMs: 0, activity: null, restarts: 0 }], credentialIsolation: f }), /Credential isolation: unknown — worker\(s\) w1/);
   const off = { effective: false, reason: 'off' };
   assert.equal(fleetCredentialIsolation(off, ['w1']), off);
+});
+
+test('credentialValuesFor reads the active custom secrets file (file:<path>), not only the default', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cred-file-'));
+  try {
+    const f = join(dir, 'custom.env');
+    writeFileSync(f, `GITHUB_TOKEN=${FAKE}\nCOPY=${FAKE}\n`, { mode: 0o600 });
+    assert.ok(!credentialValuesFor(['GITHUB_TOKEN'], { env: {} }).includes(FAKE));
+    assert.ok(credentialValuesFor(['GITHUB_TOKEN'], { env: {}, secretsFile: f }).includes(FAKE));
+    assert.ok(credentialValuesFor(['GITHUB_TOKEN'], { env: {}, secretsFile: [f, null] }).includes(FAKE));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

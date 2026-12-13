@@ -7089,12 +7089,19 @@ function sanitizeJobErrorMessage(msg, max = JOB_ERROR_MESSAGE_MAX) {
 // sanitized/bounded message; if the engine REJECTS that failJob, logs an error
 // and retries once with a minimal fallback message (same retries — a yield), and
 // if that is rejected too, logs an error naming the job as stuck until timeout.
-async function failProvisioningJob(settleJob, { errorMessage, retries, retryBackOff } = {}, { logger = getLogger(), label = 'job' } = {}) {
+async function failProvisioningJob(settleJob, { errorMessage, retries, retryBackOff } = {}, { logger = getLogger(), label = 'job', signal } = {}) {
   const opts = { errorMessage: sanitizeJobErrorMessage(errorMessage), retries };
   if (retryBackOff != null) opts.retryBackOff = retryBackOff;
   try {
     return await settleJob.fail(opts);
   } catch (err) {
+    // An activation aborted (stop --force) while the first failJob was pending
+    // must NOT submit the fallback: its decremented retries could incident a
+    // last-retry job instead of leaving it for the stop path's yield.
+    if (signal?.aborted) {
+      logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) after the activation was aborted — not retrying`);
+      return undefined;
+    }
     logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) — retrying with a minimal message`);
     try {
       const fb = { errorMessage: 'provisioning failed (see worker log)', retries };
@@ -16138,7 +16145,7 @@ async function workAgent(req, flags, ctx) {
           const retries = Math.max(0, (Number(job.retries) || 1) - 1);
           const msg = err instanceof ProvisionError ? err.message : `prompt resource fetch failed: ${err.message}`;
           logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
-          return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}` });
+          return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
         }
 
         // Assemble + normalize the task envelope from headers (defaults) and
@@ -16168,7 +16175,7 @@ async function workAgent(req, flags, ctx) {
           logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
           // #467: stop leasing until the secret resolves again (preflight).
           if (typeof onMissingSecrets === 'function') { try { onMissingSecrets(missing, missing.filter((n) => !ghFallback.includes(n))); } catch { /* best effort */ } }
-          return failProvisioningJob(settleJob, { errorMessage: msg, retries }, { logger, label: `[${jobType}] job ${job.jobKey}` });
+          return failProvisioningJob(settleJob, { errorMessage: msg, retries }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
         }
 
         // #130: per-task liveness overrides. Precedence: envelope override →
@@ -16443,7 +16450,7 @@ async function workAgent(req, flags, ctx) {
               : 'repository.url is missing';
             const msg = `incomplete repository envelope — ${why}; refusing to run in the launch/temp cwd (likely an orchestrator bug emitting a half-specified repository block)`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}` });
+            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
 
@@ -16547,7 +16554,7 @@ async function workAgent(req, flags, ctx) {
             // by gitErrorDetail is multiline) so continuation lines can't split this
             // correlated record; the settlement error below keeps the full detail.
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned (${aiCorr}) — ${oneLineLog(msg)}; retries left ${retries}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}` });
+            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         } else if (!isContainer) {
           // Repo-less host job (issue #129, hardening 1): nothing is provisioned,
@@ -16573,7 +16580,7 @@ async function workAgent(req, flags, ctx) {
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}` });
+            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
 
@@ -24229,10 +24236,17 @@ function ghPathNotice({ ghPath, addedDir }, env = process.env) {
 }
 
 const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME'];
+const SUPERVISOR_SERVICE_PREFLIGHT_KEYS = ['NANO_SECRET_PREFLIGHT', 'NANO_SECRET_PREFLIGHT_REQUIRE'];
+const keepServiceEnvEntry = ([k, v]) => v != null && (v !== '' || k === 'NANO_SECRET_PREFLIGHT_REQUIRE');
 function supervisorServiceEnv(env = process.env) {
   const out = {};
   for (const k of SUPERVISOR_SERVICE_ENV_KEYS) {
     if (env[k] != null && env[k] !== '') out[k] = String(env[k]);
+  }
+  // #467: non-secret preflight controls. REQUIRE keeps an explicitly EMPTY value
+  // (empty = only secrets a job reported missing), so the serializers keep it too.
+  for (const k of SUPERVISOR_SERVICE_PREFLIGHT_KEYS) {
+    if (env[k] != null) out[k] = String(env[k]);
   }
   // Pin the entry point so the daemon can spawn `work` children even if argv[1]
   // differs under launchd/systemd.
@@ -24253,7 +24267,7 @@ function buildLaunchAgentPlist({ label, exec, entry, env = {}, stdoutPath, stder
   const args = [exec, entry, 'nano', 'supervisor', SUPERVISOR_SERVICE_VERB];
   const argXml = args.map((a) => `    <string>${xmlEscape(a)}</string>`).join('\n');
   const envXml = Object.entries(env)
-    .filter(([, v]) => v != null && v !== '')
+    .filter(keepServiceEnvEntry)
     .map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(String(v))}</string>`)
     .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -24332,7 +24346,7 @@ function systemdEnvLine(k, v) {
 function buildSystemdUserUnit({ exec, entry, env = {} }) {
   const cmd = `${systemdQuoteExecArg(exec)} ${systemdQuoteExecArg(entry)} nano supervisor ${SUPERVISOR_SERVICE_VERB}`;
   const envLines = Object.entries(env)
-    .filter(([, v]) => v != null && v !== '')
+    .filter(keepServiceEnvEntry)
     .map(([k, v]) => systemdEnvLine(k, v))
     .join('\n');
   return `[Unit]

@@ -55,7 +55,7 @@ function boolFlag(a, short, long) {
  */
 export function attemptTargetsJob(attempt, { branch, jobRepo = null } = {}) {
   if (!attempt) return false;
-  const norm = (r) => String(r || '').trim().replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase();
+  const norm = normRepoSpec;
   for (const r of [attempt.repo, attempt.resolvedRepo]) {
     if (r == null || r === '') continue;
     if (!jobRepo || norm(r) !== norm(jobRepo)) return false;
@@ -75,10 +75,71 @@ export function attemptTargetsJob(attempt, { branch, jobRepo = null } = {}) {
   return true;
 }
 
-/** `owner/name` of a github.com repository URL (https or ssh), else null. */
+// Default ports per scheme, dropped when normalising (`github.com:443` == `github.com`).
+const DEFAULT_PORTS = { https: '443', http: '80', ssh: '22', git: '9418' };
+// Hosts that serve github.com repositories (ssh.github.com is GitHub's SSH-over-443 endpoint).
+const GITHUB_HOSTS = new Set(['github.com', 'www.github.com', 'ssh.github.com']);
+
+/**
+ * `owner/name` of a github.com repository URL (https or ssh, any host case, with or
+ * without an explicit port), else null. A port is accepted only when it is the
+ * scheme's default (or 443 for ssh.github.com); any other port is not github.com.
+ */
 export function githubRepoOfUrl(url) {
-  const m = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url || '').trim());
+  const raw = String(url || '').trim();
+  let host; let port = ''; let path; let scheme;
+  const u = /^([a-z][a-z0-9+.-]*):\/\/(?:[^@/]+@)?([^/:]+)(?::(\d*))?(\/.*)$/i.exec(raw);
+  if (u) {
+    [, scheme, host, port = '', path] = u;
+    scheme = scheme.toLowerCase();
+    if (scheme === 'git+ssh' || scheme === 'ssh+git') scheme = 'ssh';
+    if (!(scheme in DEFAULT_PORTS)) return null;
+  } else {
+    const scp = /^(?:[^@/:]+@)?([^/:]+):(?!\/\/)(.+)$/.exec(raw);
+    if (!scp) return null;
+    scheme = 'ssh'; host = scp[1]; path = `/${scp[2]}`;
+  }
+  host = host.toLowerCase().replace(/\.$/, '');
+  if (!GITHUB_HOSTS.has(host)) return null;
+  if (port !== '' && port !== DEFAULT_PORTS[scheme] && !(host === 'ssh.github.com' && port === '443')) return null;
+  const m = /^\/+([^/\s]+)\/([^/\s]+?)(?:\.git)?\/*$/i.exec(path);
   return m ? `${m[1]}/${m[2]}` : null;
+}
+
+/** Normalise a repo spec (`owner/name`, `host/owner/name` or a URL) to lowercase `owner/name`. */
+function normRepoSpec(r) {
+  const s = String(r || '').trim();
+  const fromUrl = githubRepoOfUrl(s);
+  if (fromUrl) return fromUrl.toLowerCase();
+  const hp = /^([^/\s]+?)(?::(\d+))?\/([^/\s]+)\/([^/\s]+?)(?:\.git)?\/*$/i.exec(s);
+  if (hp && /\./.test(hp[1])) {
+    const host = hp[1].toLowerCase();
+    if (!GITHUB_HOSTS.has(host) || (hp[2] && hp[2] !== '443')) return `\u0000foreign:${s.toLowerCase()}`;
+    return `${hp[3]}/${hp[4]}`.toLowerCase();
+  }
+  return s.replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase();
+}
+
+// Issue-linking lines that must survive truncation of a long body.
+const REF_LINE_RE = /^\s*(?:(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b|part of\b|follow[- ]?up\b|refs?\b)[^\n]*#\d+/i;
+
+/**
+ * Truncate `body` to at most `max` chars, but never drop an issue-linking line
+ * (Closes / Fixes / Resolves / Part of / Follow-up / Refs …): the head is cut and
+ * every such line from the cut-off tail is re-appended after a truncation marker.
+ */
+export function truncateKeepingRefs(body, max = MAX_BODY) {
+  const s = String(body || '');
+  if (s.length <= max) return s;
+  const marker = '\n\n…(truncated)\n\n';
+  const lines = s.split(/\r?\n/);
+  const refIdx = lines.map((l, i) => (REF_LINE_RE.test(l) ? i : -1)).filter((i) => i >= 0);
+  // Budget the head so head + marker + every ref line fits; refs are kept even past `max`.
+  const budget = Math.max(0, max - marker.length - refIdx.reduce((n, i) => n + lines[i].trim().length + 1, 0));
+  let kept = 0; let pos = 0;
+  for (const l of lines) { if (pos + l.length > budget) break; pos += l.length + 1; kept++; }
+  const tail = refIdx.filter((i) => i >= kept).map((i) => lines[i].trim()).join('\n');
+  return `${lines.slice(0, kept).join('\n').trimEnd()}${marker}${tail}`.trim();
 }
 
 /**
@@ -166,7 +227,7 @@ export function agentSucceeded(report, { harnessOk = true } = {}) {
  */
 export function buildRecoveredPrContent({ attempt = null, commits = [], report = null, succeeded = false } = {}) {
   const withFooter = (body) => {
-    const b = String(body || '').trim().slice(0, MAX_BODY);
+    const b = truncateKeepingRefs(String(body || '').trim(), MAX_BODY);
     return b ? `${b}\n\n---\n${RECOVERED_PR_FOOTER}` : RECOVERED_PR_FOOTER;
   };
   const escalated = report && typeof report === 'object' && report.status === 'escalated';

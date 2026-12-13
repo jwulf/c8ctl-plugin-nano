@@ -106,3 +106,32 @@ test('#477 review: a recovered PR stays draft unless the agent succeeded', () =>
   const ok = { status: 'opened' };
   assert.equal(buildRecoveredPrContent({ attempt: { title: 't' }, report: ok, succeeded: agentSucceeded(ok) }).draft, false);
 });
+
+test('#477: a long recovered PR body keeps every issue-linking line', () => {
+  const filler = Array.from({ length: 4000 }, (_, i) => `line ${i} ${'x'.repeat(30)}`).join('\n');
+  const body = `Closes #1\n${filler}\nFixes #2\nPart of #3\nFollow-up: #4\nFollow-up #5\nResolves o/r#6`;
+  const c = buildRecoveredPrContent({ attempt: { title: 't', body }, succeeded: true });
+  for (const ref of ['Closes #1', 'Fixes #2', 'Part of #3', 'Follow-up: #4', 'Follow-up #5', 'Resolves o/r#6']) {
+    assert.ok(c.body.includes(ref), ref);
+  }
+  assert.ok(c.body.includes('…(truncated)'));
+  assert.ok(c.body.length < 60_000 + RECOVERED_PR_FOOTER.length + 10);
+  const commitsC = buildRecoveredPrContent({ commits: [{ subject: 's', body }], succeeded: true });
+  assert.ok(commitsC.body.includes('Follow-up #5') && commitsC.body.includes('Closes #1'));
+});
+
+test('#477: repository URLs with explicit ports normalise host and port', () => {
+  assert.equal(githubRepoOfUrl('https://GitHub.com:443/o/r.git'), 'o/r');
+  assert.equal(githubRepoOfUrl('ssh://git@github.com:22/o/r.git'), 'o/r');
+  assert.equal(githubRepoOfUrl('ssh://git@ssh.github.com:443/o/r.git'), 'o/r');
+  assert.equal(githubRepoOfUrl('https://user@github.com:443/o/r/'), 'o/r');
+  assert.equal(githubRepoOfUrl('https://github.com:8443/o/r.git'), null);
+  assert.equal(githubRepoOfUrl('https://evil.com/o/r.git'), null);
+  const a = (...x) => parsePrCreateAttempt(['pr', 'create', '-t', 'T', ...x]);
+  const job = { branch: 'feat/x', jobRepo: githubRepoOfUrl('https://github.com:443/o/r.git') };
+  assert.equal(attemptTargetsJob({ ...a(), resolvedRepo: 'https://github.com:443/O/R.git' }, job), true);
+  assert.equal(attemptTargetsJob(a('-R', 'github.com:443/o/r'), job), true);
+  assert.equal(attemptTargetsJob(a('-R', 'GITHUB.COM/o/r'), job), true);
+  assert.equal(attemptTargetsJob(a('-R', 'github.com:8443/o/r'), job), false);
+  assert.equal(attemptTargetsJob(a('-R', 'ghe.example.com/o/r'), job), false);
+});

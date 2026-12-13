@@ -1713,3 +1713,14 @@ test('an async adopt whose generation still matches commits normally (fence no-o
   assert.equal(ghAuthTokenInfo().fingerprint, ghTokenFingerprint('gho_solo'));
   invalidateGhAuthToken();
 });
+
+test('#470 review: credentialValuesFor includes the primed gh token cache with no repoToken', async () => {
+  const { credentialValuesFor, primedGhAuthTokenValue } = await import('./c8ctl-plugin.js');
+  invalidateGhAuthToken();
+  assert.equal(primedGhAuthTokenValue(), null);
+  refreshGhAuthToken({ force: true, run: ghStub({ token: 'gho_primed_cache_tok', calls: [] }), scopesProbe: () => 'repo' });
+  assert.equal(primedGhAuthTokenValue(), 'gho_primed_cache_tok');
+  const vals = credentialValuesFor([], { env: {}, repoToken: null });
+  assert.ok(vals.includes('gho_primed_cache_tok'));
+  invalidateGhAuthToken();
+});

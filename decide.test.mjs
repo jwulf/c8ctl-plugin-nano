@@ -157,3 +157,62 @@ test('--auto: a decide worker serves only decision tasks; other workers skip the
   assert.deepEqual(await readDeployedAgentJobTypes(memReader, { protocol: 'decide' }), ['decider:route']);
   assert.deepEqual(await resolveAutoJobTypes({ readerFactory: async () => memReader, protocol: 'pipe', timeoutMs: 0 }), ['senior:plan', 'decider:inert']);
 });
+
+test('runDecideJob strips host GitHub credentials from the harness env (#470)', () => withStub(async ({ dir, stub }) => {
+  const keys = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'NANO_GH_BROKER'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  writeFileSync(stub, `#!/bin/sh\ncat >/dev/null\nenv > "${dir}/env.txt"\necho '{"answers":{},"attempts":1}'\n`);
+  chmodSync(stub, 0o755);
+  try {
+    delete process.env.NANO_GH_BROKER;
+    process.env.GITHUB_TOKEN = 'ghp_decideleak1111111111';
+    process.env.GH_TOKEN = 'ghp_decideleak2222222222';
+    process.env.GITHUB_PAT = 'ghp_decideleak3333333333';
+    const s = await runDecideJob(profile(stub), job(), { envelope, env: { COPY: 'ghp_decideleak1111111111' } });
+    assert.equal(s.kind, 'complete');
+    const env = readFileSync(join(dir, 'env.txt'), 'utf8');
+    assert.doesNotMatch(env, /ghp_decideleak/);
+    assert.doesNotMatch(env, /^(GITHUB_TOKEN|GH_TOKEN|GITHUB_PAT|COPY)=/m);
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}));
+
+test('runDecideJob strips a custom authRef and credentials supplied only via env/profile (#470 review)', () => withStub(async ({ dir, stub }) => {
+  const keys = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'NANO_GH_BROKER', 'MY_REPO_TOKEN'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  writeFileSync(stub, `#!/bin/sh\ncat >/dev/null\nenv > "${dir}/env.txt"\necho '{"answers":{},"attempts":1}'\n`);
+  chmodSync(stub, 0o755);
+  try {
+    for (const k of keys) delete process.env[k];
+    const env2 = { ...envelope, repository: { provider: 'github', url: 'https://github.com/o/r.git', authRef: 'MY_REPO_TOKEN' } };
+    const p = { ...profile(stub), env: { GH_PAT: 'ghp_profileleak77777777', ALIAS2: 'ghp_profileleak77777777' } };
+    const s = await runDecideJob(p, job(), { envelope: env2, env: { MY_REPO_TOKEN: 'ghp_customref55555555', GITHUB_PAT: 'ghp_envonly66666666', COPY: 'ghp_envonly66666666' } });
+    assert.equal(s.kind, 'complete');
+    const out = readFileSync(join(dir, 'env.txt'), 'utf8');
+    assert.doesNotMatch(out, /ghp_(customref|envonly|profileleak)/);
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}));
+
+test('runDecideJob: an overridden work-env credential aliased elsewhere is still scrubbed (#470 review r3)', () => withStub(async ({ dir, stub }) => {
+  const keys = ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'NANO_GH_BROKER'];
+  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  writeFileSync(stub, `#!/bin/sh\ncat >/dev/null\nenv > "${dir}/env.txt"\necho '{"answers":{},"attempts":1}'\n`);
+  chmodSync(stub, 0o755);
+  try {
+    for (const k of keys) delete process.env[k];
+    // work --env GITHUB_PAT=A --env COPY=A, then setup.env GITHUB_PAT=B: the merged env only shows B.
+    const s = await runDecideJob(profile(stub), job(), {
+      envelope,
+      credentialEnvLayers: [{ GITHUB_PAT: 'ghp_workvalueAAAAAAAA', COPY: 'ghp_workvalueAAAAAAAA' }, { GITHUB_PAT: 'ghp_setupvalueBBBBBBB' }],
+      env: { GITHUB_PAT: 'ghp_setupvalueBBBBBBB', COPY: 'ghp_workvalueAAAAAAAA' },
+    });
+    assert.equal(s.kind, 'complete');
+    const out = readFileSync(join(dir, 'env.txt'), 'utf8');
+    assert.doesNotMatch(out, /ghp_(workvalue|setupvalue)/);
+  } finally {
+    for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
+  }
+}));

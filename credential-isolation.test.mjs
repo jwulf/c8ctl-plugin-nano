@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus, credentialValuesFor, readSecretsFileMaps } from './c8ctl-plugin.js';
+import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus, credentialValuesFor, readSecretsFileMaps, activationSecretCredValues } from './c8ctl-plugin.js';
 import { brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, findSecretLeaks, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation } from './gh-broker.mjs';
 
 const FAKE = 'gho_FAKEtoken470abcdefghijklmnop';
@@ -145,4 +145,17 @@ test('credentialValuesFor retains activation-time values across token rotation (
   const vals = credentialValuesFor(['GITHUB_TOKEN'], { env: {}, resolved: { GITHUB_TOKEN: B }, repoToken: B, extraValues: [A] });
   assert.ok(vals.includes(A) && vals.includes(B));
   assert.ok(!credentialValuesFor(['GITHUB_TOKEN'], { env: {}, resolved: { GITHUB_TOKEN: B }, repoToken: B }).includes(A));
+});
+
+test('activationSecretCredValues snapshots only GitHub credential secrets, not model keys (#470)', () => {
+  const resolved = { GITHUB_TOKEN: 'ghp_x', OPENAI_API_KEY: 'sk-model', MY_REPO_PAT: 'pat-y' };
+  assert.deepEqual(activationSecretCredValues(resolved, { repository: { provider: 'github' } }), ['ghp_x']);
+  const withRef = activationSecretCredValues(resolved, { repository: { provider: 'github', authRef: 'MY_REPO_PAT' } });
+  assert.ok(withRef.includes('pat-y'));
+  assert.ok(!withRef.includes('sk-model'));
+  const env = { OPENAI_API_KEY: 'sk-model', GITHUB_TOKEN: 'ghp_x' };
+  const stripNames = brokerTokenStripNames({ brokerActive: true, env: {} });
+  scrubCredentialEnv(env, { stripNames, secretValues: credentialValuesFor(stripNames, { env: {}, extraValues: activationSecretCredValues(resolved, {}) }) });
+  assert.equal(env.OPENAI_API_KEY, 'sk-model');
+  assert.equal(env.GITHUB_TOKEN, undefined);
 });

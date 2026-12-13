@@ -8280,6 +8280,14 @@ function normalizeAuthRef(authRef) {
 // authRef uses its own name; the default github credential uses GITHUB_TOKEN.
 // Returns null when no credential is forwarded (a non-github provider with no
 // custom ref, or a blank/invalid authRef).
+/** #470: resolved secrets that are GitHub credentials (token names + authRef) — never other secretRefs. */
+export function activationSecretCredValues(resolved, envelope) {
+  const names = brokerTokenStripNames({ brokerActive: true, authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }), env: {} });
+  const out = [];
+  for (const n of names) { const v = resolved?.[n]; if (typeof v === 'string' && v) out.push(v); }
+  return out;
+}
+
 function ghCredentialEnvName({ provider, authRef }) {
   const prov = provider || 'github';
   const ref = normalizeAuthRef(authRef);
@@ -15988,7 +15996,9 @@ async function workAgent(req, flags, ctx) {
         const activationCredValues = [primedGhAuthTokenValue()].filter(Boolean);
         const { resolved, missing, names } = await resolveJobSecrets(jobSecretResolver, envelope);
         // #470 review: retain activation-time credentials across later rotation.
-        for (const v of [primedGhAuthTokenValue(), ...Object.values(resolved)]) if (typeof v === 'string' && v) activationCredValues.push(v);
+        // Only the GitHub credential names + authRef: other secretRefs (e.g. a
+        // model API key) must survive the scrub.
+        for (const v of [primedGhAuthTokenValue(), ...activationSecretCredValues(resolved, envelope)]) if (typeof v === 'string' && v) activationCredValues.push(v);
         // #222: recheck after the awaited secret resolution (stage: secrets) —
         // resolveJobSecrets AWAITS the gh-cache-miss forced refresh, so a
         // force-stop / lease loss can win DURING that await. Gate BEFORE the

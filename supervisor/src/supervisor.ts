@@ -118,6 +118,13 @@ export interface SupervisorDeps {
    * whole long-poll window. Best-effort — never fails the loop.
    */
   readonly onFirstActivation?: Effect.Effect<void>;
+  /**
+   * Issue #467: admission check run before EVERY activation poll/retry. `false`
+   * ends the current activation round with an empty batch (no activateJobs). The
+   * plugin wires the secret preflight's synchronous pre-activation check here.
+   * The drain/quiesce latch is checked independently. Default: always admit.
+   */
+  readonly admitPoll?: Effect.Effect<boolean>;
 }
 
 export interface Supervisor {
@@ -206,6 +213,11 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     // activation loop, so both are swallowed. `getAndSet` is the atomic one-shot
     // gate: the first caller sees `false` and fires; every later caller sees `true`
     // and no-ops.
+    const admit: Effect.Effect<boolean> = deps.admitPoll ?? Effect.succeed(true);
+    const mayPoll: Effect.Effect<boolean> = deps.registry.quiescing.pipe(
+      Effect.flatMap((q) => (q ? Effect.succeed(false) : admit)),
+      Effect.catchCause(() => Effect.succeed(true)),
+    );
     const fireReadinessOnce: Effect.Effect<void> = deps.onFirstActivation
       ? Ref.getAndSet(readinessFiredRef, true).pipe(
           Effect.flatMap((already) =>
@@ -321,6 +333,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
             return activateWinner(deps.engine, targets, cfg.activation, (type, err, retryInMs) =>
               logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
               fireReadinessOnce,
+              mayPoll,
             ).pipe(
               Effect.flatMap((winners) => dispatchBatch(winners)),
               Effect.catch((err) =>

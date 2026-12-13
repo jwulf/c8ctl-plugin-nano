@@ -117,7 +117,8 @@ test('supervisorServiceEnv: curated allowlist, never the whole environment', () 
     PATH: '/usr/bin', HOME: '/home/me', C8CTL_NANO_HOME: '/state',
     AWS_SECRET_ACCESS_KEY: 'shh', GITHUB_TOKEN: 'ghp_x', SSH_AUTH_SOCK: '/tmp/agent',
   });
-  assert.equal(env.PATH, '/usr/bin');
+  // #467: the gh install dir may be appended (host-dependent), never replacing PATH.
+  assert.equal(env.PATH.split(':')[0], '/usr/bin');
   assert.equal(env.HOME, '/home/me');
   assert.equal(env.C8CTL_NANO_HOME, '/state');
   // Secrets / short-lived session vars must NOT be persisted into the service.

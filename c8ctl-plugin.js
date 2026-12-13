@@ -99,6 +99,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
 import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
+import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
@@ -2600,7 +2601,19 @@ export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
   return lines;
 }
 
-async function statusCluster(req) {
+// #467 review: report blocked workers on EVERY status path (managed, external,
+// remote-engine/no-cluster) — the supervisor runs independently of the cluster.
+async function statusCluster(req, { blockedLines = supervisorBlockedStatusLines } = {}) {
+  try {
+    return await statusClusterBody(req);
+  } finally {
+    let lines = [];
+    try { lines = await blockedLines(); } catch { lines = []; }
+    for (const line of lines) console.log(line);
+  }
+}
+
+async function statusClusterBody(req) {
   try { printUnmanagedBuildCaches(); } catch { /* best effort */ }
   const state = readState();
 
@@ -6462,6 +6475,9 @@ async function createSupervisorDeps(opts = {}) {
     // `onFirstActivation` Effect. Used as the rolling-reload readiness handshake
     // (#253): stamping readiness only when the runtime is actually serving.
     onFirstActivation,
+    // #467: plain JS `() => boolean` admission check run before every activation
+    // poll/retry (the secret preflight); lifted into the runtime's `admitPoll`.
+    admitPoll,
   } = opts;
   if (!runner || typeof runner.run !== 'function') {
     throw new TypeError('createSupervisorDeps: `runner` must be a raw job runner `{ run(job): Promise<void> }`');
@@ -6525,6 +6541,8 @@ async function createSupervisorDeps(opts = {}) {
     // the same "monolith supplies plain JS, TS lifts it" seam as the other ports.
     onFirstActivation:
       typeof onFirstActivation === 'function' ? rt.Effect.sync(onFirstActivation) : undefined,
+    admitPoll:
+      typeof admitPoll === 'function' ? rt.Effect.sync(() => { try { return admitPoll() !== false; } catch { return true; } }) : undefined,
   });
 
   // The `settle` seam (issue #156, escalation answer (a)): the runner settles a
@@ -7011,7 +7029,7 @@ function makeSecretResolver(kind, { logger = null } = {}) {
 // Build an actionable missing-secret diagnostic message (issue #266). When
 // GITHUB_TOKEN is missing, explains why (env empty, secrets file absent/missing
 // key, and gh CLI keyring unavailable/expired) and gives a one-line fix.
-function formatMissingSecretsMessage(missing, resolver) {
+function formatMissingSecretsMessage(missing, resolver, { ghAuthReason = null } = {}) {
   const base = `missing secret(s): ${missing.join(', ')} (resolver: ${resolver.kind})`;
   if (!missing.includes('GITHUB_TOKEN')) return base;
   const secretsPath = resolver.filePath || defaultSecretsFilePath();
@@ -7020,8 +7038,80 @@ function formatMissingSecretsMessage(missing, resolver) {
   const causes = [];
   if (resolver.kind === 'host' && envEmpty) causes.push('GITHUB_TOKEN env unset');
   causes.push(fileExists ? `${secretsPath} has no GITHUB_TOKEN` : `${secretsPath} not found`);
-  causes.push('gh auth token unavailable/keyring locked');
-  return `${base} — ${causes.join('; ')}. Fix: \`c8ctl nano supervisor secret set GITHUB_TOKEN\` (or place GITHUB_TOKEN=<pat> in ${secretsPath}, chmod 600).`;
+  causes.push(ghAuthReason || ghAuthLastReadFailure || 'gh auth token returned no token');
+  return sanitizeJobErrorMessage(`${base} — ${causes.join('; ')}. Fix: run gh auth login as the worker's user (and make sure gh is on the supervisor's PATH: re-run c8ctl nano supervisor install from a login shell), or c8ctl nano supervisor secret set GITHUB_TOKEN, or put GITHUB_TOKEN=YOUR_PAT in ${secretsPath} (chmod 600).`);
+}
+
+// Issue #467: resolve the secrets a worker needs BEFORE leasing. GITHUB_TOKEN
+// falls back to `gh auth token` (a forced async read — off the job path) like
+// resolveJobSecrets. Returns { missing, reason } with a plain-words reason.
+// `strict` (a Set) names secrets a job needs from env/secrets file ONLY (an
+// explicit secretRef / authRef): they never take the gh fallback (#467 review).
+async function checkWorkerSecrets(resolver, names, { refreshGh = () => refreshGhAuthTokenAsync({ force: true }), strict = new Set() } = {}) {
+  const missing = [];
+  let reason = '';
+  for (const name of names) {
+    if (resolver.resolve(name) !== undefined) continue;
+    if (name === 'GITHUB_TOKEN' && !strict.has(name)) {
+      let tok = null;
+      try { tok = (await refreshGh())?.token || null; } catch { tok = null; }
+      if (tok) continue;
+      reason = ghAuthLastReadFailure || 'gh auth token returned no token';
+    }
+    missing.push(name);
+  }
+  return { missing, reason };
+}
+
+// Issue #467: the synchronous pre-activation counterpart of checkWorkerSecrets —
+// resolver (env/secrets file) plus the CACHED gh token only (never a gh spawn on
+// the activation path). Returns the missing names.
+function quickCheckWorkerSecrets(resolver, names, { cachedGhToken = () => (ghAuthTokenCache === GH_AUTH_TOKEN_UNSET ? null : ghAuthTokenCache?.token || null), strict = new Set() } = {}) {
+  const missing = [];
+  for (const name of names) {
+    if (resolver.resolve(name) !== undefined) continue;
+    if (name === 'GITHUB_TOKEN' && !strict.has(name) && cachedGhToken()) continue;
+    missing.push(name);
+  }
+  return missing;
+}
+
+// Issue #467: engine errorMessages must be short plain text — no angle brackets
+// (a `<pat>` placeholder was observed alongside a rejected failJob) and bounded.
+const JOB_ERROR_MESSAGE_MAX = 500;
+function sanitizeJobErrorMessage(msg, max = JOB_ERROR_MESSAGE_MAX) {
+  let s = String(msg ?? '').replace(/[<>]/g, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
+  if (s.length > max) s = `${s.slice(0, Math.max(0, max - 1))}…`;
+  return s;
+}
+
+// Issue #467: settle a provisioning failure so it is never silent. Sends a
+// sanitized/bounded message; if the engine REJECTS that failJob, logs an error
+// and retries once with a minimal fallback message (same retries — a yield), and
+// if that is rejected too, logs an error naming the job as stuck until timeout.
+async function failProvisioningJob(settleJob, { errorMessage, retries, retryBackOff } = {}, { logger = getLogger(), label = 'job', signal } = {}) {
+  const opts = { errorMessage: sanitizeJobErrorMessage(errorMessage), retries };
+  if (retryBackOff != null) opts.retryBackOff = retryBackOff;
+  try {
+    return await settleJob.fail(opts);
+  } catch (err) {
+    // An activation aborted (stop --force) while the first failJob was pending
+    // must NOT submit the fallback: its decremented retries could incident a
+    // last-retry job instead of leaving it for the stop path's yield.
+    if (signal?.aborted) {
+      logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) after the activation was aborted — not retrying`);
+      return undefined;
+    }
+    logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) — retrying with a minimal message`);
+    try {
+      const fb = { errorMessage: 'provisioning failed (see worker log)', retries };
+      if (retryBackOff != null) fb.retryBackOff = retryBackOff;
+      return await settleJob.fail(fb);
+    } catch (err2) {
+      logger.error(`${label}: fallback failJob rejected too (${sanitizeJobErrorMessage(err2?.message || err2, 300)}) — the job stays activated until its timeout`);
+      return undefined;
+    }
+  }
 }
 
 // Force a fresh `gh auth token` read, bypassing the TTL cache, and
@@ -7078,6 +7168,9 @@ async function resolveJobSecrets(resolver, envelope, { ghAuthToken = ghAuthToken
   for (const n of envelope.setup?.secretRefs || []) if (n) names.add(n);
   const resolved = {};
   const missing = [];
+  // #467 review: names that were given the gh-CLI fallback (a DEFAULT github
+  // credential). Every other missing name is STRICT (env/secrets file only).
+  const ghFallback = [];
   for (const name of names) {
     const v = resolver.resolve(name);
     if (v === undefined) missing.push(name);
@@ -7120,6 +7213,7 @@ async function resolveJobSecrets(resolver, envelope, { ghAuthToken = ghAuthToken
           // credential (Copilot review on #294). Priming the cache here also
           // feeds provisioning's own re-resolve the same fresh token. A
           // custom/invalid authRef reports source 'none' and still fails strict.
+          ghFallback.push(ghAuthRef);
           const fresh = await forceRefreshGhAuthToken();
           if (fresh) {
             resolved[ghAuthRef] = fresh;
@@ -7133,7 +7227,7 @@ async function resolveJobSecrets(resolver, envelope, { ghAuthToken = ghAuthToken
       }
     }
   }
-  return { resolved, missing, names: [...names] };
+  return { resolved, missing, names: [...names], ghFallback };
 }
 
 // ---- Disk hygiene (container sandboxes only) -------------------------------
@@ -7637,18 +7731,38 @@ const GH_LOGGED_OUT_RE = /no oauth token|no token found|not logged in/i;
 //     timeout — spawnSync sets `.error` — or a nonzero exit WITHOUT a
 //     logged-out signal), so the caller must preserve any prior cached token.
 function classifyGhAuthRead({ error = null, status = null, stdout = '', stderr = '' } = {}) {
+  ghAuthLastReadFailure = describeGhAuthReadOutcome({ error, status, stdout, stderr });
   if (error) return GH_AUTH_READ_FAILED;
   if (status === 0) return (String(stdout ?? '').trim()) || null;
   if (GH_LOGGED_OUT_RE.test(String(stderr ?? ''))) return null;
   return GH_AUTH_READ_FAILED;
 }
 
+// Issue #467: WHY the last `gh auth token` read produced no token, in plain
+// words, so the missing-secret diagnostic names the real cause ("gh not found on
+// PATH" — the headless launchd plist PATH lacking /opt/homebrew/bin — versus "gh
+// auth token failed: <stderr>") instead of a blanket "keyring locked". null when
+// the last read returned a token (or none has run yet).
+let ghAuthLastReadFailure = null;
+function describeGhAuthReadOutcome({ error = null, status = null, stdout = '', stderr = '', path = process.env.PATH } = {}) {
+  const errText = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  if (error) {
+    if (error.code === 'ENOENT') return `gh not found on PATH (PATH=${path || ''})`;
+    if (error.code === 'ETIMEDOUT') return 'gh auth token timed out';
+    return `gh auth token failed: ${errText(error.message || error.code || error)}`;
+  }
+  if (status === 0) return String(stdout ?? '').trim() ? null : 'gh auth token printed no token (not logged in)';
+  const e = errText(stderr);
+  return `gh auth token failed: ${e || `exit ${status}`}`;
+}
+function ghAuthLastReadFailureReason() { return ghAuthLastReadFailure; }
+
 function readGhAuthTokenDefault(timeoutMs = 10_000) {
   let r;
   try {
     r = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8', timeout: Math.max(1, timeoutMs), env: GH_NONINTERACTIVE_ENV() });
-  } catch {
-    return GH_AUTH_READ_FAILED;
+  } catch (e) {
+    return classifyGhAuthRead({ error: e || new Error('spawn failed') });
   }
   return classifyGhAuthRead({ error: r.error, status: r.status, stdout: r.stdout, stderr: r.stderr });
 }
@@ -7842,8 +7956,8 @@ function readGhAuthTokenAsync({ _spawn = spawn } = {}) {
     let child;
     try {
       child = _spawn('gh', ['auth', 'token'], { env: GH_NONINTERACTIVE_ENV() });
-    } catch {
-      resolve(GH_AUTH_READ_FAILED);
+    } catch (e) {
+      resolve(classifyGhAuthRead({ error: e || new Error('spawn failed') }));
       return;
     }
     let out = '';
@@ -7858,15 +7972,18 @@ function readGhAuthTokenAsync({ _spawn = spawn } = {}) {
     // Same 10s bound as the sync reader. On expiry SIGTERM the child (matching
     // spawnSync's timeout semantics) and resolve the transient sentinel — a
     // wedged gh must never pin the refresh chain, NOR masquerade as a logout.
-    const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* best effort */ } finish(GH_AUTH_READ_FAILED); }, 10_000);
+    const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* best effort */ } ghAuthLastReadFailure = 'gh auth token timed out'; finish(GH_AUTH_READ_FAILED); }, 10_000);
     if (typeof timer.unref === 'function') timer.unref();
     child.stdout?.on('data', (d) => { out += d; });
     // stderr is now CAPTURED (not just drained) so classifyGhAuthRead can tell a
     // definitive logout (gh's "no oauth token found" message) from a transient
     // nonzero failure that must preserve the cached credential.
     child.stderr?.on('data', (d) => { err += d; });
-    child.on('error', () => finish(GH_AUTH_READ_FAILED));
-    child.on('close', (code) => finish(classifyGhAuthRead({ status: code, stdout: out, stderr: err })));
+    // #467 review: guard BEFORE classifying — classifyGhAuthRead records the
+    // failure reason, so a late `close` after a spawn `error` (or after the
+    // timeout) must not overwrite the earlier, more precise diagnostic.
+    child.on('error', (e) => { if (!settled) finish(classifyGhAuthRead({ error: e })); });
+    child.on('close', (code) => { if (!settled) finish(classifyGhAuthRead({ status: code, stdout: out, stderr: err })); });
   });
 }
 
@@ -14420,10 +14537,13 @@ function agenticStateForTarget(target, safeUrl = (u) => u) {
  * without making an idle worker look busy or inflating the drain's in-flight count.
  * @param {{ pid:number, updatedAt:number, jobs:Array<{key:string,type:string,since:number,settlementPending?:boolean}>, engine:(string|null), agentic:object, readyAt:(number|null), ghAuth:(object|null), watchdogPid:(number|null|undefined), signalReadyAt?:(number|null) }} fields
  */
-function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt }) {
+function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked }) {
   const jobList = Array.isArray(jobs) ? jobs : [];
   return {
     pid,
+    // #467: { reason, sinceMs } while the secret preflight holds the activation
+    // loop shut (a required secret is unresolvable); null otherwise.
+    blocked: blocked && blocked.blocked ? { reason: String(blocked.reason || ''), sinceMs: Number.isFinite(blocked.sinceMs) ? blocked.sinceMs : null } : null,
     updatedAt,
     busy: jobList.some((j) => j && !j.settlementPending),
     jobs: jobList,
@@ -15500,6 +15620,10 @@ async function workAgent(req, flags, ctx) {
   // waits for this stamp before draining the next worker so a bare spawn/PID is
   // never mistaken for a serving replacement.
   let readyAt = null;
+  // #467: secret preflight. `secretPreflight` gates leasing while a required
+  // secret is unresolvable; `onMissingSecrets` lets the job runner report one.
+  let secretPreflight = null;
+  let onMissingSecrets = null;
   // #309 review: set once the SIGUSR2 (drain/retarget) handler is installed.
   let signalReadyAt = null;
   const markSignalReady = () => { signalReadyAt = Date.now(); };
@@ -15543,7 +15667,7 @@ async function workAgent(req, flags, ctx) {
     // #293: publish the cached gh token's identity (fingerprint/scopes/age —
     // never the value) so `supervisor status` can answer "is this worker holding
     // a stale token?" in one line.
-    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null });
+    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null });
     const tmp = `${activityFile}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(activityFile), { recursive: true });
@@ -16021,7 +16145,7 @@ async function workAgent(req, flags, ctx) {
           const retries = Math.max(0, (Number(job.retries) || 1) - 1);
           const msg = err instanceof ProvisionError ? err.message : `prompt resource fetch failed: ${err.message}`;
           logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
-          return settleJob.fail({ errorMessage: msg.slice(0, 2000), retries, retryBackOff: 15_000 });
+          return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
         }
 
         // Assemble + normalize the task envelope from headers (defaults) and
@@ -16033,7 +16157,7 @@ async function workAgent(req, flags, ctx) {
         // from the SAME read, so a mid-setup rotation can't split them.
         const jobSecretResolver = snapshotSecretResolver(secretResolver);
         const activationCredValues = [primedGhAuthTokenValue()].filter(Boolean);
-        const { resolved, missing, names } = await resolveJobSecrets(jobSecretResolver, envelope);
+        const { resolved, missing, names, ghFallback = [] } = await resolveJobSecrets(jobSecretResolver, envelope);
         // #470 review: retain activation-time credentials across later rotation.
         // Only the GitHub credential names + authRef: other secretRefs (e.g. a
         // model API key) must survive the scrub.
@@ -16049,7 +16173,9 @@ async function workAgent(req, flags, ctx) {
           const retries = Math.max(0, (Number(job.retries) || 1) - 1);
           const msg = formatMissingSecretsMessage(missing, secretResolver);
           logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
-          return settleJob.fail({ errorMessage: msg, retries });
+          // #467: stop leasing until the secret resolves again (preflight).
+          if (typeof onMissingSecrets === 'function') { try { onMissingSecrets(missing, missing.filter((n) => !ghFallback.includes(n))); } catch { /* best effort */ } }
+          return failProvisioningJob(settleJob, { errorMessage: msg, retries }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
         }
 
         // #130: per-task liveness overrides. Precedence: envelope override →
@@ -16324,7 +16450,7 @@ async function workAgent(req, flags, ctx) {
               : 'repository.url is missing';
             const msg = `incomplete repository envelope — ${why}; refusing to run in the launch/temp cwd (likely an orchestrator bug emitting a half-specified repository block)`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
-            return settleJob.fail({ errorMessage: msg.slice(0, 2000), retries, retryBackOff: 15_000 });
+            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
 
@@ -16428,7 +16554,7 @@ async function workAgent(req, flags, ctx) {
             // by gitErrorDetail is multiline) so continuation lines can't split this
             // correlated record; the settlement error below keeps the full detail.
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned (${aiCorr}) — ${oneLineLog(msg)}; retries left ${retries}`);
-            return settleJob.fail({ errorMessage: msg.slice(0, 2000), retries, retryBackOff: 15_000 });
+            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         } else if (!isContainer) {
           // Repo-less host job (issue #129, hardening 1): nothing is provisioned,
@@ -16454,7 +16580,7 @@ async function workAgent(req, flags, ctx) {
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
-            return settleJob.fail({ errorMessage: msg.slice(0, 2000), retries, retryBackOff: 15_000 });
+            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
 
@@ -17683,6 +17809,8 @@ async function workAgent(req, flags, ctx) {
     // `runFork` return (which only schedules the fiber) is NOT readiness.
     // Best-effort — a marker write never fails the worker.
     onFirstActivation: () => { readyAt = Date.now(); writeActivity(); },
+    // #467: the secret preflight's pre-activation check (before EVERY poll).
+    admitPoll: () => (secretPreflight ? secretPreflight.admit() : true),
     config: {
       activation: { requestTimeoutMs: pollTimeoutMs },
       dispatch: { recoveryWindowMs, extendIntervalMs: lockExtendIntervalMs },
@@ -17715,6 +17843,31 @@ async function workAgent(req, flags, ctx) {
   // runtime's own Schedule cadences (reconcile + activation/idle loop), so even an
   // --auto worker that starts with zero types stays up and fills them in on the
   // next reconcile — the same liveness the retired ref'd auto-poll timer provided.
+  // #467: secret preflight BEFORE the activation loop starts. A host agentic
+  // worker needs GITHUB_TOKEN (env, secrets file, or `gh auth token`); while it
+  // (or a secret a job reported missing) is unresolvable the registry is
+  // quiesced — no activateJobs — and the activity marker carries the reason.
+  let preflightDraining = false;
+  if (secretPreflightEnabled() && roleProtocol !== 'decide' && !isContainer) {
+    secretPreflight = createSecretPreflight({
+      names: requiredPreflightSecrets(),
+      check: (names, strict) => checkWorkerSecrets(secretResolver, names, { strict }),
+      quickCheck: (names, strict) => quickCheckWorkerSecrets(secretResolver, names, { strict }),
+      setPaused: (on) => SupervisorEffect.runSync(workerRegistry.quiesce(on)),
+      isDraining: () => preflightDraining,
+      onChange: () => { try { writeActivity(); } catch { /* best effort */ } },
+      logger,
+    });
+    // The gh diagnostic only explains a missing gh-fallback GITHUB_TOKEN (#467 review).
+    onMissingSecrets = (missing, strictNames = []) => secretPreflight.reportMissing(
+      missing,
+      missing.includes('GITHUB_TOKEN') && !strictNames.includes('GITHUB_TOKEN') ? ghAuthLastReadFailureReason() : '',
+      { strict: strictNames },
+    );
+    await secretPreflight.start();
+    process.once('exit', () => secretPreflight.stop());
+  }
+
   const supervisor = await SupervisorEffect.runPromise(makeSupervisorRuntime(supervisorDeps));
   const supervisorFiber = SupervisorEffect.runFork(supervisor.run);
 
@@ -17875,6 +18028,8 @@ async function workAgent(req, flags, ctx) {
       drainStuckMs: workerDrainStuckMs(),
       onDrainStart: () => {
         draining = true;
+        preflightDraining = true;
+        if (secretPreflight) secretPreflight.stop();
         drainQuiesced = true;
         if (drainStartedAt == null) drainStartedAt = Date.now();
         try { writeActivity(); } catch { /* best effort */ }
@@ -17904,6 +18059,8 @@ async function workAgent(req, flags, ctx) {
       },
       onAbortStart: (signal) => {
         draining = true;
+        preflightDraining = true;
+        if (secretPreflight) secretPreflight.stop();
         // #351 review: quiesce admission FIRST so no job is leased during the
         // bounded pre-abort checkpoint wait (it would escape the yield snapshot).
         try { SupervisorEffect.runSync(workerRegistry.quiesce()); } catch { /* best effort */ }
@@ -18422,6 +18579,7 @@ function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = readWor
   let version = null; // #340: plugin code version this worker process loaded
   let drainStartedAtMs = null; // #340: when the worker began draining
   let ghAuth = null; // #293: { present, fingerprint, scopes, since, ageMs, lastCheckAgoMs } — never the token
+  let blocked = null; // #467: { reason, sinceMs } while the worker's secret preflight blocks leasing
   if (alive) {
     const act = readActivity(w.id, w.activityFile);
     if (act && act.pid === w.pid) {
@@ -18456,6 +18614,10 @@ function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = readWor
       engine = typeof act.engine === 'string' && act.engine ? act.engine : null;
       version = typeof act.version === 'string' && act.version ? act.version : null;
       drainStartedAtMs = Number.isFinite(act.drainStartedAt) ? act.drainStartedAt : null;
+      // #467: secret-preflight block (untrusted marker → coerce).
+      blocked = act.blocked && typeof act.blocked === 'object' && typeof act.blocked.reason === 'string'
+        ? { reason: act.blocked.reason.replace(/[<>]/g, '').slice(0, 300), sinceMs: Number.isFinite(act.blocked.sinceMs) ? act.blocked.sinceMs : null }
+        : null;
       agentic = act.agentic && typeof act.agentic === 'object' ? act.agentic : null;
       // #293: the gh token identity rides the same marker. Re-age the ticking
       // durations from the stamped `since`/marker `updatedAt` so a console that
@@ -18500,6 +18662,7 @@ function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = readWor
     engine,
     agentic,
     ghAuth,
+    blocked,
     // #340: code version + drain visibility. `drainingMs` is how long this
     // worker has been draining; `stoppingIdleMs` how long it has sat in
     // `stopping` with NO job (the #339 wedge clock) — flagged by the renderer.
@@ -18566,6 +18729,9 @@ function supervisorStatusSignature(workers) {
       // change is a real transition that must repaint attached consoles (#99).
       w.engine ?? '',
       w.agentic ? (w.agentic.status ?? '') : null,
+      // #467: the secret-preflight block (stable reason + sinceMs) — a block or
+      // recovery on an otherwise-idle worker must repaint attached consoles.
+      w.blocked ? `${w.blocked.reason ?? ''}\u0000${w.blocked.sinceMs ?? ''}` : null,
       // #293: the gh credential IDENTITY — presence, fingerprint, scopes, and the
       // token's `since` epoch. A token rotation / scope change / logout on an
       // otherwise-idle worker is a real transition the attached console must
@@ -18588,9 +18754,37 @@ function supervisorStatusSignature(workers) {
   );
 }
 
+/**
+ * #467: one line per running worker whose secret preflight blocks leasing, with
+ * the full reason (the JOB cell may be clamped in the live view). Pure.
+ */
+// `nano status`: best-effort probe of a running supervisor for blocked workers.
+async function supervisorBlockedStatusLines() {
+  try {
+    const res = await supervisorRequest({ op: 'status' }, { socketPath: getSupervisorSocketPath(), timeoutMs: 500, responseTimeoutMs: SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS });
+    if (!res || !res.ok) return [];
+    return supervisorBlockedLines(res.workers);
+  } catch { return []; }
+}
+
+function supervisorBlockedLines(workers) {
+  const out = [];
+  for (const w of Array.isArray(workers) ? workers : []) {
+    if (!w || w.state !== 'running' || !w.blocked || !w.blocked.reason) continue;
+    const since = Number.isFinite(w.blocked.sinceMs) ? ` for ${formatDuration(Math.max(0, Date.now() - w.blocked.sinceMs))}` : '';
+    out.push(`  ⚠ worker ${w.id} blocked${since}: ${w.blocked.reason} — not leasing jobs; it resumes on its own once the secret resolves`);
+  }
+  return out;
+}
+
 /** One-line JOB cell for a status row: the serviced job key, `idle`, or `-`. */
 function supervisorJobCell(w) {
   if (w.state !== 'running') return '-';
+  // #467: a worker whose secret preflight holds leasing shut is not idle.
+  if (w.blocked && typeof w.blocked === 'object' && w.blocked.reason) {
+    const running = Array.isArray(w.activity?.jobs) ? w.activity.jobs.filter((j) => j && !j.settlementPending) : [];
+    if (running.length === 0) return `blocked: ${w.blocked.reason}`;
+  }
   const a = w.activity;
   if (!a) return '?'; // alive but not reporting (older worker / marker not yet written)
   const jobs = Array.isArray(a.jobs) ? a.jobs : [];
@@ -18953,7 +19147,7 @@ function formatSupervisorStatus(status) {
     // visibly distinguishable from an ordinary down/crashed worker the daemon is
     // still restart-backing-off — thread 4118745101. The latch is cleared on any
     // fresh (re)start, so this only shows while the worker is genuinely down.
-    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state),
+    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state) === 'running' && w.blocked && w.blocked.reason ? 'blocked' : String(w.state),
     engine: supervisorEngineCell(w),
     agentic: supervisorAgenticCell(w),
     ghAuth: supervisorGhAuthCell(w),
@@ -18973,6 +19167,7 @@ function formatSupervisorStatus(status) {
   const fmt = (r) => '  ' + cols.map((c) => r[c].padEnd(width[c])).join('  ');
   lines.push(fmt(head));
   for (const r of rows) lines.push(fmt(r));
+  lines.push(...supervisorBlockedLines(workers));
   lines.push(...formatSupervisorDrainLines(workers));
   lines.push(...formatSupervisorLogsLines(status));
   // #470: is the host GitHub credential kept out of agent harness env?
@@ -22795,8 +22990,12 @@ async function startSupervisorDaemon({ adoptOnly = false } = {}) {
   const logFile = supervisorDaemonLogFile();
   let fd;
   try { fd = openSync(logFile, 'a'); } catch { fd = 'ignore'; }
+  // #467: resolve `gh` so the daemon (and its workers) can run gh auth token.
+  const ghResolved = withGhOnPath(process.env);
+  const ghNote = ghPathNotice(ghResolved);
+  if (ghNote) { try { getLogger()[ghNote.level](ghNote.text); } catch { /* best effort */ } }
   const child = spawn(exec, [entry, 'nano', 'supervisor', '__daemon'], {
-    env: process.env,
+    env: ghResolved.env,
     detached: true,
     stdio: ['ignore', fd, fd],
   });
@@ -24005,17 +24204,56 @@ function launchdServiceTarget(uid, label) {
 // Curate the env a persistent service should inherit — enough to re-invoke the
 // CLI and locate its state, but NOT the whole SSH environment (which could bleed
 // short-lived tokens into a persistent plist/unit that outlives the session).
+// Issue #467: headless launchd/systemd PATHs often lack the directory `gh` lives
+// in (e.g. /opt/homebrew/bin), so workers can't run `gh auth token` at all.
+// Locate `gh` on `env.PATH`, else in well-known install dirs, and add its dir to
+// PATH. Returns { env, ghPath, addedDir }; ghPath null = not found (warn). Pure
+// apart from the injectable `exists` probe.
+const GH_FALLBACK_DIRS = ['/opt/homebrew/bin', '/usr/local/bin', '/home/linuxbrew/.linuxbrew/bin', '/usr/bin', '/snap/bin'];
+function withGhOnPath(env = process.env, { exists = (f) => { try { return statSync(f).isFile(); } catch { return false; } }, extraDirs = GH_FALLBACK_DIRS, home = homedir(), platform = process.platform } = {}) {
+  // Windows installs gh as gh.exe (PATHEXT); probe it there in BOTH searches.
+  const names = platform === 'win32' ? ['gh.exe', 'gh'] : ['gh'];
+  const find = (d) => { for (const n of names) { const f = join(d, n); if (exists(f)) return f; } return null; };
+  const pathDirs = String(env.PATH || '').split(delimiter).filter(Boolean);
+  for (const d of pathDirs) {
+    if (!isAbsolute(d)) continue;
+    const f = find(d);
+    if (f) return { env, ghPath: f, addedDir: null };
+  }
+  const candidates = [...extraDirs, home ? join(home, '.local', 'bin') : null, home ? join(home, 'bin') : null].filter(Boolean);
+  for (const d of candidates) {
+    const f = find(d);
+    if (f) {
+      return { env: { ...env, PATH: [...pathDirs, d].join(delimiter) }, ghPath: f, addedDir: d };
+    }
+  }
+  return { env, ghPath: null, addedDir: null };
+}
+function ghPathNotice({ ghPath, addedDir }, env = process.env) {
+  if (!ghPath) return { level: 'warn', text: `gh not found on PATH (PATH=${env.PATH || ''}) — workers cannot read a GitHub token via gh auth token; install gh, or set GITHUB_TOKEN with c8ctl nano supervisor secret set GITHUB_TOKEN.` };
+  if (addedDir) return { level: 'info', text: `gh found at ${ghPath}; added ${addedDir} to the supervisor PATH.` };
+  return null;
+}
+
 const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME'];
+const SUPERVISOR_SERVICE_PREFLIGHT_KEYS = ['NANO_SECRET_PREFLIGHT', 'NANO_SECRET_PREFLIGHT_REQUIRE'];
+const keepServiceEnvEntry = ([k, v]) => v != null && (v !== '' || k === 'NANO_SECRET_PREFLIGHT_REQUIRE');
 function supervisorServiceEnv(env = process.env) {
   const out = {};
   for (const k of SUPERVISOR_SERVICE_ENV_KEYS) {
     if (env[k] != null && env[k] !== '') out[k] = String(env[k]);
   }
+  // #467: non-secret preflight controls. REQUIRE keeps an explicitly EMPTY value
+  // (empty = only secrets a job reported missing), so the serializers keep it too.
+  for (const k of SUPERVISOR_SERVICE_PREFLIGHT_KEYS) {
+    if (env[k] != null) out[k] = String(env[k]);
+  }
   // Pin the entry point so the daemon can spawn `work` children even if argv[1]
   // differs under launchd/systemd.
   const { entry } = c8ctlInvocation();
   if (entry) out.C8CTL_NANO_ENTRY = entry;
-  return out;
+  // #467: make sure the service PATH can find `gh`.
+  return withGhOnPath(out).env;
 }
 
 /**
@@ -24029,7 +24267,7 @@ function buildLaunchAgentPlist({ label, exec, entry, env = {}, stdoutPath, stder
   const args = [exec, entry, 'nano', 'supervisor', SUPERVISOR_SERVICE_VERB];
   const argXml = args.map((a) => `    <string>${xmlEscape(a)}</string>`).join('\n');
   const envXml = Object.entries(env)
-    .filter(([, v]) => v != null && v !== '')
+    .filter(keepServiceEnvEntry)
     .map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(String(v))}</string>`)
     .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -24108,7 +24346,7 @@ function systemdEnvLine(k, v) {
 function buildSystemdUserUnit({ exec, entry, env = {} }) {
   const cmd = `${systemdQuoteExecArg(exec)} ${systemdQuoteExecArg(entry)} nano supervisor ${SUPERVISOR_SERVICE_VERB}`;
   const envLines = Object.entries(env)
-    .filter(([, v]) => v != null && v !== '')
+    .filter(keepServiceEnvEntry)
     .map(([k, v]) => systemdEnvLine(k, v))
     .join('\n');
   return `[Unit]
@@ -24437,6 +24675,8 @@ async function installSupervisorServiceDarwin(logger) {
   logger.info(`  plist: ${plistPath}`);
   logger.info('The supervisor now survives SSH logout and restarts at login/reboot.');
   logger.info('Manage it with: c8ctl nano supervisor status | add | stop | uninstall');
+  const ghNote = ghPathNotice(withGhOnPath(process.env));
+  if (ghNote) logger[ghNote.level](ghNote.text);
   return true;
 }
 
@@ -24494,6 +24734,8 @@ async function installSupervisorServiceLinux(logger) {
   logger.info(`  unit: ${unitPath}`);
   logger.info('Lingering is enabled so the fleet survives logout and starts at boot.');
   logger.info('Manage it with: c8ctl nano supervisor status | add | stop | uninstall');
+  const ghNote = ghPathNotice(withGhOnPath(process.env));
+  if (ghNote) logger[ghNote.level](ghNote.text);
   return true;
 }
 
@@ -27695,6 +27937,17 @@ export {
   snapshotSecretResolver,
   writeSecretsFile,
   formatMissingSecretsMessage,
+  sanitizeJobErrorMessage,
+  failProvisioningJob,
+  checkWorkerSecrets,
+  quickCheckWorkerSecrets,
+  describeGhAuthReadOutcome,
+  classifyGhAuthRead,
+  ghAuthLastReadFailureReason,
+  withGhOnPath,
+  ghPathNotice,
+  supervisorBlockedLines,
+  buildActivityPayload,
   supervisorSecretCmd,
   buildAgentPayload,
   buildAgentStdin,
@@ -27776,7 +28029,6 @@ export {
   recoverGhTokenAfterAuthFailure,
   setGhAuthTokenReader,
   resetGhAuthTokenReader,
-  classifyGhAuthRead,
   GH_AUTH_READ_FAILED,
   adoptGhAuthToken,
   adoptGhAuthTokenAsync,
@@ -27895,7 +28147,6 @@ export {
   supervisorGhAuthCell,
   agenticStateForTarget,
   normalizeAgenticMessage,
-  buildActivityPayload,
   activityMarkerReadyFor,
   drainSignalReadyFor,
   workerPredatesSignalReady,

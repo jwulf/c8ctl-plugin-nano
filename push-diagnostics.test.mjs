@@ -67,3 +67,10 @@ test('askpass refusals are loud on stderr', () => {
     assert.equal(none.status, 1); assert.match(none.stderr, /no GIT_TOKEN/);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test('failure summary redacts both the original and an auth-recovery rotated token', () => {
+  const s = brokeredPushFailureSummary({ status: 128, stderr: 'remote: old-TOK\nfatal: bad new-TOK\n' }, ['old-TOK', 'new-TOK', undefined]);
+  assert.doesNotMatch(s, /old-TOK|new-TOK/);
+  const a = brokeredPushFailureSummary({ status: 1, stderr: 'x old-TOK\nfatal: new-TOK\n' }, ['old-TOK', 'new-TOK']);
+  assert.doesNotMatch(a, /TOK/);
+});

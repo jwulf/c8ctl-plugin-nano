@@ -10327,7 +10327,9 @@ const brokerPushQueues = new Map();
 // stderr line (token redacted), plus any askpass refusal line, so it is diagnosable without
 // the agent transcript.
 function brokeredPushFailureSummary(push, token) {
-  const red = (t) => (token ? String(t).split(token).join('***') : String(t));
+  // Accepts one token or a list (original + an auth-recovery rotated token): redact every one.
+  const toks = (Array.isArray(token) ? token : [token]).filter((t) => typeof t === 'string' && t);
+  const red = (t) => toks.reduce((acc, k) => acc.split(k).join('***'), String(t));
   const lines = red(push?.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
   const parts = [`exit ${push?.status ?? 'null'}`];
   if (push?.signal) parts.push(`signal ${push.signal}`);
@@ -10452,11 +10454,11 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     let outcome = await attempt();
     // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
     // retry ONCE so the agent's own push (and its `gh pr create`) does not fail on a blip.
-    if (outcome.push.status !== 0 && !signal?.aborted && isTransientPushDisconnect(outcome.push, token)) {
-      logger?.warn?.(`${label}: push failed with a transport disconnect (${brokeredPushFailureSummary(outcome.push, token)}); retrying once`);
+    if (outcome.push.status !== 0 && !signal?.aborted && isTransientPushDisconnect(outcome.push, outcome.pushFailureToken ?? token)) {
+      logger?.warn?.(`${label}: push failed with a transport disconnect (${brokeredPushFailureSummary(outcome.push, [token, outcome.pushFailureToken])}); retrying once`);
       outcome = await attempt();
     }
-    if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, outcome.pushFailureToken ?? token)}`);
+    if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.pushFailureToken])}`);
     return outcome.push;
   } finally {
     if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }

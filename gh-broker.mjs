@@ -318,7 +318,15 @@ const PR_SELECTOR_CMDS = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment
  */
 /** #477: true only when the policy RESOLVED the command path to exactly `pr create` (not any argv mentioning both words). */
 export function isPrCreateDecision(decision) {
-  return !!decision && decision.allow === true && decision.command === 'pr create';
+  if (!decision || decision.allow !== true || decision.command !== 'pr create') return false;
+  // A `--dry-run` preview is not an intent to publish (last value wins, like gh).
+  let dry = false;
+  for (const a of Array.isArray(decision.argv) ? decision.argv : []) {
+    if (a === '--') break;
+    if (a === '--dry-run') dry = true;
+    else if (a.startsWith('--dry-run=')) dry = !/^(false|0|f|no)$/i.test(a.slice(10));
+  }
+  return !dry;
 }
 
 export function evaluateGhPolicy(argv, scope, ctx = {}) {
@@ -960,6 +968,16 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv, secretVals)}`);
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
+      // #477: record the accepted attempt BEFORE spawning (a shutdown that kills the child
+      // must not lose it; a slower older attempt must not overwrite a newer one) — its close
+      // handler only updates THIS record's exit code.
+      let attemptRec = null;
+      if (isPrCreateDecision(decision)) {
+        let stdinText = '';
+        try { stdinText = req.stdin ? Buffer.from(req.stdin, 'base64').toString('utf8') : ''; } catch { /* none */ }
+        attemptRec = { argv: argv.slice(), stdinText, exitCode: null, repo: decision.repo || null };
+        lastPrCreate = attemptRec;
+      }
       let child;
       try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: { ...runEnv, ...(decision.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
       children.add(child); mine.add(child);
@@ -971,13 +989,9 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       child.on('close', (code, signal) => {
         clearTimeout(timer); children.delete(child); mine.delete(child);
         const exitCode = code ?? (signal ? 128 : 1);
-        if (decision.kind !== 'deny') {
-          let stdinText = '';
-          try { stdinText = req.stdin ? Buffer.from(req.stdin, 'base64').toString('utf8') : ''; } catch { /* none */ }
-          // Raw record only (this file is copied beside the shim, so no extra imports);
-          // the worker parses it with recovered-pr.mjs `parsePrCreateAttempt`.
-          if (isPrCreateDecision(decision)) lastPrCreate = { argv: argv.slice(), stdinText, exitCode };
-        }
+        // Raw record only (this file is copied beside the shim, so no extra imports);
+        // the worker parses it with recovered-pr.mjs `parsePrCreateAttempt`.
+        if (attemptRec) attemptRec.exitCode = exitCode;
         finish(exitCode);
       });
       child.stdin.on('error', () => {});

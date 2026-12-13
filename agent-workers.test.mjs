@@ -6195,6 +6195,39 @@ test('finalizeGit opens the recovered-delivery PR from the agent\'s failed gh pr
   }
 });
 
+test('finalizeGit never replays an attempt aimed at another head; no report ⇒ no PR (#477 review)', { skip: !gitOk }, () => {
+  const { root, origin } = makeOriginRepo();
+  const runDir = mkdtempSync(join(root, 'run-'));
+  try {
+    const envelope = {
+      schemaVersion: 1,
+      repository: { provider: 'github', url: origin, ref: 'main', submodules: false },
+      branch: { base: 'main', create: 'feat/issue-11', push: true },
+      setup: { commands: [], env: {}, secretRefs: [] },
+      task: { allowPr: true },
+    };
+    const prov = provisionRepo({ envelope, token: null, runDir });
+    g(['config', 'user.name', 'agent'], prov.workspaceDir);
+    g(['config', 'user.email', 'agent@example.com'], prov.workspaceDir);
+    writeFileSync(join(prov.workspaceDir, 'z.txt'), 'z\n');
+    g(['add', '.'], prov.workspaceDir);
+    g(['commit', '-q', '-m', 'fix(z): z'], prov.workspaceDir);
+    const foreign = { ...parsePrCreateAttempt(['pr', 'create', '--head', 'other-branch', '--title', 'Unrelated', '-b', 'x']), exitCode: 1 };
+    const opened = [];
+    finalizeGit({ ...prov, envelope, token: null, prCreateAttempt: foreign, agentReport: null,
+      _reconcilePr: () => ({ found: false, openedBy: null }), _postAttribution: () => null,
+      _openPr: (a) => { opened.push(a); return { ok: true }; } });
+    assert.equal(opened.length, 0);
+    // With a report requesting publication the commit fallback is used, never the foreign text.
+    finalizeGit({ ...prov, envelope, token: null, prCreateAttempt: foreign, agentReport: { status: 'opened' },
+      _reconcilePr: () => ({ found: false, openedBy: null }), _postAttribution: () => null,
+      _openPr: (a) => { opened.push(a); return { ok: true }; } });
+    assert.ok(opened.every((o) => o.title !== 'Unrelated'));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('finalizeGit falls back to commit subject/body + report and never re-opens an existing PR (#477)', { skip: !gitOk }, () => {
   const { root, origin } = makeOriginRepo();
   const runDir = mkdtempSync(join(root, 'run-'));

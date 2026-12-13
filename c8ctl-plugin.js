@@ -76,7 +76,7 @@ import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
 import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
-import { buildRecoveredPrContent, parsePrCreateAttempt } from './recovered-pr.mjs';
+import { buildRecoveredPrContent, parsePrCreateAttempt, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
 // the single agentic import surface. `acpUpdateToTranscriptChunk(update)` maps one
 // raw ACP `session/update` to the exact transcript-chunk bytes the cockpit decodes,
@@ -9301,10 +9301,13 @@ function reconcileAgentPr({ workspaceDir, token, branch, provider }) {
 }
 
 // #477: `[{ subject, body }]` for the given commit SHAs (oldest first), best-effort.
-function commitMessagesOf(workspaceDir, gitEnv, shas) {
+// Bounded by `deadline` (finalization's netDeadline; 0 = none): stops reading once it passes.
+function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = {}) {
   const outList = [];
   for (const sha of shas.slice(0, 50)) {
-    const r = runGit(['log', '-1', '--format=%s%x00%b', sha], { cwd: workspaceDir, env: gitEnv, timeoutMs: 10_000 });
+    const left = deadline ? deadline - Date.now() : 10_000;
+    if (left <= 0) break;
+    const r = runGit(['log', '-1', '--format=%s%x00%b', sha], { cwd: workspaceDir, env: gitEnv, timeoutMs: Math.min(10_000, left) });
     if (r.status !== 0) continue;
     const [subject, body = ''] = (r.stdout || '').split('\0');
     outList.push({ subject: subject.trim(), body: body.trim() });
@@ -9314,12 +9317,12 @@ function commitMessagesOf(workspaceDir, gitEnv, shas) {
 
 // #477: open the recovered-delivery PR with the agent's own title/body (body on stdin,
 // never argv-interpolated into a shell). Ready unless `draft`.
-function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false }) {
+function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false, timeoutMs = 30_000 }) {
   const args = ['pr', 'create', '--head', branch, '--title', title, '--body-file', '-'];
   if (base) args.push('--base', base);
   if (draft) args.push('--draft');
   try {
-    const r = spawnSync('gh', args, { cwd: workspaceDir, env: ghAuthEnv(token, workspaceDir), input: body, encoding: 'utf8', timeout: 30_000 });
+    const r = spawnSync('gh', args, { cwd: workspaceDir, env: ghAuthEnv(token, workspaceDir), input: body, encoding: 'utf8', timeout: Math.max(1, Math.min(30_000, timeoutMs)) });
     if (r.error) return { ok: false, error: redactToken(r.error.message, token) };
     if (r.status !== 0) return { ok: false, error: redactToken(r.stderr || '', token).trim().slice(0, 300) || `gh pr create failed (exit ${r.status})` };
     return { ok: true, url: (r.stdout || '').trim() };
@@ -11044,18 +11047,27 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
     // and this finalize pushed the branch — open the PR with the agent's own title/body
     // (or its commits + final report) instead of leaving a generic recovered-delivery PR.
     const provider = envelope.repository?.provider || 'github';
-    const wantsPr = !!prCreateAttempt || agentReport?.status === 'opened' || agentReport?.status === 'escalated';
-    if (provider === 'github' && out.pr && !out.pr.found && !out.pr.error && out.pushed && out.commits.length && wantsPr) {
+    // An attempt for ANOTHER repo/head (the broker passes `-R x/y --head z` through) is
+    // never replayed onto this job's branch; then only the report can request publication.
+    const jobRepo = githubRepoOfUrl(envelope.repository?.url);
+    const attempt = prCreateAttempt && attemptTargetsJob(prCreateAttempt, { branch: workingBranch, jobRepo }) ? prCreateAttempt : null;
+    const wantsPr = !!attempt || agentReport?.status === 'opened' || agentReport?.status === 'escalated';
+    // The recovery calls share finalization's network deadline (lease safety): skip
+    // when it has expired and bound every call by what remains.
+    const remaining = () => (netDeadline ? netDeadline - Date.now() : Infinity);
+    if (provider === 'github' && out.pr && !out.pr.found && !out.pr.error && out.pushed && out.commits.length && wantsPr && remaining() > 1000) {
       try {
-        const commits = commitMessagesOf(workspaceDir, gitEnv, out.commits.slice().reverse());
-        const content = buildRecoveredPrContent({ attempt: prCreateAttempt, commits, report: agentReport, succeeded: agentReport?.status !== 'escalated' });
-        if (content) {
-          const base = prCreateAttempt?.base || effectiveBase || envelope.branch?.base || envelope.repository?.baseRef || null;
-          const opened = (_openPr || openRecoveredPr)({ workspaceDir, token, branch: workingBranch, base, ...content });
+        // The attempt already supplies the content: no commit reads needed.
+        const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, out.commits.slice().reverse(), { deadline: netDeadline });
+        const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentReport?.status !== 'escalated' });
+        if (content && remaining() > 1000) {
+          const base = attempt?.base || effectiveBase || envelope.branch?.base || envelope.repository?.baseRef || null;
+          const opened = (_openPr || openRecoveredPr)({ workspaceDir, token, branch: workingBranch, base, ...content, timeoutMs: netTimeoutMs() });
           if (opened?.ok) {
             log.info?.(`git finalize: opened the recovered-delivery PR for '${workingBranch}' from the agent's ${content.source === 'gh-pr-create' ? 'last gh pr create attempt' : 'commits and final report'}${content.draft ? ' (draft)' : ''}${cs}`);
-            out.pr = reconcilePr({ workspaceDir, token, branch: workingBranch, provider });
-            if (out.pr) out.pr.recovered = content.source;
+            out.pr = remaining() > 1000 ? reconcilePr({ workspaceDir, token, branch: workingBranch, provider }) : null;
+            if (!out.pr?.found) out.pr = { found: true, url: opened.url || null, openedBy: null };
+            out.pr.recovered = content.source;
           } else {
             log.warn?.(`git finalize: could not open the recovered-delivery PR for '${workingBranch}' — ${oneLineLog(opened?.error || 'unknown')}${cs}`);
           }
@@ -17423,7 +17435,7 @@ async function workAgent(req, flags, ctx) {
           // half-finished workspace.
           // #438: stop the push broker (abort + drain in-flight brokered pushes and their
           // tracking-ref updates) BEFORE finalization, so finalizeGit is the last writer.
-          if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } try { const raw = ghBroker.lastPrCreate?.(); const parsed = raw ? parsePrCreateAttempt(raw.argv, raw.stdinText) : null; lastPrCreateAttempt = parsed ? { ...parsed, exitCode: raw.exitCode } : null; } catch { /* none */ } ghBroker = null; }
+          if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } try { const raw = ghBroker.lastPrCreate?.(); const parsed = raw ? parsePrCreateAttempt(raw.argv, raw.stdinText) : null; lastPrCreateAttempt = parsed ? { ...parsed, resolvedRepo: raw.repo || null, exitCode: raw.exitCode } : null; } catch { /* none */ } ghBroker = null; }
           if (provisioned?.workspaceDir) { try { await brokerPushQueues.get(provisioned.workspaceDir); } catch { /* drained */ } }
           // The drain awaits above can span a lease loss / force-stop: re-check before
           // publishing so a lost activation never runs finalizeGit or settles the job.
@@ -17479,7 +17491,8 @@ async function workAgent(req, flags, ctx) {
                 provisioned: true,
                 // #477: the agent's own PR text, for a recovered-delivery PR.
                 prCreateAttempt: lastPrCreateAttempt,
-                agentReport: (() => { try { return readAgentResultFile(resultFile) ?? parseResultFromStdout(result.stdout); } catch { return null; } })(),
+                // Same selection as settlement (pickAgentResult): an empty result file never shadows a stdout report.
+                agentReport: (() => { try { return pickAgentResult(() => readAgentResultFile(resultFile), () => parseResultFromStdout(result.stdout)); } catch { return null; } })(),
               });
             } catch (err) {
               gitResult = { remote: provisioned.remote, branch: provisioned.workingBranch, baseSha: provisioned.startSha || null, commits: [], pushed: false, error: redactToken(err.message, repoToken) };

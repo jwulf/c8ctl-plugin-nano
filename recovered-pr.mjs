@@ -26,11 +26,51 @@ function flagValue(argv, i, short, long) {
   return null;
 }
 
+// A boolean flag: bare (`--draft`, `-d`) ⇒ true; `--draft=true|false|1|0|yes|no`
+// (pflag accepts the explicit form) ⇒ that value; anything else ⇒ null (not this flag).
+// Repeated flags keep last-value semantics because the caller overwrites.
+function boolFlag(a, short, long) {
+  if (a === long || (short && a === short)) return true;
+  if (a.startsWith(`${long}=`)) {
+    const v = a.slice(long.length + 1).toLowerCase();
+    if (['true', '1', 't', 'yes'].includes(v)) return true;
+    if (['false', '0', 'f', 'no'].includes(v)) return false;
+    return true; // an invalid value makes gh fail; treat it as the bare flag
+  }
+  return null;
+}
+
+/**
+ * Does a parsed attempt target THIS job's repository and branch? An attempt that
+ * names another repo (`-R`, or the broker-resolved repo) or another head branch
+ * must never have its content replayed onto the job's branch. `jobRepo` is
+ * `owner/name` (null when unknown ⇒ an attempt naming a repo fails closed).
+ */
+export function attemptTargetsJob(attempt, { branch, jobRepo = null } = {}) {
+  if (!attempt) return false;
+  const norm = (r) => String(r || '').trim().replace(/^(?:https?:\/\/)?(?:www\.)?github\.com\//i, '').replace(/\.git$/i, '').replace(/\/+$/, '').toLowerCase();
+  for (const r of [attempt.repo, attempt.resolvedRepo]) {
+    if (r == null || r === '') continue;
+    if (!jobRepo || norm(r) !== norm(jobRepo)) return false;
+  }
+  if (attempt.head != null && attempt.head !== '') {
+    const h = String(attempt.head).includes(':') ? String(attempt.head).split(':').slice(1).join(':') : String(attempt.head);
+    if (!branch || h !== branch) return false;
+  }
+  return true;
+}
+
+/** `owner/name` of a github.com repository URL (https or ssh), else null. */
+export function githubRepoOfUrl(url) {
+  const m = /^(?:https?:\/\/(?:[^@/]+@)?github\.com\/|(?:ssh:\/\/)?git@github\.com[:/])([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/i.exec(String(url || '').trim());
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
 /**
  * Parse a `gh pr create …` argv (with the request's stdin text, which carries a
  * `--body-file -` body or a sandbox body file the shim inlined) into
- * `{ title, body, base, draft }`. Returns null when argv is not `pr create` or
- * carries no title.
+ * `{ title, body, base, draft, head, repo }`. Returns null when argv is not
+ * `pr create`, carries no title, or is a `--dry-run` preview.
  */
 export function parsePrCreateAttempt(argv, stdinText = '') {
   if (!Array.isArray(argv)) return null;
@@ -44,7 +84,14 @@ export function parsePrCreateAttempt(argv, stdinText = '') {
     path.push(a); i += 1;
   }
   if (path[0] !== 'pr' || path[1] !== 'create') return null;
-  const out = { title: null, body: null, base: null, draft: false };
+  const out = { title: null, body: null, base: null, draft: false, head: null, repo: null };
+  // A leading -R/--repo (before the command path) also names the target repository.
+  for (let j = 0; j < argv.length; j++) {
+    const m = flagValue(argv, j, '-R', '--repo');
+    if (m) { out.repo = m.value; break; }
+    if (!argv[j].startsWith('-')) break;
+  }
+  let dryRun = false;
   while (i < argv.length) {
     const a = argv[i];
     if (a === '--') break;
@@ -53,9 +100,15 @@ export function parsePrCreateAttempt(argv, stdinText = '') {
     if ((m = flagValue(argv, i, '-b', '--body'))) { out.body = m.value; i = m.next; continue; }
     if ((m = flagValue(argv, i, '-F', '--body-file'))) { out.body = typeof stdinText === 'string' ? stdinText : ''; i = m.next; continue; }
     if ((m = flagValue(argv, i, '-B', '--base'))) { out.base = m.value; i = m.next; continue; }
-    if (a === '-d' || a === '--draft') { out.draft = true; i += 1; continue; }
+    if ((m = flagValue(argv, i, '-H', '--head'))) { out.head = m.value; i = m.next; continue; }
+    if ((m = flagValue(argv, i, '-R', '--repo'))) { out.repo = m.value; i = m.next; continue; }
+    let b;
+    if ((b = boolFlag(a, '-d', '--draft')) !== null) { out.draft = b; i += 1; continue; }
+    if ((b = boolFlag(a, null, '--dry-run')) !== null) { dryRun = b; i += 1; continue; }
     i += 1;
   }
+  // A dry-run is a preview, never an intent to publish: it is not a recoverable attempt.
+  if (dryRun) return null;
   if (typeof out.title !== 'string' || !out.title.trim()) return null;
   return out;
 }

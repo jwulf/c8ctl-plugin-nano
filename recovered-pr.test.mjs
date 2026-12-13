@@ -1,11 +1,11 @@
 // Issue #477: recovered-delivery PR content.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parsePrCreateAttempt, buildRecoveredPrContent, RECOVERED_PR_FOOTER } from './recovered-pr.mjs';
+import { parsePrCreateAttempt, buildRecoveredPrContent, RECOVERED_PR_FOOTER, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 
 test('parsePrCreateAttempt reads title/body/base/draft from argv and stdin', () => {
-  assert.deepEqual(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '-b', 'B', '-B', 'main']), { title: 'T', body: 'B', base: 'main', draft: false });
-  assert.deepEqual(parsePrCreateAttempt(['-R', 'a/b', 'pr', 'create', '--title=T', '--body-file', '-', '--draft'], 'from stdin'), { title: 'T', body: 'from stdin', base: null, draft: true });
+  assert.deepEqual(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '-b', 'B', '-B', 'main']), { title: 'T', body: 'B', base: 'main', draft: false, head: null, repo: null });
+  assert.deepEqual(parsePrCreateAttempt(['-R', 'a/b', 'pr', 'create', '--title=T', '--body-file', '-', '--draft'], 'from stdin'), { title: 'T', body: 'from stdin', base: null, draft: true, head: null, repo: 'a/b' });
   assert.equal(parsePrCreateAttempt(['pr', 'list']), null);
   assert.equal(parsePrCreateAttempt(['pr', 'create', '-b', 'no title']), null);
 });
@@ -33,4 +33,34 @@ test('fallback: first commit subject, commit bodies + report, closing keyword ke
   assert.ok(c.body.endsWith(RECOVERED_PR_FOOTER));
   assert.equal(c.source, 'commits');
   assert.equal(buildRecoveredPrContent({ commits: [] }), null);
+});
+
+test('#477 review: --draft=<bool> honoured with last-value semantics', () => {
+  const d = (...f) => parsePrCreateAttempt(['pr', 'create', '-t', 'T', ...f]).draft;
+  assert.equal(d('--draft=true'), true);
+  assert.equal(d('--draft=false'), false);
+  assert.equal(d('--draft', '--draft=false'), false);
+  assert.equal(d('--draft=false', '-d'), true);
+});
+
+test('#477 review: a --dry-run preview is not a recoverable attempt', () => {
+  assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '--dry-run']), null);
+  assert.equal(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '--dry-run=true']), null);
+  assert.ok(parsePrCreateAttempt(['pr', 'create', '-t', 'T', '--dry-run=false']));
+});
+
+test('#477 review: attempts for another repo or head are never replayed', () => {
+  const a = (...f) => parsePrCreateAttempt(['pr', 'create', '-t', 'T', ...f]);
+  const job = { branch: 'feat/x', jobRepo: 'o/r' };
+  assert.equal(attemptTargetsJob(a(), job), true);
+  assert.equal(attemptTargetsJob(a('--head', 'feat/x', '-R', 'O/R'), job), true);
+  assert.equal(attemptTargetsJob(a('--head', 'o:feat/x'), job), true);
+  assert.equal(attemptTargetsJob(a('--head', 'other'), job), false);
+  assert.equal(attemptTargetsJob(a('-R', 'x/y'), job), false);
+  assert.equal(attemptTargetsJob(parsePrCreateAttempt(['-R', 'x/y', 'pr', 'create', '-t', 'T']), job), false);
+  assert.equal(attemptTargetsJob({ ...a(), resolvedRepo: 'x/y' }, job), false);
+  assert.equal(attemptTargetsJob(a('-R', 'o/r'), { branch: 'feat/x', jobRepo: null }), false, 'unknown job repo fails closed');
+  assert.equal(githubRepoOfUrl('https://github.com/o/r.git'), 'o/r');
+  assert.equal(githubRepoOfUrl('git@github.com:o/r.git'), 'o/r');
+  assert.equal(githubRepoOfUrl('/tmp/origin'), null);
 });

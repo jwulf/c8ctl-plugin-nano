@@ -818,4 +818,8 @@ test('#477 isPrCreateDecision matches only the resolved pr create path', () => {
   assert.equal(_isPrCreate(d(['pr', 'comment', '5', '-b', 'create'])), false);
   assert.equal(_isPrCreate(d(['api', 'repos/o/r/issues', '-f', 'q=pr', '-f', 'x=create'])), false);
   assert.equal(_isPrCreate(null), false);
+  // A --dry-run preview is not a publish intent (last value wins).
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run'])), false);
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run=true'])), false);
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--dry-run', '--dry-run=false'])), true);
 });

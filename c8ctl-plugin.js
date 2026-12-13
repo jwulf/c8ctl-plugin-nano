@@ -6840,6 +6840,9 @@ function snapshotSecretResolver(resolver) {
   if (!resolver || typeof resolver.resolve !== 'function') return resolver;
   const cache = new Map();
   const snap = Object.create(resolver);
+  // #470 review: capture the secrets files AT activation, so a credential rotated or
+  // removed before spawn is still collected for value-scrubbing an alias of it.
+  snap.fileSnapshot = readSecretsFileMaps(resolver.filePath);
   snap.resolve = (name) => {
     if (!cache.has(name)) cache.set(name, resolver.resolve(name));
     return cache.get(name);
@@ -6991,10 +6994,16 @@ async function defaultForceRefreshGhAuthToken() {
 // secrets file — so the harness env can be scrubbed and sentinel-checked by VALUE.
 // `secretsFile` may be a string or a list: the default file is ALWAYS read, plus the
 // active resolver's custom `file:<path>` (#470 review), so an alias in either is caught.
-export function credentialValuesFor(names, { resolved = {}, repoToken = null, env = process.env, secretsFile = null } = {}) {
-  const out = new Set();
+export function readSecretsFileMaps(secretsFile = null) {
   const files = [...new Set([defaultSecretsFilePath(), ...(Array.isArray(secretsFile) ? secretsFile : [secretsFile])].filter((f) => typeof f === 'string' && f))];
-  const fileMaps = files.map((f) => { try { return existsSync(f) ? parseSecretsFileContent(readFileSync(f, 'utf8')) : {}; } catch { return {}; } });
+  return files.map((f) => { try { return existsSync(f) ? parseSecretsFileContent(readFileSync(f, 'utf8')) : {}; } catch { return {}; } });
+}
+
+// `fileSnapshot` (#470 review): file maps captured at activation (snapshotSecretResolver),
+// unioned with a fresh read so a rotation between activation and spawn can't drop a value.
+export function credentialValuesFor(names, { resolved = {}, repoToken = null, env = process.env, secretsFile = null, fileSnapshot = [] } = {}) {
+  const out = new Set();
+  const fileMaps = [...(Array.isArray(fileSnapshot) ? fileSnapshot : []), ...readSecretsFileMaps(secretsFile)];
   for (const n of names) for (const src of [env, resolved, ...fileMaps]) { const v = src?.[n]; if (typeof v === 'string' && v) out.add(v); }
   if (typeof repoToken === 'string' && repoToken) out.add(repoToken);
   return [...out];
@@ -12802,7 +12811,7 @@ export function providerTimeoutWarning(env, idleTimeoutMs) {
  * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
  */
 export async function runDecideJob(profile, job, opts = {}) {
-  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
   const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
   const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
   if (!req.ok) {
@@ -12815,7 +12824,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
   // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
   const credValues = stripNames.length
-    ? collectCredentialValues(stripNames, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames, { secretsFile }))
+    ? collectCredentialValues(stripNames, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames, { secretsFile, fileSnapshot }))
     : [];
   scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
   const leak = credentialSentinel(decideEnv, credValues);
@@ -16010,6 +16019,7 @@ async function workAgent(req, flags, ctx) {
             // #470 review: unmerged layers so setup/resolved overrides can't hide an aliased credential.
             credentialEnvLayers: [profile.env, workEnv, envelope?.setup?.env, resolved],
             secretsFile: jobSecretResolver?.filePath,
+            fileSnapshot: jobSecretResolver?.fileSnapshot,
             env: {
               ...providerTimeoutEnv(effectiveIdleTimeoutMs),
               ...normalizeEnvMap(profileEnv),
@@ -16754,7 +16764,7 @@ async function workAgent(req, flags, ctx) {
                 : (ghBrokerEnabled() && !CONTAINER_SANDBOXES.has(sandbox)
                   ? brokerTokenStripNames({ brokerActive: true, authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) })
                   : []);
-              return { stripEnv: names, credentialValues: names.length ? credentialValuesFor(names, { resolved, repoToken, secretsFile: jobSecretResolver?.filePath }) : [] };
+              return { stripEnv: names, credentialValues: names.length ? credentialValuesFor(names, { resolved, repoToken, secretsFile: jobSecretResolver?.filePath, fileSnapshot: jobSecretResolver?.fileSnapshot }) : [] };
             })(),
             profileEnv,
             // #470 review: the UNMERGED layers too, so a work-time override can't hide a

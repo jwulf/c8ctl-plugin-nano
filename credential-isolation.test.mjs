@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus, credentialValuesFor } from './c8ctl-plugin.js';
+import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus, credentialValuesFor, readSecretsFileMaps } from './c8ctl-plugin.js';
 import { brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, findSecretLeaks, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation } from './gh-broker.mjs';
 
 const FAKE = 'gho_FAKEtoken470abcdefghijklmnop';
@@ -105,5 +105,26 @@ test('credentialValuesFor reads the active custom secrets file (file:<path>), no
     assert.ok(!credentialValuesFor(['GITHUB_TOKEN'], { env: {} }).includes(FAKE));
     assert.ok(credentialValuesFor(['GITHUB_TOKEN'], { env: {}, secretsFile: f }).includes(FAKE));
     assert.ok(credentialValuesFor(['GITHUB_TOKEN'], { env: {}, secretsFile: [f, null] }).includes(FAKE));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('findSecretLeaks/scrub check the variable NAME even when its value is empty (#470 review)', () => {
+  const env = { [`COPY_${FAKE}`]: '', [`N_${FAKE}`]: undefined, OK: '' };
+  assert.deepEqual(findSecretLeaks(env, [FAKE]).sort(), [`COPY_${FAKE}`, `N_${FAKE}`].sort());
+  assert.ok(credentialSentinel({ [`COPY_${FAKE}`]: '' }, [FAKE]));
+  scrubCredentialEnv(env, { secretValues: [FAKE] });
+  assert.deepEqual(Object.keys(env), ['OK']);
+});
+
+test('credentialValuesFor keeps values from the activation-time file snapshot after rotation (#470 review)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cred-snap-'));
+  try {
+    const f = join(dir, 'secrets.env');
+    writeFileSync(f, `GITHUB_TOKEN=${FAKE}\n`);
+    const fileSnapshot = readSecretsFileMaps(f);
+    writeFileSync(f, 'GITHUB_TOKEN=rotated-value-xyz\n');
+    const vals = credentialValuesFor(['GITHUB_TOKEN'], { env: {}, secretsFile: f, fileSnapshot });
+    assert.ok(vals.includes(FAKE));
+    assert.ok(vals.includes('rotated-value-xyz'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

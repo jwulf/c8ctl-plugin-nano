@@ -1050,8 +1050,9 @@ export function findSecretLeaks(env, secretValues) {
   if (!secrets.length || !env) return [];
   const hits = [];
   for (const [k, v] of Object.entries(env)) {
-    if (typeof v !== 'string' || !v) continue;
-    if (secrets.some((s) => v.includes(s) || k.includes(s))) hits.push(k);
+    // #470 review: the NAME is checked even when the value is empty/non-string.
+    const val = typeof v === 'string' ? v : '';
+    if (secrets.some((s) => k.includes(s) || (val && val.includes(s)))) hits.push(k);
   }
   return hits;
 }

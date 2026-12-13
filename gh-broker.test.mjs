@@ -806,3 +806,16 @@ test('repo edit --template is boolean: a foreign repo after it is the positional
   // repo create --template still takes a (scope-checked) repo value.
   assert.equal(a(['repo', 'create', 'x', '--template', 'ghe.corp/acme/app']), false);
 });
+
+// #477: only a resolved `pr create` command path is recorded as the agent's PR attempt.
+import { isPrCreateDecision as _isPrCreate, evaluateGhPolicy as _evalPol, buildGhScope as _scope } from './gh-broker.mjs';
+test('#477 isPrCreateDecision matches only the resolved pr create path', () => {
+  const scope = _scope({ primaryUrl: 'https://github.com/o/r.git', branches: ['b'] });
+  const d = (argv) => _evalPol(argv, scope, { cwdBranch: 'b', env: {} });
+  assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B'])), true);
+  assert.equal(_isPrCreate(d(['pr', '-R', 'o/r', 'create', '-t', 'T', '-b', 'B'])), true);
+  assert.equal(_isPrCreate(d(['issue', 'create', '-t', 'x', '-b', 'y', '-l', 'pr'])), false);
+  assert.equal(_isPrCreate(d(['pr', 'comment', '5', '-b', 'create'])), false);
+  assert.equal(_isPrCreate(d(['api', 'repos/o/r/issues', '-f', 'q=pr', '-f', 'x=create'])), false);
+  assert.equal(_isPrCreate(null), false);
+});

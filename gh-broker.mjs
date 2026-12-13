@@ -316,6 +316,11 @@ const PR_SELECTOR_CMDS = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment
  *   ctx   — { env: { GH_REPO, GH_HOST }, cwdRepos, cwdBranch }
  * Returns { allow, reason, kind, repo, argv (to execute), env (extra exec env) }.
  */
+/** #477: true only when the policy RESOLVED the command path to exactly `pr create` (not any argv mentioning both words). */
+export function isPrCreateDecision(decision) {
+  return !!decision && decision.allow === true && decision.command === 'pr create';
+}
+
 export function evaluateGhPolicy(argv, scope, ctx = {}) {
   // gh accepts its persistent `-R/--repo` between command names (`gh pr -R o/r view 1`).
   // Policy is evaluated on the canonical order (flag after the subcommand path), but a decision
@@ -472,7 +477,7 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
     })];
   }
   void scope; // eslint: kept for the caller contract
-  return { allow: true, kind: 'pass-through', reason: key, repo, argv: out, env: execEnv };
+  return { allow: true, kind: 'pass-through', reason: key, command: key, repo, argv: out, env: execEnv };
 }
 
 /**
@@ -971,7 +976,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
           try { stdinText = req.stdin ? Buffer.from(req.stdin, 'base64').toString('utf8') : ''; } catch { /* none */ }
           // Raw record only (this file is copied beside the shim, so no extra imports);
           // the worker parses it with recovered-pr.mjs `parsePrCreateAttempt`.
-          if (argv.includes('pr') && argv.includes('create')) lastPrCreate = { argv: argv.slice(), stdinText, exitCode };
+          if (isPrCreateDecision(decision)) lastPrCreate = { argv: argv.slice(), stdinText, exitCode };
         }
         finish(exitCode);
       });

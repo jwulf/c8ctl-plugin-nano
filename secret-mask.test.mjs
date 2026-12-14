@@ -243,3 +243,13 @@ test('maskDeep masks known secrets and token shapes used as property names (tran
   await settle.complete({ myResolvedSecretXYZ: 'enabled' });
   assert.ok(!JSON.stringify(seen).includes('myResolvedSecretXYZ'));
 });
+
+test('#509: unquoted keyed $-prefixed literals are masked; $NAME/${X}/$(cmd) refs are not', () => {
+  const m = createSecretMasker({});
+  for (const s of ['password=$Abc12345!', 'export DB_PASSWORD=$Xy9abcdefg']) {
+    assert.match(m.mask(s), /\[redacted:keyed\]/, s);
+  }
+  for (const s of ['password=$DB_PASS', 'token=${TOKEN}', 'password=$(cat f)']) {
+    assert.equal(m.mask(s), s);
+  }
+});

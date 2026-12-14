@@ -74,7 +74,7 @@ test('#515 review: hooks, credentials, symlinks, shrinkwrap, cache key, workspac
   assert.deepEqual(jsInstallArgv('yarn', { modernYarn: true, scripts: true }), ['yarn', ['install', '--immutable']]);
   assert.equal(detectJsInstall(ws({ 'package.json': PKG, 'yarn.lock': '__metadata:\n  version: 8\n' })).modernYarn, true);
   // credentials stripped, including aliases
-  const e = jsInstallEnv({ GITHUB_TOKEN: 'ghp_secretvalue1', ALIAS: 'ghp_secretvalue1', PATH: '/bin', NPM_TOKEN: 'n' });
+  const e = jsInstallEnv({ GITHUB_TOKEN: 'ghp_secretvalue1', ALIAS: 'ghp_secretvalue1', PATH: '/bin', NPM_TOKEN: 'n' }, { scripts: true });
   assert.deepEqual(e, { PATH: '/bin', NPM_TOKEN: 'n' });
   // symlinked dir escaping the workspace
   const outside = mkdtempSync(join(tmpdir(), 'jsdeps-out-'));
@@ -122,7 +122,7 @@ test('#515 adversarial: a repository .npmrc that can run code blocks the install
 });
 
 test('#515 round 2: job credential names/values are scrubbed; local deps and scripts bypass the cache', () => {
-  const env = jsInstallEnv({ MY_REPO_TOKEN: 'secret-value-123', ALIAS: 'x secret-value-123', RESOLVED: 'resolved-secret-9', OTHER: 'ok' }, { stripNames: ['MY_REPO_TOKEN'], secretValues: ['resolved-secret-9'] });
+  const env = jsInstallEnv({ MY_REPO_TOKEN: 'secret-value-123', ALIAS: 'x secret-value-123', RESOLVED: 'resolved-secret-9', OTHER: 'ok' }, { stripNames: ['MY_REPO_TOKEN'], secretValues: ['resolved-secret-9'], scripts: true });
   assert.deepEqual(env, { OTHER: 'ok' });
   const d = mkdtempSync(join(tmpdir(), 'jsd-local-'));
   try {
@@ -150,4 +150,27 @@ _t('jsInstallEnv drops relative and empty PATH entries', () => {
   const d = process.platform === 'win32' ? ';' : ':';
   const out = _jie({ PATH: ['.', '/usr/bin', '', 'node_modules/.bin', '/bin'].join(d) });
   _assert.equal(out.PATH, ['/usr/bin', '/bin'].join(d));
+});
+
+test('jsInstallEnv: scripts off pins Corepack against repo config; scripts on leaves it', async () => {
+  const { jsInstallEnv } = await import('./js-deps.mjs');
+  const off = jsInstallEnv({ PATH: '/usr/bin', COREPACK_ENV_FILE: '1' });
+  assert.equal(off.COREPACK_ENV_FILE, '0');
+  assert.equal(off.COREPACK_ENABLE_PROJECT_SPEC, '0');
+  assert.equal(off.COREPACK_ENABLE_UNSAFE_CUSTOM_URLS, '0');
+  assert.equal(jsInstallEnv({ PATH: '/usr/bin' }, { scripts: true }).COREPACK_ENV_FILE, undefined);
+});
+
+test('ensureJsDeps refuses to install when PATH has no absolute entries', async () => {
+  const { ensureJsDeps, jsInstallPathUsable } = await import('./js-deps.mjs');
+  assert.equal(jsInstallPathUsable({ PATH: '' }), false);
+  assert.equal(jsInstallPathUsable({}), false);
+  assert.equal(jsInstallPathUsable({ PATH: '/usr/bin' }), true);
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const d = mkdtempSync(join(tmpdir(), 'jsdeps-path-'));
+  writeFileSync(join(d, 'package.json'), '{}'); writeFileSync(join(d, 'package-lock.json'), '{}');
+  let spawned = false;
+  const rows = await ensureJsDeps(d, { conf: { enabled: true, dirs: ['.'], scripts: false }, env: { PATH: '.' }, spawnFn: () => { spawned = true; throw new Error('x'); } });
+  assert.equal(spawned, false); assert.deepEqual(rows, []);
 });

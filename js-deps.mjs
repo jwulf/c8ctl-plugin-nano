@@ -172,7 +172,15 @@ export const JS_INSTALL_STRIP_ENV = Object.freeze(['GITHUB_TOKEN', 'GH_TOKEN', '
 // `stripNames` adds the job's own credential names (e.g. a custom repository.authRef)
 // and `secretValues` its known credential values (repo token, resolved secrets).
 export const JS_INSTALL_FS_ENV = new Set(['PATH', 'HOME', 'PWD', 'OLDPWD', 'TMPDIR', 'TMP', 'TEMP', 'SHELL', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'NODE', 'COMSPEC', 'SYSTEMROOT']);
-export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [] } = {}) {
+// With scripts off, repository-controlled Corepack config (.corepack.env, custom URLs,
+// package.json#packageManager) must not pick the installer that runs on the host.
+export const JS_INSTALL_COREPACK_LOCK = Object.freeze({ COREPACK_ENV_FILE: '0', COREPACK_ENABLE_PROJECT_SPEC: '0', COREPACK_ENABLE_UNSAFE_CUSTOM_URLS: '0', COREPACK_ENABLE_AUTO_PIN: '0', COREPACK_ENABLE_DOWNLOAD_PROMPT: '0' });
+// True when the env has at least one absolute PATH entry (an empty PATH searches cwd on POSIX).
+export function jsInstallPathUsable(env = {}) {
+  const k = ['PATH', 'Path', 'path'].find((n) => typeof env[n] === 'string');
+  return !!k && env[k].split(delimiter).some((e) => e !== '' && isAbsolute(e));
+}
+export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [], scripts = false } = {}) {
   const out = { ...env };
   const names = [...new Set([...JS_INSTALL_STRIP_ENV, ...(stripNames || []).filter((k) => typeof k === 'string' && k)])];
   const values = [...names.map((k) => out[k]), ...(secretValues || [])].filter((v) => typeof v === 'string' && v.length >= 8);
@@ -185,6 +193,7 @@ export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [] } = 
   for (const pk of ['PATH', 'Path', 'path']) {
     if (typeof out[pk] === 'string') out[pk] = out[pk].split(delimiter).filter((e) => e !== '' && isAbsolute(e)).join(delimiter);
   }
+  if (!scripts) Object.assign(out, JS_INSTALL_COREPACK_LOCK);
   return out;
 }
 
@@ -226,7 +235,11 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
   if (!conf?.enabled || !workspaceDir) return out;
-  const installEnv = jsInstallEnv(env || {}, { stripNames, secretValues });
+  const installEnv = jsInstallEnv(env || {}, { stripNames, secretValues, scripts: !!conf.scripts });
+  if (!jsInstallPathUsable(installEnv)) {
+    logger?.warn?.(`${prefix} JS deps: PATH has no absolute entries (a repository installer could run from the checkout); not installed`);
+    return out;
+  }
   for (const rel of conf.dirs) {
     if (signal?.aborted) break;
     const real = resolveInsideWorkspace(workspaceDir, rel);

@@ -300,7 +300,7 @@ test('no Gradle daemon is left behind under the job env', { skip: !findOnPath('g
 
 test('worker releases the build env on every exit path, before the TMPDIR (holding the sccache UDS) goes', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   const calls = src.split('await releaseJobBuildEnv();').length - 1;
   assert.ok(calls >= 2, 'finally (abort/exception) + post-run (preserved run dir) paths');
   const fin = src.indexOf('await releaseJobBuildEnv();');
@@ -345,7 +345,7 @@ test('sccacheStopTimeoutMs is bounded by the shared force-stop deadline', () => 
 
 test('worker runs the socket-owned PID fallback when the sccache socket is missing', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   const body = src.slice(src.indexOf('const releaseJobBuildEnv = async'), src.indexOf('if (jobBuildDir) { try { rmSync(jobBuildDir'));
   assert.match(body, /timeoutMs: sccacheStopTimeoutMs\(forceStopDeadline\)/);
   assert.match(body, /\} else \{[\s\S]*killSccacheServersFor\(sock\)/);

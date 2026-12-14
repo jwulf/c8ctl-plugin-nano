@@ -491,7 +491,7 @@ test('brokeredAgentPush refuses a remote named exactly like the ssh push URL', {
 });
 
 test('finalization drains the push broker first (finalizeGit is the last writer)', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   const i = src.indexOf('gitResult = finalizeGit({');
   const pre = src.slice(i - 1200, i);
   assert.match(pre, /await ghBroker\.close\(\)/);

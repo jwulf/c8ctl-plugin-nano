@@ -1049,3 +1049,18 @@ uploads an asset named exactly `PLATFORMS[].asset`.
 - The plugin loads and `c8ctl nano` prints usage.
 - A multi-node `start` → `status` → `stop` cycle leaves no orphan processes and
   no stale state file.
+
+## Pinned toolchains (issue #504, `toolchain-provision.mjs`)
+
+After checkout and before the sandboxed harness starts, a HOST job reads the repo's
+toolchain pin files (`TOOLCHAIN_PROVIDERS`; Rust: `rust-toolchain.toml` / legacy
+`rust-toolchain` — `channel`, `components`, `targets`) and installs the pin in the
+worker, unsandboxed: `rustup toolchain install <channel> --profile minimal` with the
+declared components/targets plus `clippy` and `rustfmt`. A present toolchain is skipped
+(`rustup toolchain list` / `component list --installed`); installs are serialised by a
+host-wide mkdir lock under `<stateHome>/toolchains/<provider>.lock`. Every value reaching
+argv is validated first (`RUST_CHANNEL_RE`: `1.x[.y]`, `stable`, `beta`, `nightly[-YYYY-MM-DD]`).
+A failed or invalid pin never blocks the job: the prompt gets a "Pinned toolchain
+unavailable" note (`withToolchainNote`), the harness gets `NANO_TOOLCHAIN_UNAVAILABLE`, and
+the worker log a warning. Add an ecosystem by adding a provider entry.
+`NANO_TOOLCHAIN_PROVISION=off` disables it. Tests: `toolchain-provision.test.mjs`.

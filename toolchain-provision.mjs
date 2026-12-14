@@ -174,11 +174,10 @@ export function tryReclaimMutex(mutex, now) {
     try {
       if (now() - statSync(mutex).mtimeMs <= MUTEX_STALE_MS) return false;
       const breaker = `${mutex}.break`;
-      try { mkdirSync(breaker); } catch (be) {
-        // An abandoned breaker (its holder crashed mid-break) is cleared once it is itself old.
-        if (be?.code === 'EEXIST' && now() - statSync(breaker).mtimeMs > MUTEX_STALE_MS) rmdirSync(breaker);
-        return false;
-      }
+      // A held breaker is NEVER removed by anyone but its holder: a check-then-remove of an
+      // "abandoned" breaker could delete a fresh one taken in between. A breaker abandoned by a
+      // crash mid-break (a microsecond window) only leaves waiters to the bounded lock timeout.
+      try { mkdirSync(breaker); } catch { return false; }
       try {
         if (now() - statSync(mutex).mtimeMs > MUTEX_STALE_MS) rmSync(mutex, { recursive: true, force: true });
       } finally { try { rmdirSync(breaker); } catch { /* best effort */ } }

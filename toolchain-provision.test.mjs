@@ -236,3 +236,18 @@ test('#504: breaking an abandoned reclaim mutex never deletes a fresh replacemen
     assert.equal(tryReclaimMutex(mutex, Date.now), true);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test('#504: a waiter never removes a held breaker, even an old-looking one', () => {
+  const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
+  try {
+    const mutex = join(d, 'l.reclaim');
+    mkdirSync(mutex);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(mutex, old, old);
+    mkdirSync(`${mutex}.break`);
+    utimesSync(`${mutex}.break`, old, old);
+    assert.equal(tryReclaimMutex(mutex, Date.now), false);
+    assert.ok(existsSync(`${mutex}.break`), 'held breaker must not be removed by a waiter');
+    assert.ok(existsSync(mutex), 'mutex untouched while another breaker holds the break');
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});

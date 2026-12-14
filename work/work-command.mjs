@@ -414,7 +414,7 @@ export async function workAgent(req, flags, ctx) {
   // Tracks per-job workspace dirs currently in use so the run-dir reaper never
   // deletes a workspace out from under an in-flight host job.
   const liveRunDirs = new Set();
-  // #515 review: jobs whose killed JS deps installer has not confirmed its exit (teardown guard).
+  // #515 review: JS deps installers spawned but not yet confirmed exited (`owner:pid`; teardown guard).
   const liveJsDepsInstallers = new Set();
   let reaperTimer = null;
   let runDirTimer = null;
@@ -2315,8 +2315,8 @@ export async function workAgent(req, flags, ctx) {
           // #205: in-flight marker BEFORE the JS deps installer (#507) and the harness; orphan
           // reclamation probes the recorded PIDs (none yet ⇒ conservative retention).
           writeJobMarker(workerNsDir, { jobKey: job.jobKey, workerPid: process.pid, incarnation: workerIncarnation, owner: jobMarkerOwner });
-          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) jsDepsInstallerAlive = (await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); if (jsDepsInstallerAlive) { jsDepsInstallerExited = true; liveJsDepsInstallers.delete(jobMarkerOwner); for (const fn of jsDepsDeferred.splice(0)) { Promise.resolve().then(fn).catch(() => { /* best effort */ }); } } }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; })).some((r) => r?.unconfirmed);
-          if (jsDepsInstallerAlive && !jsDepsInstallerExited) liveJsDepsInstallers.add(jobMarkerOwner);
+          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) jsDepsInstallerAlive = (await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { liveJsDepsInstallers.add(`${jobMarkerOwner}:${pid}`); recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { liveJsDepsInstallers.delete(`${jobMarkerOwner}:${pid}`); unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); if (jsDepsInstallerAlive) { jsDepsInstallerExited = true; for (const fn of jsDepsDeferred.splice(0)) { Promise.resolve().then(fn).catch(() => { /* best effort */ }); } } }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; })).some((r) => r?.unconfirmed);
+          // #515: installers are tracked from onSpawn to a confirmed onExit, so the graceful kill drain is covered too.
           if (jsDepsInstallerAlive) throw new Error('JS deps installer did not exit after SIGKILL; not starting the harness (workspace preserved)'); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
           // force-stop may have won the race. Stop BEFORE the job marker and the

@@ -349,6 +349,8 @@ test('#515 review: clean teardown keeps the namespace only while an unconfirmed 
   // Keyed on outstanding installers, not liveRunDirs (an early-return activation can leave a res-* entry).
   assert.match(src, /workerNsDir && !keepRuns && liveJsDepsInstallers\.size === 0\) \{ removeRunTree\(workerNsDir/);
   assert.doesNotMatch(src, /liveRunDirs\.size === 0/);
-  assert.match(src, /if \(jsDepsInstallerAlive && !jsDepsInstallerExited\) liveJsDepsInstallers\.add\(jobMarkerOwner\)/);
-  assert.match(src, /jsDepsInstallerExited = true; liveJsDepsInstallers\.delete\(jobMarkerOwner\)/);
+  // Tracked from spawn (covers the graceful kill drain) until a confirmed exit, unconditionally.
+  assert.match(src, /onSpawn: \(pid\) => \{ liveJsDepsInstallers\.add\(`\$\{jobMarkerOwner\}:\$\{pid\}`\);/);
+  assert.match(src, /onExit: \(pid\) => \{ liveJsDepsInstallers\.delete\(`\$\{jobMarkerOwner\}:\$\{pid\}`\);/);
+  assert.doesNotMatch(src, /liveJsDepsInstallers\.add\(jobMarkerOwner\)/);
 });

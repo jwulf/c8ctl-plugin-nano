@@ -213,8 +213,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   evicted), class-3 daemons disabled by env or per-run (sccache on `<job TMPDIR>/sccache.sock`, only on hosts with `/proc` — disabled on macOS/Windows,
   stopped by `releaseJobBuildEnv` BEFORE the TMPDIR is removed, on every exit path). Layered
   under profile/setup env. Tests: `build-env.test.mjs`.
-- **JS dependencies before the first turn (issue #507, `js-deps.mjs`).** For a HOST job with a
-  provisioned workspace, `ensureJsDeps` installs locked deps in the root (and `jsDeps.dirs` /
+- **JS dependencies before the first turn (issue #507, `js-deps.mjs`, `docs/js-deps.md`).** By DEFAULT
+  nothing runs on the host: `ensureJsDeps` returns `source: 'sandbox'` rows whose `command`
+  (`sandboxInstallCommand`: `env -u <credentials> … --ignore-scripts`) `withJsDepsNote` appends to the
+  prompt, so the agent installs inside its sandbox. Only with the host opt-in (`jsDeps.host`,
+  `NANO_JS_DEPS_HOST=on`) does the worker, for a HOST job with a provisioned workspace, install locked deps in the root (and `jsDeps.dirs` /
   `NANO_JS_DEPS_DIRS`) when a lockfile exists and `node_modules` does not: `npm ci` / `pnpm|yarn
   install --frozen-lockfile`, always `--ignore-scripts` unless the HOST opts in (`jsDeps.scripts`,
   `NANO_JS_DEPS_SCRIPTS=on`; a repo can never opt in — the install runs outside the sandbox).

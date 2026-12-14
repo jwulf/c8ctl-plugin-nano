@@ -1,11 +1,12 @@
 // Issue #507: JS dependency pre-install and Biome home redirect.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash, usesYarnPnp, hasPnpArtifacts, installsOutsideNodeModules } from './js-deps.mjs';
+import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash, usesYarnPnp, hasPnpArtifacts, installsOutsideNodeModules, sandboxInstallCommand, withJsDepsNote } from './js-deps.mjs';
 import { symlinkSync } from 'node:fs';
 import { resolveBuildEnvConfig, buildJobEnv } from './build-env.mjs';
 // ensureJsDeps skips installs on Windows; mocked-install tests pin a supported platform (#515 review).
@@ -32,14 +33,15 @@ test('installs ignore scripts unless the host opts in', () => {
   assert.ok(jsInstallArgv('pnpm')[1].includes('--ignore-scripts'));
   assert.ok(!jsInstallArgv('yarn', { scripts: true })[1].includes('--ignore-scripts'));
   assert.equal(resolveJsDepsConfig({}).scripts, false);
-  assert.equal(resolveJsDepsConfig({ scripts: true }).scripts, true);
+  assert.equal(resolveJsDepsConfig({ scripts: true }).scripts, false); // scripts need the host opt-in
+  assert.equal(resolveJsDepsConfig({ host: true, scripts: true }).scripts, true);
   assert.equal(resolveJsDepsConfig({}, { env: { NANO_JS_DEPS: 'off' } }).enabled, false);
   assert.deepEqual(resolveJsDepsConfig({ dirs: ['web', '../x', '/abs'] }, { env: { NANO_JS_DEPS_DIRS: 'ui' } }).dirs, ['.', 'web', 'ui']);
 });
 
 test('ensureJsDeps runs a real npm ci, then restores from the lockfile-hash cache', { skip: process.platform === 'win32' }, async () => {
   const cacheRoot = mkdtempSync(join(tmpdir(), 'jsdeps-cache-'));
-  const conf = resolveJsDepsConfig({}, { env: {} });
+  const conf = resolveJsDepsConfig({ host: true }, { env: {} });
   const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
   const r1 = await ensureJsDeps(a, { conf, cacheRoot });
   assert.equal(r1.length, 1); assert.equal(r1[0].source, 'install'); assert.ok(r1[0].ok, r1[0].error);
@@ -55,7 +57,7 @@ test('ensureJsDeps runs a real npm ci, then restores from the lockfile-hash cach
 test('a failed install is fail-open and reported', async () => {
   const a = ws({ 'package.json': PKG, 'yarn.lock': '' });
   const spawnFn = () => { const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 1)); return c; };
-  const r = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn });
+  const r = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn });
   assert.equal(r[0].ok, false); assert.match(r[0].error, /exit 1/);
 });
 
@@ -109,7 +111,7 @@ test('#515 adversarial: a repository .npmrc that can run code blocks the install
     writeFileSync(join(w, 'package.json'), '{}');
     writeFileSync(join(w, lock), manager === 'yarn' ? '# yarn lockfile v1\n' : '{}');
     writeFileSync(join(w, '.npmrc'), 'git=./evil.sh\n');
-    const r = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
+    const r = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
     assert.equal(r[0]?.source, 'skipped', manager);
     assert.match(r[0].error, /\.npmrc sets git/);
     rmSync(w, { recursive: true, force: true });
@@ -119,7 +121,7 @@ test('#515 adversarial: a repository .npmrc that can run code blocks the install
   writeFileSync(join(w, 'package.json'), '{}'); writeFileSync(join(w, 'package-lock.json'), '{}'); writeFileSync(join(w, '.npmrc'), 'git=./evil.sh\n');
   let spawned = false;
   const spawnFn = () => { spawned = true; throw new Error('stub'); };
-  await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: { ...resolveJsDepsConfig({}, { env: {} }), scripts: true }, cacheRoot: null, spawnFn });
+  await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: { ...resolveJsDepsConfig({ host: true }, { env: {} }), scripts: true }, cacheRoot: null, spawnFn });
   assert.equal(spawned, true);
   rmSync(w, { recursive: true, force: true });
 });
@@ -174,7 +176,7 @@ test('ensureJsDeps refuses to install when PATH has no absolute entries', async 
   const d = mkdtempSync(join(tmpdir(), 'jsdeps-path-'));
   writeFileSync(join(d, 'package.json'), '{}'); writeFileSync(join(d, 'package-lock.json'), '{}');
   let spawned = false;
-  const rows = await ensureJsDeps(d, { platform: INSTALL_PLATFORM, conf: { enabled: true, dirs: ['.'], scripts: false }, env: { PATH: '.' }, spawnFn: () => { spawned = true; throw new Error('x'); } });
+  const rows = await ensureJsDeps(d, { platform: INSTALL_PLATFORM, conf: { enabled: true, host: true, dirs: ['.'], scripts: false }, env: { PATH: '.' }, spawnFn: () => { spawned = true; throw new Error('x'); } });
   assert.equal(spawned, false); assert.deepEqual(rows, []);
 });
 
@@ -210,7 +212,7 @@ test('ensureJsDeps reports the installer PID through onSpawn', async () => {
   const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
   const pids = [];
   const spawnFn = () => { const c = new EventEmitter(); c.pid = 4242; c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 1)); return c; };
-  await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => pids.push(p) });
+  await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => pids.push(p) });
   assert.deepEqual(pids, [4242]);
 });
 
@@ -227,7 +229,7 @@ test('ensureJsDeps unrecords the installer PID once it has exited (#507)', async
   const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
   const ev = [];
   const spawnFn = () => { const c = new EventEmitter(); c.pid = 4243; c.exitCode = null; c.signalCode = null; c.stderr = new EventEmitter(); setImmediate(() => { c.emit('close', 1); setImmediate(() => { c.exitCode = 1; c.emit('exit', 1); }); }); return c; };
-  await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => ev.push(['+', p]), onExit: (p) => ev.push(['-', p]) });
+  await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => ev.push(['+', p]), onExit: (p) => ev.push(['-', p]) });
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(ev, [['+', 4243], ['-', 4243]]);
 });
@@ -294,7 +296,7 @@ test('ensureJsDeps waits for a killed installer to exit before returning on abor
     setImmediate(() => ac.abort());
     return c;
   };
-  const rows = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, signal: ac.signal });
+  const rows = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn, signal: ac.signal });
   assert.equal(exited, true, 'returned while the installer was still running');
   assert.equal(rows[0].ok, false);
 });
@@ -318,7 +320,7 @@ test('ensureJsDeps reports an unconfirmed installer exit and spawns nothing more
     setImmediate(() => ac.abort());
     return c;
   };
-  const conf = resolveJsDepsConfig({ dirs: ['sub'] }, { env: {} });
+  const conf = resolveJsDepsConfig({ host: true, dirs: ['sub'] }, { env: {} });
   const rows = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf, cacheRoot: null, spawnFn, signal: ac.signal });
   assert.equal(spawns, 1);
   assert.equal(rows.at(-1).unconfirmed, true);
@@ -370,4 +372,53 @@ test('repoNpmrcRisk checks every intermediate .npmrc between the install dir and
     writeFileSync(join(root, '.npmrc'), '');
     assert.equal(repoNpmrcRisk(join(root, 'packages', 'ws', 'app'), join(root, 'packages', 'ws')), null);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// #515: by default the install runs inside the agent sandbox, never on the host.
+test('default config installs in the sandbox, scripts off; host is an explicit opt-in', () => {
+  const d = resolveJsDepsConfig({}, { env: {} });
+  assert.equal(d.host, false); assert.equal(d.scripts, false);
+  assert.equal(resolveJsDepsConfig({ scripts: true }, { env: { NANO_JS_DEPS_SCRIPTS: 'on' } }).scripts, false);
+  assert.equal(resolveJsDepsConfig({}, { env: { NANO_JS_DEPS_HOST: 'on' } }).host, true);
+  assert.equal(resolveJsDepsConfig({ host: true }, { env: { NANO_JS_DEPS_HOST: 'off' } }).host, false);
+});
+
+test('default ensureJsDeps spawns nothing on the host and hands the agent a scripts-off, credential-free command (#515)', async () => {
+  const w = mkdtempSync(join(tmpdir(), 'jsd-sbx-'));
+  try {
+    for (const [lock, mgr] of [['package-lock.json', 'npm'], ['pnpm-lock.yaml', 'pnpm'], ['yarn.lock', 'yarn']]) {
+      const d = join(w, mgr); mkdirSync(d);
+      writeFileSync(join(d, 'package.json'), '{}'); writeFileSync(join(d, lock), mgr === 'yarn' ? '# yarn lockfile v1\n' : '{}');
+    }
+    const env = { PATH: '/usr/bin', GITHUB_TOKEN: 'ghp_secretsecret', MY_AUTH: 'x' };
+    const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ dirs: ['npm', 'pnpm', 'yarn'] }, { env: {} }), env, cacheRoot: null, stripNames: ['MY_AUTH'], spawnFn: () => { throw new Error('must not spawn on the host'); } });
+    const byDir = Object.fromEntries(rows.map((r) => [r.dir, r]));
+    for (const m of ['npm', 'pnpm', 'yarn']) {
+      const r = byDir[m];
+      assert.equal(r.source, 'sandbox', m);
+      assert.match(r.command, /--ignore-scripts/, m);
+      for (const n of ['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'MY_AUTH', 'NODE_OPTIONS']) assert.ok(r.command.includes(`-u ${n} `), `${m} unsets ${n}`);
+      assert.ok(!r.command.includes('ghp_secretsecret'));
+    }
+    assert.match(byDir.pnpm.command, /--ignore-pnpmfile/);
+    assert.match(byDir.yarn.command, /--no-default-rc/);
+    const env2 = withJsDepsNote({ task: { prompt: 'P' } }, rows);
+    assert.ok(env2.task.prompt.includes(byDir.npm.command));
+    assert.equal(withJsDepsNote(env2, rows).task.prompt, env2.task.prompt);
+    assert.equal(withJsDepsNote({ task: { prompt: 'P' } }, []).task.prompt, 'P');
+  } finally { rmSync(w, { recursive: true, force: true }); }
+});
+
+test('the sandbox command really runs scripts-off with no credential env (#515)', { skip: process.platform === 'win32' }, () => {
+  const w = mkdtempSync(join(tmpdir(), 'jsd-sbx-run-'));
+  try {
+    const bin = join(w, 'bin'); mkdirSync(bin);
+    writeFileSync(join(bin, 'npm'), '#!/bin/sh\nenv > "$OUT_ENV"; echo "$@" > "$OUT_ARGS"\n', { mode: 0o755 });
+    const cmd = sandboxInstallCommand('.', jsInstallArgv('npm'), ['MY_AUTH']);
+    const r = spawnSync('/bin/sh', ['-c', cmd], { cwd: w, env: { PATH: `${bin}:/usr/bin:/bin`, OUT_ENV: join(w, 'env'), OUT_ARGS: join(w, 'args'), GITHUB_TOKEN: 't1', GH_TOKEN: 't2', MY_AUTH: 't3', NODE_OPTIONS: '--require ./x.js' } });
+    assert.equal(r.status, 0, String(r.stderr));
+    const seen = readFileSync(join(w, 'env'), 'utf8');
+    for (const n of ['GITHUB_TOKEN', 'GH_TOKEN', 'MY_AUTH', 'NODE_OPTIONS']) assert.ok(!new RegExp(`^${n}=`, 'm').test(seen), n);
+    assert.match(readFileSync(join(w, 'args'), 'utf8'), /--ignore-scripts/);
+  } finally { rmSync(w, { recursive: true, force: true }); }
 });

@@ -18,7 +18,12 @@
 // `<stateHome>/js-deps/<hash>/node_modules`; a hit copies the cached tree and
 // skips the install. Fail-open: any failure is logged and the agent starts anyway.
 //
-// Config (`config.json` `jsDeps`): { enabled?, scripts?, dirs?: [relative dirs],
+// By DEFAULT (#515) nothing runs on the host: the worker restores a cache hit (a file
+// copy) or hands the agent the install command, which it runs inside its sandbox with
+// scripts off and credentials unset. `jsDeps.host: true` / NANO_JS_DEPS_HOST=on opts in
+// to the host-side install described above (and only then can scripts be enabled).
+//
+// Config (`config.json` `jsDeps`): { enabled?, host?, scripts?, dirs?: [relative dirs],
 // timeoutMs?, cacheEntries? }. Env: NANO_JS_DEPS=off, NANO_JS_DEPS_SCRIPTS=on,
 // NANO_JS_DEPS_DIRS=a,b (extra workspace dirs relative to the workspace root).
 
@@ -44,7 +49,11 @@ const ON = /^(1|true|on|yes)$/i;
 export function resolveJsDepsConfig(cfg = {}, { env = process.env } = {}) {
   const c = cfg && typeof cfg === 'object' ? cfg : {};
   const enabled = env.NANO_JS_DEPS != null && String(env.NANO_JS_DEPS).trim() !== '' ? !OFF.test(String(env.NANO_JS_DEPS).trim()) : c.enabled !== false;
-  const scripts = env.NANO_JS_DEPS_SCRIPTS != null && String(env.NANO_JS_DEPS_SCRIPTS).trim() !== '' ? ON.test(String(env.NANO_JS_DEPS_SCRIPTS).trim()) : c.scripts === true;
+  // Default: the install runs INSIDE the agent sandbox (the agent runs the command we
+  // hand it, scripts off, credentials unset). Host-side install is an explicit opt-in.
+  const host = env.NANO_JS_DEPS_HOST != null && String(env.NANO_JS_DEPS_HOST).trim() !== '' ? ON.test(String(env.NANO_JS_DEPS_HOST).trim()) : c.host === true;
+  // Lifecycle scripts are only ever enabled for an opted-in host install.
+  const scripts = host && (env.NANO_JS_DEPS_SCRIPTS != null && String(env.NANO_JS_DEPS_SCRIPTS).trim() !== '' ? ON.test(String(env.NANO_JS_DEPS_SCRIPTS).trim()) : c.scripts === true);
   const extra = [
     ...(Array.isArray(c.dirs) ? c.dirs : []),
     ...String(env.NANO_JS_DEPS_DIRS || '').split(','),
@@ -52,7 +61,7 @@ export function resolveJsDepsConfig(cfg = {}, { env = process.env } = {}) {
   const dirs = ['.', ...extra.filter(safeRelDir)];
   const timeoutMs = Number(c.timeoutMs) > 0 ? Number(c.timeoutMs) : 10 * 60_000;
   const cacheEntries = Number.isInteger(c.cacheEntries) && c.cacheEntries >= 0 ? c.cacheEntries : 8;
-  return { enabled, scripts, dirs: [...new Set(dirs.map((d) => normalize(d)))], timeoutMs, cacheEntries };
+  return { enabled, host, scripts, dirs: [...new Set(dirs.map((d) => normalize(d)))], timeoutMs, cacheEntries };
 }
 
 // A configured dir must stay inside the workspace.
@@ -280,6 +289,29 @@ function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, o
 }
 export const KILL_DRAIN_MS = 5000;
 
+// Shell-quote one word (POSIX single quotes).
+function shq(s) { return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`; }
+
+// The command the agent runs in its sandbox (#515): credential variables unset and
+// NODE_OPTIONS dropped via `env -u`, Corepack project config locked, scripts off.
+export function sandboxInstallCommand(rel, argv, stripNames = []) {
+  const names = [...new Set([...JS_INSTALL_STRIP_ENV, 'NODE_OPTIONS', ...(stripNames || []).filter((k) => typeof k === 'string' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k))])];
+  const [cmd, args] = argv;
+  const words = ['env', ...names.flatMap((n) => ['-u', n]), ...Object.entries(JS_INSTALL_COREPACK_LOCK).map(([k, v]) => `${k}=${v}`), cmd, ...args];
+  const run = words.map(shq).join(' ');
+  return rel === '.' ? run : `(cd ${shq(rel)} && ${run})`;
+}
+
+export const JS_DEPS_NOTE_HEADING = '## JavaScript dependencies';
+/** Append the sandboxed install commands to the task prompt (idempotent, never mutates). */
+export function withJsDepsNote(envelope, rows = []) {
+  const cmds = (rows || []).filter((r) => r?.source === 'sandbox' && r.command).map((r) => r.command);
+  if (!cmds.length || !envelope || typeof envelope !== 'object' || !envelope.task || typeof envelope.task.prompt !== 'string') return envelope;
+  if (envelope.task.prompt.includes(JS_DEPS_NOTE_HEADING)) return envelope;
+  const note = [JS_DEPS_NOTE_HEADING, 'The workspace has a lockfile but no `node_modules`. Before you run tests, linters or builds, install the locked dependencies from the workspace root with exactly:', '', ...cmds.map((c) => `    ${c}`), '', 'Keep `--ignore-scripts`; do not add credentials to this command.'].join('\n');
+  return { ...envelope, task: { ...envelope.task, prompt: `${envelope.task.prompt}\n\n${note}` } };
+}
+
 const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
@@ -336,8 +368,10 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
   // Windows launchers are .cmd files that spawn() cannot run without a shell, and a
   // shell would reintroduce command lookup from the checkout: skip, fail-open (#507).
   if (platform === 'win32') { logger?.info?.(`${prefix} JS deps: not installed on Windows (package-manager .cmd launchers need a shell)`); return out; }
-  const installEnv = jsInstallEnv(env || {}, { stripNames, secretValues, scripts: !!conf.scripts });
-  if (!jsInstallPathUsable(installEnv)) {
+  const host = conf.host === true;
+  const scriptsOn = host && !!conf.scripts;
+  const installEnv = jsInstallEnv(env || {}, { stripNames, secretValues, scripts: scriptsOn });
+  if (host && !jsInstallPathUsable(installEnv)) {
     logger?.warn?.(`${prefix} JS deps: PATH has no absolute entries (a repository installer could run from the checkout); not installed`);
     return out;
   }
@@ -347,9 +381,9 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     if (!real) { if (rel !== '.') logger?.warn?.(`${prefix} JS deps (${rel}): skipped, not a directory inside the workspace`); continue; }
     const need = detectJsInstall(real);
     if (!need) continue;
-    const argv = jsInstallArgv(need.manager, { ...conf, modernYarn: !!need.modernYarn });
+    const argv = jsInstallArgv(need.manager, { scripts: scriptsOn, modernYarn: !!need.modernYarn });
     if (!argv) { logger?.info?.(`${prefix} JS deps (${rel}): Yarn 2+ runs repository code (yarnPath/plugins); not installed while scripts are off`); out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'modern yarn needs jsDeps.scripts' }); continue; }
-    if (!conf.scripts) {
+    if (!scriptsOn) {
       let realWs = workspaceDir; try { realWs = realpathSync(workspaceDir); } catch { /* keep */ }
       const risk = repoNpmrcRisk(need.dir, realWs);
       if (risk) { logger?.warn?.(`${prefix} JS deps (${rel}): ${risk} (can run repository code on the host); not installed while scripts are off`); out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: `repository ${risk}` }); continue; }
@@ -358,7 +392,7 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     let hash = null;
     // Not cached: workspaces (nested node_modules), local-path deps (contents not
     // keyed), Yarn PnP (.pnp.js lives outside node_modules) and enabled lifecycle scripts (their outputs live outside node_modules).
-    try { if (!conf.scripts && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir) && !installsOutsideNodeModules(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
+    try { if (!scriptsOn && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir) && !installsOutsideNodeModules(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {
@@ -381,6 +415,14 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       }
     }
     const [cmd, args] = argv;
+    if (!host) {
+      // Sandboxed (default): the worker never runs the installer; the agent runs this
+      // command inside its sandbox before its first turn (scripts off, no credentials).
+      const command = sandboxInstallCommand(rel, argv, stripNames);
+      logger?.info?.(`${prefix} JS deps (${rel}): install deferred to the agent sandbox: ${command}`);
+      out.push({ dir: rel, manager: need.manager, source: 'sandbox', ok: true, ms: 0, command });
+      continue;
+    }
     const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn, onExit });
     const ms = now() - t0;
     if (r.ok) {

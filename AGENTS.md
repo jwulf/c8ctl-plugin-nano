@@ -35,7 +35,7 @@ above is unchanged). The target layout:
 c8ctl-plugin.js   entry only: metadata, the command table, re-exports
 lib/              shared leaves: config, paths, argument parsing, process helpers
 commands/         one module per engine command (start, stop, status, update, processos, workforce, …)
-work/             the `nano hire` / `nano work` harness, split by concern
+work/             the `nano hire` / `nano work` harness, split by concern (spawn + capture helpers in work/capture/)
 supervisor/js/    the supervisor daemon, client and service (raw JS; the TypeScript core stays in supervisor/src)
 ```
 

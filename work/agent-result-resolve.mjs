@@ -3,8 +3,8 @@
 import { buildAgentCommandLine } from './agent-command.mjs';
 import { RESULT_SENTINEL, buildResultNudgePrompt, capStdoutTail, isTruncatedStopReason, parseAgentResultObject, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
-import { ensureAcpFlag } from './capture-acp.mjs';
-import { shellWrappedScript } from './capture-pipe.mjs';
+import { ensureAcpFlag } from './capture/acp.mjs';
+import { shellWrappedScript } from './capture/pipe.mjs';
 
 /**
  * Resolve the effective per-job liveness values (#130) from the task envelope

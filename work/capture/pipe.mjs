@@ -1,10 +1,10 @@
 // One-shot and PTY capture executors for harness runs. Moved from c8ctl-plugin.js.
 
 import { spawn } from 'node:child_process';
-import { getLogger } from '../lib/paths.mjs';
-import { joinCapped, sampleWorkspaceCpu } from './liveness.mjs';
-import { MAX_CAPTURE_BYTES, loadPtyModule, locateShellWrapperScript, unquoteShellWord } from './harness-shell.mjs';
-import { createIdleLivenessMonitor } from './idle-liveness.mjs';
+import { getLogger } from '../../lib/paths.mjs';
+import { joinCapped, sampleWorkspaceCpu } from '../liveness.mjs';
+import { MAX_CAPTURE_BYTES, loadPtyModule, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
+import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
 
 // Spawn a child, pipe `stdinData`, capture byte-capped stdout/stderr, enforce a
 // timeout (invoking `onTimeout(child)` to tear the child down), and resolve to a

@@ -2,15 +2,15 @@
 
 import { spawn } from 'node:child_process';
 import { StringDecoder } from 'node:string_decoder';
-import { sessionAcp as agenticSessionAcp } from '../agentic.mjs';
-import { acpUpdateToDisplayChunk } from '../acp-transcript-producer.mjs';
-import { getLogger } from '../lib/paths.mjs';
-import { shQuote } from './agent-command.mjs';
-import { joinCapped, killTree, sampleWorkspaceCpu } from './liveness.mjs';
-import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from './agent-result.mjs';
-import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from './harness-shell.mjs';
-import { createSandboxLineScanner, resultRootFor } from './agent-result-path.mjs';
-import { createIdleLivenessMonitor } from './idle-liveness.mjs';
+import { sessionAcp as agenticSessionAcp } from '../../agentic.mjs';
+import { acpUpdateToDisplayChunk } from '../../acp-transcript-producer.mjs';
+import { getLogger } from '../../lib/paths.mjs';
+import { shQuote } from '../agent-command.mjs';
+import { joinCapped, killTree, sampleWorkspaceCpu } from '../liveness.mjs';
+import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from '../agent-result.mjs';
+import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
+import { createSandboxLineScanner, resultRootFor } from '../agent-result-path.mjs';
+import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
 
 // ---- ACP capture (C3 #110 — the third harness path, "minimal mode") ---------
 // Some ACP agents are native (`copilot --acp`, `qwen --experimental-acp`,

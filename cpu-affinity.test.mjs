@@ -127,3 +127,45 @@ test('passes never overlap; a request during a pass schedules one follow-up', as
   assert.equal(peak, 1);
   assert.equal(count, 2);
 });
+
+// #511 review round 3
+import { createCpuAffinityBalancer as mkBal, containerCpusetArgs } from './lib/cpu-affinity.mjs';
+import { test as t3 } from 'node:test';
+import assert3 from 'node:assert/strict';
+
+t3('suspend drains an in-flight pass and blocks later passes; resume re-applies', async () => {
+  const calls = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const ws = [{ id: 'a', pid: 11 }, { id: 'b', pid: 12 }];
+  const bal = mkBal({ workers: () => ws, enabled: true, cpuIds: () => [0, 1, 2, 3], settings: () => ({ reserve: 0, overrides: {} }), intervalMs: 0,
+    setAffinity: async (pid, list) => { calls.push(`${pid}:${list}`); await gate; return true; } });
+  bal.rebalance();
+  const s = bal.suspend();
+  release();
+  await s;
+  assert3.equal(calls.length, 1, 'no unit applied after suspend');
+  await bal.rebalance();
+  assert3.equal(calls.length, 1);
+  await bal.resume();
+  assert3.equal(calls.length, 3);
+});
+
+t3('a not-yet-applied worker is pinned first', async () => {
+  const calls = [];
+  const ws = [{ id: 'a', pid: 11 }, { id: 'b', pid: 12 }];
+  const bal = mkBal({ workers: () => ws, enabled: true, cpuIds: () => [0, 1, 2, 3], settings: () => ({ reserve: 0, overrides: {} }), intervalMs: 0,
+    setAffinity: async (pid) => { calls.push(pid); return true; } });
+  await bal.rebalance();
+  ws[1].pid = 13; // b restarted
+  calls.length = 0;
+  await bal.rebalance();
+  assert3.equal(calls[0], 13);
+});
+
+t3('containerCpusetArgs mirrors a narrowed worker affinity only', () => {
+  const rf = (l) => () => `Name:\tx\nCpus_allowed_list:\t${l}\n`;
+  assert3.deepEqual(containerCpusetArgs({ enabled: true, readFile: rf('0-3'), hostCpuIds: () => 8 }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ enabled: true, readFile: rf('0-7'), hostCpuIds: () => 8 }), []);
+  assert3.deepEqual(containerCpusetArgs({ enabled: false, readFile: rf('0-3'), hostCpuIds: () => 8 }), []);
+});

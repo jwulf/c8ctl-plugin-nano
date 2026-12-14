@@ -74,7 +74,7 @@ import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
-import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs'; import { createCpuAffinityBalancer } from './lib/cpu-affinity.mjs';
+import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs'; import { createCpuAffinityBalancer, containerCpusetArgs } from './lib/cpu-affinity.mjs';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
 import { buildRecoveredPrContent, agentSucceeded, parsePrCreateAttempt, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
@@ -11029,7 +11029,7 @@ function runAgentJob(profile, job, opts = {}) {
     '--label', `nano.jobKey=${job.jobKey}`,
     '--label', `nano.run=${runId}`,
     '--log-opt', 'max-size=10m',
-    '--log-opt', 'max-file=3',
+    '--log-opt', 'max-file=3', ...containerCpusetArgs(), // #511: containers don't inherit worker affinity
     ...mountArgs,
     ...envArgs,
     image,
@@ -16329,7 +16329,7 @@ function supervisorStatusSignature(workers) {
       w.state,
       w.pid ?? 0,
       Number(w.restarts) || 0,
-      w.lastExit ?? '',
+      w.lastExit ?? '', w.cpus ?? '', // #511: a CPU-only rebalance must repaint attached consoles
       w.activity ? w.activity.state : null,
       w.activity
         ? w.activity.jobs.map((j) => `${j.key}\u0000${j.type ?? ''}\u0000${j.settlementPending ? `sp\u0000${j.sinceEpochMs ?? ''}\u0000${j.settlePhase ?? ''}` : ''}`).sort()
@@ -19297,8 +19297,8 @@ async function runSupervisorDaemon() {
       armSuccessorWatch(successorPid);
       // Wait for any ALREADY-ADMITTED mutation (e.g. a restart mid-respawn) to
       // settle before snapshotting, so the successor adopts its replacement.
-      try { await opQueue; } catch { /* mutation already logged */ }
-      if (!upgrading) return; // rolled back while draining the queue
+      try { await opQueue; } catch { /* mutation already logged */ } try { await cpuBalancer.suspend(); } catch { /* #511: drain CPU affinity work before quiescing */ }
+      if (!upgrading) { try { cpuBalancer.resume(); } catch { /* ignore */ } return; } // rolled back while draining
       if (liveRetiringIds().length > 0) {
         rollbackFromUpgrade(successorPid, 'old-code children are still draining after a reload');
         const err = new Error(`worker(s) ${liveRetiringIds().join(', ')} still have old-code children draining after a reload — retry the daemon upgrade once they exit`);
@@ -19350,7 +19350,7 @@ async function runSupervisorDaemon() {
     dlog(`daemon upgrade: ${reason ? `${reason} (successor pid ${deadSuccessorPid})` : `successor pid ${deadSuccessorPid} died before handover`} — rolling back: re-opening the control socket and resuming normal operation`);
     upgrading = false;
     quiesced = false;
-    upgradeInfo = null;
+    upgradeInfo = null; try { cpuBalancer.resume(); } catch { /* #511 */ }
     // Capture the snapshot BEFORE clearing it — the membership reconcile below
     // reads this copy (clearing first made every rollback drop the whole fleet).
     // A null snapshot (quiesce never reached the snapshot point) means there is

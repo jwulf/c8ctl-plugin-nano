@@ -126,6 +126,7 @@ export { compareStartTokens } from './lib/process-identity.mjs';
 import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updateSecretsFile, writeSecretsFile } from './lib/secrets-file.mjs';
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
+import { hostGitHttp } from './lib/host-git-http.mjs';
 
 // ---------------------------------------------------------------------------
 // start
@@ -7972,21 +7973,6 @@ function brokerProtectedBranches(provisioned, envelope) {
 // host credential and the repo-local code-running/redirecting git config pinned off.
 // The push goes to an EXPLICIT url built from the policy-validated repo (never re-resolving the
 // agent-writable `origin`), with per-URL proxy/resolve/CA/rewrite pins (brokerPushUrlConfig).
-const HOST_CA_CANDIDATES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'];
-function hostGitHttp(url, env) {
-  // The host's own setting, read from a neutral cwd (no repo config in play).
-  const read = (key) => {
-    const r = spawnSync('git', ['config', '--get-urlmatch', key, url], { cwd: tmpdir(), env: { ...env, GIT_DIR: join(tmpdir(), 'nano-no-such-repo') }, encoding: 'utf8', timeout: 5000 });
-    return r.status === 0 ? String(r.stdout).trim() || null : null;
-  };
-  const caInfo = env.GIT_SSL_CAINFO || read('http.sslcainfo') || HOST_CA_CANDIDATES.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
-  // The host-approved proxy (git config from a neutral context, else the standard env vars) —
-  // pinned instead of the workspace's, so proxy-only hosts still reach GitHub.
-  const hostProxy = read('http.proxy') || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || null;
-  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath'), hostProxy };
-}
-// Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
-// time, so an older push that returns late can never overwrite a newer recorded remote tip.
 const brokerPushQueues = new Map();
 // Issue #472: worker-log diagnostics for a failed brokered push — exit status and the last
 // stderr line (token redacted), plus any askpass refusal line, so it is diagnosable without

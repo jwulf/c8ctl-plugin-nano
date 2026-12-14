@@ -361,3 +361,17 @@ test('untruncated output keeps ordinary edges', () => {
   const m = createSecretMasker({ values: ['supersecretvalue123'] });
   assert.equal(maskAgentResult({ stdout: 'supe' }, m).stdout, 'supe');
 });
+
+import { urlPasswordValues } from './lib/secret-mask.mjs';
+_t5('#509: repository URL passwords are registered (raw, decoded, base64) but usernames are not', () => {
+  assert.deepEqual(urlPasswordValues('https://alice:p%40ssW0rd9x@github.com/o/r.git').sort(), ['p%40ssW0rd9x', 'p@ssW0rd9x'].sort());
+  assert.deepEqual(urlPasswordValues('https://github.com/o/r.git'), []);
+  assert.deepEqual(urlPasswordValues('https://alice@github.com/o/r.git'), []);
+  assert.deepEqual(urlPasswordValues('git@github.com:o/r.git'), []);
+  assert.deepEqual(urlPasswordValues(null), []);
+  const m = createSecretMasker();
+  m.addValues(urlPasswordValues('https://alice:p%40ssW0rd9x@github.com/o/r.git'), { explicit: true });
+  const out = m.mask(`pw p@ssW0rd9x b64 ${Buffer.from('p@ssW0rd9x').toString('base64')} user alice`);
+  assert.ok(!out.includes('p@ssW0rd9x') && !out.includes(Buffer.from('p@ssW0rd9x').toString('base64')), out);
+  assert.ok(out.includes('alice'));
+});

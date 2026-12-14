@@ -89,7 +89,7 @@ import { sessionAcp as agenticSessionAcp } from './agentic.mjs';
 // deltas into coherent blocks and keeps distinct same-speaker messages apart —
 // falling back to byte-identical bridge output when the provider omits identity.
 import { acpUpdateToDisplayChunk } from './acp-transcript-producer.mjs';
-import { createJobSecretMasker, createSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskChunk, maskTranscriptChunk, maskLogger, secretValuesFromEnv } from './lib/secret-mask.mjs';
+import { createJobSecretMasker, createSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskChunk, maskTranscriptChunk, maskLogger, secretValuesFromEnv, urlPasswordValues } from './lib/secret-mask.mjs';
 // Engine-native AgentInstance / AgentHistory durable-transcript producer (issue
 // #194): mints an AgentInstance for an `external` agent job and appends each ACP
 // turn to the engine's append-only AgentHistory via the host SDK client.
@@ -13884,7 +13884,7 @@ async function workAgent(req, flags, ctx) {
         // Only the GitHub credential names + authRef: other secretRefs (e.g. a
         // model API key) must survive the scrub.
         for (const v of [primedGhAuthTokenValue(), ...activationSecretCredValues(resolved, envelope)]) if (typeof v === 'string' && v) activationCredValues.push(v);
-        jobMasker.addValues([...Object.values(resolved || {}), ...activationCredValues], { explicit: true });
+        jobMasker.addValues([...Object.values(resolved || {}), ...activationCredValues, ...urlPasswordValues(envelope?.repository?.url)], { explicit: true });
         // #222: recheck after the awaited secret resolution (stage: secrets) —
         // resolveJobSecrets AWAITS the gh-cache-miss forced refresh, so a
         // force-stop / lease loss can win DURING that await. Gate BEFORE the

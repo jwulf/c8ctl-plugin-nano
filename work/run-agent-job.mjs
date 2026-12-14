@@ -15,8 +15,8 @@ import { ptyAvailable } from './harness-shell.mjs';
 import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
 import { withIpv4FirstNodeOptions } from './engine-network.mjs';
 import { credentialValuesFor } from './job-secrets.mjs';
-import { ensureAcpFlag, spawnCaptureAcp } from './capture-acp.mjs';
-import { spawnCaptureOneShot, spawnCapturePty } from './capture-pipe.mjs';
+import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
+import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
 
 // Issue #172 retired `createSingleFlight` (the process-wide capacity-1 mutex the
 // per-type SDK pollers shared) and `startLockExtender` (the per-job broker-lock

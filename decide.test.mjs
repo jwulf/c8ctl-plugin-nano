@@ -237,3 +237,11 @@ test('interpretDecideRun masks with the shared job masker before cutting (#509)'
   assert.ok(!r.message.includes('ordinary-resolved'));
   assert.ok(masker.total() > 0);
 });
+
+test('interpretDecideRun masks edge fragments of truncated captures (#509 review)', () => {
+  const known = 'Zq9-known-secret-value-77';
+  const r = interpretDecideRun({ exitCode: 1, stdout: '', stderr: `boom ${known.slice(0, 12)}`, stderrTruncated: true }, 'd', { secretValues: [known] });
+  assert.ok(!r.message.includes(known.slice(0, 12)), r.message);
+  const r2 = interpretDecideRun({ exitCode: 0, stdout: `${known.slice(-12)} no answers`, truncated: true }, 'd', { secretValues: [known] });
+  assert.ok(!r2.message.includes(known.slice(-12)), r2.message);
+});

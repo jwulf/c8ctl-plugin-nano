@@ -9,7 +9,7 @@
 // (see nano-coder's docs/decisions.md). This module adds the `state` from the
 // job and maps the answers back into one process variable.
 
-import { maskSecrets } from './lib/secret-mask.mjs';
+import { createSecretMasker } from './lib/secret-mask.mjs';
 
 /** The process variable the answers are written to when none is named. */
 export const DECIDE_DEFAULT_VARIABLE = 'decision';
@@ -124,22 +124,26 @@ const tail = (s, n = 1500, mask = (x) => maskSecrets(x)) => {
  * @returns {{ kind: 'complete', variables: object } | { kind: 'fail', message: string, retryable: boolean }}
  */
 export function interpretDecideRun(run, resultVariable = DECIDE_DEFAULT_VARIABLE, { secretValues = [], masker = null } = {}) {
-  const mask = masker ? (x) => masker.mask(x) : (x) => maskSecrets(x, { values: secretValues });
-  const cut = (x) => tail(x, 1500, mask);
+  const m = masker || createSecretMasker({ values: secretValues });
+  const mask = (x) => m.mask(x);
+  // #509: a capture cap may clip a known value at an edge; maskEdges catches the fragment.
+  const edged = (truncated) => (truncated && typeof m.maskEdges === 'function' ? (x) => m.maskEdges(m.mask(x)) : mask);
+  const cutOut = (x) => tail(x, 1500, edged(run?.truncated === true));
+  const cutErr = (x) => tail(x, 1500, edged(run?.stderrTruncated === true));
   if (!run || run.exitCode === null || run.exitCode === undefined) {
     return { kind: 'fail', retryable: true, message: `decide run did not finish: ${mask(String(run?.error || 'no exit status'))}` };
   }
   const json = lastJsonObject(run.stdout);
   if (run.exitCode === 0) {
     if (!json || !isObject(json.answers)) {
-      return { kind: 'fail', retryable: true, message: `decide run printed no answers: ${cut(run.stdout) || '(no output)'}` };
+      return { kind: 'fail', retryable: true, message: `decide run printed no answers: ${cutOut(run.stdout) || '(no output)'}` };
     }
     const value = { answers: json.answers };
     if (typeof json.model === 'string') value.model = json.model;
     if (Number.isFinite(json.attempts)) value.attempts = json.attempts;
     return { kind: 'complete', variables: { [resultVariable]: value } };
   }
-  const why = (json && typeof json.error === 'string' && mask(json.error)) || cut(run.stderr) || cut(run.stdout) || `exit ${run.exitCode}`;
+  const why = (json && typeof json.error === 'string' && mask(json.error)) || cutErr(run.stderr) || cutOut(run.stdout) || `exit ${run.exitCode}`;
   if (run.exitCode === 2) return { kind: 'fail', retryable: false, message: `invalid decision input: ${why}` };
   return { kind: 'fail', retryable: true, message: `decision failed (exit ${run.exitCode}): ${why}` };
 }

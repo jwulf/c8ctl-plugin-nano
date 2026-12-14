@@ -98,6 +98,21 @@ export function resolveLogMaxBytes(raw, fallback = DEFAULT_LOG_MAX_BYTES) {
  * @param {typeof fsRenameSync} [io.renameSync]
  * @returns {LogRing}
  */
+/** Split a buffer into [leading continuation bytes, complete UTF-8 middle, trailing partial sequence]. */
+export function splitUtf8Edges(buf) {
+  let start = 0;
+  while (start < buf.length && start < 3 && (buf[start] & 0xc0) === 0x80) start++;
+  let end = buf.length;
+  for (let i = buf.length - 1, n = 0; i >= start && n < 4; i--, n++) {
+    const b = buf[i];
+    if ((b & 0xc0) === 0x80) continue;
+    const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
+    if (buf.length - i < need) end = i;
+    break;
+  }
+  return [buf.subarray(0, start), buf.subarray(start, end), buf.subarray(end)];
+}
+
 export function createLogRing(logFile, maxBytes, io = {}) {
   const openSync = io.openSync || fsOpenSync;
   const writeSync = io.writeSync || fsWriteSync;
@@ -171,9 +186,12 @@ export function createLogRing(logFile, maxBytes, io = {}) {
       // #509: mask secrets (token shapes, secret-named keys, env-known values)
       // before they reach disk. Unchanged chunks are written byte-for-byte.
       try {
-        const text = buf.toString('utf8');
+        // A pipe chunk may start/end mid UTF-8 character: mask only the complete
+        // middle and keep the partial edge bytes verbatim so the reader rejoins them.
+        const [head, body, rest] = splitUtf8Edges(buf);
+        const text = body.toString('utf8');
         const masked = maskText(text);
-        if (masked !== text) buf = Buffer.from(masked, 'utf8');
+        if (masked !== text) buf = Buffer.concat([head, Buffer.from(masked, 'utf8'), rest]);
       } catch { /* masking is best-effort; never drop a log chunk */ }
       followPath();
       // Rotate BEFORE writing when the primary already holds bytes and this

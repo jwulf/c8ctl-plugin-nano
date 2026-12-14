@@ -398,3 +398,22 @@ test('#509 key-name and URL-scheme patterns do not rescan inside long identifier
   assert.ok(!m.mask('db_password=s3cr3tPass1').includes('s3cr3tPass1'));
   assert.ok(!m.mask('see https://u:s3cr3tPass1@h/x').includes('s3cr3tPass1'));
 });
+
+test('log ring keeps split UTF-8 bytes intact when a chunk is masked (#509 review)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ring-utf8-'));
+  const file = join(dir, 'log');
+  const ring = createLogRing(file, 0, { mask: (t) => t.replace(/SECRETVAL/g, '[redacted:known]') });
+  const euro = Buffer.from('€');
+  ring.write(Buffer.concat([euro.subarray(2), Buffer.from(' SECRETVAL ü'), euro.subarray(0, 1)]));
+  ring.write(Buffer.concat([euro.subarray(1), Buffer.from('\n')]));
+  ring.close();
+  const out = readFileSync(file);
+  assert.ok(out.includes(Buffer.from('[redacted:known] ü€\n')), out.toString());
+  assert.ok(out.subarray(0, 1).equals(euro.subarray(2)));
+});
+
+test('preflight requirement list is a list of names, not a secret (#509 review)', () => {
+  const vals = secretValuesFromEnv({ NANO_SECRET_PREFLIGHT_REQUIRE: 'GITHUB_TOKEN', MY_TOKEN: 'Zq9-real-secret-77' });
+  assert.ok(!vals.includes('GITHUB_TOKEN'));
+  assert.ok(vals.includes('Zq9-real-secret-77'));
+});

@@ -301,6 +301,18 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
   `NANO_GH_BROKER=off` disables it; not on Windows or containers.  **Shim-side conveniences (issue #443):** `shimPrepare` (pure) runs in the sandbox before the request is sent: `-q/--jq` and `-t/--template` (not the `-t` title of `pr|issue create|edit`) are stripped and applied LOCALLY to the brokered stdout (`applyShimFilter`: sandbox `jq -r`, or the `renderGoTemplate` subset), `api -F k=@path` is read in the sandbox and sent as `-f k=<contents>`, a missing `-R` on `issue`/`pr`/`run` is inferred from the cwd's git remote (`cwdGitRepo`, still scope-checked), and `gh auth …` (except `auth status`, which reaches the broker) is answered locally; the command path is resolved (`-R` hoisted) before any shim rewrite, and `release create -F`, `secret|variable set -f/--env-file` files are inlined like `--body-file`. The broker policy is unchanged and still denies the raw forms. `withGhBrokerNote` appends a "gh through the broker" note to the job prompt when the broker is active. Tests: `gh-broker.test.mjs`.
+- **Secret masking (issue #509, `lib/secret-mask.mjs`).** Every sink that leaves the worker or
+  outlives the job is masked with one function (`createSecretMasker`): the transcript relay
+  (`relayTap` chunks via `maskChunk`), the durable AgentInstance transcript (`maskDeep` of each ACP
+  update), captured harness stdout/stderr (`maskAgentResult`), the job outcome/fail envelope
+  (`maskSettleJob`, which adds `secretRedactions: { kind: n }` when anything was masked), the
+  supervisor/worker log ring (`createLogRing`, process masker) and WIP checkpoints (skip on the
+  masker's known values incl. encoded forms). Detectors: known values (resolved secretRefs, repo/gh
+  token, secret-named worker env: engine password, agentic secret, LLM keys) with base64/base64url/
+  URL-encoded forms; token shapes (GitHub, AWS, Slack, Stripe, `sk-`, JWT, PEM); secret-named keys
+  (`token`, `password`, `Authorization`, `user:pass@`, `*_KEY`; only literal values with >= 2
+  character classes, never `${…}` refs or code). Output is `[redacted:<kind>]`. Tests:
+  `secret-mask.test.mjs` (per sink + false positives).
 - **Partial clones + `git fetch` broker (issue #505, `lib/partial-clone.mjs`).** A blob-filtered
   (`repository.filter`) workspace is hydrated on the host before the harness starts: `origin/<base>`
   is fetched when the single-branch clone lacks it, and every missing blob of HEAD, `origin/<base>`

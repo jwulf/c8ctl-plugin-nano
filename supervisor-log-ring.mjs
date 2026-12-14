@@ -27,6 +27,7 @@ import {
   renameSync as fsRenameSync,
   statSync as fsStatSync,
 } from 'node:fs';
+import { processSecretMasker } from './lib/secret-mask.mjs';
 
 /** Default per-worker log cap: 10 MB. */
 export const DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024;
@@ -64,6 +65,21 @@ export function resolveLogMaxBytes(raw, fallback = DEFAULT_LOG_MAX_BYTES) {
  * @property {() => number} size current byte size of the live primary file
  * @property {() => number} rotations how many times the log has rotated
  */
+
+/** Split a buffer into [leading continuation bytes, complete UTF-8 middle, trailing partial sequence]. */
+export function splitUtf8Edges(buf) {
+  let start = 0;
+  while (start < buf.length && start < 3 && (buf[start] & 0xc0) === 0x80) start++;
+  let end = buf.length;
+  for (let i = buf.length - 1, n = 0; i >= start && n < 4; i--, n++) {
+    const b = buf[i];
+    if ((b & 0xc0) === 0x80) continue;
+    const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
+    if (buf.length - i < need) end = i;
+    break;
+  }
+  return [buf.subarray(0, start), buf.subarray(start, end), buf.subarray(end)];
+}
 
 /**
  * Create a bounded, rotating writer for one worker's log file.
@@ -104,6 +120,7 @@ export function createLogRing(logFile, maxBytes, io = {}) {
   const fstatSync = io.fstatSync || fsFstatSync;
   const renameSync = io.renameSync || fsRenameSync;
   const statSync = io.statSync || (io.openSync ? null : fsStatSync);
+  const maskText = typeof io.mask === 'function' ? io.mask : (t) => processSecretMasker().mask(t);
 
   const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
   const rotatedFile = `${logFile}${ROTATED_SUFFIX}`;
@@ -164,8 +181,18 @@ export function createLogRing(logFile, maxBytes, io = {}) {
   return {
     write(chunk) {
       if (closed) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       if (buf.length === 0) return;
+      // #509: mask secrets (token shapes, secret-named keys, env-known values)
+      // before they reach disk. Unchanged chunks are written byte-for-byte.
+      try {
+        // A pipe chunk may start/end mid UTF-8 character: mask only the complete
+        // middle and keep the partial edge bytes verbatim so the reader rejoins them.
+        const [head, body, rest] = splitUtf8Edges(buf);
+        const text = body.toString('utf8');
+        const masked = maskText(text);
+        if (masked !== text) buf = Buffer.concat([head, Buffer.from(masked, 'utf8'), rest]);
+      } catch { /* masking is best-effort; never drop a log chunk */ }
       followPath();
       // Rotate BEFORE writing when the primary already holds bytes and this
       // chunk would tip it over the cap — this bounds each file at <= cap + the

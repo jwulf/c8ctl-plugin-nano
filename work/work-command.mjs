@@ -55,6 +55,7 @@ import { githubCloneTokenWithSource, primeGhAuthToken, refreshGhAuthTokenAsync, 
 import { provisionRepo } from './provision.mjs';
 import { brokeredAgentPush, finalizeGit } from './finalize.mjs';
 import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
+import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
@@ -1430,8 +1431,9 @@ export async function workAgent(req, flags, ctx) {
       // is still unwinding, so a map lookup could fence the completion with the
       // WRONG (newer) token and clobber the new activation — the very lease bypass
       // this fence exists to prevent. `job.leaseToken` in the closure cannot drift.
-      const settleJob = composeFencedSettleJob(settle, job, recordSettlementPending);
-      try {
+      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(composeFencedSettleJob(settle, job, recordSettlementPending), jobMasker);
+      const jobLogger = maskLogger(logger, jobMasker); // #509: job-scoped logs (broker audit, decide runner, …) masked with resolved secrets
+      try { const logger = jobLogger; // eslint-disable-line no-shadow
         logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)}`);
 
         // #222: setup-abort gate (stage: prompt). If a lock-loss race already won
@@ -1539,6 +1541,7 @@ export async function workAgent(req, flags, ctx) {
         // Only the GitHub credential names + authRef: other secretRefs (e.g. a
         // model API key) must survive the scrub.
         for (const v of [primedGhAuthTokenValue(), ...activationSecretCredValues(resolved, envelope)]) if (typeof v === 'string' && v) activationCredValues.push(v);
+        jobMasker.addValues([...Object.values(resolved || {}), ...activationCredValues, ...urlPasswordValues(envelope?.repository?.url)], { explicit: true });
         // #222: recheck after the awaited secret resolution (stage: secrets) —
         // resolveJobSecrets AWAITS the gh-cache-miss forced refresh, so a
         // force-stop / lease loss can win DURING that await. Gate BEFORE the
@@ -1599,7 +1602,7 @@ export async function workAgent(req, flags, ctx) {
           try {
           settlement = await runDecideJob(profile, job, {
             envelope,
-            args: effectiveArgs,
+            secretMasker: jobMasker, args: effectiveArgs, // #509: shared job masker
             // #470 review: unmerged layers so setup/resolved overrides can't hide an aliased credential.
             credentialEnvLayers: [profile.env, workEnv, envelope?.setup?.env, resolved],
             secretsFile: jobSecretResolver?.filePath,
@@ -1689,7 +1692,7 @@ export async function workAgent(req, flags, ctx) {
             if (isContainer) liveRunIds.delete(runId);
             return;
           }
-          agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope, logger, runtimeVersion: pluginVersion, agentCliVersion });
+          registerExplicitSecret(jobMasker, () => envelope.repository?.url && githubCloneTokenWithSource({ provider: envelope.repository.provider || 'github', authRef: envelope.repository.authRef, secretResolver: jobSecretResolver, ghAuthToken: () => null }).token); agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep(envelope), logger, runtimeVersion: pluginVersion, agentCliVersion });
           try {
             // `createAgentInstanceProducer` always returns an object — including a
             // DISABLED facade when the host SDK lacks createAgentInstance/
@@ -1866,7 +1869,7 @@ export async function workAgent(req, flags, ctx) {
           // custom authRef; Copilot review on #293).
           const cred = githubCloneTokenWithSource({ provider, authRef, secretResolver: jobSecretResolver });
           repoToken = cred.token; // absent → anonymous clone
-          if (typeof repoToken === 'string' && repoToken) activationCredValues.push(repoToken);
+          if (typeof repoToken === 'string' && repoToken) { activationCredValues.push(repoToken); jobMasker.addValues([repoToken], { explicit: true }); }
           repoCredentialSource = cred.source;
           try {
             mkdirSync(workerNsDir, { recursive: true });
@@ -1879,7 +1882,7 @@ export async function workAgent(req, flags, ctx) {
             // finalizeGit's push/PR-reconcile and the checkpoint GC/ref-delete
             // askpass — so they don't keep failing with the stale pre-provision
             // token (Copilot review on #293).
-            if (provisioned.effectiveToken) repoToken = provisioned.effectiveToken;
+            if (provisioned.effectiveToken) { repoToken = provisioned.effectiveToken; jobMasker.addValues([repoToken], { explicit: true }); } // #509: rotated credential masked too (old forms kept)
             if (provisioned.credentialSource) repoCredentialSource = provisioned.credentialSource;
             // #293: when the rotation above swapped a gh-cache credential, the
             // `resolved` secret map (built pre-provisioning, forwarded to the
@@ -2040,7 +2043,7 @@ export async function workAgent(req, flags, ctx) {
         // #431: live env shared with the checkpoint git runners (read at each spawn), so
         // the private C8CTL_DATA_DIR prepared below reaches checkpoint `git add -A`.
         const checkpointGitEnv = {};
-        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: Object.values(resolved || {}), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
+        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
         // #264 cancellation contract: setup does cancellable git work (fetch/restore)
         // and may start a background GC + live checkpointer. If a lock-loss/force-stop
         // won during that await, stop here before opening the relay/harness so a
@@ -2384,8 +2387,9 @@ export async function workAgent(req, flags, ctx) {
             relaySession,
             // Route the --stream tee through c8ctl's output-mode-aware logger so
             // spying never corrupts a structured/JSON output mode.
-            onStreamOut: stream ? (line) => logger.info(line) : undefined,
-            onStreamErr: stream ? (line) => logger.warn(line) : undefined,
+            onStreamOut: stream ? (line) => logger.info(jobMasker.mask(line)) : undefined, // #509: tee masked too
+            onStreamErr: stream ? (line) => logger.warn(jobMasker.mask(line)) : undefined,
+            secretMasker: jobMasker, // #509: in runOpts so result-nudge reruns keep masking the relay
             // #194: feed each raw ACP `session/update` to the durable AgentInstance
             // producer so its turn is appended to the engine's AgentHistory. Inert
             // when no producer was minted (non-external job / off / mint failed) and
@@ -2393,10 +2397,10 @@ export async function workAgent(req, flags, ctx) {
             // #264: the same updates pace WIP checkpoints (a completed tool call or a
             // plan change is a natural snapshot boundary; rate-limited inside).
             onAcpUpdate: (agentInstanceProducer || checkpointer)
-              ? (u) => { agentInstanceProducer?.ingest(u); checkpointer?.notify(u); }
+              ? (u) => { agentInstanceProducer?.ingest(jobMasker.maskDeep(u)); checkpointer?.notify(u); }
               : undefined,
           };
-          result = await runAgentJob(profile, job, runOpts);
+          result = maskAgentResult(await runAgentJob(profile, job, runOpts), jobMasker);
 
           // #202: a `stop --force`/abort killed the harness mid-run. Do NOT settle
           // here — the worker's force-stop handler yields the job (settle.fail with
@@ -2672,7 +2676,7 @@ export async function workAgent(req, flags, ctx) {
               resultFile, resultRoot: resultFile && cwd && dirname(resultFile) !== resultDir ? cwd : null,
               logger,
               logPrefix: `[${jobType}] job ${job.jobKey}:`,
-              rerun: (nudgeText) => runAgentJob(profile, job, {
+              rerun: async (nudgeText) => maskAgentResult(await runAgentJob(profile, job, {
                 ...runOpts,
                 // The nudge re-emits a result; it continues no plan.
                 resumePlan: null,
@@ -2686,9 +2690,9 @@ export async function workAgent(req, flags, ctx) {
                 // 120s idle bound and delay convergence on a wedged second turn.
                 recoveryWindowMs: Math.min(effectiveRecoveryWindowMs || NUDGE_IDLE_TIMEOUT_MS, NUDGE_IDLE_TIMEOUT_MS),
                 timeoutMs: Math.min(effectiveHardCapMs || NUDGE_HARD_CAP_MS, NUDGE_HARD_CAP_MS) || NUDGE_HARD_CAP_MS,
-              }),
+              }), jobMasker),
             });
-            result.stdout = stdout;
+            result.stdout = truncated ? jobMasker.maskEdges(stdout) : stdout; // #509: the tail cap may cut a secret
             // Recompute the floor-only signal over the COMBINED (first + nudge) stdout
             // so a nudge that added real output is no longer classed floor-only, and a
             // still-empty husk stays floor-only for the guard (thread 4118913047).
@@ -3156,7 +3160,7 @@ export async function workAgent(req, flags, ctx) {
         const retries = Math.max(0, (Number(job.retries) || 1) - 1);
         return await settleRunError({
           err, abortSignal, settleJob, profileName: profile.name,
-          jobType, jobKey: job.jobKey, retries, logger,
+          jobType, jobKey: job.jobKey, retries, logger: jobLogger, secretMasker: jobMasker, // #509: catch path masked too (message masked before truncation)
         });
       } finally {
         clearSettleInFlight(settleMark);

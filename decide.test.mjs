@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildDecideRequest, decideArgs, interpretDecideRun, DECIDE_DEFAULT_VARIABLE } from './decide.mjs';
+import { createSecretMasker } from './lib/secret-mask.mjs';
 import { runDecideJob, PROTOCOLS } from './c8ctl-plugin.js';
 
 const QUESTIONS = { questions: { team: { type: 'choice', instructions: 'Which team?', criteria: ['billing', 'technical'] } } };
@@ -216,3 +217,31 @@ test('runDecideJob: an overridden work-env credential aliased elsewhere is still
     for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
   }
 }));
+
+test('interpretDecideRun masks diagnostics before truncating them (#509)', () => {
+  const tok = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';
+  // The token straddles the 1500-char tail cut: masking after the cut would leak a fragment.
+  const stderr = `x token ${tok}` + ' '.repeat(1500 - 20);
+  const r = interpretDecideRun({ exitCode: 1, stdout: '', stderr });
+  assert.ok(!r.message.includes(tok.slice(10)), r.message);
+  const known = 'Zq9-known-secret-value-77';
+  const r2 = interpretDecideRun({ exitCode: 2, stdout: `{"error":"bad ${known}"}`, stderr: '' }, 'd', { secretValues: [known] });
+  assert.ok(!r2.message.includes(known), r2.message);
+  const r3 = interpretDecideRun({ exitCode: 0, stdout: `no answers ${tok}` });
+  assert.ok(!r3.message.includes(tok), r3.message);
+});
+
+test('interpretDecideRun masks with the shared job masker before cutting (#509)', () => {
+  const masker = createSecretMasker({ values: ['ordinary-resolved-secret-xyz'] });
+  const r = interpretDecideRun({ exitCode: 1, stderr: `${'x'.repeat(1490)}ordinary-resolved-secret-xyz` }, 'd', { masker });
+  assert.ok(!r.message.includes('ordinary-resolved'));
+  assert.ok(masker.total() > 0);
+});
+
+test('interpretDecideRun masks edge fragments of truncated captures (#509 review)', () => {
+  const known = 'Zq9-known-secret-value-77';
+  const r = interpretDecideRun({ exitCode: 1, stdout: '', stderr: `boom ${known.slice(0, 12)}`, stderrTruncated: true }, 'd', { secretValues: [known] });
+  assert.ok(!r.message.includes(known.slice(0, 12)), r.message);
+  const r2 = interpretDecideRun({ exitCode: 0, stdout: `${known.slice(-12)} no answers`, truncated: true }, 'd', { secretValues: [known] });
+  assert.ok(!r2.message.includes(known.slice(-12)), r2.message);
+});

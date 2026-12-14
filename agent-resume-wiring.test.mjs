@@ -296,12 +296,12 @@ test('workAgent resume wiring is pinned at the source (producer←original, harn
   // satisfy both yet still mint the producer from the continuation.
   assert.match(
     producerCall[0],
-    /[{,]\s*envelope\s*[,}]|\benvelope\s*:\s*envelope\b/,
+    /[{,]\s*envelope\s*[,}]|\benvelope\s*:\s*(?:jobMasker\.maskDeep\()?envelope\b/, // #509: a masked copy of the original
     'the producer must be minted from the original `envelope` (shorthand or `envelope: envelope`), not a seeded value',
   );
   assert.doesNotMatch(
     producerCall[0],
-    /envelope\s*:\s*(?!envelope\b)\S/,
+    /envelope\s*:\s*(?!envelope\b|jobMasker\.maskDeep\(envelope\))\S/,
     'the producer must NOT be seeded from any envelope other than the original (e.g. `effectiveEnvelope`/`resumed.envelope`)',
   );
 

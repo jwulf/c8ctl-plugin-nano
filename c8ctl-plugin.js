@@ -125,6 +125,37 @@ import { compareStartTokens, installParentDeathWatchdog, pidStartToken } from '.
 export { compareStartTokens } from './lib/process-identity.mjs';
 import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updateSecretsFile, writeSecretsFile } from './lib/secrets-file.mjs';
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
+import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from './lib/provider-timeout.mjs';
+import { agentCliProbeEnv, agenticInstanceName, applyAssign, assignCapabilities, buildAgentCommandLine, diffJobTypes, jobTypeMatrix, parseEnvPairs, parseJobTypeFlags, probeAgentCliVersion, resolveAgenticSetting, resolveAssignInputs, shQuote, writeHire } from './work/agent-command.mjs';
+export { agentCliProbeEnv, agenticInstanceName, extractVersionToken } from './work/agent-command.mjs';
+import { joinCapped, killTree, parsePsTime, pidSetChanged, resolveLivenessOverrides, sampleSubtreeCpu, sampleSubtreeCpuPs, sampleWorkspaceCpu, sampleWorkspaceCpuLsof, sampleWorkspaceCpuProc } from './work/liveness.mjs';
+import { AGENT_RESULT_KEY, AGENT_TASK_NS, DEFAULT_PROMPT_LINK_NAME, HARNESS_PROTOCOL_VERSION, LINKED_RESOURCES_HEADER, buildAgenticCapability, classifyRepoEnvelope, coerceInt, collectEnvelopeFrom, deepMerge, isPlausibleRepoUrl, normalizeTaskEnvelope, parseLinkedResources, pickLinkedResource } from './work/task-envelope.mjs';
+import { AGENT_RESULT_FILE_ENV, EDITOR_NOOP_ENV, EDITOR_NOOP_VALUE, NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESERVED_RESULT_KEYS, RESULT_SENTINEL, acpStopReasonFrom, buildResultNudgePrompt, capStdoutTail, downgradeBudgetStopResult, effectiveHarnessProtocol, isTruncatedStopReason, parseAgentResultObject, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './work/agent-result.mjs';
+export { acpStopReasonFrom, downgradeBudgetStopResult, isTruncatedStopReason, isWorkDelivered } from './work/agent-result.mjs';
+import { combineSignals, createEngineAuthResolver, defaultXmlCacheRoot, describeFetchError, isEngineAuthError, isTransientFetchError, normalizeRestBase, profileTokenAllowedFor, readerSignalScope, resolveAutoRestConfig, resolveBrokerRestConfig, resolveWorkerEngineBase, resolveWorkerPollEngineBase, resourceContentUrl, sameOrigin, withTransientFetchRetry, withXmlCacheRoot } from './work/engine-fetch.mjs';
+import { AGENT_TASK_AUTO_SUBSCRIBE_PROP, AGENT_TASK_PROTOCOL_PROP, externalAgentElementIds, serviceTaskElementIds, serviceTaskIsDecision, serviceTaskIsExternalAgent, serviceTaskOptsOutOfAutoSubscribe } from './work/auto-enrol.mjs';
+import { MAX_SETTLE_IN_FLIGHT_PER_KEY, bindJobSettle, createAgenticEndpoint, isLeaseLostSettleError, loadSupervisorRuntime, pruneActivationGuard, withSettlementPendingMarker } from './work/job-settle.mjs';
+import { createFileSecretResolver, createHostSecretResolver, failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, readSecretsFileMaps, sanitizeJobErrorMessage, snapshotSecretResolver } from './work/secrets.mjs';
+export { readSecretsFileMaps } from './work/secrets.mjs';
+import { CONTAINER_LABEL, boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './work/sandbox-hygiene.mjs';
+export { JOB_TMP_ENV_KEYS, JOB_TMP_MAX_PATH, boundJobTmpPath, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv } from './work/sandbox-hygiene.mjs';
+import { ASKPASS_JS_SOURCE, ProvisionError, authUrl, boundGitOutput, brokerProtectedBranches, brokerPushQueues, brokeredPushFailureSummary, credArgs, describeGitFailure, gitErrorDetail, hostGitHttp, isSshRemoteUrl, isTransientPushDisconnect, oneLineLog, redactToken, runGit, runGitAsyncForPush, runPushAsync, runPushSync, settleRunError, writeAskpass } from './work/git-exec.mjs';
+import { GH_AUTH_READ_FAILED, GH_AUTH_TOKEN_MAX_DEFER_MS, GH_AUTH_TOKEN_TTL_MS, GH_AUTH_TOKEN_UNSET, GH_NONINTERACTIVE_ENV, classifyGhAuthRead, describeGhAuthReadOutcome, describeGhAuthToken, ghAuthCacheGeneration, ghAuthLastReadFailure, ghAuthLastReadFailureReason, ghAuthTokenCache, ghAuthTokenInfo, ghAuthTokenReader, ghTokenFingerprint, ghTokenScopes, ghTokenScopesAsync, primedGhAuthTokenValue, readGhAuthTokenAsync, readGhAuthTokenDefault, resetGhAuthTokenReader, setGhAuthTokenReader, writeGhAuthCache } from './work/gh-auth.mjs';
+export { primedGhAuthTokenValue } from './work/gh-auth.mjs';
+import { CONVENTIONAL_BASE_BRANCHES, activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvName, isGitAuthFailure, isPlaceholderEmail, normalizeAuthRef, resolveCommitterIdentity } from './work/git-identity.mjs';
+export { activationSecretCredValues } from './work/git-identity.mjs';
+import { commitMessagesOf, ghAuthEnv, ghHasOpenPr, openRecoveredPr, postAgentAttribution, reconcileAgentPr, shouldPreserveRunDir } from './work/agent-pr.mjs';
+import { setupWorkspaceCheckpoints } from './work/workspace-checkpoints.mjs';
+import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './work/worker-lifecycle.mjs';
+export { DEFAULT_WORKER_DRAIN_STUCK_MS, DEFAULT_WORKER_EXIT_BACKSTOP_MS, DEFAULT_WORKER_TEARDOWN_TIMEOUT_MS, WORKER_DRAIN_STUCK_ENV, WORKER_EXIT_BACKSTOP_ENV, WORKER_TEARDOWN_TIMEOUT_ENV, armWorkerExitBackstop, createWorkerStopLifecycle, describeOpenHandles, flushCheckpointersBeforeAbort, raceTeardown, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './work/worker-lifecycle.mjs';
+import { reapAgentRunDirs } from './work/run-dirs.mjs';
+import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, loadPtyModule, locateShellWrapperScript, ptyAvailable, resultVarsFromAcpOutcome, unquoteShellWord } from './work/harness-shell.mjs';
+export { acpOutcomeFrom, acpSessionNewParams, resultVarsFromAcpOutcome } from './work/harness-shell.mjs';
+import { baseAgentEnv, buildAgentPayload, buildAgentStdin, buildResultEnvelope, buildWorldMarker } from './work/agent-payload.mjs';
+import { AGENTIC_DISCOVERY_TIMEOUT_MS, DEFAULT_AGENTIC_PRESENCE_GRACE_MS, DEFAULT_AGENTIC_PRESENCE_STALE_MS, DEFAULT_AGENTIC_STALE_MS, DEFAULT_AGENTIC_WATCHDOG_INTERVAL_MS, agenticChannelIsStale, agenticPresenceIsStale, agenticStateForTarget, agenticWsHttpOrigin, buildActivityPayload, createAgenticAuthAliasRegistry, isLinkLocalAddress, isLoopbackHost, jitteredDelay, makeJitteredReconnectSchedule, normalizeAgenticMessage, normalizeProjectApps, orderProbeAddresses, probeAgenticAuthStatus, probeAgenticChannel, raceProbeCandidates, resolveAgenticConfig, resolveProbeCandidates, wsHostPart } from './work/agentic.mjs';
+import { DNS_RESULT_ORDER_IPV4_FIRST, checkSetupAbort, enableEngineHappyEyeballs, ipv4FirstNodeOptions, isLikelyLocalNetworkTccBlock, isPrivateLanIPv4, isUnderLaunchdSupervisorService, localNetworkTccHint, preferIpv4Resolution, withIpv4FirstNodeOptions } from './work/engine-network.mjs';
+export { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning };
+import { collectAgentResultFile, createSandboxLineScanner, isResultPathConfined, parseHarnessSandboxMode, prepareAgentResultFile, resultRootFor } from './work/agent-result-path.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 import { startCluster, stopCluster } from './commands/cluster.mjs';
 import { statusCluster } from './commands/status.mjs';
@@ -144,70 +175,13 @@ import { SUPERVISOR_CONSOLE_HELP, attachSupervisorConsole, buildRemoveRequest, c
 export { buildRemoveRequest, consoleCommandNeedsDaemon, parseConsoleRemoveArgs, parseSupervisorConsoleCommand, waitForWorkersDrained } from './supervisor/js/client.mjs';
 import { runSupervisorServiceAnchor, supervisorServiceEnv, uninstallSupervisorServiceDarwin, uninstallSupervisorServiceLinux } from './supervisor/js/lifecycle.mjs';
 import { supervisorCommand } from './supervisor/js/command.mjs';
-import { RECOVERY_HOLD, allocateWorkerNamespace, incarnationLiveness, namespaceHasLiveHarness, newIncarnationId, readJobMarkers, readOwnerRecord, reapChildRunDirs, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, workerNamespaceDir, writeJobMarker } from './lib/worker-namespace.mjs';
+import { RECLAIM_LOCK, RECOVERY_HOLD, WORKER_NS_PREFIX, allocateWorkerNamespace, incarnationLiveness, namespaceHasLiveHarness, newIncarnationId, readJobMarkers, readOwnerRecord, reapChildRunDirs, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, workerNamespaceDir, writeJobMarker } from './lib/worker-namespace.mjs';
 export { RECOVERY_HOLD, assertNoSymlinkAncestors, forceRemoveTree, ownerlessNamespaceLiveness, parseNamespaceName, parsePsEtime, youngestWorkspaceAgeMs } from './lib/worker-namespace.mjs';
+import { DEFAULT_WORKFORCE_MANIFEST, WORKFORCE_MANIFEST_VERSION, buildWorkforceStatus, describeEntryRoles, emptyWorkforceManifest, expandWorkforceDesired, formatWorkforceManifest, formatWorkforceStatus, getWorkforceDir, getWorkforceManifestFile, isValidManifestName, isWorkforceOwnedWorker, listWorkforceManifestNames, manifestEntryToWorkArgs, normalizeManifestEntry, parseRolesList, readWorkforceManifestStrict, reconcileWorkforce, removeManifestEntry, rolesToJobTypes, upsertManifestEntry, validateWorkforceManifest, workforceOwnerPrefix, workforceProfileFromWorkerName, workforceWorkerName, writeWorkforceManifest } from './commands/workforce-manifest.mjs';
+import { lastManifestValue, workforceCommand, workforceManifestName, workforceReloadCmd } from './commands/workforce.mjs';
+export { selectWorkforceLiveWorkers } from './commands/workforce.mjs';
 
 
-// #110: resolve a role's agentic setting (protocol/permission) with a uniform
-// env-override → profile → default precedence, tolerating invalid values at
-// every layer. A one-off worker env var wins if it names an allowed value; else
-// the persisted hire profile decides if it holds an allowed value; else the safe
-// default. Reserved-but-allowed values (e.g. escalate/filter) carry through
-// verbatim; unknown values are ignored and fall through to the next layer.
-function resolveAgenticSetting(envValue, profileValue, allowed, dflt) {
-  const env = String(envValue || '').trim().toLowerCase();
-  if (allowed.includes(env)) return env;
-  const profile = String(profileValue || '').trim().toLowerCase();
-  if (allowed.includes(profile)) return profile;
-  return dflt;
-}
-
-// Parse repeatable `--env NAME=VALUE` CLI input (string | string[]) into a map.
-// The value may contain `=`; only the first `=` splits. Returns { env, errors }.
-function parseEnvPairs(input) {
-  const list = input == null ? [] : (Array.isArray(input) ? input : [input]);
-  const env = {};
-  const errors = [];
-  for (const item of list) {
-    const s = String(item);
-    const eq = s.indexOf('=');
-    // Never echo the value in diagnostics — a user may pass a secret via --env.
-    if (eq <= 0) { errors.push(`--env entry ${eq === 0 ? 'has an empty name' : 'must be NAME=VALUE'} (value hidden)`); continue; }
-    const name = s.slice(0, eq);
-    if (!ENV_NAME_RE.test(name)) { errors.push(`--env name "${name}" is invalid (must match ${ENV_NAME_RE.source})`); continue; }
-    env[name] = s.slice(eq + 1);
-  }
-  return { env, errors };
-}
-
-// POSIX single-quote a string so it survives `sh -c`/shell:true as one literal
-// argv token, no matter what it contains (spaces, $, quotes, globs). Empty
-// string → ''. This is what keeps structured `--arg` values injection-safe even
-// though the harness is spawned through a shell (for PATH resolution).
-function shQuote(s) {
-  return `'${String(s).replace(/'/g, `'\\''`)}'`;
-}
-
-// Build the shell command line for the agent harness: the base command followed
-// by each structured argument, shell-quoted. With no args the command is used
-// verbatim (preserving pre-existing hires that baked switches into the command).
-function buildAgentCommandLine(command, args) {
-  const list = normalizeArgList(args);
-  if (list.length === 0) return command;
-  return `${command} ${list.map(shQuote).join(' ')}`;
-}
-
-// #243: extract a plausible version token from an agent CLI's `--version` output for
-// the durable transcript's provenance block. Prefers a semver-ish token, else the
-// first non-empty line; length-capped so a chatty (or adversarial) harness can't bloat
-// the transcript. Returns null when nothing usable is present.
-export function extractVersionToken(text) {
-  const s = String(text || '');
-  const semver = s.match(/\bv?\d+\.\d+(?:\.\d+)?(?:[-+][0-9A-Za-z.-]+)?\b/);
-  if (semver) return semver[0].slice(0, 64);
-  const firstLine = s.split(/\r?\n/).map((l) => l.trim()).find((l) => l.length > 0);
-  return firstLine ? firstLine.slice(0, 64) : null;
-}
 
 // #243: best-effort probe of an agent harness CLI's OWN version (distinct from the nano
 // plugin/supervisor version), for the durable transcript's provenance block. Runs
@@ -226,119 +200,6 @@ export function extractVersionToken(text) {
  * probe runs the harness binary too, so while the gh broker is on it gets the same
  * credential scrub as a job spawn (credential names + any alias carrying their values).
  */
-export function agentCliProbeEnv(baseEnv = process.env, profileEnv = undefined, { brokerActive = ghBrokerEnabled() } = {}) {
-  const base = baseEnv || {};
-  const prof = normalizeEnvMap(profileEnv);
-  const env = { ...base, ...prof };
-  if (!brokerActive) return env;
-  const stripNames = brokerTokenStripNames({ brokerActive: true, authRefName: null });
-  const values = collectCredentialValues(stripNames, [base, prof]);
-  scrubCredentialEnv(env, { stripNames, secretValues: values });
-  return env;
-}
-
-function probeAgentCliVersion(command, { timeoutMs = 1500, run = spawnSync, env = undefined } = {}) {
-  if (typeof command !== 'string' || command.trim() === '') return null;
-  if (String(process.env.NANO_AGENT_CLI_PROBE || '').trim().toLowerCase() === 'off') return null;
-  // #257 review: only probe a BARE single executable. `buildAgentCommandLine`
-  // preserves an embedded-argument `command` verbatim when structured args are
-  // empty (e.g. `command: "node agent.js"`), so `${command} --version` would run
-  // that script/compound command — probing the interpreter or a wholly different
-  // program — and persist a false `agentCliVersion`. A token carrying whitespace or
-  // shell metacharacters is not a bare executable: omit the probe rather than
-  // record a wrong (or side-effecting) reading. A plain path token (with / \ : . _ -)
-  // is still allowed so an absolute harness path probes normally.
-  if (!/^[\w./\\:+-]+$/.test(command.trim())) return null;
-  // #257 review: SKIP a RELATIVE path command (a token carrying a path separator
-  // that is not absolute, e.g. `./harness`, `../bin/tool`, `sub/dir/cmd`). Unlike a
-  // bare PATH-resolved name (cwd-independent) or an absolute path (fully determined),
-  // a relative path resolves against the probe's cwd — which is the WORKER's cwd, NOT
-  // the per-job `cwd` (a fresh run dir / cloned repo) the harness is actually launched
-  // from in `runAgentJob`. Probing `./harness` here could read a different file/version
-  // than the command the job runs (or find nothing where the job would), persisting a
-  // false/omitted `agentCliVersion`. Best-effort: omit rather than record a wrong
-  // reading for a command whose resolution is cwd-ambiguous.
-  {
-    const cmd = command.trim();
-    if (/[\\/]/.test(cmd) && !isAbsolute(cmd)) return null;
-    // #257 review: a BARE PATH-resolved name is only cwd-independent if PATH itself
-    // is. If the caller-supplied env's PATH carries a RELATIVE or EMPTY entry (e.g.
-    // `.`, an empty field meaning cwd, or `./node_modules/.bin`), resolution depends
-    // on the working directory — and the probe's cwd (the WORKER's) is NOT the per-job
-    // cwd (the run dir / cloned repo) the harness is launched from — so `--version`
-    // could resolve a different executable/version than the job's. Omit rather than
-    // record a cwd-ambiguous reading. An ABSOLUTE command bypasses PATH entirely, so
-    // it is unaffected; a probe with no explicit `env` inherits `process.env` verbatim
-    // (the caller opted into that resolution) and is left untouched.
-    if (env && !isAbsolute(cmd)) {
-      const pathVar = env.PATH ?? env.Path ?? env.path ?? '';
-      if (String(pathVar).split(delimiter).some((e) => e === '' || !isAbsolute(e))) return null;
-    }
-  }
-  let out;
-  try {
-    out = run(`${command} --version`, {
-      shell: true,
-      timeout: timeoutMs,
-      killSignal: 'SIGKILL',
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'pipe'],
-      // #257 review: run the probe under the SAME environment the harness will run
-      // under (the profile env merged over the host env), so PATH resolution matches
-      // the real invocation and the probe can't resolve a different binary than the
-      // one the job will spawn. Undefined inherits `process.env` (spawnSync default).
-      ...(env ? { env } : {}),
-      // #257 review: cap the captured output. Without a finite maxBuffer a harness
-      // that streams continuously during the timeout window makes each worker retain
-      // unbounded stdout/stderr (exhausting memory) before the 64-byte transcript cap
-      // is ever applied. On overflow spawnSync sets `out.error` (ENOBUFS), which the
-      // guard below already rejects — so the probe stays best-effort (yields null).
-      maxBuffer: 256 * 1024,
-      windowsHide: true,
-    });
-  } catch {
-    return null;
-  }
-  if (!out) return null;
-  // #257 review: spawnSync does NOT throw for a normal shell failure or timeout —
-  // with `shell: true` it returns a result carrying `error` (spawn failure /
-  // ETIMEDOUT) and/or a non-zero/null exit `status`, alongside diagnostic text on
-  // stderr (e.g. `/bin/sh: <cmd>: not found`) or a partial capture. Feeding that to
-  // extractVersionToken (whose fallback accepts the first non-empty line) would
-  // persist the error banner as a bogus `agentCliVersion`. Trust only a clean exit
-  // (no `error`, status 0); anything else omits the field.
-  if (out.error || out.status !== 0) return null;
-  return extractVersionToken(`${out.stdout || ''}\n${out.stderr || ''}`);
-}
-
-// A worker job-type token: rank/capability tokens use `:` (rank↔cap) and `+`
-// (combined caps) as delimiters, and code-first `@nanobpm/workflow` job types
-// are `<flowId>:<taskName>` or an explicit override. The first character must be
-// a letter, digit, or `_`; the remainder may also include `. : + -`. Mirrors the
-// SDK's assertJobType so a token authored on one side is accepted on the other.
-const JOB_TYPE_TOKEN_RE = /^[A-Za-z0-9_][A-Za-z0-9_.:+-]*$/;
-
-// Parse repeatable `--job-type <token>` CLI input (string | string[]) into a
-// deduped, validated list of explicit job types a worker should also service,
-// in addition to its rank×capability matrix. Returns { jobTypes, errors }.
-function parseJobTypeFlags(input) {
-  const list = input == null ? [] : (Array.isArray(input) ? input : [input]);
-  const seen = new Set();
-  const jobTypes = [];
-  const errors = [];
-  for (const item of list) {
-    const token = String(item).trim();
-    if (!token) { errors.push('--job-type must be a non-empty token'); continue; }
-    if (!JOB_TYPE_TOKEN_RE.test(token)) {
-      errors.push(`--job-type "${token}" is invalid (must match ${JOB_TYPE_TOKEN_RE.source})`);
-      continue;
-    }
-    if (seen.has(token)) continue;
-    seen.add(token);
-    jobTypes.push(token);
-  }
-  return { jobTypes, errors };
-}
 
 /**
  * The in-process registry / agentic instance name for a worker (#340 review):
@@ -347,10 +208,6 @@ function parseJobTypeFlags(input) {
  * incarnation is sanitised to `[A-Za-z0-9._-]` (≤32 chars); anything else
  * (absent, blank, all-invalid) yields the bare name.
  */
-export function agenticInstanceName(workerName, incarnation) {
-  const inc = typeof incarnation === 'string' ? incarnation.replace(/[^A-Za-z0-9._-]/g, '').slice(0, 32) : '';
-  return inc ? `${workerName}~${inc}` : workerName;
-}
 
 /**
  * The job-type matrix a worker subscribes to, from a profile's rank
@@ -361,13 +218,6 @@ export function agenticInstanceName(workerName, incarnation) {
  * Delimiters: `:` separates rank from capabilities, `+` joins combined caps.
  * Capabilities are sorted so the combined token is canonical/predictable.
  */
-function jobTypeMatrix(rank, capabilities) {
-  const caps = normalizeCapabilities(capabilities);
-  const tokens = [rank];
-  for (const c of caps) tokens.push(`${rank}:${c}`);
-  if (caps.length > 1) tokens.push(`${rank}:${caps.join('+')}`);
-  return [...new Set(tokens)];
-}
 
 /**
  * Diff a running set of job-type pollers against a desired set. Pure so the
@@ -376,21 +226,8 @@ function jobTypeMatrix(rank, capabilities) {
  * returned arrays is stable (desired order for `added`, current order for
  * `removed`) for deterministic logging.
  */
-function diffJobTypes(current, desired) {
-  const cur = new Set(current);
-  const want = new Set(desired);
-  const added = [...want].filter((t) => !cur.has(t));
-  const removed = [...cur].filter((t) => !want.has(t));
-  return { added, removed };
-}
 
 /** Persist a single hire profile into config.json under `hires`. */
-function writeHire(profile) {
-  const cfg = readConfig();
-  if (!cfg.hires || typeof cfg.hires !== 'object' || Array.isArray(cfg.hires)) cfg.hires = {};
-  cfg.hires[profile.name] = profile;
-  writeConfig(cfg);
-}
 
 /**
  * Merge additional capabilities into an already-normalized profile, returning a
@@ -400,15 +237,6 @@ function writeHire(profile) {
  * comma-string or an array. Returns `{ profile, added }`, where `added` lists
  * the newly gained capabilities (empty when the assign is a no-op).
  */
-function applyAssign(existing, incoming, now = new Date().toISOString()) {
-  const before = new Set(normalizeCapabilities(existing && existing.capabilities));
-  const union = normalizeCapabilities([...before, ...normalizeCapabilities(incoming)]);
-  const added = union.filter((c) => !before.has(c));
-  return {
-    profile: { ...existing, capabilities: union, updatedAt: now },
-    added,
-  };
-}
 
 /**
  * Resolve the profile name and the raw comma-joined capability string for an
@@ -419,14 +247,6 @@ function applyAssign(existing, incoming, now = new Date().toISOString()) {
  * positional is a capability. Otherwise the first positional is the name and
  * the rest are capabilities. `--capabilities a,b` is always appended.
  */
-function resolveAssignInputs(req, flags) {
-  const positional = Array.isArray(req?.positional) ? req.positional : [];
-  const name = flags?.name ? String(flags.name).trim() : positional[0];
-  const positionalCaps = flags?.name ? positional : positional.slice(1);
-  const flagCaps = flags?.capabilities !== undefined ? String(flags.capabilities) : '';
-  const incomingRaw = [...positionalCaps, flagCaps].filter(Boolean).join(',');
-  return { name, incomingRaw };
-}
 
 /**
  * assign — grant new capabilities (roles) to an existing hire without
@@ -437,54 +257,6 @@ function resolveAssignInputs(req, flags) {
  * printed. Running workers hot-reload the new job types within ~1.5s — no
  * restart needed.
  */
-async function assignCapabilities(req, flags) {
-  const logger = getLogger();
-  const { name, incomingRaw } = resolveAssignInputs(req, flags);
-  if (!name) {
-    logger.error('Usage: c8ctl nano assign <profileName> <cap[,cap...]> [--name <n>] [--capabilities <a,b>]');
-    logger.info('Grant new capabilities to an existing hire. List profiles with: c8ctl nano hire --list');
-    process.exit(1);
-  }
-  if (!isValidProfileName(name)) {
-    logger.error(`Invalid profile name "${name}". Use letters, digits, dot, dash or underscore.`);
-    process.exit(1);
-  }
-
-  if (normalizeCapabilities(incomingRaw).length === 0) {
-    logger.error('Provide at least one capability to assign.');
-    logger.info(`Example: c8ctl nano assign ${name} code-review,testing`);
-    process.exit(1);
-  }
-
-  const raw = readHires()[name];
-  if (!raw) {
-    logger.error(`No hire named "${name}". List profiles with: c8ctl nano hire --list`);
-    process.exit(1);
-  }
-  const normalized = normalizeStoredProfile(name, raw);
-  if (normalized.error) {
-    logger.error(`Cannot assign to "${name}": ${normalized.error}. Re-create it with: c8ctl nano hire`);
-    process.exit(1);
-  }
-
-  // Preserve createdAt (normalizeStoredProfile drops it) on the canonical form.
-  const base = {
-    ...normalized.profile,
-    createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : new Date().toISOString(),
-  };
-  const { profile, added } = applyAssign(base, incomingRaw);
-  if (added.length === 0) {
-    logger.info(`"${name}" already has: ${profile.capabilities.join(', ') || '(none)'} — no change.`);
-    return;
-  }
-  writeHire(profile);
-
-  const matrix = jobTypeMatrix(profile.rank, profile.capabilities);
-  logger.info(`Assigned to "${name}" [${profile.rank}]: +${added.join(', ')}`);
-  logger.info(`  capabilities: ${profile.capabilities.join(', ')}`);
-  logger.info(`  job types (${matrix.length}): ${matrix.join('  ')}`);
-  logger.info(`Running workers pick this up automatically within ~1.5s — no restart needed.`);
-}
 
 /**
  * field can also be supplied via a flag (--name/--rank/--command/--model/
@@ -720,24 +492,6 @@ async function hireWorker(req, flags) {
  * incomplete multibyte sequence (which the byte cap may have split) so decoding
  * never emits a replacement char or pushes the string over the byte cap.
  */
-function joinCapped(chunks) {
-  if (!chunks.length) return '';
-  let buf = Buffer.concat(chunks);
-  let i = buf.length - 1;
-  let cont = 0;
-  while (i >= 0 && (buf[i] & 0xc0) === 0x80 && cont < 3) { i -= 1; cont += 1; }
-  if (i >= 0) {
-    const lead = buf[i];
-    let needed;
-    if ((lead & 0x80) === 0x00) needed = 0;
-    else if ((lead & 0xe0) === 0xc0) needed = 1;
-    else if ((lead & 0xf0) === 0xe0) needed = 2;
-    else if ((lead & 0xf8) === 0xf0) needed = 3;
-    else needed = -1;
-    if (needed > 0 && cont < needed) buf = buf.subarray(0, i);
-  }
-  return buf.toString('utf8');
-}
 
 /**
  * Kill a spawned child and its whole process tree. With `detached: true` on
@@ -745,13 +499,6 @@ function joinCapped(chunks) {
  * process in that group (shell wrapper + the actual harness command). Falls
  * back to a plain child.kill() on Windows or if the group signal fails.
  */
-function killTree(child) {
-  const pid = child.pid;
-  if (process.platform !== 'win32' && typeof pid === 'number') {
-    try { process.kill(-pid, 'SIGKILL'); return; } catch { /* fall through */ }
-  }
-  try { child.kill('SIGKILL'); } catch { /* already gone */ }
-}
 
 // ---- Progress-aware idle liveness (#130) ---------------------------------
 // The idle-liveness kill used to treat terminal silence as "wedged": a harness
@@ -771,18 +518,6 @@ function killTree(child) {
  * seconds. Best-effort: an unrecognised token yields 0 so a single odd line
  * never poisons the aggregate.
  */
-function parsePsTime(token) {
-  if (typeof token !== 'string') return 0;
-  let s = token.trim();
-  let days = 0;
-  const dash = s.indexOf('-');
-  if (dash !== -1) { days = Number(s.slice(0, dash)) || 0; s = s.slice(dash + 1); }
-  const parts = s.split(':').map((p) => Number.parseFloat(p));
-  if (parts.length === 0 || parts.some((n) => !Number.isFinite(n))) return 0;
-  let secs = 0;
-  for (const p of parts) secs = secs * 60 + p;
-  return Math.floor(days * 86_400 + secs);
-}
 
 /**
  * Sample the process subtree rooted at `rootPid` from Linux `/proc`.
@@ -797,54 +532,6 @@ function parsePsTime(token) {
  * cycling short-lived children registers progress even when aggregate CPU lands
  * on the same value across samples, #308).
  */
-function sampleSubtreeCpuProc(rootPid) {
-  let entries;
-  try { entries = readdirSync('/proc'); } catch { return null; }
-  const children = new Map(); // ppid -> [pid]
-  const cpu = new Map();      // pid  -> aggregate ticks (utime+stime)
-  for (const name of entries) {
-    if (name.charCodeAt(0) < 48 || name.charCodeAt(0) > 57) continue; // fast /^\d/ gate
-    if (!/^\d+$/.test(name)) continue;
-    const pid = Number(name);
-    let stat;
-    try { stat = readFileSync(`/proc/${name}/stat`, 'utf8'); } catch { continue; }
-    // `comm` (field #2) is parenthesised and may itself contain spaces or
-    // parentheses, so split on the LAST ')' — everything after it is the
-    // space-separated tail starting at field #3 (state).
-    const rparen = stat.lastIndexOf(')');
-    if (rparen < 0) continue;
-    // Split the post-`comm` tail on RUNS of whitespace (not a single space): a
-    // stray double space would otherwise yield empty tokens and shift the
-    // ppid/utime/stime field indexes, mis-sampling the subtree.
-    const tail = stat.slice(rparen + 1).trim().split(/\s+/);
-    // tail[0]=state(#3), tail[1]=ppid(#4) … utime(#14)=tail[11], stime(#15)=tail[12].
-    const ppid = Number(tail[1]);
-    if (!Number.isFinite(ppid)) continue;
-    const utime = Number(tail[11]);
-    const stime = Number(tail[12]);
-    if (!children.has(ppid)) children.set(ppid, []);
-    children.get(ppid).push(pid);
-    cpu.set(pid, (Number.isFinite(utime) ? utime : 0) + (Number.isFinite(stime) ? stime : 0));
-  }
-  if (!cpu.has(rootPid) && !children.has(rootPid)) return null; // root already gone
-  let descendants = 0;
-  let totalCpu = cpu.get(rootPid) || 0;
-  const descendantPids = [];
-  const seen = new Set([rootPid]);
-  const stack = [...(children.get(rootPid) || [])];
-  while (stack.length) {
-    const pid = stack.pop();
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    descendants += 1;
-    descendantPids.push(pid);
-    totalCpu += cpu.get(pid) || 0;
-    const kids = children.get(pid);
-    if (kids) for (const k of kids) if (!seen.has(k)) stack.push(k);
-  }
-  descendantPids.sort((a, b) => a - b);
-  return { descendants, cpu: totalCpu, pids: descendantPids };
-}
 
 /**
  * Non-Linux fallback: sample the subtree via a one-shot `ps`. Heavier than the
@@ -858,48 +545,6 @@ function sampleSubtreeCpuProc(rootPid) {
  * progress even if aggregate whole-second CPU happens to tie (#308). Returns
  * `null` when `ps` is unavailable/unparsable.
  */
-function sampleSubtreeCpuPs(rootPid, { runPs } = {}) {
-  let out;
-  try {
-    if (typeof runPs === 'function') {
-      out = runPs();
-    } else {
-      const r = spawnSync('ps', ['-A', '-o', 'pid=,ppid=,time='], { encoding: 'utf8', timeout: 5_000 });
-      if (r.status !== 0 || !r.stdout) return null;
-      out = r.stdout;
-    }
-    if (typeof out !== 'string' || !out) return null;
-  } catch { return null; }
-  const children = new Map();
-  const cpu = new Map();
-  for (const line of out.split('\n')) {
-    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(\S+)$/);
-    if (!m) continue;
-    const pid = Number(m[1]);
-    const ppid = Number(m[2]);
-    if (!children.has(ppid)) children.set(ppid, []);
-    children.get(ppid).push(pid);
-    cpu.set(pid, parsePsTime(m[3]));
-  }
-  if (!cpu.has(rootPid) && !children.has(rootPid)) return null;
-  let descendants = 0;
-  let totalCpu = cpu.get(rootPid) || 0;
-  const descendantPids = [];
-  const seen = new Set([rootPid]);
-  const stack = [...(children.get(rootPid) || [])];
-  while (stack.length) {
-    const pid = stack.pop();
-    if (seen.has(pid)) continue;
-    seen.add(pid);
-    descendants += 1;
-    descendantPids.push(pid);
-    totalCpu += cpu.get(pid) || 0;
-    const kids = children.get(pid);
-    if (kids) for (const k of kids) if (!seen.has(k)) stack.push(k);
-  }
-  descendantPids.sort((a, b) => a - b);
-  return { descendants, cpu: totalCpu, pids: descendantPids, resolutionMs: 1000 };
-}
 
 /**
  * Sample the aggregate CPU + descendant count of the process subtree rooted at
@@ -907,12 +552,6 @@ function sampleSubtreeCpuPs(rootPid, { runPs } = {}) {
  * Returns `null` when sampling is unsupported/failed, so callers degrade to the
  * legacy silence-only liveness rather than mis-killing.
  */
-function sampleSubtreeCpu(rootPid) {
-  if (typeof rootPid !== 'number' || !(rootPid > 0)) return null;
-  if (process.platform === 'win32') return null;
-  if (process.platform === 'linux') return sampleSubtreeCpuProc(rootPid);
-  return sampleSubtreeCpuPs(rootPid);
-}
 
 // ---- Workspace-CPU liveness + in-flight tool holds (#313) ------------------
 // The #130 subtree probe only sees processes INSIDE the agent's own process
@@ -932,7 +571,6 @@ function sampleSubtreeCpu(rootPid) {
 // window, so a truly quiescent agent still ages out exactly as before.
 
 /** Default upper bound for the workspace-cwd scan (pid count). */
-const WORKSPACE_CPU_SCAN_LIMIT = 4096;
 
 /**
  * Canonicalize a workspace root for cwd prefix checks. The kernel reports a
@@ -942,19 +580,8 @@ const WORKSPACE_CPU_SCAN_LIMIT = 4096;
  * fails the prefix check. Returns the list of distinct roots to accept (the
  * physical one plus the lexical one), or `[]` when the input is unusable.
  */
-function workspaceRoots(workspaceDir, realpath = realpathSync) {
-  if (typeof workspaceDir !== 'string' || !workspaceDir) return [];
-  const lexical = resolvePath(workspaceDir);
-  let physical = lexical;
-  try { physical = realpath(lexical); } catch { /* missing dir → lexical only */ }
-  return physical === lexical ? [lexical] : [physical, lexical];
-}
 
 /** True when `cwd` is one of `roots` or lies beneath one. */
-function cwdInRoots(cwd, roots) {
-  if (typeof cwd !== 'string' || !cwd) return false;
-  return roots.some((root) => cwd === root || cwd.startsWith(root.endsWith(sep) ? root : root + sep));
-}
 
 /**
  * Linux: aggregate CPU (utime+stime ticks) of every process whose cwd resolves
@@ -967,44 +594,6 @@ function cwdInRoots(cwd, roots) {
  * /proc read can't stall the watchdog. `readCwd`/`listPids` are injectable for
  * tests.
  */
-function sampleWorkspaceCpuProc(workspaceDir, { readCwd, listPids, realpath, excludePids = [], scanLimit = WORKSPACE_CPU_SCAN_LIMIT } = {}) {
-  const roots = workspaceRoots(workspaceDir, realpath);
-  if (roots.length === 0) return null;
-  const read = typeof readCwd === 'function' ? readCwd : (pid) => {
-    try { return readlinkSync(`/proc/${pid}/cwd`); } catch { return null; }
-  };
-  let entries;
-  if (typeof listPids === 'function') entries = listPids();
-  else {
-    try { entries = readdirSync('/proc'); } catch { return null; }
-  }
-  let processes = 0;
-  let totalCpu = 0;
-  const matchedPids = [];
-  let scanned = 0;
-  for (const name of entries) {
-    if (scanned >= scanLimit) break;
-    if (!/^\d+$/.test(name)) continue;
-    scanned += 1;
-    const pid = Number(name);
-    if (pid === process.pid || excludePids.includes(pid)) continue;
-    const cwd = read(pid);
-    if (typeof cwd !== 'string' || !cwd) continue;
-    if (!cwdInRoots(cwd, roots)) continue;
-    let stat;
-    try { stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch { continue; }
-    const rparen = stat.lastIndexOf(')');
-    if (rparen < 0) continue;
-    const tail = stat.slice(rparen + 1).trim().split(/\s+/);
-    const utime = Number(tail[11]);
-    const stime = Number(tail[12]);
-    totalCpu += (Number.isFinite(utime) ? utime : 0) + (Number.isFinite(stime) ? stime : 0);
-    processes += 1;
-    matchedPids.push(pid);
-  }
-  matchedPids.sort((a, b) => a - b);
-  return { processes, cpu: totalCpu, pids: matchedPids };
-}
 
 /**
  * Non-Linux fallback (macOS): aggregate CPU of processes whose cwd is inside
@@ -1013,59 +602,6 @@ function sampleWorkspaceCpuProc(workspaceDir, { readCwd, listPids, realpath, exc
  * `{ processes, cpu, resolutionMs: 1000 }` (cpu in whole seconds, so the
  * coarse-resolution flat-CPU rule applies) or `null` when unavailable.
  */
-function sampleWorkspaceCpuLsof(workspaceDir, { runLsof, runPs, realpath, excludePids = [], scanLimit = WORKSPACE_CPU_SCAN_LIMIT } = {}) {
-  const roots = workspaceRoots(workspaceDir, realpath);
-  if (roots.length === 0) return null;
-  const lsof = typeof runLsof === 'function' ? runLsof : () => {
-    // `lsof -d cwd -Fpn` lists the cwd of EVERY process as machine-readable
-    // `p<pid>` / `n<path>` records. A path filter (`-- <root>`) would only match
-    // processes whose cwd is EXACTLY the root, missing a compiler working in a
-    // nested crate dir, so we collect all cwd records and apply the
-    // root-or-descendant check ourselves. Bounded by timeout + maxBuffer; lsof
-    // exits 1 on partial permission errors, which still yields usable stdout.
-    const r = spawnSync('lsof', ['-n', '-P', '-w', '-d', 'cwd', '-Fpn'], { encoding: 'utf8', timeout: 5_000, maxBuffer: 16 * 1024 * 1024 });
-    if (r.error && r.error.code === 'ENOENT') return null; // lsof missing → degrade
-    if (r.error && !r.stdout) return null; // timeout / overflow with nothing usable
-    return typeof r.stdout === 'string' ? r.stdout : '';
-  };
-  let lsofOut;
-  try { lsofOut = lsof(); } catch { return null; }
-  if (typeof lsofOut !== 'string') return null;
-  const pids = [];
-  let curPid = null;
-  for (const line of lsofOut.split('\n')) {
-    const tag = line.charCodeAt(0);
-    if (tag === 112 /* 'p' */) {
-      const pid = Number(line.slice(1));
-      curPid = Number.isFinite(pid) && pid > 0 && pid !== process.pid && !excludePids.includes(pid) ? pid : null;
-    } else if (tag === 110 /* 'n' */ && curPid != null) {
-      if (cwdInRoots(line.slice(1), roots) && !pids.includes(curPid)) pids.push(curPid);
-      curPid = null;
-      if (pids.length >= scanLimit) break;
-    }
-  }
-  if (pids.length === 0) return { processes: 0, cpu: 0, pids: [], resolutionMs: 1000 };
-  const ps = typeof runPs === 'function' ? runPs : (list) => {
-    const r = spawnSync('ps', ['-p', list.join(','), '-o', 'pid=,time='], { encoding: 'utf8', timeout: 5_000 });
-    // ps exits 1 when some pids vanished between scans; partial stdout is valid.
-    return typeof r.stdout === 'string' ? r.stdout : null;
-  };
-  let psOut;
-  try { psOut = ps(pids); } catch { return null; }
-  if (typeof psOut !== 'string') return null;
-  let processes = 0;
-  let totalCpu = 0;
-  const matchedPids = [];
-  for (const line of psOut.split('\n')) {
-    const m = line.trim().match(/^(\d+)\s+(\S+)$/);
-    if (!m) continue;
-    matchedPids.push(Number(m[1]));
-    totalCpu += parsePsTime(m[2]);
-    processes += 1;
-  }
-  matchedPids.sort((a, b) => a - b);
-  return { processes, cpu: totalCpu, pids: matchedPids, resolutionMs: 1000 };
-}
 
 /**
  * Sample aggregate CPU of processes working inside `workspaceDir` regardless of
@@ -1075,14 +611,6 @@ function sampleWorkspaceCpuLsof(workspaceDir, { runLsof, runPs, realpath, exclud
  * subtree sampler (`cpu` in ticks on Linux, whole seconds under `ps`) with
  * `processes` instead of `descendants`.
  */
-function sampleWorkspaceCpu(workspaceDir, { excludePids } = {}) {
-  // The agent itself runs with cwd == workspace; its own CPU (an idle harness
-  // ticking timers) is NOT out-of-tree work and must never defer its idle-kill.
-  const exclude = Array.isArray(excludePids) ? excludePids.filter((p) => Number.isFinite(p) && p > 0) : [];
-  if (process.platform === 'linux') return sampleWorkspaceCpuProc(workspaceDir, { excludePids: exclude });
-  if (process.platform === 'darwin') return sampleWorkspaceCpuLsof(workspaceDir, { excludePids: exclude });
-  return null; // win32 et al: unsupported → degrade, never mis-kill
-}
 
 /**
  * Build a progress-aware idle-liveness monitor shared by the pipe/PTY/ACP
@@ -1141,14 +669,6 @@ function sampleWorkspaceCpu(workspaceDir, { excludePids } = {}) {
  * A hung process tree keeps the exact same PID set and flat CPU, so it still
  * ages out and gets idle-killed.
  */
-function pidSetChanged(prevPids, nextPids) {
-  if (!Array.isArray(prevPids) || !Array.isArray(nextPids)) return false;
-  if (prevPids.length !== nextPids.length) return true;
-  for (let i = 0; i < prevPids.length; i += 1) {
-    if (prevPids[i] !== nextPids[i]) return true;
-  }
-  return false;
-}
 
 function createIdleLivenessMonitor({ getPid, idleTimeoutMs, recoveryWindowMs, onIdleKill, isSettled, sampleCpu = sampleSubtreeCpu, extraSamplers = null, isActivityHold = null, maxActivityHoldMs, logger = null }) {
   const enabled = idleTimeoutMs && idleTimeoutMs > 0;
@@ -1351,230 +871,12 @@ function createIdleLivenessMonitor({ getPid, idleTimeoutMs, recoveryWindowMs, on
  * worker-flag value unchanged. `hardCapMs` (0 = no absolute cap) is preserved as
  * the ultimate backstop; an envelope `timeoutMs` can raise it (clamped).
  */
-function resolveLivenessOverrides(envelopeTask, { idleTimeoutMs, recoveryWindowMs, hardCapMs } = {}) {
-  const task = isPlainObject(envelopeTask) ? envelopeTask : {};
-  const clampPos = (v, max) => (Number.isFinite(v) && v > 0 ? Math.min(v, max) : undefined);
-  return {
-    idleTimeoutMs: clampPos(task.idleTimeoutMs, MAX_TASK_IDLE_TIMEOUT_MS) ?? idleTimeoutMs,
-    recoveryWindowMs: clampPos(task.recoveryWindowMs, MAX_TASK_RECOVERY_WINDOW_MS) ?? recoveryWindowMs,
-    hardCapMs: clampPos(task.timeoutMs, MAX_TASK_HARD_CAP_MS) ?? hardCapMs,
-  };
-}
 
 // ===========================================================================
 // Agent task envelope + sandboxed execution (issue #8, increment 1)
 // ===========================================================================
 
-// Reserved namespaces. The INPUT envelope is assembled from the job's static
-// customHeaders (model-authored defaults) deep-merged with per-instance
-// variables (overrides win), then normalized/coerced to schema v1. The OUTPUT
-// envelope is written back on the job's completion variables.
-const AGENT_TASK_NS = 'io.nanobpm.agentTask';
-const AGENT_RESULT_KEY = 'io.nanobpm.agentResult';
-// Zeebe/Camunda-parity linked resources (issue #63). At job activation the
-// engine resolves each declared `<zeebe:linkedResource resourceId … linkName>`
-// to the LATEST deployed key and delivers this custom header: a JSON array of
-// `{ resourceKey, resourceType, linkName }`. The header carries the key, not the
-// content — the worker fetches the bytes over the broker REST API. The entry
-// whose `linkName` matches DEFAULT_PROMPT_LINK_NAME supplies the agent's base
-// prompt (live-updatable by redeploying just the resource).
-const LINKED_RESOURCES_HEADER = 'linkedResources';
-const DEFAULT_PROMPT_LINK_NAME = 'prompt';
-const TASK_ENVELOPE_SCHEMA_VERSION = 1;
-// Upper bounds for per-task liveness overrides (#130). A task envelope may widen
-// the idle/recovery window (and the absolute hard cap) for a long-idle task
-// class, but never unboundedly — a runaway or malicious envelope can't pin a
-// worker forever. Generous but finite: 1h of silence-with-progress, 1h recovery
-// cadence, 24h absolute runtime cap.
-const MAX_TASK_IDLE_TIMEOUT_MS = 60 * 60_000;
-const MAX_TASK_RECOVERY_WINDOW_MS = 60 * 60_000;
-const MAX_TASK_HARD_CAP_MS = 24 * 60 * 60_000;
-// The result-envelope version is intentionally independent of the task-envelope
-// version so the two contracts can evolve separately without silently coupling.
-const RESULT_ENVELOPE_SCHEMA_VERSION = 1;
 
-// The harness-protocol version this worker advertises at registration (issue
-// #272). nano-workforce (issue nanobpm/nano-workforce#802) grades a worker's
-// harness by this integer: a worker that advertises none is flagged "stale
-// harness" (and, under NANO_AGENTIC_STALE_HARNESS_POLICY=refuse, drained). It is
-// carried in the agentic presence REGISTER capability frame (the path this fleet
-// uses) so a freshly-registered worker reports `harnessStale: false` against a
-// default-configured nano-workforce (min protocol 1).
-//
-// SINGLE SOURCE OF TRUTH — bump this whenever the machine-readable-artifact
-// contract a downstream cockpit/app consumes changes: AgentInstance minting
-// (agent-instance.mjs), transcript flush, the result envelope
-// (RESULT_ENVELOPE_SCHEMA_VERSION / buildResultEnvelope), or the reserved
-// `worldMarker` completion variable.
-const HARNESS_PROTOCOL_VERSION = 1;
-
-// The presence attributes a worker announces on the agentic `register`
-// (ENROLMENT attributes, not routing tokens — jobKeys are carried by the
-// explicit claim/release ownership frames the dispatch lifecycle emits, never
-// smuggled in here). Extracted as a pure builder so the *actual* advertised
-// capability — the value `workAgent` hands to `supervisor.ownership.register` —
-// is directly testable (issue #272): the tests pin `harnessProtocol` to the
-// single-source-of-truth constant here, so a dropped/misspelled production
-// assignment fails a test rather than silently regressing.
-function buildAgenticCapability(profile, host = hostname()) {
-  return {
-    cognition: profile.rank,
-    family: profile.model || undefined,
-    host,
-    // Advertise the harness-protocol version (issue #272) so nano-workforce
-    // (#802) does not flag this worker "stale harness". Absent => stale; min
-    // configurable via NANO_AGENTIC_MIN_HARNESS_PROTOCOL (default 1).
-    harnessProtocol: HARNESS_PROTOCOL_VERSION,
-  };
-}
-
-// Structured result channel (agent → harness). A coding CLI streams a lot of
-// noisy prose/tool output on stdout, so scraping it for the job's structured
-// result is fragile. Instead the harness hands the agent a private file path in
-// `AGENT_RESULT_FILE`; the agent writes a JSON object of *job result variables*
-// there (e.g. `{ "status": "needs_input", "question": "…" }`). The harness reads
-// it after the run and merges those variables into the job's completion, so the
-// model sees them as first-class outputs. A `::nano:result:: {json}` stdout
-// sentinel (or a trailing ```json fence) is honoured as a fallback for agents
-// that cannot write the file. The harness stays app-agnostic: it merges whatever
-// object the agent returns; the *app's prompt* owns the field vocabulary.
-const AGENT_RESULT_FILE_ENV = 'AGENT_RESULT_FILE';
-// #283: an agent run is headless, so any git command that launches an editor
-// would block until the tool timeout kills the run (which then ends with no
-// result). Point every editor git might spawn at a non-interactive no-op so
-// `commit` (no -m), `rebase -i`, `merge`/`revert` (no --no-edit) and `tag -a`
-// (no -m) return at once instead of hanging. The no-op value is `:` — NOT
-// `true`. Git's editor launcher (launch_specified_editor in editor.c)
-// special-cases the exact value `:`: `strcmp(editor, ":")` is 0, so it skips
-// launching any child process or shell altogether and treats the on-disk
-// (unchanged) buffer as accepted. Because no process is spawned, the no-op
-// needs NO executable on PATH and NO shell — which is what keeps it working on
-// supported Windows host runs and in minimal environments where a standalone
-// `true` executable may be absent (a bare `true` relies on git exec'ing or
-// shelling out to a real `true` binary, and can fail with "cannot run true"
-// where that binary is missing). This is the SINGLE source of truth, applied
-// unconditionally at the runAgentJob boundary for EVERY job (repo-provisioned
-// or not) and also folded into provisioning's gitEnv so finalizeGit's own
-// rebase inherits it.
-const EDITOR_NOOP_VALUE = ':';
-const EDITOR_NOOP_ENV = Object.freeze({
-  GIT_EDITOR: EDITOR_NOOP_VALUE,
-  GIT_SEQUENCE_EDITOR: EDITOR_NOOP_VALUE,
-  EDITOR: EDITOR_NOOP_VALUE,
-  VISUAL: EDITOR_NOOP_VALUE,
-});
-const RESULT_SENTINEL = '::nano:result::';
-// Completion keys the harness owns — an agent's returned result can never
-// overwrite these (nor anything in the reserved `io.nanobpm.*` namespace), so a
-// stray `output`/`exitCode`/git field in the agent's JSON can't corrupt the
-// audit envelope or process bookkeeping.
-const RESERVED_RESULT_KEYS = new Set([
-  AGENT_RESULT_KEY, 'output', 'exitCode', 'agent', 'truncated',
-  'branch', 'commits', 'pushed', 'pullRequest', 'forcedReap',
-  // The host-authored Git result contract (issue #231): these carry the "push
-  // rejected" signal, the recovery SHAs, and the branch-mismatch detail into
-  // io.nanobpm.agentResult. Reserve them alongside branch/commits/pushed so
-  // untrusted agent output cannot inject/shadow them as top-level completion vars
-  // and spoof the finalize contract downstream (thread 6772). `scanError` marks an
-  // INCOMPLETE local scan (partial strandedCommits, no push attempted) distinctly
-  // from a rejected push — reserve it too so an agent can't forge it. `pushError`
-  // is the host-authored "the push was ATTEMPTED and rejected" detail — reserve it
-  // alongside `pushFailed` so an untrusted agent result cannot emit a top-level
-  // `pushError` that spreads into the completion vars and forges the git-failure
-  // signal for consumers (the nested envelope is host-built and correct, but the
-  // flat completion vars must not be spoofable).
-  'pushFailed', 'pushError', 'strandedCommits', 'branchMismatch', 'scanError',
-  // `worldMarker` is the host-authored world-restore marker (buildWorldMarker,
-  // nano-workforce #324): shape `{commitSha, effects}`, emitted ONLY on a real push
-  // with a 40-hex head. It is spread into the completion vars AFTER the agent's
-  // sanitized result, but ONLY when the host actually built one — so without
-  // reserving it here an agent-supplied `worldMarker` survives sanitizeResultVars
-  // and, whenever this round produced no host marker (no push, or an abbreviated
-  // head SHA), leaks through UNSHADOWED into the completion. That forges a world
-  // push-checkpoint / points world-restore at an arbitrary SHA, so reserve it
-  // alongside the other host-owned git-result keys (thread 4117276817).
-  'worldMarker',
-  // `resumeFromCheckpoint` is the host/process-owned resume pointer (issue #295):
-  // the plugin writes it at the PROCESS scope so a re-entered (new element
-  // instance) activation can find the predecessor's WIP checkpoint. When it is a
-  // bare STRING it is trusted as an EXPLICIT, occurrence-authoritative ref that
-  // BYPASSES both the elementId correlation AND the ambiguity guard
-  // (resumeRefIsExplicit). Because a successful agent result is merged into the
-  // process variables, an unreserved `resumeFromCheckpoint` lets an untrusted
-  // harness emit a bare-string ref that a later activation then trusts as
-  // occurrence-authoritative — restoring an ARBITRARY WIP ref from the repository
-  // with no correlation or guard. Reserve it so the agent result can never inject
-  // or shadow the host/process-owned pointer (Copilot review on #296, thread
-  // 4243776734).
-  'resumeFromCheckpoint',
-]);
-
-// Parse `text` as a JSON object, returning it only when it is a plain object.
-// Never throws — malformed agent output degrades to `null`.
-function parseAgentResultObject(text) {
-  if (typeof text !== 'string' || !text.trim()) return null;
-  try {
-    const v = JSON.parse(text);
-    return isPlainObject(v) ? v : null;
-  } catch { return null; }
-}
-
-// Read + parse the agent's result file, if it wrote one. Best-effort; a missing
-// or malformed file is treated as "no structured result". The file is
-// agent-controlled, so guard against a symlink or an oversized payload (DoS):
-// only a regular file no larger than the cap is read. A well-formed result is a
-// tiny JSON object, so the cap is generous.
-const MAX_RESULT_FILE_BYTES = 1_048_576; // 1 MiB
-function readAgentResultFile(path) {
-  if (!path) return null;
-  try {
-    const st = lstatSync(path); // lstat: never follow a symlink the agent planted
-    if (!st.isFile() || st.size > MAX_RESULT_FILE_BYTES) return null;
-    return parseAgentResultObject(readFileSync(path, 'utf8'));
-  } catch { return null; }
-}
-
-// Fallback extraction from stdout, robust to the surrounding transcript: prefer
-// the LAST `::nano:result:: {json}` sentinel line (cheapest + most explicit),
-// else the LAST ```json fenced block. "Last wins" so a re-stated result
-// supersedes an earlier draft.
-function parseResultFromStdout(stdout) {
-  if (typeof stdout !== 'string' || !stdout) return null;
-  const lines = stdout.split(/\r?\n/);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const idx = lines[i].indexOf(RESULT_SENTINEL);
-    if (idx === -1) continue;
-    const obj = parseAgentResultObject(lines[i].slice(idx + RESULT_SENTINEL.length).trim());
-    if (obj) return obj;
-  }
-  // Match the opening fence tolerantly (optional language tag, CRLF or LF) so a
-  // Windows agent's `\r\n` output still parses.
-  const fences = [...stdout.matchAll(/```[^\n]*\r?\n([\s\S]*?)```/g)];
-  for (let i = fences.length - 1; i >= 0; i--) {
-    const obj = parseAgentResultObject(fences[i][1].trim());
-    if (obj) return obj;
-  }
-  return null;
-}
-
-// The domain result variables an agent may return: the parsed object with the
-// harness-reserved keys (and the `io.nanobpm.*` namespace) stripped, so it can
-// never clobber the audit envelope, transcript, or git facts. The agent's output
-// is untrusted, so build the result on a null-prototype object and drop the
-// prototype-pollution keys — a merged `__proto__`/`constructor`/`prototype`
-// must never mutate object prototypes when spread into the job completion.
-const PROTO_POLLUTION_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-function sanitizeResultVars(obj) {
-  if (!isPlainObject(obj)) return {};
-  const out = Object.create(null);
-  for (const [k, v] of Object.entries(obj)) {
-    if (RESERVED_RESULT_KEYS.has(k)) continue;
-    if (PROTO_POLLUTION_KEYS.has(k)) continue;
-    if (k.startsWith('io.nanobpm.')) continue;
-    out[k] = v;
-  }
-  return out;
-}
 
 // True when `obj` carries at least one EFFECTIVE result var: a key that survives
 // sanitizeResultVars (reserved / io.nanobpm.* / proto keys stripped) AND whose
@@ -1733,171 +1035,8 @@ function detectProtocolMismatch({ command, args = [], protocol } = {}) {
   return null;
 }
 
-// The transport protocol a worker will ACTUALLY use, which is what the startup
-// command↔protocol mismatch check must be evaluated against (issue #275
-// follow-up). A container sandbox runs the harness over the pipe path today
-// REGARDLESS of the declared `protocol` (runAgentJob's `void protocol`), so its
-// effective protocol is always `pipe` — an ACP selector baked into a container
-// profile's command (`command: nano-coder --acp`, `protocol: acp`) would still
-// feed plain JSON to an ACP-speaking harness (the same empty-husk mismatch),
-// which the host-only `!isContainer` guard used to miss. Reducing the effective
-// protocol to `pipe` for containers makes detectProtocolMismatch flag exactly
-// that case while still passing a plain (non-ACP) container command.
-function effectiveHarnessProtocol(protocol, isContainer) {
-  return isContainer ? 'pipe' : String(protocol || 'pipe').trim().toLowerCase();
-}
 
-// Result-nudge (#678). A weak / non-Claude agent can finish a result-contract
-// job (exit 0, real work done) yet never emit the machine-readable result — the
-// downstream gateway then falls through to its default (e.g. a completed review
-// silently re-waits instead of converging). Rather than accept the empty result,
-// give the agent exactly ONE bounded "emit your result now" turn, feeding back
-// its own prior output, in the SAME workspace. This never redoes work; it only
-// recovers a dropped result. Bounded independently of the main run so a second
-// hang can't double a long idle window.
-const NUDGE_IDLE_TIMEOUT_MS = 120_000;
-const NUDGE_HARD_CAP_MS = 300_000;
-// Cap the prior transcript we echo back so a huge run can't blow the nudge prompt.
-// This is a UTF-16 code-unit (character) cap, not a byte cap: `String.slice`
-// counts code units, so with multi-byte output the byte size may be larger.
-const NUDGE_CONTEXT_CAP_CHARS = 24_000;
-
-// The bespoke prompt for the re-emit turn: derive the status from the work the
-// agent already did, write ONLY the result, change nothing else.
-// ACP `StopReason` values (#301). Only `end_turn` means the agent finished its
-// turn on its own; anything else (`max_turn_requests`, `max_tokens`, `refusal`,
-// `cancelled`, …) means the turn was CUT OFF, so the work may be incomplete.
-export function acpStopReasonFrom(promptResult) {
-  const r = promptResult?.stopReason;
-  return typeof r === 'string' && r.trim() ? r.trim().slice(0, 64) : null;
-}
-export function isTruncatedStopReason(stopReason) {
-  return typeof stopReason === 'string' && stopReason !== '' && stopReason !== 'end_turn';
-}
-
-function buildResultNudgePrompt(priorStdout, { hasResultFile = true, stopReason = null } = {}) {
-  const ctx = typeof priorStdout === 'string' ? priorStdout.slice(-NUDGE_CONTEXT_CAP_CHARS) : '';
-  // #301: never ASSERT completion. A budget-cut turn gets a bounded continuation
-  // that asks the agent to preserve its work and report honestly; a clean
-  // end_turn gets a softened re-emit that still allows `blocked`.
-  const intro = isTruncatedStopReason(stopReason)
-    ? [
-        `Your previous turn was CUT OFF before you finished (stop reason: ${stopReason}).`,
-        'You did NOT emit a machine-readable result, and the task may be INCOMPLETE.',
-        '',
-        'Do not start new work. If you have uncommitted changes that belong to the task,',
-        'commit them (`git commit -s`) so they are not lost. gh and git work normally',
-        'through the broker; denied: gh auth token/status -t, aliases and extensions,',
-        'host file paths, other hosts.',
-        'Then report your TRUE status as a single flat JSON object of result variables.',
-        'Use "blocked" (with a "summary" and a "question" explaining what remains) unless',
-        'you actually delivered the full task (e.g. the PR is open). Never claim',
-        '"completed" for work that was not committed and delivered.',
-        '',
-      ]
-    : [
-        'Your previous turn ended, but you did NOT emit a machine-readable result, so',
-        'the orchestrator cannot read your status and the run cannot advance.',
-        '',
-        'Do NOT redo the work, re-run tools, edit files, push, or open/modify a PR. Just',
-        'report your TRUE status for the work so far: a single flat JSON object of your',
-        'result variables (at minimum {"status":"..."}). If the task is not actually',
-        'finished, report "blocked" with a "summary" and a "question" — do not claim',
-        'completion for work you did not deliver.',
-        '',
-      ];
-  // When the harness could not create the result file, AGENT_RESULT_FILE is NOT
-  // exported (runAgentJob only sets it for a truthy resultFile), so the usual
-  // "write to $AGENT_RESULT_FILE" instruction is impossible. Lead with the stdout
-  // sentinel in that case so weaker agents don't waste the turn chasing an unset
-  // env var; otherwise keep the file the primary path with the sentinel fallback.
-  const how = hasResultFile
-    ? [
-        'Write it to the file named by the AGENT_RESULT_FILE environment variable, e.g.:',
-        '',
-        '    printf \'%s\' \'{"status":"...","summary":"..."}\' > "$AGENT_RESULT_FILE"',
-        '',
-        'If you truly cannot write that file, print exactly one line: ::nano:result:: {json}',
-      ]
-    : [
-        'The AGENT_RESULT_FILE environment variable is unset/empty in this run, so you',
-        'CANNOT write a result file. Instead, print exactly one line to stdout:',
-        '',
-        '    ::nano:result:: {"status":"...","summary":"..."}',
-      ];
-  return [
-    ...intro,
-    ...how,
-    '',
-    'Your previous output (reference — derive the status/summary from it):',
-    '-----',
-    ctx,
-  ].join('\n');
-}
-
-// Given a finished agent run, decide whether it dropped its result and, if so,
-// perform ONE re-emit nudge via the injected `rerun(nudgeText)` (which re-invokes
-// the agent in the same workspace, writing to the same AGENT_RESULT_FILE).
-// `rerun` is injected so this is unit-testable without a real model. Returns the
-// (possibly appended) stdout and whether a nudge was attempted; the caller reads
-// the structured result from the result file / stdout afterwards as usual.
-// Cap a string to MAX_CAPTURE_BYTES of UTF-8 keeping the TAIL (so a trailing
-// `::nano:result::` sentinel / fenced JSON block survives the trim) and skipping
-// any partial leading continuation byte so we start on a char boundary. Mirrors
-// the per-stream capture cap for the nudge's post-concatenation stdout. Returns
-// `{ text, truncated }`.
-function capStdoutTail(s) {
-  const buf = Buffer.from(s, 'utf8');
-  if (buf.length <= MAX_CAPTURE_BYTES) return { text: s, truncated: false };
-  let start = buf.length - MAX_CAPTURE_BYTES;
-  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
-  return { text: buf.subarray(start).toString('utf8'), truncated: true };
-}
-
-// #301: statuses that already report an honest non-success; left untouched.
-// `needs_input` belongs here too: it is a supported non-success result that
-// carries the actual `question` a human must answer. Rewriting it to `blocked`
-// would replace that question with the generic budget-retry prompt and lose the
-// information needed to unblock the task (Copilot review on #302, "previously
-// missed" — see agent-workers.test.mjs for needs_input as a supported status).
-const HONEST_NON_SUCCESS_STATUSES = new Set(['blocked', 'escalated', 'failed', 'incomplete', 'needs_input']);
-export function isWorkDelivered(git) {
-  if (!git) return false;
-  // A PR only proves delivery while it is OPEN or MERGED. `reconcileAgentPr`
-  // searches `--state all`, so `found: true` also matches a CLOSED, unmerged PR
-  // — e.g. an old, abandoned PR on the same branch. Treating that as delivered
-  // would leave a claimed `completed` result unchanged for work that never
-  // shipped, so a closed-unmerged PR is NOT delivery proof (Copilot review on
-  // #302, discussion_r4464312576). `state` is the gh `pr list` field
-  // (OPEN/CLOSED/MERGED); an absent/unknown state fails closed (not delivered).
-  if (git.pr?.found) {
-    const state = typeof git.pr.state === 'string' ? git.pr.state.trim().toUpperCase() : '';
-    if (state === 'OPEN' || state === 'MERGED') return true;
-    // CLOSED (unmerged) or unknown: fall through to the commit proof below.
-  }
-  return git.pushed === true && Array.isArray(git.commits) && git.commits.length > 0;
-}
-// Given the picked raw result of a run whose ACP turn ended with `stopReason`,
-// return an honest `blocked` result when the turn was cut off (non-`end_turn`)
-// and the work was NOT verifiably delivered. Otherwise return `raw` unchanged.
-export function downgradeBudgetStopResult(raw, { stopReason, git } = {}) {
-  if (!isTruncatedStopReason(stopReason)) return raw;
-  if (isWorkDelivered(git)) return raw;
-  const status = isPlainObject(raw) && typeof raw.status === 'string' ? raw.status.trim().toLowerCase() : null;
-  if (status && HONEST_NON_SUCCESS_STATUSES.has(status)) return raw;
-  const prior = isPlainObject(raw) && typeof raw.summary === 'string' && raw.summary.trim() ? ` Agent's own summary: ${raw.summary.trim().slice(0, 2000)}` : '';
-  const msg = `The agent's turn was cut off (stopReason=${stopReason}) before it delivered the task (no PR found, no commits pushed).${prior}`;
-  return {
-    ...(isPlainObject(raw) ? raw : {}),
-    status: 'blocked',
-    summary: msg,
-    question: `Agent run stopped early (${stopReason}) without delivering. Retry with a larger budget, or recover the WIP checkpoint and continue?`,
-    stopReason,
-    claimedStatus: status,
-  };
-}
-
-async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, logPrefix = '' }) {
+async function resolveAgentResultWithNudge({ result, resultFile, resultRoot = null, rerun, logger, logPrefix = '' }) {
   const stdout0 = result && typeof result.stdout === 'string' ? result.stdout : '';
   // A parsed result only counts as usable if it still carries at least one
   // *effective* var after sanitizeResultVars strips the reserved / io.nanobpm.* /
@@ -1908,7 +1047,7 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   const hasUsableResult = (parsed) => hasEffectiveResultVars(parsed);
   // A `blocked` ACP outcome is a usable result (it escalates), so it needs no nudge.
   const already = pickAgentResult(
-    () => readAgentResultFile(resultFile),
+    () => readAgentResultFile(resultFile, resultRoot),
     () => parseResultFromStdout(stdout0),
     () => resultVarsFromAcpOutcome(result?.acpOutcome),
   );
@@ -1944,7 +1083,7 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   // flag so `truncated` stays consistent with the returned stdout (and with the
   // no-nudge early return above).
   const truncated = result?.truncated === true || capped.truncated;
-  const recovered = hasUsableResult(readAgentResultFile(resultFile) ?? parseResultFromStdout(stdout));
+  const recovered = hasUsableResult(readAgentResultFile(resultFile, resultRoot) ?? parseResultFromStdout(stdout));
   // The nudge turn has its OWN ACP `stopReason` (#301, Copilot review on #302,
   // discussion_r4464312610). It must NOT be discarded: when the first turn ended
   // cleanly (`end_turn`) but the NUDGE was itself cut off (`max_turn_requests`,
@@ -1977,224 +1116,6 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   return { stdout, nudged: true, truncated, acpOutcome: nudge?.acpOutcome ?? result?.acpOutcome ?? null, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason };
 }
 
-function coerceInt(v, dflt) {
-  if (v == null || v === '') return dflt;
-  const n = Number.parseInt(String(v), 10);
-  return Number.isFinite(n) ? n : dflt;
-}
-
-function deepMerge(base, over) {
-  if (!isPlainObject(base)) return isPlainObject(over) ? deepMerge({}, over) : over;
-  const out = { ...base };
-  if (!isPlainObject(over)) return out;
-  for (const [k, v] of Object.entries(over)) {
-    if (v === undefined) continue;
-    out[k] = isPlainObject(v) && isPlainObject(out[k]) ? deepMerge(out[k], v) : v;
-  }
-  return out;
-}
-
-function setPath(obj, path, value) {
-  let cur = obj;
-  for (let i = 0; i < path.length - 1; i++) {
-    const k = path[i];
-    if (!isPlainObject(cur[k])) cur[k] = {};
-    cur = cur[k];
-  }
-  cur[path[path.length - 1]] = value;
-}
-
-// Collect the reserved namespace out of a flat key→value map (customHeaders or
-// variables). Supports both a single `io.nanobpm.agentTask` key whose value is
-// a JSON string/object, AND flattened dotpath keys like
-// `io.nanobpm.agentTask.repository.ref` (element templates emit the latter).
-function collectEnvelopeFrom(source) {
-  const out = {};
-  if (!isPlainObject(source)) return out;
-  const whole = source[AGENT_TASK_NS];
-  if (whole != null) {
-    let val = whole;
-    if (typeof whole === 'string') {
-      try { val = JSON.parse(whole); } catch { val = undefined; }
-    }
-    if (isPlainObject(val)) Object.assign(out, deepMerge(out, val));
-  }
-  const prefix = `${AGENT_TASK_NS}.`;
-  for (const [key, value] of Object.entries(source)) {
-    if (!key.startsWith(prefix)) continue;
-    const rest = key.slice(prefix.length);
-    if (!rest) continue;
-    setPath(out, rest.split('.'), value);
-  }
-  return out;
-}
-
-// Normalize the assembled envelope to schema v1, coercing header string values
-// (element templates write everything as strings) into bool/int as needed.
-//
-// `opts.basePromptOverride` (issue #63): when a `linkName: prompt` linked
-// resource resolves, its fetched content is passed here and WINS over the
-// header-baked `task.prompt` / `variables.prompt` / `variables.task` chain. The
-// FEEL-composed `appendPrompt` concatenation is unchanged — it still appends to
-// whatever base was resolved.
-function normalizeTaskEnvelope(customHeaders, variables, opts = {}) {
-  const raw = deepMerge(collectEnvelopeFrom(customHeaders), collectEnvelopeFrom(variables));
-  const str = (v) => (v == null ? undefined : String(v));
-  const env = {
-    // Normalization always emits the v1 shape, so the version is forced to v1
-    // (the raw input version is only a hint about how the author authored it).
-    schemaVersion: TASK_ENVELOPE_SCHEMA_VERSION,
-  };
-
-  const repo = raw.repository;
-  if (isPlainObject(repo) && str(repo.url)) {
-    env.repository = {
-      provider: (str(repo.provider) || 'github').toLowerCase(),
-      url: str(repo.url),
-      ref: str(repo.ref),
-      // Dedicated field for a raw commit SHA to check out (detached), mirroring
-      // baseSha/baseRef. `ref` is ALWAYS a branch/tag name — there is no hex
-      // heuristic — so a legitimately hex-named branch (e.g. `deadbeef`) is
-      // never misread as a commit; pin a commit via `sha` instead.
-      sha: str(repo.sha),
-      depth: coerceInt(repo.depth, undefined),
-      // Scope the fetch to just `ref` (independent of depth) for callers that want
-      // full history of one branch but not every branch of a huge monorepo.
-      singleBranch: coerceBool(repo.singleBranch, false),
-      // Partial/treeless clone spec (e.g. "blob:none"): full commit graph with
-      // lazy blob fetch, so `merge-base` / `git diff base...head` still work.
-      filter: str(repo.filter),
-      // When a base branch/sha is supplied we additionally fetch it so a
-      // single-branch/shallow clone can still diff `base...head`.
-      baseRef: str(repo.baseRef),
-      baseSha: str(repo.baseSha),
-      // Per-envelope override of the clone/fetch timeout (ms) — a backstop for
-      // repos big enough to approach the default 120s cap even when shallow.
-      cloneTimeoutMs: coerceInt(repo.cloneTimeoutMs, undefined),
-      submodules: coerceBool(repo.submodules, false),
-      authRef: str(repo.authRef),
-    };
-  }
-
-  const branch = isPlainObject(raw.branch) ? raw.branch : {};
-  env.branch = {
-    base: str(branch.base),
-    create: str(branch.create),
-    push: coerceBool(branch.push, true),
-  };
-
-  const setup = isPlainObject(raw.setup) ? raw.setup : {};
-  env.setup = {
-    commands: Array.isArray(setup.commands) ? setup.commands.map(String) : [],
-    env: isPlainObject(setup.env) ? setup.env : {},
-    secretRefs: Array.isArray(setup.secretRefs) ? setup.secretRefs.map(String) : [],
-  };
-
-  const task = isPlainObject(raw.task) ? raw.task : {};
-  // Base prompt: an override supplied by a resolved `linkName: prompt` linked
-  // resource (issue #63) wins; else the reserved `task.prompt` (typically a model
-  // header filled at deploy time), else a plain `prompt`/`task` job variable (the
-  // pre-header delivery path).
-  const overrideBase = opts && opts.basePromptOverride != null ? String(opts.basePromptOverride) : undefined;
-  const basePrompt = overrideBase ?? str(task.prompt) ?? str(variables?.prompt) ?? str(variables?.task);
-  // Verbatim dynamic append: a header-delivered base prompt can't be composed in FEEL, so a task
-  // may supply per-instance context (e.g. plan-revision feedback, a per-task brief) via the
-  // reserved `task.appendPrompt`, or a plain `appendPrompt` variable. It is concatenated onto the
-  // base with NO injected separator — the caller (the model's ioMapping) owns any leading
-  // separator/preamble — so a null/empty append leaves the base prompt untouched.
-  const appendPrompt = str(task.appendPrompt) ?? str(variables?.appendPrompt);
-  const prompt =
-    appendPrompt != null && appendPrompt !== ''
-      ? `${basePrompt ?? ''}${appendPrompt}`
-      : basePrompt;
-  env.task = {
-    prompt,
-    promptFile: str(task.promptFile),
-    maxIterations: coerceInt(task.maxIterations, undefined),
-    timeoutMs: coerceInt(task.timeoutMs, undefined),
-    // #130: per-task liveness overrides. `idleTimeoutMs` is the max silence
-    // (with no subtree CPU progress) before the harness is treated as wedged;
-    // `recoveryWindowMs` is the cadence at which a silent-but-working tree is
-    // re-probed and also the broker lock recovery window. Both let the
-    // orchestrator widen the window for a specific long-idle task class (e.g. a
-    // JVM-heavy monorepo build) without a global `--idle-timeout` widen. Absent
-    // → the worker-flag defaults apply, unchanged. Clamped to a sane max at the
-    // point of use so a task can't request an unbounded window.
-    idleTimeoutMs: coerceInt(task.idleTimeoutMs, undefined),
-    recoveryWindowMs: coerceInt(task.recoveryWindowMs, undefined),
-    allowPr: coerceBool(task.allowPr, false),
-    prBase: str(task.prBase),
-    // #433: extra repositories in the job's gh broker scope (strings only).
-    repos: Array.isArray(task.repos) ? task.repos.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim()) : undefined,
-  };
-
-  return env;
-}
-
-// Does a string look like a usable git clone URL? Used to fail-closed on a
-// half-specified repository envelope (issue #129) rather than silently degrading
-// to a launch/temp cwd. Deliberately permissive — it only rejects values git
-// clone could never resolve to a remote:
-//   - `scheme://host/…` (https/http/ssh/git), host required;
-//   - `file://…` with a path;
-//   - scp-like `user@host:path` (e.g. `git@github.com:o/r.git`);
-//   - a POSIX local filesystem path (`/…`, `./…`, `../…`);
-//   - a Windows local path — drive-absolute (`C:\repo`, `C:/repo`), UNC
-//     (`\\server\share\repo`), or backslash-relative (`.\repo`, `..\repo`) —
-//     since the plugin also runs on win32 hosts.
-// Anything else (a bare word, `github.com/o/r` with no scheme) is treated as
-// malformed.
-function isPlausibleRepoUrl(url) {
-  const s = String(url == null ? '' : url).trim();
-  if (!s) return false;
-  // scp-like syntax has no scheme: user@host:path (the colon is not a port).
-  if (/^[^\s/@]+@[^\s/:]+:.+/.test(s)) return true;
-  // Windows local paths — checked BEFORE new URL() because a drive letter like
-  // `C:` parses as a (hostname-less) URL scheme and would otherwise be rejected.
-  if (/^[A-Za-z]:[\\/]/.test(s) || /^\\\\[^\\]/.test(s) || s.startsWith('.\\') || s.startsWith('..\\')) return true;
-  try {
-    const u = new URL(s);
-    if (u.protocol === 'file:') return !!u.pathname && u.pathname !== '/';
-    return !!u.hostname;
-  } catch { /* not a URL — fall through to the local-path check */ }
-  return s.startsWith('/') || s.startsWith('./') || s.startsWith('../');
-}
-
-// Classify the RAW `repository` block of a task envelope BEFORE normalization
-// drops it (issue #129). `normalizeTaskEnvelope` only emits `env.repository`
-// when a truthy `url` is present, so a half-specified repo block (other
-// `repository.*` fields, but `url` absent — or a `url` that isn't a usable clone
-// target) is invisible downstream and silently degrades to a repo-less run in
-// the launch/temp cwd. This surfaces that intent so the job handler can
-// fail-closed on it.
-//
-// Returns { present, url, malformed }:
-//   - present   — repository intent was supplied: a `repository` block that
-//                 either carries at least one non-empty field OR explicitly
-//                 includes a `url` key at all (even blank/whitespace — spelling
-//                 out `repository.url` IS intent to clone, so it must fail-closed
-//                 rather than silently degrade). A task with NO repository block,
-//                 or one with only blank non-url fields, is legitimately
-//                 repo-less and is `present: false`.
-//   - url       — the trimmed url string when present & non-empty, else null.
-//   - malformed — repository intent is expected but unusable: the block is
-//                 present with fields but the `url` is absent/blank, or the `url`
-//                 is a non-empty string that isn't a plausible clone target.
-function classifyRepoEnvelope(customHeaders, variables) {
-  const raw = deepMerge(collectEnvelopeFrom(customHeaders), collectEnvelopeFrom(variables));
-  const repo = raw.repository;
-  if (!isPlainObject(repo)) return { present: false, url: null, malformed: false };
-  // A `url` key present at all — even blank/whitespace/null — is repository
-  // intent, so an envelope carrying only a blank `repository.url` must
-  // fail-closed instead of silently running repo-less in the temp cwd.
-  const hasUrlKey = Object.prototype.hasOwnProperty.call(repo, 'url');
-  const hasAnyField = Object.keys(repo).some((k) => repo[k] != null && String(repo[k]).trim() !== '');
-  if (!hasUrlKey && !hasAnyField) return { present: false, url: null, malformed: false };
-  const url = repo.url == null ? '' : String(repo.url).trim();
-  if (!url) return { present: true, url: null, malformed: true };
-  if (!isPlausibleRepoUrl(url)) return { present: true, url, malformed: true };
-  return { present: true, url, malformed: false };
-}
 
 // ---- Linked resources → live agent prompt (issue #63) ----------------------
 // A job's `linkedResources` activation header carries KEYS (not content); the
@@ -2202,104 +1123,7 @@ function classifyRepoEnvelope(customHeaders, variables) {
 // an agent prompt can be updated by redeploying one Markdown resource — no
 // process redeploy, no harness restart.
 
-// Parse the `linkedResources` custom header off an activated job. The engine
-// delivers a JSON array; element-template/header transport stringifies it. Also
-// tolerate an already-parsed array. Anything malformed/absent → [] (fallback
-// path). Never throws.
-function parseLinkedResources(customHeaders) {
-  if (!isPlainObject(customHeaders)) return [];
-  const raw = customHeaders[LINKED_RESOURCES_HEADER];
-  if (raw == null) return [];
-  let val = raw;
-  if (typeof raw === 'string') {
-    if (!raw.trim()) return [];
-    try { val = JSON.parse(raw); } catch { return []; }
-  }
-  if (!Array.isArray(val)) return [];
-  return val.filter((e) => isPlainObject(e) && e.resourceKey != null);
-}
 
-// Select the linked resource that supplies the base prompt: the first entry
-// whose `linkName` matches (default `prompt`). Returns the entry or null.
-function pickLinkedResource(linkedResources, linkName = DEFAULT_PROMPT_LINK_NAME) {
-  if (!Array.isArray(linkedResources)) return null;
-  return linkedResources.find((e) => isPlainObject(e) && String(e.linkName) === String(linkName)) || null;
-}
-
-// The broker REST base URL + optional bearer the harness uses to fetch resource
-// content — the SAME nano endpoint the worker already talks to (env wins over
-// persisted config, falling back to the default localhost port). A local nano
-// cluster is unauthenticated, so the token is optional; when set (e.g. against a
-// secured gateway) it is sent as a Bearer credential.
-// Same-origin test for two URLs (protocol + host + port). Returns false if
-// either string is missing or unparseable, so a token is never forwarded to an
-// endpoint we can't positively confirm matches.
-function sameOrigin(a, b) {
-  if (!a || !b) return false;
-  try {
-    return new URL(a).origin === new URL(b).origin;
-  } catch {
-    return false;
-  }
-}
-
-function resolveBrokerRestConfig(env = process.env, opts = {}) {
-  // readConfig() swallows parse/IO errors and never throws (returns {}), so no
-  // local try/catch is needed here. `opts.config` injects the config (tests).
-  const cfg = opts.config || readConfig() || {};
-  // `opts.baseUrl` lets a caller pin the effective base (e.g. the active c8ctl
-  // profile's REST address — see resolveAutoRestConfig) while still running it
-  // through the SAME token same-origin gate below, so the token logic stays
-  // single-sourced (never duplicated per call site).
-  const baseUrl =
-    opts.baseUrl ||
-    env.NANO_REST_URL ||
-    env.NANO_BASE_URL ||
-    cfg.nanoUrl ||
-    DEFAULT_NANO_URL;
-  // An explicit REST token always wins. The agentic identity secret is only a
-  // fallback for single-token deployments where the broker REST endpoint IS the
-  // agentic endpoint — so only forward it when the REST base URL is same-origin
-  // as the agentic URL. This prevents leaking the identity secret to a different
-  // NANO_REST_URL host when no REST token is set (see resolveAgenticConfig).
-  let token = env.NANO_REST_TOKEN || '';
-  if (!token) {
-    const agenticToken = env.NANO_AGENTIC_SECRET
-      || cfg.agenticSecret
-      || env.NANO_AGENTIC_TOKEN
-      || cfg.agenticToken
-      || '';
-    const agenticUrl =
-      env.NANO_AGENTIC_URL ||
-      cfg.agenticUrl ||
-      cfg.nanoUrl ||
-      env.NANO_BASE_URL ||
-      DEFAULT_NANO_URL;
-    if (agenticToken && sameOrigin(baseUrl, agenticUrl)) token = agenticToken;
-  }
-  return { baseUrl, token };
-}
-
-// Resolve the C8 REST config the `--auto` engine-read reader is built from.
-// This is the job-type-read analogue of resolveLinkedPromptSource: an explicit
-// NANO_REST_URL / NANO_BASE_URL / cfg.nanoUrl override still wins (operator
-// escape hatch), but with NONE of those set the base is derived from the SAME
-// c8ctl client that activates jobs (its getConfig().restAddress) rather than the
-// localhost default — so a worker that can activate jobs against a profile
-// engine can also read the deployed job types from it. Without this, an `--auto`
-// worker on an active remote profile reads from http://localhost:8080, finds no
-// engine, discovers 0 job types, and crash-loops (jwulf/c8ctl-plugin-nano#93).
-// Falls back to resolveBrokerRestConfig's localhost default only when the client
-// exposes no usable restAddress. The token same-origin gate lives in
-// resolveBrokerRestConfig (re-run against the profile base), never duplicated.
-function resolveAutoRestConfig(camunda, env = process.env) {
-  // Derive the base from the single canonical resolver (explicit override →
-  // profile restAddress → localhost), then run it through resolveBrokerRestConfig
-  // so the token same-origin gate stays single-sourced. resolveWorkerEngineBase
-  // always returns a base, so opts.baseUrl always pins it here.
-  const baseUrl = resolveWorkerEngineBase(camunda, env);
-  return resolveBrokerRestConfig(env, { baseUrl });
-}
 
 // ---------------------------------------------------------------------------
 // `nano work --auto`: zero-config engine-read enrolment (issue #66).
@@ -2328,159 +1152,6 @@ function resolveAutoRestConfig(camunda, env = process.env) {
 // verbatim — colon-named types are NOT forced through the agentic dot-grammar.
 // ---------------------------------------------------------------------------
 
-// Single-convention agent-task marker (issue #235): every external agent task
-// carries the ONE canonical eligibility flag
-//
-//     <zeebe:agentDefinition agentType="external" />
-//
-// inside its `extensionElements` (nano-workforce enforces it via
-// `agent-marker.test.ts`; registered in its `app/contracts.ts`). This replaces the
-// former dual `--auto` detection — the `@nanobpm/agentic` linked-prompt `agentic`
-// flag OR the pre-#203 `io.nanobpm.agentTask` `<zeebe:header>` fallback — with the
-// single marker every external agent task already declares. Behaviour change: a
-// prompt-bearing task WITHOUT the external marker is no longer auto-discovered
-// (safe for nano-workforce, where every `senior:*` task carries the marker).
-//
-// Preferred long-term derivation is a package-supplied `external` flag on each
-// `scanTaskDefinitions` leaf ("derivation over duplication"); until the package
-// exposes it, this self-contained supplement scan answers "is this leaf an
-// external agent task?" and `scanAgentTaskLeaves` prefers `leaf.external` when
-// present, falling back to it. The authoritative task-type / process derivation
-// still comes from `scanTaskDefinitions`.
-//
-// True when `body` (a service task's inner XML) declares a
-// `<zeebe:agentDefinition agentType="external">` element (attribute order and
-// quote style tolerated). Compiled once — called per matched `<serviceTask>`
-// during `--auto` scans, so recompiling per call would allocate needlessly.
-// CASE-SENSITIVE by design: XML attribute values are case-sensitive and the
-// convention specifies the literal `external`, so `agentType="External"`/`"EXTERNAL"`
-// is NOT the canonical marker and must not auto-enrol a non-conforming task.
-// Boundaries are anchored on XML whitespace / tag termination, NOT `\b`
-// (a word boundary): `agentDefinition\b` would also match a foreign element
-// like `<zeebe:agentDefinition-extra …>`. Require `[\s/>]` after the element
-// name so only the canonical marker enrols a task. Attribute matching is
-// QUOTE-AWARE (`parseXmlAttrs`, not a raw substring scan): a naive
-// `\sagentType\s*=\s*"external"` would also fire on `agentType='external'`
-// nested inside ANOTHER attribute's quoted value (e.g.
-// `description="text agentType='external'"`), auto-enrolling a non-conforming
-// task; parsing the element's attributes left-to-right and reading the real
-// unqualified `agentType` avoids that (and naturally rejects a prefixed
-// `other:agentType`). Compiled once — called per matched `<serviceTask>` during
-// `--auto` scans, so recompiling per call would allocate needlessly.
-const AGENT_DEFINITION_RE = /<(?:\w+:)?agentDefinition(?=[\s/>])([^>]*)>/g;
-function serviceTaskIsExternalAgent(body) {
-  const src = String(body || '');
-  AGENT_DEFINITION_RE.lastIndex = 0;
-  let m;
-  while ((m = AGENT_DEFINITION_RE.exec(src)) !== null) {
-    if (parseXmlAttrs(m[1]).agentType === 'external') return true;
-  }
-  return false;
-}
-
-// Opt-out namespace (issue #235): an external agent task authored with
-//
-//     <zeebe:property name="io.nanobpm.agentTask.autoSubscribe" value="false" />
-//
-// is EXCLUDED from the `--auto` set — served only by explicit subscription
-// (`--job-type`/profile, unioned unchanged with `autoTypes`). Only the exact
-// `value="false"` opts out (fail-safe: any other value, or absence, auto-subscribes).
-const AGENT_TASK_AUTO_SUBSCRIBE_PROP = `${AGENT_TASK_NS}.autoSubscribe`;
-
-// Parse a raw element attribute string (`name="…" other='…'`) into a
-// `{ name: value }` map, walking LEFT-TO-RIGHT and consuming each COMPLETE quoted
-// value so text INSIDE one attribute's value can never be mistaken for a separate
-// attribute. This is the quote-aware core both the external-marker and the
-// auto-subscribe-opt-out scans read through: a plain "search the whole string for
-// `key=…`" would match e.g. `value='false'` embedded in another attribute's
-// quoted value and misclassify the element. First occurrence wins (XML attribute
-// names are unique). Attribute NAMES may be namespace-prefixed and carry XML name
-// chars (`:`/`-`/`.`); values hold any non-quote text. Case-sensitive: XML
-// attribute names are case-sensitive and the conventions here are literal.
-function parseXmlAttrs(attrs) {
-  const out = Object.create(null);
-  const re = /([:\w.\-]+)\s*=\s*(["'])([\s\S]*?)\2/g;
-  let m;
-  while ((m = re.exec(String(attrs || ''))) !== null) {
-    if (!(m[1] in out)) out[m[1]] = m[3];
-  }
-  return out;
-}
-
-// Read a named attribute's value from a raw element's attribute string
-// (`name="…"`/`name='…'`), quote-style and order tolerant; undefined when absent.
-// Quote-aware (via `parseXmlAttrs`): only a REAL attribute matches, so neither a
-// `\b`-style boundary trick (`other-name`) NOR text nested inside another
-// attribute's quoted value can masquerade as the canonical `name`/`value`.
-// Case-sensitive: XML attribute names are case-sensitive and the convention is literal.
-function readXmlAttr(attrs, key) {
-  return parseXmlAttrs(attrs)[key];
-}
-
-// True when `body` (a service task's inner XML) declares a
-// `<zeebe:property name="io.nanobpm.agentTask.autoSubscribe" value="false">` —
-// attribute order tolerated (name/value read independently). Fail-safe: only the
-// literal `false` opts out.
-function serviceTaskOptsOutOfAutoSubscribe(body) {
-  const src = String(body || '');
-  if (!src.includes(AGENT_TASK_AUTO_SUBSCRIBE_PROP)) return false;
-  // `property(?=[\s/>])` (not `property\b`): a `\b` boundary would also match a
-  // foreign element named `<zeebe:property-extra …>`, which — if it carried the
-  // same `name`/`value` attributes — could wrongly opt a task out. Require XML
-  // whitespace or tag termination right after the exact element name.
-  // CASE-SENSITIVE (no `i` flag): XML element names are case-sensitive and the
-  // convention specifies the literal `property`, so a non-canonical `<zeebe:Property …>`
-  // is NOT the opt-out element and must not remove a task from `--auto`.
-  const propRe = /<(?:\w+:)?property(?=[\s/>])([^>]*?)\/?>/g;
-  let m;
-  while ((m = propRe.exec(src)) !== null) {
-    if (readXmlAttr(m[1], 'name') !== AGENT_TASK_AUTO_SUBSCRIBE_PROP) continue;
-    if (readXmlAttr(m[1], 'value') === 'false') return true;
-  }
-  return false;
-}
-
-// Strip XML comments (`<!-- … -->`) and CDATA sections (`<![CDATA[ … ]]>`) from a
-// fragment so marker/property detection never fires on INERT text: a commented-out
-// or CDATA-wrapped `agentDefinition`/`autoSubscribe` is not a live declaration and
-// must not auto-enrol (or silently suppress) a task.
-function stripXmlCommentsAndCdata(s) {
-  return String(s || '')
-    .replace(/<!--[\s\S]*?-->/g, '')
-    .replace(/<!\[CDATA\[[\s\S]*?\]\]>/g, '');
-}
-
-// Walk `xml` collecting the service-task element ids whose inner body satisfies
-// `predicate(body)`, correlating back to `scanTaskDefinitions` leaves by
-// `elementId`. Shared by the external-marker and auto-subscribe-opt-out scans.
-function serviceTaskElementIds(xml, guardSubstring, predicate) {
-  const ids = new Set();
-  const raw = String(xml || '');
-  // Cheap guard on the RAW document: skip the full `<serviceTask>` walk when the
-  // document cannot possibly match, so `--auto` enrolment loops don't parse every
-  // deployed definition needlessly. (A marker that appears ONLY inside a comment/
-  // CDATA still passes this guard, but the strip below then correctly drops it.)
-  if (guardSubstring && !raw.includes(guardSubstring)) return ids;
-  // Strip comments/CDATA from the WHOLE document BEFORE matching serviceTasks: a
-  // marker/property inside a comment or CDATA is inert and must not drive enrolment
-  // or opt-out, AND an inert `</serviceTask>` inside a comment/CDATA would otherwise
-  // truncate the non-greedy task-body capture at that fake close — hiding a real
-  // marker/property later in the same task (silently omitting it from `--auto`).
-  const src = stripXmlCommentsAndCdata(raw);
-  const taskRe =
-    /<(?:\w+:)?serviceTask\b[^>]*?\bid\s*=\s*(["'])(.*?)\1[^>]*?>([\s\S]*?)<\/(?:\w+:)?serviceTask>/g;
-  let m;
-  while ((m = taskRe.exec(src)) !== null) {
-    if (predicate(m[3])) ids.add(m[2]);
-  }
-  return ids;
-}
-
-// The set of service-task element ids in `xml` carrying the external-agent
-// marker (`<zeebe:agentDefinition agentType="external">`).
-function externalAgentElementIds(xml) {
-  return serviceTaskElementIds(xml, 'agentDefinition', serviceTaskIsExternalAgent);
-}
 
 // The set of service-task element ids in `xml` opted out of `--auto`
 // (`io.nanobpm.agentTask.autoSubscribe = "false"`).
@@ -2488,27 +1159,6 @@ function autoSubscribeOptOutElementIds(xml) {
   return serviceTaskElementIds(xml, AGENT_TASK_AUTO_SUBSCRIBE_PROP, serviceTaskOptsOutOfAutoSubscribe);
 }
 
-// Decision tasks: an external agent task authored with
-//
-//     <zeebe:property name="io.nanobpm.agentTask.protocol" value="decide" />
-//
-// is answered by a `protocol: decide` worker (one `nano-coder --decide -` run,
-// decide.mjs). Under `--auto` a decide worker serves ONLY these tasks and every
-// other worker skips them, so neither runs the other's jobs.
-const AGENT_TASK_PROTOCOL_PROP = `${AGENT_TASK_NS}.protocol`;
-
-// True when `body` (a service task's inner XML) declares the decide protocol.
-function serviceTaskIsDecision(body) {
-  const src = String(body || '');
-  if (!src.includes(AGENT_TASK_PROTOCOL_PROP)) return false;
-  const propRe = /<(?:\w+:)?property(?=[\s/>])([^>]*?)\/?>/g;
-  let m;
-  while ((m = propRe.exec(src)) !== null) {
-    if (readXmlAttr(m[1], 'name') !== AGENT_TASK_PROTOCOL_PROP) continue;
-    if (readXmlAttr(m[1], 'value') === 'decide') return true;
-  }
-  return false;
-}
 
 // The set of service-task element ids in `xml` marked as decision tasks.
 function decisionTaskElementIds(xml) {
@@ -2592,84 +1242,6 @@ function agentJobTypesFromXmls(xmls, { scope = '', protocol, demand }) {
   return out;
 }
 
-// Single source of truth for auth headers on hand-rolled engine REST requests
-// (issue #315). Precedence:
-//   1. Explicit ready-made `authHeaders` map (or per-call resolver function)
-//   2. Bare REST bearer `token` (e.g. `restConfig.token` / `NANO_REST_TOKEN`)
-//   3. The activating SDK client's `camunda.getAuthHeaders()`, resolved PER CALL
-//      (so rotating OAuth tokens refresh and basic-auth / none profiles work
-//      identically to the SDK's own job-activation calls).
-//
-// Returns a per-call async resolver `() => Promise<Record<string, string> | undefined>`
-// when auth is configured (or `undefined` when no auth source is present). Guarded
-// so an older/atypical SDK client degrades cleanly to unauthenticated rather than
-// throwing.
-//
-// Same-origin gate (PR #316 review): when a `targetUrl` is supplied, the
-// IMPLICIT SDK credentials (step 3) are only forwarded when `targetUrl` is
-// same-origin as the SDK client's own `getConfig().restAddress`. An operator
-// override (NANO_REST_URL / NANO_BASE_URL / cfg.nanoUrl) pointing at another
-// host therefore never receives the profile's Basic password / OAuth token;
-// explicit destination credentials (steps 1-2) still apply cross-origin. Fails
-// closed: an unreadable/absent restAddress forwards nothing.
-function sdkCredentialsAllowedFor(camunda, targetUrl) {
-  if (targetUrl === undefined || targetUrl === null) return true;
-  if (!camunda || typeof camunda.getConfig !== 'function') return false;
-  try {
-    const restAddress = camunda.getConfig()?.restAddress;
-    return typeof restAddress === 'string' && sameOrigin(String(targetUrl), restAddress);
-  } catch {
-    return false;
-  }
-}
-
-// The profile's NANOBPM_API_TOKEN is a profile credential too: when a profile
-// restAddress is known, only send it same-origin (an override to another host
-// must not receive it). With no known profile address (standalone discovery)
-// there is nothing to compare, so it is allowed.
-function profileTokenAllowedFor(camunda, targetUrl) {
-  if (targetUrl === undefined || targetUrl === null) return true;
-  let restAddress;
-  try {
-    restAddress = camunda && typeof camunda.getConfig === 'function' ? camunda.getConfig()?.restAddress : undefined;
-  } catch {
-    return false;
-  }
-  if (typeof restAddress !== 'string' || !restAddress.trim()) return true;
-  return sameOrigin(String(targetUrl), restAddress);
-}
-
-function createEngineAuthResolver({ camunda, token, authHeaders, targetUrl } = {}) {
-  if (typeof authHeaders === 'function') {
-    return async () => {
-      try {
-        const h = await authHeaders();
-        return h && typeof h === 'object' ? h : undefined;
-      } catch {
-        return undefined;
-      }
-    };
-  }
-  if (authHeaders && typeof authHeaders === 'object') {
-    const fixed = { ...authHeaders };
-    return async () => fixed;
-  }
-  if (token) {
-    const fixed = { Authorization: `Bearer ${token}` };
-    return async () => fixed;
-  }
-  if (camunda && typeof camunda.getAuthHeaders === 'function' && sdkCredentialsAllowedFor(camunda, targetUrl)) {
-    return async () => {
-      try {
-        const h = await camunda.getAuthHeaders();
-        return h && typeof h === 'object' ? h : undefined;
-      } catch {
-        return undefined;
-      }
-    };
-  }
-  return undefined;
-}
 
 /**
  * Issue #463: the single precedence for engine REST/WS credentials on a target
@@ -2695,111 +1267,6 @@ async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env = proces
   return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
 }
 
-// ── Transient engine-fetch retry (issue #323) ──────────────────────────────
-// Hand-rolled (non-activation) engine REST fetches open a fresh TLS connection
-// after an idle gap; a relay ingress (e.g. Tailscale Funnel) intermittently
-// resets new handshakes. Retry those transient connection errors and
-// 429/502/503/504 with jittered exponential backoff. 4xx (incl. 401/403) is
-// never retried. The caller's `signal` (its whole-read timeout) stays the outer
-// bound: an aborted signal stops retrying immediately.
-const TRANSIENT_FETCH_CODES = new Set([
-  'ECONNRESET', 'ECONNREFUSED', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET',
-  'UND_ERR_CONNECT_TIMEOUT', 'EAI_AGAIN', 'ENETUNREACH', 'EHOSTUNREACH',
-]);
-const TRANSIENT_FETCH_STATUSES = new Set([429, 502, 503, 504]);
-const ENGINE_FETCH_RETRY_DEFAULTS = { attempts: 4, baseMs: 250, maxMs: 4000 };
-
-// Walk a bounded `cause` chain and return the first `{ code, message }` found
-// below the top-level error (the top `fetch failed` message hides the reason).
-function fetchErrorCause(err) {
-  let cur = err && err.cause;
-  for (let i = 0; cur && i < 5; i++, cur = cur.cause) {
-    const code = cur.code ? String(cur.code) : '';
-    const message = cur.message ? String(cur.message) : '';
-    if (code || message) return { code, message };
-  }
-  return null;
-}
-
-// `fetch failed` → `fetch failed (ECONNRESET: Client network socket …)`.
-function describeFetchError(err) {
-  const base = err && err.message ? String(err.message) : String(err);
-  const c = fetchErrorCause(err);
-  if (!c) return base;
-  const detail = [c.code, c.message].filter(Boolean).join(': ');
-  if (!detail || base.includes(detail)) return base;
-  return `${base} (${detail})`;
-}
-
-function isTransientFetchError(err) {
-  if (!err || (err.name === 'AbortError')) return false;
-  if (err.code && TRANSIENT_FETCH_CODES.has(String(err.code))) return true;
-  let cur = err.cause;
-  for (let i = 0; cur && i < 5; i++, cur = cur.cause) {
-    if (cur.code && TRANSIENT_FETCH_CODES.has(String(cur.code))) return true;
-    if (/before secure TLS connection was established|socket hang up/i.test(String(cur.message || ''))) return true;
-  }
-  return false;
-}
-
-function engineRetryDelayMs(attempt, { baseMs, maxMs }, random = Math.random) {
-  const exp = Math.min(maxMs, baseMs * 2 ** attempt);
-  return Math.round(exp / 2 + random() * (exp / 2));
-}
-
-function abortableSleep(ms, signal) {
-  return new Promise((resolve) => {
-    if (signal && signal.aborted) return resolve();
-    let onAbort;
-    const t = setTimeout(() => { if (signal) signal.removeEventListener('abort', onAbort); resolve(); }, ms);
-    if (signal) {
-      onAbort = () => { clearTimeout(t); resolve(); };
-      signal.addEventListener('abort', onAbort, { once: true });
-    }
-  });
-}
-
-// Wrap a fetch so transient failures are retried. On final failure the thrown
-// error's message carries the cause code/message (`describeFetchError`).
-function withTransientFetchRetry(fetchImpl, opts = {}) {
-  const baseFetch = typeof fetchImpl === 'function' ? fetchImpl : ((input, init) => globalThis.fetch(input, init));
-  const cfg = { ...ENGINE_FETCH_RETRY_DEFAULTS, ...opts };
-  const sleep = typeof opts.sleep === 'function' ? opts.sleep : abortableSleep;
-  return async (input, init = {}) => {
-    const signal = init && init.signal;
-    for (let attempt = 0; ; attempt++) {
-      // Never start a RETRY once the caller has aborted (e.g. the `--auto` read
-      // deadline fired during a backoff sleep) — no orphan background attempts.
-      // The first attempt still goes to the underlying fetch, which owns its
-      // own aborted-signal semantics.
-      if (attempt > 0 && signal && signal.aborted) throw signal.reason instanceof Error ? signal.reason : new Error('engine fetch aborted');
-      const last = attempt >= cfg.attempts - 1;
-      let res;
-      try {
-        res = await baseFetch(input, init);
-      } catch (err) {
-        if (last || (signal && signal.aborted) || !isTransientFetchError(err)) {
-          const msg = describeFetchError(err);
-          if (err && typeof err === 'object' && msg !== err.message) {
-            try { err.message = msg; } catch { /* frozen */ }
-            if (err.message !== msg) throw new Error(msg, { cause: err });
-          }
-          throw err;
-        }
-        if (typeof opts.onRetry === 'function') opts.onRetry({ attempt: attempt + 1, reason: describeFetchError(err) });
-        await sleep(engineRetryDelayMs(attempt, cfg), signal);
-        continue;
-      }
-      if (!last && res && TRANSIENT_FETCH_STATUSES.has(res.status) && !(signal && signal.aborted)) {
-        try { if (res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* best effort */ }
-        if (typeof opts.onRetry === 'function') opts.onRetry({ attempt: attempt + 1, reason: `HTTP ${res.status}` });
-        await sleep(engineRetryDelayMs(attempt, cfg), signal);
-        continue;
-      }
-      return res;
-    }
-  };
-}
 
 // Wrap a `fetch` implementation so every outgoing engine REST request receives
 // per-call auth headers from `createEngineAuthResolver` (issue #315). Used by
@@ -2862,50 +1329,6 @@ function withEngineAuthFetch(fetchImpl, authOpts) {
   };
 }
 
-// Detect a 401/403 authentication/authorization failure from an engine REST
-// error (e.g. `C8 REST process-definitions/search failed: 401 Unauthorized` or
-// `HTTP 403 ...`). Used to surface a loud, distinct auth-misconfigured warning
-// on reconcile / `--auto` initial read instead of a generic transient skip
-// (issue #315).
-function isEngineAuthError(err) {
-  const msg = String(err && err.message ? err.message : err || '');
-  return /\b(?:401|403)\b/.test(msg);
-}
-
-// Build the live C8 v2 REST reader from the broker REST config. `httpC8RestReader`
-// appends `/process-definitions/...` to its `restAddress`, and the C8 v2 API is
-// mounted under `/v2` on the broker (same base the linked-resource fetch uses),
-// so the reader's address is `<baseUrl>/v2`. Auth headers are injected per call
-// via `withEngineAuthFetch` (using the same `createEngineAuthResolver` source as
-// the engine client and linked-resource fetch — covering basic auth, OAuth, bare
-// bearer token, and unauthenticated local clusters, issue #315). The demand
-// module is imported lazily through the single agentic surface (`agentic.mjs`)
-// so the whole agentic module graph only loads when `--auto` is actually used.
-//
-// Cancellation: `httpC8RestReader` does not thread an AbortSignal, so the
-// reader's methods accept an optional trailing `signal` which is carried to the
-// (retrying) fetch through an AsyncLocalStorage scope — merged with any
-// reader-wide `signal` option. An aborted read therefore stops retrying instead
-// of running its backoff schedule in the background (PR #324 review).
-const readerSignalScope = new AsyncLocalStorage();
-function combineSignals(...signals) {
-  const live = signals.filter(Boolean);
-  if (live.length <= 1) return live[0];
-  return AbortSignal.any(live);
-}
-// Root of the host-shared on-disk BPMN XML cache (issue #445); `null` when
-// disabled with NANO_XML_CACHE=off.
-function defaultXmlCacheRoot(env = process.env) {
-  if (/^(?:0|off|false|no)$/i.test(String(env.NANO_XML_CACHE || '').trim())) return null;
-  return join(getStateHome(), 'xml-cache');
-}
-
-// Wrap a raw reader with the disk XML cache for `engineUrl` (issue #445), or
-// return it unchanged when `xmlCacheRoot` is falsy.
-function withXmlCacheRoot(reader, xmlCacheRoot, engineUrl) {
-  if (!xmlCacheRoot) return reader;
-  return withDiskXmlCache(reader, createDiskXmlCache(xmlCacheDirFor(xmlCacheRoot, engineUrl)));
-}
 
 async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot } = {}) {
   const { demand } = await import('./agentic.mjs');
@@ -2978,347 +1401,6 @@ async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl
   }
 }
 
-// Lazily load the bundled, Effect-backed single-owner supervisor runtime
-// (`supervisor.dist.js`, authored in TypeScript under `supervisor/src/` and
-// esbuild-bundled with Effect tree-shaken in — see AGENTS.md "Supervisor
-// runtime"). The import is deferred so the ~100 KB Effect surface only loads
-// when the new activation runtime is actually used, and the raw-JS plugin stays
-// importable with zero Effect cost on every other code path. The returned module
-// exposes `makeSupervisor`, the port interfaces, and the tree-shaken Effect
-// namespaces (`Effect`, `Duration`, `Fiber`, …) a JS caller needs to run it.
-let _supervisorRuntime;
-function loadSupervisorRuntime() {
-  // Cache the in-flight Promise (not just the resolved module) so concurrent
-  // callers racing before the first import settles share a single import()
-  // instead of each kicking off a redundant one. Clear the cache on failure so
-  // a later call can retry rather than being wedged on a rejected Promise.
-  if (!_supervisorRuntime) {
-    _supervisorRuntime = import('./supervisor.dist.js').catch((err) => {
-      _supervisorRuntime = undefined;
-      throw err;
-    });
-  }
-  return _supervisorRuntime;
-}
-
-// Build the concrete single host-connection agentic endpoint (issue #160) the
-// supervisor consumes as `deps.agenticEndpoint`. Composes the raw-JS wire client
-// (`agentic-endpoint.mjs`, one multiplexed connection over `@nanobpm/agentic`
-// `^0.11.0`'s `claim`/`release` families, consumed through this plugin's single
-// import surface) with the supervisor bundle's `makeAgenticEndpoint` adapter,
-// which lifts the plain client into the Effect `AgenticHandle`. This is the ONE
-// place the ownership/presence/transcript wire is instantiated for the
-// single-owner runtime. It is the eventual replacement for the per-worker
-// `createWorkChannel` fan-out — where every `nano work` process opened its own
-// socket for a single identity — but that per-worker flip is deferred, so
-// `createWorkChannel` is still imported and used elsewhere in this file for now.
-// The ~100 KB Effect surface loads lazily on the first `createAgenticEndpoint()`
-// call (which awaits `loadSupervisorRuntime()`) — not at module load and not
-// deferred to `endpoint.connect()` — so a plugin invocation that never runs an
-// agentic connection never pays for it.
-//
-// @param {object} opts see `createRawEmitConnect` in `agentic-endpoint.mjs`
-//   (`url`, `token`, `credential`, optional `remoteAdvertisement`, `logger`, …)
-// @returns {Promise<import('./supervisor.dist.js').AgenticEndpoint>}
-async function createAgenticEndpoint(opts) {
-  const { makeAgenticEndpoint } = await loadSupervisorRuntime();
-  const { createRawEmitConnect } = await import('./agentic-endpoint.mjs');
-  const connect = await createRawEmitConnect(opts);
-  return makeAgenticEndpoint(connect);
-}
-
-// Compose the monolith's real edges into the single-owner supervisor runtime's
-// injected ports (issue #156) — the live-cut-over seam that turns the #154
-// runtime interface into a runnable host owner. This is the ONE place the
-// concrete `EngineClient`/`ReconcileReader`/`JobRunner`/`Logger` are assembled
-// for the runtime, the direct analogue of `createAgenticEndpoint` for the
-// ownership wire:
-//
-//   - engine          → `supervisor-engine.mjs` (direct `POST /v2/jobs/activation`
-//                        + `PATCH /v2/jobs/{key}/timeout`), REPLACING the SDK job
-//                        worker per the issue, base/auth derived from the SAME
-//                        `resolveWorkerEngineBase` chain the reconcile read uses;
-//   - reconcileReader → the existing `defaultC8RestReader` (a keep-alive,
-//                        IPv4-first `httpC8RestReader`), whose shape already IS a
-//                        `RawReconcileReader`;
-//   - scan            → `demand.scanTaskDefinitions` via `scanAgentTaskLeaves`,
-//                        the single agentic-leaf source of truth (no drift);
-//   - logger          → `getLogger()`;
-//   - runner          → the caller's raw `{ run(job): Promise<void> }` (the
-//                        `runAgentJob`-owning-completion harness). REQUIRED to
-//                        actually execute; a test injects a fake.
-//
-// Returns everything a JS caller needs to run `makeSupervisor` — the assembled
-// `deps`, the seeded `registry` (so workers can be add/remove'd live), and the
-// `makeSupervisor` + `Effect` handles from the bundle. NOTE (issue #172): the
-// hot-path flip this seam unblocks is now DONE — `workAgent` runs
-// `makeSupervisor(deps).run` as the single per-host owner, having retired the
-// per-type SDK pollers, the process-wide `singleFlight`, the per-process reconcile
-// crawl, and the per-job lock extender. Constructing deps stays side-effect-free
-// (no socket opens, no activation) until the caller forks `supervisor.run`.
-//
-// @param {object} opts
-// @param {{ run(job): Promise<void> }} opts.runner  raw job runner (required to run)
-// @param {object} [opts.camunda]        SDK client, for base/auth derivation
-// @param {{ baseUrl: string, token?: string }} [opts.restConfig]  explicit REST config (else derived)
-// @param {Record<string,string>} [opts.authHeaders]  ready-made auth header map
-// @param {string} [opts.worker]         worker id stamped on activations
-// @param {Array<{id: string, types?: Iterable<string>, capacity?: number}>} [opts.workers]  registry seed
-// @param {string} [opts.autoWorkerId]   worker whose types the reconcile loop rewrites
-// @param {ReadonlyArray<string>} [opts.autoExtraTypes]  explicit `--job-type` extras unioned into every reconcile write (survive the auto rewrite). MUST be an array (the supervisor gates the union on `.length`); a bare `Iterable`/`Set` would be silently dropped.
-// @param {import('./supervisor.dist.js').AgenticEndpoint} [opts.agenticEndpoint]  the ownership wire
-// @param {object} [opts.agenticConfig]  reconnect backoff config
-// @param {string} [opts.scope]          reconcile process-id scope narrowing
-// @param {object} [opts.config]         partial SupervisorConfig overrides
-// @param {{ searchProcessDefinitionKeys: Function, getProcessDefinitionXml: Function }} [opts.reconcileReader]  raw reconcile reader overriding the default keep-alive `defaultC8RestReader`
-// @param {typeof fetch} [opts.fetchImpl] injected fetch (tests)
-// @param {NodeJS.ProcessEnv} [opts.env]
-// @returns {Promise<{ deps: object, registry: object, settle: { complete: Function, fail: Function }, makeSupervisor: Function, Effect: object, Fiber: object }>}
-// Bind a settle seam to a SINGLE activation's lease token, captured from `job`
-// in closure scope. A settlement is thereby fenced with the exact activation
-// that ran — NOT a token re-read from a shared activeJobs map at settle time: a
-// same-key reactivation can overwrite that entry while an interrupted runner is
-// still unwinding, so a map lookup could fence the completion with the WRONG
-// (newer) token and clobber the new activation — the very lease bypass this
-// fence exists to prevent. `job.leaseToken` in the returned closures cannot drift.
-// @param {{ complete: Function, fail: Function }} settle  the raw settle seam
-// @param {{ jobKey: string, leaseToken?: string }} job    the activation whose lease fences the settlement
-// @returns {{ complete: (variables:any)=>any, fail: (opts?:object)=>any }}
-function bindJobSettle(settle, job) {
-  return {
-    complete: (variables) => settle.complete(job.jobKey, variables, job.leaseToken),
-    fail: (opts2) => settle.fail(job.jobKey, { ...(opts2 || {}), leaseToken: job.leaseToken }),
-  };
-}
-// #256 review: cap the per-key `settleInFlightByKey` entry Map. A same-key
-// redelivery loop whose fenced settles never resolve could otherwise append
-// unboundedly many live entries WITHIN the ghost TTL window (TTL GC only drops
-// AGED entries). Evicting oldest-first when a key exceeds this cap keeps the map
-// constant-space per key while retaining the newest live identity that governs
-// protection — a generous headroom over the 1–2 realistic concurrent same-key
-// activations (an interrupted older runner still settling while a newer one runs).
-const MAX_SETTLE_IN_FLIGHT_PER_KEY = 16;
-
-// #254 (PR #256 review): does a fenced-settle rejection mean the activation was
-// DEFINITIVELY lost — the lock lapsed and the broker reclaimed the job, or the
-// lease was superseded — leaving the engine still projecting the job `CREATED`
-// and awaiting settlement? That is the ONLY case the settlement-pending ghost is
-// meant to surface. Only the unambiguous ownership-loss signals count: a 409
-// (reclaim / `JobLeaseMismatch`), a 404 (job gone), or the engine's "not
-// activated" body. Everything TRANSIENT (a 5xx, a 429, a network blip, a timeout)
-// or a deterministic client error (a 400 validation, a 401/403 auth failure) is
-// NOT lease loss — those settles retry or fail deterministically, so marking them
-// as `settlement-pending` would report a false 30-minute stuck window. Mirrors the
-// supervisor runtime's `dispatch.isLeaseLostError` contract (regex on the message
-// + a numeric 409/404 anywhere on the cause chain).
-//
-// #256 review: the STRUCTURED status is authoritative. The raw settle client stamps
-// the message as `… HTTP <status> from <url><arbitrary response body>` (readErrorBody
-// appends the ARBITRARY response body), so EITHER an engine-semantic phrase
-// ("not activated"/lease mismatch) OR a generic ownership word ("not found",
-// "reclaim") can appear in the body of a NON-loss response (e.g. a 500/400) and must
-// NOT then be read as lease loss. So we parse every explicit HTTP status first: a
-// 404/409 anywhere is lease loss; a message ownership phrase (strong OR weak) is
-// trusted only when NO contradictory (non-404/409) status is present. A GENUINE
-// engine lease loss is always stamped 404/409, so this veto only ever removes a
-// phrase echoed inside some other status's body, never a real loss (#256 review).
-const LEASE_LOST_STRONG_RE = /\bnot activated\b|joblease\s*mismatch|lease\s*mismatch/i;
-const LEASE_LOST_WEAK_RE = /\bnot found\b|\breclaim/i;
-// The AUTHORITATIVE transport status the raw settle client stamps: it formats the
-// message as `<phase> <jobKey>: HTTP <n> from <url><arbitrary response body>`
-// (supervisor-engine.mjs), so only an `HTTP <n> from` (or an SDK's `status code
-// <n>`) is a real status — a bare `HTTP 409`/`status code 404` mentioned INSIDE the
-// appended response body is not. The `from` anchor pins the HTTP alternative to the
-// stamped transport prefix, and we read only the FIRST match (the transport status
-// precedes the body) so body text can never override the real status (#256 review).
-const HTTP_STATUS_RE = /\bHTTP\s+(\d{3})\s+from\b|status\s*code\s*(\d{3})\b/i;
-function isLeaseLostSettleError(err) {
-  if (err == null) return false;
-  const msg = err instanceof Error ? err.message : String(err);
-  // Parse the explicit status from the message (transport status only — see
-  // HTTP_STATUS_RE) AND the cause chain, separating a definitive lease-loss status
-  // (404/409) from a contradictory one. SDK rejections often carry the status as
-  // `err.status`/`err.statusCode`/`err.response.status`/`err.response.statusCode`
-  // or a NUMERIC `err.code` (a string code like `ECONNRESET` is NOT a status)
-  // rather than in the message (all the nested shapes `describeSdkError` normalizes,
-  // agent-instance.mjs); the cause walk is bounded so a cycle can't loop. The
-  // STRUCTURED status (from the object / cause chain) is AUTHORITATIVE and is tracked
-  // SEPARATELY from a status parsed out of the message text: readErrorBody appends the
-  // arbitrary response body, and an SDK's own message may echo a `status code <n>`
-  // that DISAGREES with its structured response, so a message-only status match must
-  // stay SUBORDINATE to a contradictory structured status (#256 review).
-  let msgLease = false;
-  let msgOther = false;
-  const m = HTTP_STATUS_RE.exec(msg);
-  if (m) {
-    const code = Number(m[1] ?? m[2]);
-    if (code === 404 || code === 409) msgLease = true;
-    else msgOther = true;
-  }
-  let structLease = false;
-  let structOther = false;
-  let e = err;
-  for (let depth = 0; e != null && typeof e === 'object' && depth <= 4; depth += 1) {
-    const s = e.status ?? e.statusCode ?? (e.response && (e.response.status ?? e.response.statusCode))
-      ?? (typeof e.code === 'number' ? e.code : undefined);
-    if (s === 409 || s === 404) structLease = true;
-    else if (Number.isFinite(s)) structOther = true;
-    e = e.cause;
-  }
-  // Structured status is AUTHORITATIVE: a definitive 404/409 on the object/cause chain
-  // IS lease loss, and a contradictory (non-404/409) structured status vetoes
-  // EVERYTHING below it — even a message that itself mentions `status code 404`, which
-  // may merely be echoed from the arbitrary response body of a 5xx rejection (#256).
-  if (structLease) return true;
-  if (structOther) return false;
-  // No structured status — fall back to the message-STAMPED transport status. The raw
-  // settle client's authoritative status IS the `HTTP <n> from` stamp, so a 404/409
-  // there is lease loss.
-  if (msgLease) return true;
-  // Message ownership phrases — engine-semantic (STRONG) or generic (WEAK) — are read
-  // from the message, and readErrorBody appends the ARBITRARY response body to it, so
-  // a NON-loss transport response (e.g. HTTP 500/400) whose body merely ECHOES
-  // "not activated"/"lease mismatch"/"not found" is NOT a lease loss. A genuine engine
-  // loss is always stamped 404/409 (handled above), so a contradictory (non-404/409)
-  // message status vetoes EITHER phrase — removing only the false-ghost class.
-  if (!msgOther && (LEASE_LOST_STRONG_RE.test(msg) || LEASE_LOST_WEAK_RE.test(msg))) return true;
-  return false;
-}
-
-// #254 (PR #256 review): prune the per-key activation identity guard
-// (`lastActivationByKey`) so it stays bounded no matter how settlements behave.
-// A key whose fenced settle is still in flight (`settleInFlightByKey`, a Map of
-// per-activation `id -> since`) is RETAINED past the soft size cap so an interrupted older
-// runner's late settle can still find its identity and not resurrect a stale
-// ghost. But that protection is itself TIME-BOUNDED — a settle that has hung past
-// the ghost TTL (the production SDK settle path has no deadline, so a
-// never-resolving `complete`/`fail` promise could otherwise pin its guard and its
-// per-key counter forever) is treated as never-resolving, GC'd from
-// `settleInFlightByKey`, and no longer protects its guard — AND a HARD ceiling
-// (`hardMax`) evicts oldest-first REGARDLESS of protection, so even a flood of
-// simultaneously-stuck settles can never grow the guard without bound. The
-// `settleInFlightByKey` map is ALSO bounded on BOTH axes: per-KEY (`maxInFlightPerKey`)
-// and total-KEYS (`maxKeys`, evicting oldest keys), so a stream of UNIQUE stuck keys
-// can't grow it (or the per-prune scan cost) unbounded within the TTL either. The worst
-// case is a bounded, self-expiring stale ghost (already capped + TTL'd elsewhere),
-// never unbounded memory. Pure w.r.t. the two maps (mutated in place); `nowMs` is
-// injected for deterministic tests.
-function pruneActivationGuard(lastActivationByKey, settleInFlightByKey, opts = {}) {
-  const nowMs = Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
-  const ttlMs = Number.isFinite(opts.ttlMs) ? opts.ttlMs : SETTLEMENT_PENDING_GHOST_TTL_MS;
-  const maxGhosts = Number.isFinite(opts.maxGhosts) ? opts.maxGhosts : 64;
-  const hardMax = Number.isFinite(opts.hardMax) ? opts.hardMax : maxGhosts * 4;
-  const maxInFlightPerKey = Number.isFinite(opts.maxInFlightPerKey)
-    ? opts.maxInFlightPerKey
-    : MAX_SETTLE_IN_FLIGHT_PER_KEY;
-  // Total-KEYS ceiling on settleInFlightByKey itself. Defaults to the guard's hard
-  // ceiling so the settle map is bounded by the same absolute constant.
-  const maxKeys = Number.isFinite(opts.maxKeys) ? opts.maxKeys : hardMax;
-  const isProtected = (key) => {
-    const entries = settleInFlightByKey.get(key);
-    if (!entries) return false;
-    // Retained while ANY non-expired activation is still in flight: a newer same-key
-    // run's fresh `since` keeps the guard even after an older run's `since` ages out.
-    for (const since of entries.values()) {
-      if (nowMs - (since ?? nowMs) <= ttlMs) return true;
-    }
-    return false;
-  };
-  // GC never-resolving in-flight markers so settleInFlightByKey itself stays
-  // bounded (a hung settle's clear() may never run). Drop aged per-activation
-  // entries individually, cap the per-key count so a same-key redelivery loop
-  // cannot accumulate unbounded live entries WITHIN the TTL window, then drop a
-  // key once it has no entries left.
-  for (const [key, entries] of settleInFlightByKey.entries()) {
-    for (const [id, since] of entries) {
-      if (nowMs - (since ?? nowMs) > ttlMs) entries.delete(id);
-    }
-    // Per-key cap: evict oldest-first (insertion order === id order ===
-    // non-decreasing `since`), retaining the newest live identity that governs
-    // protection (#256 review).
-    while (entries.size > maxInFlightPerKey) {
-      const oldest = entries.keys().next().value;
-      entries.delete(oldest);
-    }
-    if (entries.size === 0) settleInFlightByKey.delete(key);
-  }
-  // Total-keys ceiling on settleInFlightByKey itself. The per-key cap above bounds
-  // each key's entry count, but a stream of UNIQUE keys each with a never-resolving
-  // settle would still grow the OUTER map until each key's TTL — so a flood of
-  // distinct stuck keys could enlarge the map (and make every prune scan more
-  // expensive) within the TTL window. Evict oldest-first (insertion order) so the
-  // settle map is ABSOLUTELY bounded like lastActivationByKey. Defined behavior for
-  // an evicted identity: its marks are dropped, so its later clearSettleInFlight(mark)
-  // is a harmless no-op (entries absent) and its guard loses protection here — it
-  // then falls to the TTL / soft-cap / hard-ceiling eviction below, the SAME graceful
-  // degradation as a TTL-expired settle. Worst case a bounded self-expiring stale
-  // ghost, never unbounded memory (#256 review).
-  if (settleInFlightByKey.size > maxKeys) {
-    for (const key of [...settleInFlightByKey.keys()]) {
-      if (settleInFlightByKey.size <= maxKeys) break;
-      settleInFlightByKey.delete(key);
-    }
-  }
-  // 1) TTL: drop aged, unprotected identity entries.
-  for (const [key, v] of lastActivationByKey.entries()) {
-    if (nowMs - (v.at ?? nowMs) > ttlMs && !isProtected(key)) lastActivationByKey.delete(key);
-  }
-  // 2) Soft size cap: evict oldest-first, retaining a live settle's guard.
-  if (lastActivationByKey.size > maxGhosts) {
-    for (const key of [...lastActivationByKey.keys()]) {
-      if (lastActivationByKey.size <= maxGhosts) break;
-      if (isProtected(key)) continue;
-      lastActivationByKey.delete(key);
-    }
-  }
-  // 3) Hard ceiling: protected keys alone can never grow past this — evict
-  //    oldest-first regardless so the guard is ABSOLUTELY bounded.
-  if (lastActivationByKey.size > hardMax) {
-    for (const key of [...lastActivationByKey.keys()]) {
-      if (lastActivationByKey.size <= hardMax) break;
-      lastActivationByKey.delete(key);
-    }
-  }
-}
-
-// #254: wrap a job's fenced settle seam so a settle FAILURE that means the
-// activation's lease was DEFINITIVELY lost (see isLeaseLostSettleError) — the
-// fenced `complete`/`fail` was rejected with a 409 reclaim / 404 / "not activated"
-// while the engine still projects the job `CREATED` — is recorded as
-// `settlement-pending` for `supervisor status` BEFORE the error is re-thrown
-// unchanged. A transient (5xx/429/network) or deterministic (validation/auth)
-// settle failure is NOT recorded: those do not establish a stuck settlement, so
-// marking them would surface a false stuck window. Purely observational: it never
-// swallows the rejection or alters the settle outcome, so the runtime's dispatch
-// handles the failed settle exactly as before. `onPending(job, phase)` is the
-// recorder; `phase` is 'complete' or 'fail' (which settle call was stuck), and a
-// throw from the recorder itself is swallowed so a marker write can never mask the
-// real error. Retention of the activation identity guard across an interrupted
-// runner's late settle is owned by the RUNNER lifecycle (markSettleInFlight from
-// runner start to its finally), not this wrapper — so the guard is protected for
-// the whole runner, including the awaits BEFORE the settle promise begins.
-// @param {{ complete: Function, fail: Function }} settleJob  the per-activation settle seam (see bindJobSettle)
-// @param {{ jobKey: string, type?: string, leaseToken?: string }} job  the activation being settled
-// @param {(job: object, phase: 'complete'|'fail') => void} onPending  records the stuck settlement
-// @returns {{ complete: Function, fail: Function }}
-function withSettlementPendingMarker(settleJob, job, onPending) {
-  const mark = (phase) => {
-    try { if (typeof onPending === 'function') onPending(job, phase); } catch { /* advisory only */ }
-  };
-  const around = async (phase, call) => {
-    try {
-      return await call();
-    } catch (err) {
-      // Only a definitive lease-loss rejection is a stuck settlement (#256 review).
-      if (isLeaseLostSettleError(err)) mark(phase);
-      throw err;
-    }
-  };
-  return {
-    complete: (variables) => around('complete', () => settleJob.complete(variables)),
-    fail: (opts2) => around('fail', () => settleJob.fail(opts2)),
-  };
-}
 
 // #256 review: the SINGLE composition the runner hot path uses to build a job's
 // fenced, settlement-pending-aware settle seam — `withSettlementPendingMarker`
@@ -3472,13 +1554,6 @@ async function createSupervisorDeps(opts = {}) {
   return { deps, registry, settle, checkLease, makeSupervisor: rt.makeSupervisor, Effect: rt.Effect, Fiber: rt.Fiber };
 }
 
-// Build the content endpoint. Per issue #63 / nano-bpm #759 the non-binary
-// `/content` variant is deprecated for non-RPA types (Markdown → 406), so the
-// worker always fetches `/content/binary`.
-function resourceContentUrl(baseUrl, resourceKey) {
-  const base = String(baseUrl || '').replace(/\/+$/, '');
-  return `${base}/v2/resources/${encodeURIComponent(String(resourceKey))}/content/binary`;
-}
 
 // Fetch a linked resource's bytes and decode UTF-8. A non-2xx or network error
 // is surfaced as a ProvisionError so the caller fails the job with a clear
@@ -3529,69 +1604,6 @@ async function resolveLinkedPrompt(customHeaders, opts = {}) {
   return { basePrompt, resourceKey, resourceType: entry.resourceType ?? null, linkName: String(linkName) };
 }
 
-// Normalize a client-configured REST address for use as a linked-resource fetch
-// base. The SDK's restAddress may or may not already include the `/v2` API
-// prefix (CAMUNDA_REST_ADDRESS accepts either); resourceContentUrl re-adds it,
-// so strip a trailing `/v2` (and any trailing slashes) to avoid a double `/v2`.
-function normalizeRestBase(addr) {
-  return String(addr || '').replace(/\/+$/, '').replace(/\/v2$/i, '');
-}
-
-// The ONE place that answers "what engine base does this worker use?" — the
-// single source of truth for the worker's engine-base precedence chain:
-//
-//   explicit override (NANO_REST_URL → NANO_BASE_URL → persisted cfg.nanoUrl)
-//     → active c8ctl profile restAddress (the client that activates jobs)
-//     → localhost default (DEFAULT_NANO_URL).
-//
-// Every worker engine reference derives from this (derivation over duplication):
-// the `--auto` job-type read (resolveAutoRestConfig, injecting it into the
-// resolveBrokerRestConfig token gate), the linked-prompt fetch
-// (resolveLinkedPromptSource), the `supervisor status` engine column
-// (workerEngine), and the agentic visibility channel base (resolveAgenticConfig).
-// Before this existed the chain was hand-copied at each site and the agentic copy
-// silently lost the profile fallback, so a profile-only remote worker degraded to
-// its own localhost and never enrolled (jwulf/c8ctl-plugin-nano#107, sibling of
-// #93/#99). Sharing this resolver fixes that by construction and removes the
-// drift surface. The token same-origin gate stays in resolveBrokerRestConfig,
-// never duplicated here.
-function resolveWorkerEngineBase(camunda, env = process.env) {
-  // readConfig() swallows parse/IO errors and returns {} — never throws.
-  const cfg = readConfig() || {};
-  const explicit = env.NANO_REST_URL || env.NANO_BASE_URL || cfg.nanoUrl;
-  if (explicit) return normalizeRestBase(explicit);
-  if (camunda && typeof camunda.getConfig === 'function') {
-    try {
-      const profileBase = normalizeRestBase(camunda.getConfig()?.restAddress);
-      if (profileBase) return profileBase;
-    } catch {
-      // degrade to the localhost default below rather than throw
-    }
-  }
-  return DEFAULT_NANO_URL;
-}
-
-// The engine authority reported in the supervisor activity marker's ENGINE
-// column (#99): the base the worker actually POLLS JOBS from. The SDK job worker
-// (`camunda.createJobWorker`) activates jobs against the client's OWN profile
-// restAddress — which is NOT affected by the explicit NANO_REST_URL / NANO_BASE_URL
-// / cfg.nanoUrl overrides that resolveWorkerEngineBase prefers for auxiliary REST
-// reads (linked prompts, `--auto` reads, agentic channel). Reporting an override
-// there would make the ENGINE column claim an engine the worker is not polling,
-// violating supervisorEngineCell's "engine this worker polls jobs from" contract.
-// So prefer the profile restAddress (the polling engine) and fall back to the
-// canonical resolver only when the client exposes no usable base.
-function resolveWorkerPollEngineBase(camunda, env = process.env) {
-  if (camunda && typeof camunda.getConfig === 'function') {
-    try {
-      const profileBase = normalizeRestBase(camunda.getConfig()?.restAddress);
-      if (profileBase) return profileBase;
-    } catch {
-      // degrade to the canonical resolver below rather than throw
-    }
-  }
-  return resolveWorkerEngineBase(camunda, env);
-}
 
 // The base URL for a linked-prompt fetch. A linked-resource `resourceKey` is
 // BROKER-LOCAL: it lives on the engine the SDK client activated this job against
@@ -3653,98 +1665,6 @@ async function resolveLinkedPromptSource(camunda, env = process.env, { baseUrl: 
   return { baseUrl, authHeaders };
 }
 
-// Memoize a resolver for ONE job activation: every name is read at most once,
-// so all consumers within the job see one consistent credential snapshot.
-// A fresh wrapper per job keeps rotation effective between jobs.
-function snapshotSecretResolver(resolver) {
-  if (!resolver || typeof resolver.resolve !== 'function') return resolver;
-  const cache = new Map();
-  const snap = Object.create(resolver);
-  // #470 review: capture the secrets files AT activation, so a credential rotated or
-  // removed before spawn is still collected for value-scrubbing an alias of it.
-  snap.fileSnapshot = readSecretsFileMaps(resolver.filePath);
-  snap.resolve = (name) => {
-    if (!cache.has(name)) cache.set(name, resolver.resolve(name));
-    return cache.get(name);
-  };
-  return snap;
-}
-
-// File-based secret resolver (issue #266): reads secrets from a `chmod 600`
-// dotenv or JSON file on disk (freshly read per resolve so rotated secrets are
-// picked up immediately without restarting workers).
-function createFileSecretResolver(filePath, { logger = null } = {}) {
-  const resolvedPath = expandHome(filePath || defaultSecretsFilePath());
-  let warnedInsecure = false;
-  let warnedParse = false;
-  return {
-    kind: `file:${resolvedPath}`,
-    filePath: resolvedPath,
-    resolve(name) {
-      const { secrets, error, insecureMode } = readSecretsFile(resolvedPath);
-      if (insecureMode && !warnedInsecure) {
-        warnedInsecure = true;
-        logger?.warn?.(`Secrets file ${resolvedPath} is readable by group/other — run \`chmod 600 "${resolvedPath}"\`.`);
-      }
-      if (error && !warnedParse) {
-        warnedParse = true;
-        logger?.warn?.(`Failed to read secrets file ${resolvedPath}: ${error}`);
-      }
-      const v = secrets[name];
-      return v == null || v === '' ? undefined : v;
-    },
-  };
-}
-
-// Host secret resolver: checks `process.env[name]` first, then falls back to
-// the durable operator secrets file (`<stateHome>/secrets.env`, issue #266)
-// when present — so headless launchd/systemd workers resolve secrets without
-// hand-editing the plist or relying on the macOS gh keyring. The fallback goes
-// through the FILE resolver so a group/world-readable secrets file (or an
-// unreadable one) surfaces the same once-only warning instead of being
-// silently consumed; an explicit process.env value still wins and never
-// touches the file.
-function createHostSecretResolver({ logger = null } = {}) {
-  const fileFallback = createFileSecretResolver(defaultSecretsFilePath(), { logger });
-  return {
-    kind: 'host',
-    filePath: fileFallback.filePath,
-    resolve(name) {
-      const v = process.env[name];
-      if (v != null && v !== '') return v;
-      return fileFallback.resolve(name);
-    },
-  };
-}
-
-function makeSecretResolver(kind, { logger = null } = {}) {
-  const raw = (kind || 'host').trim();
-  const lower = raw.toLowerCase();
-  if (lower === 'host' || lower === '') return createHostSecretResolver({ logger });
-  if (lower === 'file') return createFileSecretResolver(defaultSecretsFilePath(), { logger });
-  if (lower.startsWith('file:')) {
-    const target = raw.slice(5).trim();
-    if (!target) return null;
-    return createFileSecretResolver(target, { logger });
-  }
-  return null; // unknown → caller reports a clear error
-}
-
-// Build an actionable missing-secret diagnostic message (issue #266). When
-// GITHUB_TOKEN is missing, explains why (env empty, secrets file absent/missing
-// key, and gh CLI keyring unavailable/expired) and gives a one-line fix.
-function formatMissingSecretsMessage(missing, resolver, { ghAuthReason = null } = {}) {
-  const base = `missing secret(s): ${missing.join(', ')} (resolver: ${resolver.kind})`;
-  if (!missing.includes('GITHUB_TOKEN')) return base;
-  const secretsPath = resolver.filePath || defaultSecretsFilePath();
-  const fileExists = existsSync(secretsPath);
-  const envEmpty = !process.env.GITHUB_TOKEN;
-  const causes = [];
-  if (resolver.kind === 'host' && envEmpty) causes.push('GITHUB_TOKEN env unset');
-  causes.push(fileExists ? `${secretsPath} has no GITHUB_TOKEN` : `${secretsPath} not found`);
-  causes.push(ghAuthReason || ghAuthLastReadFailure || 'gh auth token returned no token');
-  return sanitizeJobErrorMessage(`${base} — ${causes.join('; ')}. Fix: run gh auth login as the worker's user (and make sure gh is on the supervisor's PATH: re-run c8ctl nano supervisor install from a login shell), or c8ctl nano supervisor secret set GITHUB_TOKEN, or put GITHUB_TOKEN=YOUR_PAT in ${secretsPath} (chmod 600).`);
-}
 
 // Issue #467: resolve the secrets a worker needs BEFORE leasing. GITHUB_TOKEN
 // falls back to `gh auth token` (a forced async read — off the job path) like
@@ -3767,56 +1687,6 @@ async function checkWorkerSecrets(resolver, names, { refreshGh = () => refreshGh
   return { missing, reason };
 }
 
-// Issue #467: the synchronous pre-activation counterpart of checkWorkerSecrets —
-// resolver (env/secrets file) plus the CACHED gh token only (never a gh spawn on
-// the activation path). Returns the missing names.
-function quickCheckWorkerSecrets(resolver, names, { cachedGhToken = () => (ghAuthTokenCache === GH_AUTH_TOKEN_UNSET ? null : ghAuthTokenCache?.token || null), strict = new Set() } = {}) {
-  const missing = [];
-  for (const name of names) {
-    if (resolver.resolve(name) !== undefined) continue;
-    if (name === 'GITHUB_TOKEN' && !strict.has(name) && cachedGhToken()) continue;
-    missing.push(name);
-  }
-  return missing;
-}
-
-// Issue #467: engine errorMessages must be short plain text — no angle brackets
-// (a `<pat>` placeholder was observed alongside a rejected failJob) and bounded.
-const JOB_ERROR_MESSAGE_MAX = 500;
-function sanitizeJobErrorMessage(msg, max = JOB_ERROR_MESSAGE_MAX) {
-  let s = String(msg ?? '').replace(/[<>]/g, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, ' ');
-  if (s.length > max) s = `${s.slice(0, Math.max(0, max - 1))}…`;
-  return s;
-}
-
-// Issue #467: settle a provisioning failure so it is never silent. Sends a
-// sanitized/bounded message; if the engine REJECTS that failJob, logs an error
-// and retries once with a minimal fallback message (same retries — a yield), and
-// if that is rejected too, logs an error naming the job as stuck until timeout.
-async function failProvisioningJob(settleJob, { errorMessage, retries, retryBackOff } = {}, { logger = getLogger(), label = 'job', signal } = {}) {
-  const opts = { errorMessage: sanitizeJobErrorMessage(errorMessage), retries };
-  if (retryBackOff != null) opts.retryBackOff = retryBackOff;
-  try {
-    return await settleJob.fail(opts);
-  } catch (err) {
-    // An activation aborted (stop --force) while the first failJob was pending
-    // must NOT submit the fallback: its decremented retries could incident a
-    // last-retry job instead of leaving it for the stop path's yield.
-    if (signal?.aborted) {
-      logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) after the activation was aborted — not retrying`);
-      return undefined;
-    }
-    logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) — retrying with a minimal message`);
-    try {
-      const fb = { errorMessage: 'provisioning failed (see worker log)', retries };
-      if (retryBackOff != null) fb.retryBackOff = retryBackOff;
-      return await settleJob.fail(fb);
-    } catch (err2) {
-      logger.error(`${label}: fallback failJob rejected too (${sanitizeJobErrorMessage(err2?.message || err2, 300)}) — the job stays activated until its timeout`);
-      return undefined;
-    }
-  }
-}
 
 // Force a fresh `gh auth token` read, bypassing the TTL cache, and
 // return the token (or null). Injectable into resolveJobSecrets so a default
@@ -3834,20 +1704,6 @@ async function defaultForceRefreshGhAuthToken() {
   return (r && r.token) || null;
 }
 
-// Resolve the names a job needs (setup.secretRefs, plus the repo/PR credential
-// when allowPr). Returns resolved values + a list of names that were missing so
-// the caller can fail the job with a clear provisioning error. ASYNC: the
-// gh-cache-miss force-refresh awaits a spawned (non-blocking) gh read, so the
-// caller must `await` this (the workAgent job runner already is async).
-// #470: every value a stripped credential name can carry into a harness — the
-// worker env, the job's resolved secrets, the repo token and the durable
-// secrets file — so the harness env can be scrubbed and sentinel-checked by VALUE.
-// `secretsFile` may be a string or a list: the default file is ALWAYS read, plus the
-// active resolver's custom `file:<path>` (#470 review), so an alias in either is caught.
-export function readSecretsFileMaps(secretsFile = null) {
-  const files = [...new Set([defaultSecretsFilePath(), ...(Array.isArray(secretsFile) ? secretsFile : [secretsFile])].filter((f) => typeof f === 'string' && f))];
-  return files.map((f) => { try { return existsSync(f) ? parseSecretsFileContent(readFileSync(f, 'utf8')) : {}; } catch { return {}; } });
-}
 
 // `fileSnapshot` (#470 review): file maps captured at activation (snapshotSecretResolver),
 // unioned with a fresh read so a rotation between activation and spawn can't drop a value.
@@ -3934,155 +1790,6 @@ async function resolveJobSecrets(resolver, envelope, { ghAuthToken = ghAuthToken
   return { resolved, missing, names: [...names], ghFallback };
 }
 
-// ---- Disk hygiene (container sandboxes only) -------------------------------
-const CONTAINER_LABEL = 'nano.managed=1';
-
-function containerEngineAvailable(engine) {
-  try {
-    const r = spawnSync(engine, ['version', '--format', '{{.Server.Version}}'], { encoding: 'utf8', timeout: 10_000 });
-    return r.status === 0;
-  } catch {
-    return false;
-  }
-}
-
-// Resolve the container engine's data root. Returns null when it can't be
-// determined so the caller can fail OPEN (never fall back to an unrelated path
-// like the OS temp dir, which would shed on the wrong filesystem's free space).
-function dockerRootDir(engine) {
-  try {
-    const r = spawnSync(engine, ['info', '-f', '{{.DockerRootDir}}'], { encoding: 'utf8', timeout: 10_000 });
-    const dir = (r.stdout || '').trim();
-    if (r.status === 0 && dir) return dir;
-  } catch { /* fall through */ }
-  return null;
-}
-
-// Fail-open disk-budget check: shed work when free space on the engine's data
-// root drops below the configured floor (mirrors nano's admission-shed pattern).
-function diskBudgetOk(engine, minFreeBytes) {
-  if (!minFreeBytes || minFreeBytes <= 0) return { ok: true, free: null };
-  try {
-    if (typeof statfsSync !== 'function') return { ok: true, free: null };
-    const root = dockerRootDir(engine);
-    if (!root) return { ok: true, free: null }; // can't resolve the real root → fail open
-    const st = statfsSync(root);
-    const free = st.bavail * st.bsize;
-    return { ok: free >= minFreeBytes, free };
-  } catch {
-    return { ok: true, free: null }; // never block work on a stat failure
-  }
-}
-
-// Issue #336: per-job temp directory + host temp-filesystem admission check.
-// Agent jobs (and the test suites they run) leak temp files into the shared
-// `/tmp`; on a quota'd tmpfs that eventually breaks EVERY shell on the host. Each
-// host job gets its own TMPDIR inside its run directory, deleted with the job.
-//
-// Placement: a provisioned clone gets `<workspace>/.git/nano-tmp` — inside the
-// workspace the harness sandbox (nano-coder >= 1.30 `--sandbox workspace`) already
-// lets the agent write (issue #335), yet outside the git worktree, so nothing
-// leaked there can be `git add`ed. A repo-less job (cwd = its empty run dir) gets
-// `<cwd>/.nano-tmp`; with no cwd it falls back to `<resultDir>/tmp`.
-export const JOB_TMP_ENV_KEYS = Object.freeze(['TMPDIR', 'TMP', 'TEMP']);
-
-export function jobTmpDirFor({ cwd = null, resultDir = null } = {}) {
-  if (cwd) {
-    try {
-      if (statSync(join(cwd, '.git')).isDirectory()) return join(cwd, '.git', 'nano-tmp');
-    } catch { /* not a clone */ }
-    return join(cwd, '.nano-tmp');
-  }
-  if (resultDir) return join(resultDir, 'tmp');
-  return null;
-}
-
-// AF_UNIX socket paths are capped (~104 bytes on macOS, 108 on Linux); tools that
-// bind sockets under TMPDIR (test runners, our own fence/supervisor helpers) fail
-// with "path too long" when the run dir is deep. When the real dir is longer than
-// JOB_TMP_MAX_PATH, expose a short private symlink under the OS temp dir instead —
-// the bytes still land in the run dir (so a quota'd /tmp is not filled), only the
-// alias inode lives in /tmp. Returns { path, alias } (alias = symlink to remove).
-export const JOB_TMP_MAX_PATH = 48;
-// The alias itself must fit maxLen (in BYTES — socket limits are bytes): a long
-// inherited tmpdir() is skipped in favour of /tmp, and any candidate that would
-// still exceed the bound is rejected rather than handed out.
-export function boundJobTmpPath(dir, { maxLen = JOB_TMP_MAX_PATH, base = tmpdir(), fallbackBases = process.platform === 'win32' ? [] : ['/tmp'], rand = () => randomBytes(6).toString('hex') } = {}) {
-  if (!dir || Buffer.byteLength(dir) <= maxLen) return { path: dir, alias: null };
-  const bases = [...new Set([base, ...fallbackBases].filter(Boolean))];
-  for (const b of bases) {
-    for (let i = 0; i < 3; i++) {
-      const alias = join(b, `nj-${rand()}`);
-      if (Buffer.byteLength(alias) > maxLen) break; // this base is too long: try the next
-      try { symlinkSync(dir, alias, 'dir'); return { path: alias, alias }; } catch (e) { if (e?.code !== 'EEXIST') break; }
-    }
-  }
-  return { path: dir, alias: null }; // fail open: long path beats no TMPDIR
-}
-
-// Issue #482: Go makes its module cache read-only (0555), so a job workspace
-// holding one can't be removed by rmSync. `-modcacherw` makes Go write a
-// deletable cache. Appended to any GOFLAGS already exported (idempotent).
-export function goModCacheRwEnv(existing = '') {
-  const cur = String(existing || '').trim();
-  if (/(^|\s)-modcacherw(=\S*)?(\s|$)/.test(cur)) return { GOFLAGS: cur };
-  return { GOFLAGS: cur ? `${cur} -modcacherw` : '-modcacherw' };
-}
-
-export function jobTmpEnv(dir) {
-  if (!dir) return {};
-  return Object.fromEntries(JOB_TMP_ENV_KEYS.map((k) => [k, dir]));
-}
-
-// Fail-open free-space check over the host paths a host job writes to (the OS
-// temp dir and the agent-runs dir). Returns the FIRST path below the floor so the
-// shed message can say exactly why the worker stopped taking work.
-export function hostTempBudget({ paths = [], minFreeBytes = 0, statfs = statfsSync } = {}) {
-  if (!minFreeBytes || minFreeBytes <= 0 || typeof statfs !== 'function') return { ok: true, path: null, free: null };
-  const seen = new Set();
-  for (const raw of paths) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    let free;
-    try {
-      // The agent-runs dir may not exist yet: stat its nearest existing ancestor.
-      let probe = raw;
-      while (!existsSync(probe) && dirname(probe) !== probe) probe = dirname(probe);
-      const st = statfs(probe);
-      free = Number(st.bavail) * Number(st.bsize);
-    } catch { continue; } // never block work on a stat failure
-    if (Number.isFinite(free) && free < minFreeBytes) return { ok: false, path: raw, free };
-  }
-  return { ok: true, path: null, free: null };
-}
-
-// Reap our own leaked/finished containers. Label-scoped (never touches anything
-// we didn't create — safe on shared hosts, NEVER `system prune -a`), age-gated,
-// and skips any run id still in flight.
-function reapAgentContainers(engine, { maxAgeMs = 0, liveRunIds = new Set() } = {}) {
-  let reaped = 0;
-  try {
-    const fmt = '{{.ID}}\t{{.Label "nano.run"}}\t{{.State}}\t{{.CreatedAt}}';
-    const r = spawnSync(engine, ['ps', '-a', '--filter', `label=${CONTAINER_LABEL}`, '--format', fmt], { encoding: 'utf8', timeout: 15_000 });
-    if (r.status !== 0) return { reaped, error: (r.stderr || '').trim() || 'ps failed' };
-    const now = Date.now();
-    for (const line of (r.stdout || '').split('\n')) {
-      if (!line.trim()) continue;
-      const [id, run, state, created] = line.split('\t');
-      if (run && liveRunIds.has(run)) continue; // in-flight; leave it
-      if (!/exited|dead|created/i.test(state || '')) continue; // only finished/stuck
-      if (maxAgeMs > 0) {
-        const createdMs = Date.parse(created || '');
-        if (Number.isFinite(createdMs) && now - createdMs < maxAgeMs) continue;
-      }
-      const rm = spawnSync(engine, ['rm', '-f', id], { timeout: 15_000 });
-      if (rm.status === 0) reaped++;
-    }
-  } catch (err) {
-    return { reaped, error: err.message };
-  }
-  return { reaped };
-}
 
 // ---- Git provisioning (issue #8, increment 2a — host harness) --------------
 // A repository-bearing task is provisioned on the HOST: clone into a throwaway
@@ -4091,302 +1798,13 @@ function reapAgentContainers(engine, { maxAgeMs = 0, liveRunIds = new Set() } = 
 // Container-side provisioning (strong isolation) is a later increment.
 
 
-// Redact a token that may have been embedded in a URL or surfaced in git output,
-// plus any https userinfo (x-access-token:secret@host), before it hits a log or
-// the result envelope.
-function redactToken(text, token) {
-  let s = String(text ?? '');
-  if (token) s = s.split(token).join('***');
-  return s.replace(/(https?:\/\/)[^@/\s]+@/gi, '$1');
-}
-
-// Build an operator-actionable diagnostic from one or more runGit results.
-// git splits its output unpredictably across stdout/stderr, so preferring one
-// stream (`stderr || stdout`) can drop the only useful line — the root of the
-// "stub reason"/"opaque exit 128" incidents. Combine BOTH streams of every
-// command, redact the token, and always append status/signal context (from the
-// last, i.e. failing, command) so an empty-output failure still says something.
-function gitErrorDetail(results, token, limit = 500) {
-  const list = Array.isArray(results) ? results : [results];
-  const body = redactToken(
-    list
-      .flatMap((r) => [r?.stderr, r?.stdout])
-      .map((s) => String(s ?? '').trim())
-      .filter(Boolean)
-      .join('\n'),
-    token,
-  ).trim().slice(0, limit);
-  const last = list[list.length - 1] || {};
-  const ctx = [];
-  if (last.status != null) ctx.push(`exit ${last.status}`);
-  if (last.signal) ctx.push(`signal ${last.signal}`);
-  const ctxStr = ctx.length ? `(${ctx.join(', ')})` : '';
-  return [body, ctxStr].filter(Boolean).join(' ') || 'unknown error';
-}
-
-function runGit(args, { cwd, env, timeoutMs = 120_000 } = {}) {
-  try {
-    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout: timeoutMs });
-    // spawnSync does not throw on timeout — it returns with `error.code` set to
-    // 'ETIMEDOUT' and the child SIGTERM-killed (signal set, status null). Surface
-    // that as `timedOut` so callers can report a timeout instead of an
-    // uninformative "exit 128" (ties to #89).
-    const timedOut = !!(r.error && r.error.code === 'ETIMEDOUT');
-    // A non-timeout spawn failure (e.g. ENOENT when `git` is missing, EACCES)
-    // comes back via `r.error` with empty stdout/stderr; discarding
-    // `r.error.message` leaves callers reporting an empty/"unknown error"
-    // detail. Fold the spawn error (code + message) into stderr so
-    // `gitErrorDetail` still surfaces something actionable.
-    let stderr = r.stderr || '';
-    if (r.error && !timedOut) {
-      const spawnMsg = [r.error.code, r.error.message].filter(Boolean).join(': ');
-      stderr = [stderr.trim(), spawnMsg].filter(Boolean).join('\n');
-    }
-    return { status: r.status ?? (r.signal ? 128 : null), stdout: r.stdout || '', stderr, signal: r.signal || null, timedOut, timeoutMs };
-  } catch (err) {
-    return { status: null, stdout: '', stderr: err.message, signal: null, timedOut: false, timeoutMs };
-  }
-}
-
-// Bound a git output string without decapitating it: a hard `.slice(0, max)`
-// drops the tail, but the real reason can live at either end of a long
-// multiline git error (the `fatal:` up top, wrapping/hint detail below). Keep a
-// head+tail window joined by an elision marker so both survive.
-function boundGitOutput(text, max = 500) {
-  const s = String(text ?? '').trim();
-  if (s.length <= max) return s;
-  const marker = ' […] ';
-  // When max is too small to fit even the elision marker the head+tail budget
-  // goes negative, making the slices behave unexpectedly and return MORE than
-  // max — so hard-cap to max (never below zero) in that degenerate case.
-  if (max <= marker.length) return s.slice(0, Math.max(0, max));
-  const budget = max - marker.length;
-  const head = Math.ceil(budget * 0.6);
-  const tail = budget - head;
-  return `${s.slice(0, head)}${marker}${s.slice(s.length - tail)}`;
-}
-
-// Collapse every line-break / vertical-whitespace run into a single space so an
-// error string (git stderr/stdout, an SDK message) that carries CR/LF can never
-// split one correlated worker-log record into uncorrelated continuation lines
-// (remote git output is repository-controlled — a log-spoofing/dilution vector).
-const oneLineLog = (v) => String(v ?? '').replace(/[\r\n\t\f\v\u0085\u2028\u2029]+/g, ' ');
-
-// #282 (class fix): settle the runner's OUTER catch — an unexpected throw anywhere
-// on the settlement path (e.g. the preGuardDrainTimedOut ReferenceError this issue
-// fixed) must FAIL the job rather than escape to the supervisor's `run failed` log
-// and leave the job to time out and re-activate forever. Extracted from the runner's
-// catch so the production behavior (abort → no settle; unexpected throw → settleJob.fail
-// with retries preserved; a rejected fallback fail → contained, left for the broker)
-// is exercised directly by tests (empty-job-guard.test.mjs) rather than only scanned
-// in source. Returns the settleJob.fail result on the fail path, and undefined when the
-// run was aborted or the fallback fail itself rejected (matching the runner's `return;`).
-async function settleRunError({ err, abortSignal, settleJob, profileName, jobType, jobKey, retries, logger }) {
-  // An ABORTED run (force-stop / lock-loss) must NOT be failed here: its lease is
-  // already being yielded/transferred, so return WITHOUT settling and let the
-  // force-stop yield win — exactly as the setup-abort gates do.
-  if (abortSignal?.aborted === true) {
-    logger.warn(`[${jobType}] job ${jobKey} aborted mid-settlement — lease loss/force-stop won the race; stopping without a settle (the job is being yielded for retry).`);
-    return undefined;
-  }
-  const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);
-  logger.error(`[${jobType}] job ${jobKey}: settlement-path error — failing job rather than leaving it unsettled (retries left ${retries}) — ${oneLineLog(errMsg)}`);
-  try {
-    return await settleJob.fail({
-      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(err?.message || err)}`.slice(0, 2000),
-      retries,
-    });
-  } catch (settleErr) {
-    // The fail-settle itself rejected (e.g. the lease already lapsed and the broker
-    // reclaimed the job — a 409/404). There is nothing more this worker can do: log
-    // and return so the error does not propagate as a SECOND, masking failure. The
-    // job is then the broker's to re-deliver.
-    logger.error(`[${jobType}] job ${jobKey}: settlement-path fail also failed — job left for the broker to re-deliver — ${oneLineLog(settleErr?.message || settleErr)}`);
-    return undefined;
-  }
-}
-
-// Build an informative, token-redacted failure reason from a runGit result.
-// Two things the old `stderr || stdout`.slice(0,500) message threw away:
-//   1. On a timeout Node SIGTERM-kills git (status→128, signal='SIGTERM') — say
-//      so, and after how long, instead of surfacing only git's flushed
-//      "Cloning into '…'..." progress line as if it were the failure.
-//   2. `stderr || stdout` let a non-empty-but-useless stderr mask a real reason
-//      on stdout — capture BOTH streams (stderr then stdout) so either survives.
-function describeGitFailure(action, result, { token, timeoutMs } = {}) {
-  const combined = boundGitOutput(
-    redactToken([result && result.stderr, result && result.stdout].filter(Boolean).join('\n'), token),
-  );
-  // spawnSync's timeout kill lands as SIGTERM (its default killSignal); runGit
-  // maps the null status to 128. Only SIGTERM means "timed out" — any OTHER
-  // signal (e.g. SIGKILL from an OOM kill) is a distinct termination that we
-  // must not misreport as a timeout.
-  const signal = result && result.signal;
-  if (signal === 'SIGTERM') {
-    const secs = timeoutMs ? Math.round(timeoutMs / 1000) : null;
-    const dur = secs ? ` after ${secs}s` : '';
-    return `${action} timed out${dur} (SIGTERM)${combined ? `; last output: ${combined}` : ''}`;
-  }
-  if (signal) {
-    return `${action} terminated by signal ${signal}${combined ? `: ${combined}` : ''}`;
-  }
-  const exit = result && result.status != null ? result.status : '?';
-  return `${action} failed (exit ${exit})${combined ? `: ${combined}` : ''}`;
-}
-
-// Write a GIT_ASKPASS helper that echoes $GIT_TOKEN, so the token reaches git
-// via the child's ENV — never on argv or in the remote URL. Uses a Node helper
-// (askpass.js reads GIT_TOKEN and writes it verbatim), launched by a per-OS
-// shim: git can't exec a POSIX `.sh` on Windows, and a raw `.cmd` would let
-// cmd.exe re-parse token metacharacters (&, |, ^). The shim keeps the token in
-// env only and never expands it in a shell.
-const ASKPASS_JS_SOURCE = [
-  'const only = process.env.NANO_ASKPASS_ONLY;',
-  'const prompt = String(process.argv[2] || "");',
-  'if (only && !prompt.includes(only)) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (answers only " + only + "); the push URL lost its per-push nonce user\\n"); process.exit(1); }',
-  'if (!process.env.GIT_TOKEN) { process.stderr.write("nano askpass: no GIT_TOKEN in the environment for prompt " + JSON.stringify(prompt) + "\\n"); process.exit(1); }',
-  'process.stdout.write(process.env.GIT_TOKEN);',
-  '',
-].join('\n');
-function writeAskpass(dir, token) {
-  if (!token) return null;
-  const js = join(dir, 'askpass.js');
-  // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
-  // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
-  // its config after validation (no nonce) gets no token.
-  // Issue #472: every refusal is LOUD on stderr (git relays it; the broker logs it), so an
-  // "unable to read askpass response" names its cause. The prompt never carries a secret.
-  writeFileSync(js, ASKPASS_JS_SOURCE, { mode: 0o600 });
-  // Launch via this process's own Node (process.execPath) rather than bare
-  // `node`, which may not be on PATH when Node was invoked by absolute path.
-  const node = process.execPath;
-  if (process.platform === 'win32') {
-    const p = join(dir, 'askpass.cmd');
-    writeFileSync(p, `@"${node}" "%~dp0askpass.js"\r\n`, { mode: 0o700 });
-    return p;
-  }
-  const p = join(dir, 'askpass.sh');
-  writeFileSync(p, `#!/bin/sh\nexec "${node}" "$(dirname "$0")/askpass.js" "$@"\n`, { mode: 0o700 });
-  try { chmodSync(p, 0o700); } catch { /* best effort */ }
-  return p;
-}
-
-// For https URLs, embed a username (no secret) so git asks GIT_ASKPASS for the
-// password. Non-https URLs and author-supplied credentials are left untouched.
-function authUrl(url, provider, hasToken) {
-  if (!hasToken) return url;
-  try {
-    const u = new URL(url);
-    if (u.protocol !== 'https:') return url;
-    if (u.username || u.password) return url; // author already embedded creds
-    u.username = provider === 'github' ? 'x-access-token' : 'git';
-    return u.toString();
-  } catch {
-    return url;
-  }
-}
-
-class ProvisionError extends Error {}
 
 // `sanitizeBranchSegment` (the deterministic fallback-work-branch segment builder,
 // issue #231) now lives in ./agent-checkpoint.mjs as the single source of truth: the
 // restore path reconstructs the generated `nano/agent-work/<base>-<runId>` identity to
 // validate a benign per-run rename, so provisioning and restore must share one impl.
 
-// Never let git invoke the host's configured credential helper for our clone/
-// push. Reset the helper list ("") so no helper runs — even when we DO have a
-// token, because helpers like `store`/keychain would persist the job's repo
-// token to disk. GIT_ASKPASS supplies the secret directly, so no helper is
-// needed. Combined with GIT_TERMINAL_PROMPT=0 this keeps tokens ephemeral and
-// an absent-token clone genuinely anonymous.
-// Issue #472: a brokered push carries its OWN reset + repo-scoped helper in GIT_CONFIG_* (marked by
-// NANO_CRED_SCOPE); a command-line `-c credential.helper=` is read after those and would clear it.
-function credArgs(env = null) {
-  if (env && env.NANO_CRED_SCOPE) return [];
-  return ['-c', 'credential.helper='];
-}
 
-// Fall back to the `gh` CLI's stored credential when GITHUB_TOKEN is not exported
-// to the env. Most interactive setups authenticate with `gh auth login` (keychain)
-// rather than an env var, so an env-only secret resolver yields no token and a
-// private/internal clone fails with "could not read Username". Best effort: returns
-// a trimmed token, or null when gh is missing / not logged in. The token is fed to
-// git via GIT_ASKPASS only (never argv/URL/helper), preserving the ephemeral-token
-// guarantee.
-//
-// Caching (issue #293): the lookup is a synchronous spawnSync (up to a 10s
-// timeout), so it cannot run on the per-job hot path — but a PROCESS-LIFETIME
-// memo goes stale the moment the operator refreshes the gh login (re-login, a new
-// scope, a rotation), and nothing told the worker (or the operator) it was now
-// handing every job the OLD token. The cache is therefore a RECORD
-// (`{ token, fingerprint, scopes, since, lastCheck }`) with a TTL:
-//   - `ghAuthTokenFromCli()` (the per-job hot path) serves the PRIMED cache
-//     record VERBATIM — even once `lastCheck` is older than
-//     GH_AUTH_TOKEN_TTL_MS — and NEVER triggers a synchronous TTL re-read, so a
-//     job never pays `gh auth token`'s spawn cost (Copilot review on #293). The
-//     sole synchronous read is for a still-UNSET cache (a worker that never
-//     primed), and even that defers to any async refresh already in flight. The
-//     off-path refreshers below keep a primed record current.
-//   - `nano work` PRIMES at startup (`primeGhAuthToken()`) AND re-primes on a
-//     timer (`startGhAuthTokenRefresh`) so the TTL re-read happens OFF the job
-//     path. The timer's refresh is ASYNC (spawn, never spawnSync) and DEFERRED
-//     while a job is active, so it can never block the event loop / lock
-//     heartbeat (Copilot review on #293) — a refreshed login is therefore
-//     adopted within one TTL only when the worker is idle at a tick. Under
-//     sustained back-to-back load the defer is BOUNDED by
-//     GH_AUTH_TOKEN_MAX_DEFER_MS, after which the tick refreshes DESPITE an
-//     active job (still async) to cap staleness at a few intervals. When the
-//     identity changes it republishes the activity marker via an onChange
-//     callback.
-//   - A git/gh auth FAILURE (clone/push/PR-reconcile — see isGitAuthFailure)
-//     forces one re-read (`refreshGhAuthToken({ force, budgetMs })`, bounded by
-//     the caller's remaining lease budget so the synchronous re-read can't
-//     overrun the lock heartbeat) and a single retry, so a rotated token
-//     self-heals instead of failing the job. The re-read is
-//     NON-destructive (it never invalidates the cache first), so a transient
-//     re-read failure keeps the still-valid cached credential.
-//   - `primeGhAuthToken({ logger })` logs the token's FINGERPRINT (a short sha256
-//     prefix — never the value) and its OAuth scopes at startup and whenever the
-//     token changes, so "this worker has a stale token" is a one-line check; the
-//     same record rides the supervisor activity marker (`ghAuthTokenInfo()`) into
-//     `supervisor status`, and `supervisor reload-credentials` re-reads it
-//     fleet-wide (async; the old token is served until the new one lands)
-//     without restarting workers.
-// A sentinel distinguishes "not yet computed" from a cached null (gh missing /
-// not logged in).
-const GH_AUTH_TOKEN_UNSET = Symbol('gh-auth-token-unset');
-// How long a cached gh token is trusted before a re-read. 5 minutes bounds the
-// staleness window after a `gh auth login`/`refresh` while keeping `gh auth
-// token` (a cheap keychain read) off the per-job path. Override with
-// NANO_GH_TOKEN_TTL_MS (0 = re-read on every lookup, honouring the spawn cost).
-const GH_AUTH_TOKEN_TTL_MS = Math.max(0, coerceInt(process.env.NANO_GH_TOKEN_TTL_MS, 5 * 60_000));
-// Upper bound on how long the maintenance timer may KEEP DEFERRING its refresh
-// while jobs run back-to-back. The tick normally defers while a job is active
-// (`isIdle`) so it never even spawns `gh` mid-job — but that defer is only an
-// optimization, because the refresh is async (spawn, never spawnSync) and so
-// cannot block the event loop / lock heartbeat even when it DOES run mid-job.
-// Under SUSTAINED saturation the worker is never idle at a tick, so an unbounded
-// defer would leave an expired, non-null cache reaching every subsequent job for
-// the worker's whole busy lifetime — defeating issue #293's "keep the token
-// fresh for the worker's lifetime" goal (Copilot review on #294). Bound it: once
-// a PRIMED cache is stale beyond this window, the tick refreshes DESPITE an
-// active job (still async/non-blocking), capping staleness at a few intervals
-// instead of the busy lifetime. Derived from the TTL (4 intervals) and overridable
-// via NANO_GH_TOKEN_MAX_DEFER_MS. Priming an UNSET cache is NEVER forced mid-job
-// (the defer there still holds), so a worker that starts logged-out stays anonymous
-// until it goes idle, exactly as before.
-const GH_AUTH_TOKEN_MAX_DEFER_MS = Math.max(0, coerceInt(process.env.NANO_GH_TOKEN_MAX_DEFER_MS, 4 * GH_AUTH_TOKEN_TTL_MS));
-// The gh subprocesses below must never block on an interactive prompt inside a
-// worker (a missing/expired login would otherwise hang the event loop for the
-// full timeout). GH_PROMPT_DISABLED fails fast instead; GH_NO_UPDATE_NOTIFIER
-// keeps gh's upgrade check out of the captured output.
-const GH_NONINTERACTIVE_ENV = () => ({ ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' });
-let ghAuthTokenCache = GH_AUTH_TOKEN_UNSET;
-// #470 review: read-only view of the primed cache (no refresh, no spawn).
-export function primedGhAuthTokenValue() {
-  const c = ghAuthTokenCache;
-  return c && c !== GH_AUTH_TOKEN_UNSET && typeof c.token === 'string' && c.token ? c.token : null;
-}
 // A Promise while an ASYNC gh-token refresh (the periodic timer tick or the
 // `reload-credentials` SIGUSR1 handler) is actually spawning `gh` subprocesses;
 // null otherwise. This is the serialization point that keeps a refresh off the
@@ -4398,121 +1816,6 @@ export function primedGhAuthTokenValue() {
 // It also prevents the timer and the SIGUSR1 handler from racing two concurrent
 // reads: a second async refresh awaits the first instead of spawning again.
 let ghAuthRefreshInFlight = null;
-// Monotonic generation counter bumped on EVERY write to `ghAuthTokenCache`
-// (`writeGhAuthCache` below is the single mutation point). It fences a stale
-// async refresh against a newer forced recovery (Copilot review on #293): the
-// synchronous clone/push auth-failure recovery (a forced `refreshGhAuthToken({
-// force })`) CANNOT await an already-running async timer
-// refresh (sync code can't await the `ghAuthRefreshInFlight` promise). So an
-// async refresh can read the OLD token, yield across its scopes probe, the sync
-// recovery can adopt the ROTATED token in the meantime, and then the async
-// refresh's late `adoptGhAuthTokenAsync` would overwrite the cache with its
-// now-stale read — resurrecting the revoked credential. `refreshGhAuthTokenAsync`
-// snapshots this generation BEFORE it starts reading and `adoptGhAuthTokenAsync`
-// refuses to commit when the generation has advanced (a newer definitive write
-// landed), so an older read can never clobber a newer forced recovery.
-let ghAuthCacheGeneration = 0;
-// The single mutation point for `ghAuthTokenCache`. Every write (adopt, preserve,
-// invalidate/reset) goes through here so the generation fence above sees them all.
-function writeGhAuthCache(record) {
-  ghAuthTokenCache = record;
-  ghAuthCacheGeneration++;
-  return record;
-}
-// Test-only seam: the `gh auth token` reader `refreshGhAuthToken` consults when
-// no per-call `run` is injected. Production leaves this unset (the real
-// spawnSync of the gh CLI); a test installs a stub so the clone/push
-// invalidation-and-retry paths — which refresh through the MODULE cache, not a
-// per-call `run` — can rotate the token deterministically. Always a function
-// returning a trimmed token-or-null; reset with `resetGhAuthTokenReader()`.
-let ghAuthTokenReader = null;
-function setGhAuthTokenReader(fn) { ghAuthTokenReader = typeof fn === 'function' ? fn : null; }
-function resetGhAuthTokenReader() { ghAuthTokenReader = null; }
-
-// Sentinel distinguishing a TRANSIENT `gh auth token` read failure from a
-// definitive logout (Copilot review on #293). The readers used to collapse a
-// timeout / spawn error / unrecognised nonzero exit into `null`, which the
-// refresh path then adopted as a real "logged out" change — discarding a
-// previously usable cached token, stamping the cache fresh with `null`, and
-// dropping the worker (and its clone-auth recovery) to anonymous until the next
-// interval. A read that returns this sentinel instead means "could not
-// determine"; `adoptGhAuthToken*` preserves the prior credential rather than
-// wiping it, and only a DEFINITIVE result (a real token, or a confirmed logout)
-// ever changes the cache.
-const GH_AUTH_READ_FAILED = Symbol('gh-auth-read-failed');
-// gh's not-logged-in signatures ("no oauth token found for github.com",
-// "You are not logged into any GitHub hosts"). Matched on stderr ONLY for a
-// nonzero exit, so an unrelated nonzero failure (keychain error, transient
-// network) stays a transient read failure rather than a spurious logout.
-const GH_LOGGED_OUT_RE = /no oauth token|no token found|not logged in/i;
-// Map one completed (or failed) `gh auth token` invocation to:
-//   - a trimmed token string → logged in
-//   - null → the read DEFINITIVELY established no login (clean exit with empty
-//     output, or a nonzero exit whose stderr carries gh's logged-out message)
-//   - GH_AUTH_READ_FAILED → the read could not be completed (spawn error,
-//     timeout — spawnSync sets `.error` — or a nonzero exit WITHOUT a
-//     logged-out signal), so the caller must preserve any prior cached token.
-function classifyGhAuthRead({ error = null, status = null, stdout = '', stderr = '' } = {}) {
-  ghAuthLastReadFailure = describeGhAuthReadOutcome({ error, status, stdout, stderr });
-  if (error) return GH_AUTH_READ_FAILED;
-  if (status === 0) return (String(stdout ?? '').trim()) || null;
-  if (GH_LOGGED_OUT_RE.test(String(stderr ?? ''))) return null;
-  return GH_AUTH_READ_FAILED;
-}
-
-// Issue #467: WHY the last `gh auth token` read produced no token, in plain
-// words, so the missing-secret diagnostic names the real cause ("gh not found on
-// PATH" — the headless launchd plist PATH lacking /opt/homebrew/bin — versus "gh
-// auth token failed: <stderr>") instead of a blanket "keyring locked". null when
-// the last read returned a token (or none has run yet).
-let ghAuthLastReadFailure = null;
-function describeGhAuthReadOutcome({ error = null, status = null, stdout = '', stderr = '', path = process.env.PATH } = {}) {
-  const errText = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
-  if (error) {
-    if (error.code === 'ENOENT') return `gh not found on PATH (PATH=${path || ''})`;
-    if (error.code === 'ETIMEDOUT') return 'gh auth token timed out';
-    return `gh auth token failed: ${errText(error.message || error.code || error)}`;
-  }
-  if (status === 0) return String(stdout ?? '').trim() ? null : 'gh auth token printed no token (not logged in)';
-  const e = errText(stderr);
-  return `gh auth token failed: ${e || `exit ${status}`}`;
-}
-function ghAuthLastReadFailureReason() { return ghAuthLastReadFailure; }
-
-function readGhAuthTokenDefault(timeoutMs = 10_000) {
-  let r;
-  try {
-    r = spawnSync('gh', ['auth', 'token'], { encoding: 'utf8', timeout: Math.max(1, timeoutMs), env: GH_NONINTERACTIVE_ENV() });
-  } catch (e) {
-    return classifyGhAuthRead({ error: e || new Error('spawn failed') });
-  }
-  return classifyGhAuthRead({ error: r.error, status: r.status, stdout: r.stdout, stderr: r.stderr });
-}
-
-// A short, non-reversible identity for a token so logs/status can show WHEN the
-// credential changed (and that two workers hold the SAME one) without ever
-// printing a usable fragment of the secret. 12 hex chars of sha256.
-function ghTokenFingerprint(token) {
-  if (!token) return null;
-  try { return createHash('sha256').update(String(token)).digest('hex').slice(0, 12); }
-  catch { return null; }
-}
-
-// Read the token's OAuth scopes from the live `X-OAuth-Scopes` response header
-// (the issue's own diagnostic). Best-effort and bounded: a single lightweight
-// api.github.com ping, failure → null (scopes simply go unreported). The token
-// rides the Authorization HEADER — never argv — so it can't leak via `ps`.
-function ghTokenScopes(token, { timeoutMs = 5_000, run = spawnSync } = {}) {
-  if (!token) return null;
-  try {
-    const r = run('gh', ['api', '-i', '--include', 'user'], { encoding: 'utf8', timeout: timeoutMs, env: { ...GH_NONINTERACTIVE_ENV(), GH_TOKEN: token } });
-    const out = `${r.stdout || ''}\n${r.stderr || ''}`;
-    const m = out.match(/^x-oauth-scopes:\s*(.+)$/im);
-    return m ? m[1].trim() : null;
-  } catch {
-    return null;
-  }
-}
 
 // Fold one (re)read result into the cache record. Shared by the sync and async
 // refresh paths so both maintain identical cache semantics. Returns
@@ -4668,79 +1971,6 @@ function refreshGhAuthToken({ force = false, run = null, scopesProbe, budgetMs =
   return adoptGhAuthToken(token, { scopesProbe: probe });
 }
 
-// Async `gh auth token` read (spawn, never spawnSync) for the periodic refresh
-// path — the whole point of the timer is that it must NOT block the worker's
-// event loop (and with it the lock heartbeat) while a job runs. Same 10s bound
-// and non-interactive env as the sync reader; resolves a trimmed token-or-null.
-// `_spawn` is a test-only seam (production uses node:child_process.spawn).
-function readGhAuthTokenAsync({ _spawn = spawn } = {}) {
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = _spawn('gh', ['auth', 'token'], { env: GH_NONINTERACTIVE_ENV() });
-    } catch (e) {
-      resolve(classifyGhAuthRead({ error: e || new Error('spawn failed') }));
-      return;
-    }
-    let out = '';
-    let err = '';
-    let settled = false;
-    const finish = (token) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(token);
-    };
-    // Same 10s bound as the sync reader. On expiry SIGTERM the child (matching
-    // spawnSync's timeout semantics) and resolve the transient sentinel — a
-    // wedged gh must never pin the refresh chain, NOR masquerade as a logout.
-    const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* best effort */ } ghAuthLastReadFailure = 'gh auth token timed out'; finish(GH_AUTH_READ_FAILED); }, 10_000);
-    if (typeof timer.unref === 'function') timer.unref();
-    child.stdout?.on('data', (d) => { out += d; });
-    // stderr is now CAPTURED (not just drained) so classifyGhAuthRead can tell a
-    // definitive logout (gh's "no oauth token found" message) from a transient
-    // nonzero failure that must preserve the cached credential.
-    child.stderr?.on('data', (d) => { err += d; });
-    // #467 review: guard BEFORE classifying — classifyGhAuthRead records the
-    // failure reason, so a late `close` after a spawn `error` (or after the
-    // timeout) must not overwrite the earlier, more precise diagnostic.
-    child.on('error', (e) => { if (!settled) finish(classifyGhAuthRead({ error: e })); });
-    child.on('close', (code) => { if (!settled) finish(classifyGhAuthRead({ status: code, stdout: out, stderr: err })); });
-  });
-}
-
-// Async scopes probe mirroring ghTokenScopes (same 5s default bound, same
-// header parse, same GH_TOKEN-in-env delivery so the token never touches argv).
-// `_spawn` is a test-only seam.
-function ghTokenScopesAsync(token, { timeoutMs = 5_000, _spawn = spawn } = {}) {
-  if (!token) return Promise.resolve(null);
-  return new Promise((resolve) => {
-    let child;
-    try {
-      child = _spawn('gh', ['api', '-i', '--include', 'user'], { env: { ...GH_NONINTERACTIVE_ENV(), GH_TOKEN: token } });
-    } catch {
-      resolve(null);
-      return;
-    }
-    let out = '';
-    let settled = false;
-    const finish = (scopes) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve(scopes);
-    };
-    const timer = setTimeout(() => { try { child.kill('SIGTERM'); } catch { /* best effort */ } finish(null); }, timeoutMs);
-    if (typeof timer.unref === 'function') timer.unref();
-    child.stdout?.on('data', (d) => { out += d; });
-    child.stderr?.on('data', (d) => { out += d; });
-    child.on('error', () => finish(null));
-    child.on('close', () => {
-      const m = out.match(/^x-oauth-scopes:\s*(.+)$/im);
-      finish(m ? m[1].trim() : null);
-    });
-  });
-}
 
 // The async twin of refreshGhAuthToken for the periodic timer: same TTL
 // short-circuit and the same cache record, but the gh subprocesses are spawned
@@ -4877,35 +2107,6 @@ function recoverGhTokenAfterAuthFailure(failingToken, { budgetMs = null } = {}) 
   return fresh && fresh !== failingToken ? fresh : null;
 }
 
-// A snapshot of the cached token's observable identity for logs and the
-// supervisor activity marker. Never carries the token value. `ageMs` is the
-// TOKEN's age (since this value was first seen); `lastCheckAgoMs` is how long
-// ago gh was last consulted (TTL freshness). Returns null when the cache has
-// never been populated (a worker that has not primed yet).
-function ghAuthTokenInfo(now = Date.now()) {
-  const c = ghAuthTokenCache;
-  if (c === GH_AUTH_TOKEN_UNSET) return null;
-  return {
-    present: c.token != null,
-    fingerprint: c.fingerprint ?? null,
-    scopes: c.scopes ?? null,
-    since: c.since ?? null,
-    ageMs: Number.isFinite(c.since) ? Math.max(0, now - c.since) : null,
-    lastCheckAgoMs: Number.isFinite(c.lastCheck) ? Math.max(0, now - c.lastCheck) : null,
-  };
-}
-
-// One-line, token-free description for logs: `gho_…` →
-// "gh auth token: fingerprint ab12cd34ef56 (scopes: gist, read:org, repo; age 2m)".
-function describeGhAuthToken(info) {
-  if (!info) return 'gh auth token: (not yet read)';
-  if (!info.present) return 'gh auth token: none (gh missing or not logged in)';
-  const bits = [];
-  bits.push(`fingerprint ${info.fingerprint || 'unknown'}`);
-  bits.push(info.scopes ? `scopes: ${info.scopes}` : 'scopes: unknown');
-  if (info.ageMs != null) bits.push(`age ${formatDuration(info.ageMs)}`);
-  return `gh auth token: ${bits.join('; ')}`;
-}
 
 // Warm the gh-token cache, off the job-handling path. Safe to call any number of
 // times: within the TTL it is a no-op cache hit; past it (or after an
@@ -5010,147 +2211,6 @@ function startGhAuthTokenRefresh({ logger = null, intervalMs = GH_AUTH_TOKEN_TTL
   return t;
 }
 
-// Classify a git/gh failure as an AUTH (or auth-scope) failure — the cases where
-// the cached credential, not the request, is the problem: a 401/403, git's
-// credential prompts on an anonymous/rejected clone, or GitHub's OAuth-scope
-// refusal ("refusing to allow an OAuth App to create or update workflow …
-// without `workflow` scope" — the exact escalation from issue #293). Matched on
-// the ALREADY-REDACTED detail string (gitErrorDetail/describeGitFailure output),
-// so the token value is never inspected here. Deliberately conservative: a
-// non-fast-forward reject, a missing repo (404) or a network timeout are NOT
-// auth failures and must not trigger a token drop + retry.
-function isGitAuthFailure(detail) {
-  const s = String(detail ?? '');
-  if (!s) return false;
-  return /HTTP\s*40[13]\b|\b40[13]\s*\((Unauthorized|Forbidden)\)|returned error:\s*40[13]\b|could not read (Username|Password)|Authentication failed|authentication required|Permission to .+ denied|refusing to allow an OAuth App|without .?workflow.? scope|Bad credentials|Resource not accessible by (integration|personal access token)/i.test(s);
-}
-
-// Read the operator's own git identity from their GLOBAL config, using the real
-// host environment (process.env) rather than a job's sanitized gitEnv — so it
-// resolves even on the anonymous clone path, where gitEnv points
-// GIT_CONFIG_GLOBAL at /dev/null. Returns { name, email }, each possibly ''.
-function hostGitIdentity() {
-  const read = (key) => {
-    try {
-      const r = spawnSync('git', ['config', '--global', '--get', key], { encoding: 'utf8', timeout: 5_000 });
-      return r.status === 0 ? (r.stdout || '').trim() : '';
-    } catch {
-      return '';
-    }
-  };
-  return { name: read('user.name'), email: read('user.email') };
-}
-
-// Fall back to the gh-authenticated GitHub user for a committer identity. Uses
-// the account's public email, or the id+login noreply address when the email is
-// private/unset. Returns { name, email }, each possibly ''.
-function ghUserIdentity() {
-  try {
-    const r = spawnSync('gh', ['api', 'user', '--jq', '[.name // "", .login // "", .email // "", (.id // "" | tostring)] | @tsv'],
-      { encoding: 'utf8', timeout: 10_000,
-        env: { ...process.env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1' } });
-    if (r.status !== 0) return { name: '', email: '' };
-    const [name = '', login = '', email = '', id = ''] = (r.stdout || '').trim().split('\t');
-    const resolvedName = name || login || '';
-    const resolvedEmail = email || (id && login ? `${id}+${login}@users.noreply.github.com` : '');
-    return { name: resolvedName, email: resolvedEmail };
-  } catch {
-    return { name: '', email: '' };
-  }
-}
-
-// Reject a commit-author email that can't be attributed to a real account and
-// can't receive mail — a `*@nano.local` (or other non-routable) placeholder
-// injected by the launch environment. Such an address produces UNVERIFIED
-// commits that look like a person but map to no GitHub user, so the harness must
-// never stamp it onto a commit; it falls through to the next identity source
-// instead. An EMPTY email is NOT a placeholder — it is an absent field handled
-// by ordinary per-field fallthrough, so it does not invalidate its source.
-// Matching is trim + case-insensitive.
-function isPlaceholderEmail(email) {
-  const e = String(email || '').trim().toLowerCase();
-  if (!e) return false; // absent — handled by per-field fallthrough, not a placeholder
-  const at = e.lastIndexOf('@');
-  if (at < 0) return true; // no domain at all — not a routable address
-  const local = e.slice(0, at);
-  const domain = e.slice(at + 1);
-  // Malformed addresses missing a local part (`@example.com`) or a domain
-  // (`user@`) can't be routed or attributed either — reject them too.
-  if (!local || !domain) return true;
-  // Non-routable mDNS/host-local TLDs and the loopback host: unattributable and
-  // undeliverable, so never a legitimate commit author.
-  return domain === 'localhost'
-    || domain.endsWith('.local')
-    || domain.endsWith('.internal');
-}
-
-// Coerce one identity source into a usable { name, email }. When the source's
-// email is a non-routable placeholder we discard the WHOLE candidate (both
-// fields) rather than just the email — otherwise a placeholder-derived name
-// (e.g. `trial-merge`) would be stitched onto a borrowed email from a lower
-// source, forging a Frankenstein author. An empty email is preserved as-is so
-// ordinary per-field fill still works (e.g. git supplies a name, gh the email).
-// Fields are trimmed so a whitespace-only/space-padded name or email behaves
-// like "absent" (empty) rather than a truthy value that would block per-field
-// fallthrough and get stamped as an invalid commit identity — this matches
-// isPlaceholderEmail, which already normalizes via trim().
-function sanitizeIdentity(id) {
-  const name = String((id && id.name) || '').trim();
-  const email = String((id && id.email) || '').trim();
-  if (isPlaceholderEmail(email)) return { name: '', email: '' };
-  return { name, email };
-}
-
-// Resolve the committer identity the harness stamps onto the cloned workspace.
-// Source precedence: explicit GIT_AUTHOR_* env → the operator's global git
-// config → the gh-authenticated GitHub user → the `nano-agent` fallback.
-// Precedence is per-field only for ABSENT fields (an empty name/email falls
-// through to the next source); a source whose email is a non-routable
-// placeholder is discarded WHOLE by sanitizeIdentity (name included), so in that
-// case its name does not participate in per-field fill (see sanitizeIdentity).
-// Preferring the operator's real identity means autonomous commits are authored
-// by the human running the fleet (who has signed any CLA) rather than an
-// anonymous bot that hasn't; the agent's own authorship is recorded as a PR
-// comment (see postAgentAttribution) instead of forged onto the commit. Both the
-// git-config and gh lookups are lazy and performed at most once each, and only
-// when a higher-precedence source didn't already supply the field — so explicit
-// GIT_AUTHOR_* env fully short-circuits them (no `git config`/`gh` spawns, hence
-// no added latency or failure modes when the override is present).
-// Every candidate source is passed through sanitizeIdentity, so a non-routable
-// `*@nano.local` placeholder from ANY source (env, git-global) is discarded and
-// falls through to the gh identity / marked bot fallback — never stamped onto a
-// commit. `gitIdentity`/`ghIdentity` are injectable for testing.
-function resolveCommitterIdentity({ gitIdentity = hostGitIdentity, ghIdentity = ghUserIdentity } = {}) {
-  const env = sanitizeIdentity({ name: process.env.GIT_AUTHOR_NAME || '', email: process.env.GIT_AUTHOR_EMAIL || '' });
-  let g = null;
-  const gitOnce = () => (g ??= sanitizeIdentity(gitIdentity() || {}));
-  let gh = null;
-  const ghOnce = () => (gh ??= sanitizeIdentity(ghIdentity() || {}));
-
-  const name = env.name || gitOnce().name || ghOnce().name || 'nano-agent';
-  const email = env.email || gitOnce().email || ghOnce().email || 'nano-agent@users.noreply.github.com';
-
-  const source =
-    (env.name || env.email) ? 'env'
-      : (g && (g.name || g.email)) ? 'git-global'
-        : (gh && (gh.name || gh.email)) ? 'gh'
-          : 'fallback';
-  return { name, email, source };
-}
-
-// Normalize a repository authRef into one of three intents. Trimming matters so
-// a present-but-blank authRef ('' or whitespace) is treated as a misconfiguration
-// rather than "absent": absence enables the default/gh fallback, but a blank
-// custom ref must NOT silently borrow the operator's gh login.
-//   { kind: 'default' }        no custom authRef configured (undefined/null)
-//   { kind: 'custom', name }   a non-empty custom authRef (strict)
-//   { kind: 'invalid' }        authRef present but blank (config error)
-function normalizeAuthRef(authRef) {
-  if (authRef === undefined || authRef === null) return { kind: 'default' };
-  const trimmed = String(authRef).trim();
-  if (trimmed === '') return { kind: 'invalid' };
-  return { kind: 'custom', name: trimmed };
-}
 
 // The env-var NAME the github clone/push credential is forwarded to the harness
 // under. Single source of truth so `resolveJobSecrets` (which builds the
@@ -5160,38 +2220,6 @@ function normalizeAuthRef(authRef) {
 // Returns null when no credential is forwarded (a non-github provider with no
 // custom ref, or a blank/invalid authRef).
 /** #470: resolved secrets that are GitHub credentials (token names + authRef) — never other secretRefs. */
-export function activationSecretCredValues(resolved, envelope) {
-  const names = brokerTokenStripNames({ brokerActive: true, authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }), env: {} });
-  const out = [];
-  for (const n of names) { const v = resolved?.[n]; if (typeof v === 'string' && v) out.push(v); }
-  return out;
-}
-
-function ghCredentialEnvName({ provider, authRef }) {
-  const prov = provider || 'github';
-  const ref = normalizeAuthRef(authRef);
-  if (ref.kind === 'invalid') return null;
-  if (ref.kind === 'custom') return ref.name;
-  return prov === 'github' ? 'GITHUB_TOKEN' : null;
-}
-
-// When clone recovery ROTATES the cache-derived credential during provisioning
-// (a stale gh token re-read after an auth failure), the `resolved` secret map —
-// built BEFORE provisioning and later forwarded to the harness as `secretEnv` —
-// still holds the STALE token, so an allowPr harness's own `gh`/`git` runs would
-// use a credential the clone already proved dead (Copilot review on #293). Sync
-// the map so it hands the harness the SAME credential provisioning just adopted.
-// Guard rails: only a 'gh-cache'-sourced credential may be swapped (an explicit
-// `env`/`custom` identity is deliberate and never silently replaced), only when
-// a token actually exists, and ONLY when that key was already forwarded (never
-// inject a brand-new secret the job did not request). Pure: mutates and returns
-// `resolved`.
-function applyRotatedGhCredential({ resolved, provider, authRef, source, token }) {
-  if (!resolved || source !== 'gh-cache' || !token) return resolved;
-  const key = ghCredentialEnvName({ provider, authRef });
-  if (key && Object.prototype.hasOwnProperty.call(resolved, key)) resolved[key] = token;
-  return resolved;
-}
 
 // Resolve the github clone/push credential AND record where it came from. The
 // default credential (env GITHUB_TOKEN) falls back to the gh CLI's stored token
@@ -5249,17 +2277,6 @@ function githubCloneToken({ provider, authRef, secretResolver, ghAuthToken = ghA
   return githubCloneTokenWithSource({ provider, authRef, secretResolver, ghAuthToken }).token;
 }
 
-// Clone repo into <runDir>/workspace and check out / create the working branch.
-// Returns { workspaceDir, gitEnv, startSha, workingBranch, remote }. Throws a
-// ProvisionError (token-redacted) on any git failure so the caller can shed.
-//
-// Conventional default-branch names. provisionRepo resolves the remote's ACTUAL default
-// (origin/HEAD / ls-remote --symref) where it can, but when that resolution fails it
-// conservatively treats these names as base-like so a checked-out branch that is very
-// likely the shared base is fallback-branched rather than pushed onto directly. Kept in
-// lockstep with agent-resume.mjs's CONVENTIONAL_BASE_BRANCHES so the provisioning and
-// resume sides agree on which no-create push targets are recoverable (#270).
-const CONVENTIONAL_BASE_BRANCHES = new Set(['main', 'master']);
 
 function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, logger = null, corr = '', abortSignal = null, credentialSource = null, _runGit = null }) {
   // Test-only seam mirroring finalizeGit: route every git call through `runGitFn` so a
@@ -6000,950 +3017,8 @@ function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, lo
   } // end provisionRepoAfterClone
 }
 
-// Look up a PR for this branch (2a does NOT open it — the harness does, driven
-// by the prompt). Uses gh with the resolved token so it works headless. Reports
-// the PR's ACTUAL author login in `openedBy` (null when unknown/not found) —
-// gh returns whatever PR is open for the head branch, which may not be ours.
-function reconcileAgentPr({ workspaceDir, token, branch, provider, timeoutMs = 30_000, repo = null }) {
-  if (provider && provider !== 'github') return { openedBy: null, found: false, error: `PR reconcile unsupported for provider "${provider}"` };
-  const env = ghAuthEnv(token, workspaceDir);
-  try {
-    const r = spawnSync('gh', ['pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,isDraft,title,author', '--limit', '1', ...(repo ? ['--repo', repo] : [])],
-      { cwd: workspaceDir, env, encoding: 'utf8', timeout: Math.max(1, Math.min(30_000, Number(timeoutMs) || 30_000)) });
-    if (r.error) return { openedBy: null, found: false, error: `gh not runnable: ${redactToken(r.error.message, token).trim().slice(0, 200)}` };
-    if (r.status !== 0) return { openedBy: null, found: false, error: redactToken(r.stderr, token).trim().slice(0, 200) || `gh pr list failed (exit ${r.status ?? 'null'}${r.signal ? `, signal ${r.signal}` : ''})` };
-    const arr = JSON.parse((r.stdout || '[]').trim() || '[]');
-    if (!Array.isArray(arr) || arr.length === 0) return { openedBy: null, found: false };
-    const pr = arr[0];
-    return { openedBy: pr.author?.login || null, found: true, number: pr.number, url: pr.url, state: pr.state, isDraft: !!pr.isDraft, title: pr.title };
-  } catch (err) {
-    return { openedBy: null, found: false, error: err.message };
-  }
-}
 
-// #477: `[{ subject, body }]` for the given commit SHAs (oldest first), best-effort.
-// Bounded by `deadline` (finalization's netDeadline; 0 = none): stops reading once it passes.
-function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = {}) {
-  const outList = [];
-  for (const sha of shas.slice(0, 50)) {
-    const left = deadline ? deadline - Date.now() : 10_000;
-    if (left <= 0) break;
-    const r = runGit(['log', '-1', '--format=%s%x00%b', sha], { cwd: workspaceDir, env: gitEnv, timeoutMs: Math.min(10_000, left) });
-    if (r.status !== 0) continue;
-    const [subject, body = ''] = (r.stdout || '').split('\0');
-    outList.push({ subject: subject.trim(), body: body.trim() });
-  }
-  return outList;
-}
 
-// #477: open the recovered-delivery PR with the agent's own title/body (body on stdin,
-// never argv-interpolated into a shell). Ready unless `draft`.
-function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false, timeoutMs = 30_000, repo = null }) {
-  // Pinned to the validated job repo: an inherited GH_REPO must never redirect it.
-  const args = ['pr', 'create', '--head', branch, '--title', title, '--body-file', '-', ...(repo ? ['--repo', repo] : [])];
-  if (base) args.push('--base', base);
-  if (draft) args.push('--draft');
-  try {
-    const r = spawnSync('gh', args, { cwd: workspaceDir, env: ghAuthEnv(token, workspaceDir), input: body, encoding: 'utf8', timeout: Math.max(1, Math.min(30_000, timeoutMs)) });
-    if (r.error) return { ok: false, error: redactToken(r.error.message, token) };
-    if (r.status !== 0) return { ok: false, error: redactToken(r.stderr || '', token).trim().slice(0, 300) || `gh pr create failed (exit ${r.status})` };
-    return { ok: true, url: (r.stdout || '').trim() };
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
-}
-
-// Does `branch` head an OPEN PR? Used by the agent-work branch GC, which must never delete a
-// PR's head branch (GitHub closes the PR). Tri-state: true / false, or null when unknown (non-
-// GitHub provider, gh missing/failing, unparsable output) — the GC treats null as "keep".
-// Async (not spawnSync) so a slow gh never blocks the event loop; aborts with the GC signal.
-function ghHasOpenPr({ cwd, token, branch, provider = 'github', signal = null, timeoutMs = 30_000, spawnImpl = spawn }) {
-  if (provider !== 'github') return Promise.resolve(null);
-  return new Promise((resolve) => {
-    let stdout = '';
-    let done = false;
-    // Declared BEFORE the spawn so a synchronous spawn throw (invalid cwd/options) reaching
-    // finish() never reads `timer` in its TDZ (a ReferenceError instead of the tri-state null).
-    let timer = null;
-    const finish = (v) => { if (!done) { done = true; if (timer) clearTimeout(timer); resolve(v); } };
-    let child;
-    try {
-      child = spawnImpl('gh', ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '1'],
-        { cwd, env: ghAuthEnv(token, cwd), stdio: ['ignore', 'pipe', 'ignore'], signal: signal || undefined });
-    } catch { finish(null); return; }
-    timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } finish(null); }, timeoutMs);
-    timer.unref?.();
-    child.stdout?.on('data', (d) => { stdout += d; });
-    child.on('error', () => finish(null));
-    child.on('close', (code) => {
-      if (code !== 0) return finish(null);
-      try {
-        const arr = JSON.parse(stdout.trim() || 'null');
-        finish(Array.isArray(arr) ? arr.length > 0 : null);
-      } catch { finish(null); }
-    });
-  });
-}
-
-// Build the gh environment for PR-side calls: inject the resolved job token, or
-// (anonymous path) scrub every ambient gh credential so we can only use what we
-// were explicitly handed. Scrubbing the token env vars alone is not enough — gh
-// will still authenticate from its on-disk config (hosts.yml / OS keychain), so
-// in the anonymous path we also point gh at a private, empty GH_CONFIG_DIR
-// (created inside the harness-reaped workspace) and disable interactive prompts,
-// guaranteeing a token-less job cannot act as the operator via stored creds.
-function ghAuthEnv(token, workspaceDir) {
-  const env = { ...process.env };
-  // These apply on every path: workers are non-interactive, so gh must fail
-  // fast rather than block on an auth/update prompt — even a provided token can
-  // be invalid/expired, in which case gh would otherwise try to prompt.
-  env.GH_PROMPT_DISABLED = '1';
-  env.GH_NO_UPDATE_NOTIFIER = '1';
-  // Job repositories are github.com only: never let an ambient GH_HOST/GH_REPO
-  // redirect lookups, PR creation or attribution to another host/repo (#477).
-  env.GH_HOST = 'github.com';
-  delete env.GH_REPO;
-  if (token) {
-    env.GH_TOKEN = token;
-    return env;
-  }
-  for (const k of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[k];
-  // Fail closed: always point gh at an isolated (empty) config dir so it can
-  // never fall back to the operator's on-disk config/keychain. Set GH_CONFIG_DIR
-  // unconditionally — even if mkdirSync fails, gh reading a missing/empty dir
-  // errors out rather than silently authenticating as the operator, preserving
-  // the "token-less job cannot act as the operator" guarantee.
-  const dir = join(workspaceDir || tmpdir(), '.nano-gh-anon');
-  env.GH_CONFIG_DIR = dir;
-  try {
-    mkdirSync(dir, { recursive: true });
-  } catch {
-    // Directory couldn't be created; GH_CONFIG_DIR still points at it so gh
-    // fails closed rather than using ambient operator credentials.
-  }
-  return env;
-}
-
-// The agent whose authorship we record on the PR. Because commits are now
-// authored under the operator's own identity (so they satisfy CLA/DCO), this
-// comment preserves the provenance that the change was machine-generated.
-const AGENT_ATTRIBUTION_NAME = process.env.NANO_AGENT_NAME || 'nano-agent';
-const ATTRIBUTION_MARKER = '<!-- nano-agent-attribution -->';
-
-// Post a one-time attribution comment on the agent-opened PR, recording that the
-// change was produced by the autonomous agent even though the commits carry the
-// operator's identity. Idempotent via a hidden marker so convergence's repeated
-// rounds don't spam the thread. Gated off with NANO_AGENT_ATTRIBUTION=0. Best
-// effort: never throws; returns a small status object.
-function postAgentAttribution({ workspaceDir, token, number, repo = null, agentName = AGENT_ATTRIBUTION_NAME, deadline = 0 }) {
-  if (!coerceBool(process.env.NANO_AGENT_ATTRIBUTION, true)) return { posted: false, reason: 'disabled' };
-  if (!number) return { posted: false, reason: 'no-pr' };
-  // Bounded by the caller's lease deadline (0 = none): each gh call gets at most
-  // what remains (capped at 30s), and the step is skipped once under 1s is left.
-  const stepTimeout = () => (deadline ? Math.min(30_000, deadline - Date.now()) : 30_000);
-  if (stepTimeout() < 1000) return { posted: false, reason: 'deadline' };
-  const env = ghAuthEnv(token, workspaceDir);
-  const repoArgs = repo ? ['-R', repo] : [];
-  try {
-    // Ask jq for a single boolean ("marker present?") rather than streaming every
-    // comment body back through stdout. On PRs with many/large comments the full
-    // dump can be slow and can exceed spawnSync's output buffer (maxBuffer),
-    // surfacing as existing.error and wedging attribution forever; a lone
-    // true/false keeps output tiny while preserving idempotency.
-    const markerFilter = `any((.comments // [])[].body; contains(${JSON.stringify(ATTRIBUTION_MARKER)}))`;
-    const existing = spawnSync('gh', ['pr', 'view', String(number), ...repoArgs, '--json', 'comments', '--jq', markerFilter],
-      { cwd: workspaceDir, env, encoding: 'utf8', timeout: stepTimeout() });
-    // Idempotency hinges on reliably reading the existing comments: if we cannot
-    // verify whether the marker is already present (transient gh failure — rate
-    // limit, auth glitch, timeout), do NOT post. Posting blind would let repeated
-    // convergence rounds spam duplicate attribution comments. Bail out instead.
-    if (existing.error) {
-      return { posted: false, error: `gh not runnable: ${redactToken(existing.error.message, token).trim().slice(0, 200)}` };
-    }
-    if (existing.status !== 0) {
-      return { posted: false, error: redactToken(existing.stderr || existing.stdout, token).trim().slice(0, 200) || `gh pr view failed (exit ${existing.status ?? 'null'}${existing.signal ? `, signal ${existing.signal}` : ''})` };
-    }
-    if ((existing.stdout || '').trim() === 'true') {
-      return { posted: false, reason: 'exists' };
-    }
-    const body = `${ATTRIBUTION_MARKER}\n`
-      + `🤖 The changes in this PR were produced by **${agentName}**, an autonomous agent. `
-      + `Commits are authored under the operator's own git identity when one is resolvable (the human running the fleet), so they can satisfy CLA/DCO requirements; `
-      + `this note records that the work was generated by the agent.`;
-    if (stepTimeout() < 1000) return { posted: false, reason: 'deadline' };
-    const r = spawnSync('gh', ['pr', 'comment', String(number), ...repoArgs, '--body', body],
-      { cwd: workspaceDir, env, encoding: 'utf8', timeout: stepTimeout() });
-    if (r.error) {
-      return { posted: false, error: `gh not runnable: ${redactToken(r.error.message, token).trim().slice(0, 200)}` };
-    }
-    if (r.status !== 0) {
-      return { posted: false, error: redactToken(r.stderr || r.stdout, token).trim().slice(0, 200) || `gh pr comment failed (exit ${r.status ?? 'null'}${r.signal ? `, signal ${r.signal}` : ''})` };
-    }
-    return { posted: true };
-  } catch (err) {
-    return { posted: false, error: err.message };
-  }
-}
-
-// Decide whether a finished job's throwaway run dir must be PRESERVED for
-// recovery even under the default `--keep-runs=false`. A FAILED push strands the
-// new commits in this clone's object database, so `strandedCommits` is only a
-// usable recovery handle while those objects still exist. Pure + exported so the
-// recovery guarantee is unit-tested without spinning a full worker job (issue
-// #231): the cleanup boundary calls this instead of inlining the predicate.
-function shouldPreserveRunDir(gitResult) {
-  return !!gitResult?.pushFailed;
-}
-
-// #264: WIP checkpoint wiring for one host-provisioned job (see agent-checkpoint.mjs).
-// Returns null when disabled/ineligible/unavailable, else `{ checkpointer,
-// restored, flushTimeoutMs, discard(), close() }`. Never throws — best-effort.
-async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, envelope = null, token = null, secretValues = [], job, jobType, runId, camunda, logger, corr = '', env = process.env, deps = {}, abortSignal = null }) {
-  const cfg = checkpointConfig(env);
-  const prefix = `[${jobType}] job ${job?.jobKey}`;
-  // Cancellation contract: if the runner was already interrupted (lock loss /
-  // stop --force) before we begin, do no git work — the Effect slot may already be
-  // released and the throwaway workspace is about to be reaped.
-  if (abortSignal?.aborted === true) return null;
-  const eligible = checkpointEligibility({ mode: cfg.mode, provisioned, envelope, token });
-  if (!eligible.enabled) {
-    if (provisioned?.workspaceDir) logger.debug?.(`${prefix}: WIP checkpoints off for this job — ${eligible.reason}.`);
-    return null;
-  }
-  const ref = checkpointRef(job?.elementInstanceKey);
-  if (!ref) {
-    if (cfg.mode === 'on') logger.warn?.(`${prefix}: WIP checkpoints enabled but the job has no usable elementInstanceKey — checkpoints off for this job.`);
-    return null;
-  }
-  const {
-    createGitRunner: mkGit = createGitRunner,
-    fetchCheckpoint: fetchCp = fetchCheckpoint,
-    restoreCheckpoint: restoreCp = restoreCheckpoint,
-    deleteCheckpointRef: deleteCp = deleteCheckpointRef,
-    sweep = sweepStaleCheckpoints,
-    sweepAgentWork = sweepStaleAgentWorkBranches,
-    hasOpenPr: openPr = ghHasOpenPr,
-    now = () => Date.now(),
-  } = deps;
-  const log = {
-    warn: (m) => logger.warn?.(`${prefix} (${corr}): ${m}`),
-    debug: (m) => logger.debug?.(`${prefix} (${corr}): ${m}`),
-  };
-  try {
-    const committer = provisioned.committer || {};
-    // #431: when the caller passes `liveEnv`, the runners use THAT object (createGitRunner
-    // spreads it at each spawn) so env added after setup (private C8CTL_DATA_DIR) applies.
-    const gitEnv = Object.assign(liveEnv || {}, {
-      ...(provisioned.gitEnv || process.env),
-      ...(committer.name ? { GIT_AUTHOR_NAME: committer.name, GIT_COMMITTER_NAME: committer.name } : {}),
-      ...(committer.email ? { GIT_AUTHOR_EMAIL: committer.email, GIT_COMMITTER_EMAIL: committer.email } : {}),
-    });
-    // #296 (F9): the checkpoint-path git runner must stay USABLE after the harness
-    // abort. The force-stop RECOVERY path (flush + preserveRecovery, promoting the
-    // durable recovery ref #295) runs only once `result.aborted` is observed — i.e.
-    // AFTER the job's `abortSignal` has already fired. Binding this runner to
-    // `abortSignal` (the round-4 F8 attempt) made `createGitRunner` fail every
-    // recovery command (`[aborted]`), so the abort flush could not push its snapshot
-    // and preserveRecovery could not even observe/create the recovery ref — recovery
-    // was self-defeating. Instead drive it from a DEDICATED recovery-deadline
-    // controller that is NEVER aborted by the harness stop, only when the recovery
-    // budget (FORCE_STOP_RECOVERY_MS) expires. That still delivers F8's goal — an
-    // in-flight push is torn down at the deadline so the chain settles and `close()`
-    // drains inside the supervisor's SIGKILL window — without killing the recovery
-    // before it can write the ref.
-    const recoveryController = new AbortController();
-    const git = mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: recoveryController.signal });
-    // The STARTUP git work (origin lookup, checkpoint fetch, restore) is cancellable:
-    // if the runner is interrupted (lock loss / stop --force) mid-setup, the in-flight
-    // git child is killed and later ops fail fast, so setup unwinds instead of holding
-    // a released Effect slot until a git timeout. The checkpointer keeps the UNBOUND
-    // `git` runner above so its abort-flush can still push a final snapshot.
-    const startupGit = mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: abortSignal || undefined });
-    // Captured now: the ref is deleted only after the engine acks completion, by
-    // which time the workspace (and its askpass helper) has been reaped.
-    const originUrl = ((await startupGit(['remote', 'get-url', 'origin'])).stdout || '').trim();
-
-    // Bound every checkpoint-path SDK call: a timed-out call rejects; a late settle is
-    // swallowed so it can never surface as an unhandled rejection. Hoisted here (ahead
-    // of the GC block, which reuses them) so the #295 ambiguity guard below is bounded.
-    const CP_SDK_TIMEOUT_MS = cfg.sdkTimeoutMs;
-    const withDeadline = (p, ms, label, signal = null) => {
-      let timer;
-      let onAbort = null;
-      // #296 (review): a bare Promise.race REJECTS on timeout but leaves the SDK
-      // mutation in flight — a timed-out `resumeFromCheckpoint` write could then
-      // complete AFTER a retry already wrote a newer pointer and overwrite it with
-      // the stale ref. The SDK returns a CancelablePromise (toCancelable): cancel it
-      // on timeout so the underlying fetch is aborted and the late settle can never
-      // land. `p.cancel?.()` is a no-op for a plain (non-cancelable) promise, and a
-      // cancelled SDK call rejects with CancelSdkError, which the `.catch(() => {})`
-      // below swallows.
-      // #296 (review r4245146247): the SAME stale-write hazard applies to the job's
-      // ABORT (lease loss), not just the per-call timeout. An optional `signal` lets a
-      // setup-path side-effect write be cancelled the instant the job loses its lease,
-      // so a write left pending after a replacement activation published a newer
-      // pointer is torn down and its late settle can never overwrite that newer value.
-      const race = new Promise((_r, reject) => {
-        timer = setTimeout(() => { try { p?.cancel?.(); } catch { /* best effort */ } reject(new Error(`${label} timed out after ${ms}ms`)); }, ms);
-        timer?.unref?.();
-        if (signal) {
-          if (signal.aborted === true) { try { p?.cancel?.(); } catch { /* best effort */ } reject(new Error(`${label} aborted`)); return; }
-          onAbort = () => { try { p?.cancel?.(); } catch { /* best effort */ } reject(new Error(`${label} aborted`)); };
-          signal.addEventListener('abort', onAbort, { once: true });
-        }
-      });
-      Promise.resolve(p).catch(() => {});
-      const cleanup = () => { clearTimeout(timer); if (signal && onAbort) { try { signal.removeEventListener('abort', onAbort); } catch { /* best effort */ } } };
-      return Promise.race([Promise.resolve(p).finally(cleanup), race]);
-    };
-
-    let prior = null;
-    let restored = null;
-    let startupFetchFailed = false;
-    try {
-      prior = await fetchCp({ git: startupGit, ref });
-    } catch (err) {
-      startupFetchFailed = true;
-      log.warn(`could not fetch WIP checkpoint ${ref} — ${oneLineLog(err?.message || err)}; starting without it.`);
-    }
-    // #295: nothing at this run's deterministic ref, but a human may have answered an
-    // SLA escalation and re-entered the task as a NEW element instance. The predecessor
-    // recorded its ref in a process-scoped `resumeFromCheckpoint` variable (survives
-    // re-entry); adopt it under THIS run's key so the restore/ownership/discard paths
-    // below operate unchanged and no GC can reclaim it between activations.
-    if (!prior && !startupFetchFailed) {
-      // Correlate the shared process-scoped slot to THIS task. Copilot review on #296
-      // (r4244212483): a SELF-RECORDED (object) predecessor is correlated only by the
-      // STATIC elementId, which is NOT unique under parallel multi-instance of one
-      // agent-task element (N occurrences share the elementId AND the one process-scoped
-      // resume slot). Counting ACTIVE occurrences cannot establish occurrence identity
-      // (index lag can hide a live sibling; a terminal sibling drops out of the ACTIVE
-      // result yet may have been the slot's last writer), so NO engine query makes a
-      // self-record adoption provably safe. We therefore adopt ONLY an EXPLICIT,
-      // occurrence-authoritative ref — a bare STRING the process delivers naming THIS
-      // occurrence's exact predecessor (nano-workforce#891, option 2). A self-recorded
-      // object is NEVER auto-adopted (fail closed to a clean start); until #891 delivers
-      // the explicit ref, a resume is transcript-only rather than risking a sibling's
-      // state. `predecessorCheckpointRef` still parses/locates the candidate ref; the
-      // explicit check below is what authorizes adopting it.
-      const predRef = predecessorCheckpointRef(job?.variables, ref, job?.elementId ?? null);
-      if (predRef) {
-        const adoptAllowed = resumeRefIsExplicit(job?.variables);
-        if (!adoptAllowed) {
-          log.warn(`not adopting predecessor WIP checkpoint ${predRef} — it is an elementId-correlated self-record, which cannot be proven to name THIS occurrence (parallel multi-instance of one agent-task element shares the elementId and the process-scoped resume slot); starting clean. Resume is transcript-only until the process delivers an explicit occurrence-authoritative ref (nano-workforce#891).`);
-        }
-        let predCp = null;
-        if (adoptAllowed) {
-          try { predCp = await fetchCp({ git: startupGit, ref: predRef }); } catch (err) { log.debug(`could not fetch predecessor WIP checkpoint ${predRef} — ${oneLineLog(err?.message || err)}.`); }
-        }
-        if (predCp?.sha) {
-          // #296 (review): after ANY adoption the process-scoped slot still names the
-          // stale PREDECESSOR ref. If this resumed activation then succeeds WITHOUT
-          // taking another checkpoint (a short run before the safety timer), its adopted
-          // WIP ref is deleted on ack while the slot keeps pointing at the predecessor —
-          // a later activation would re-restore that old snapshot. Advance the slot to
-          // THIS run's key (with the sha we actually adopted) so the pointer tracks the
-          // current owner. Factored into one helper so EVERY adoption branch advances it
-          // (the create-only win AND the lost-race re-read, whose race winner's own
-          // best-effort advance may have failed — this makes the advance idempotent
-          // across the race rather than reliant on the winner). Best-effort; a failure
-          // never blocks setup.
-          const advanceResumePointer = async (adoptedSha) => {
-            if (!adoptedSha || typeof camunda?.createElementInstanceVariables !== 'function' || !job?.processInstanceKey) return;
-            // #296 (review r4245146247): recheck the job signal before this process-scoped
-            // side effect. The startup git work above (fetch/push) may have straddled a
-            // lease loss; once aborted, a replacement activation owns this pointer slot and
-            // may already have published a newer value, so writing our (now stale) ref here
-            // would overwrite it. Skip when aborted, and bind the SDK call to abortSignal so
-            // a lease loss DURING the write cancels it before its late settle can land.
-            if (abortSignal?.aborted === true) return;
-            try {
-              await withDeadline(camunda.createElementInstanceVariables({
-                elementInstanceKey: String(job.processInstanceKey),
-                variables: { resumeFromCheckpoint: { ref, sha: adoptedSha, elementInstanceKey: String(job.elementInstanceKey ?? ''), elementId: job.elementId ?? null, branch: provisioned.workingBranch || null, at: Date.now(), adoptedFrom: predRef } },
-                local: true,
-              }), CP_SDK_TIMEOUT_MS, 'createElementInstanceVariables', abortSignal || undefined);
-            } catch (err) { log.debug(`could not advance the resumeFromCheckpoint pointer to ${ref} — ${oneLineLog(err?.message || err)}.`); }
-          };
-          // Create-only adoption (default expectSha=''): only write our key while it
-          // is ABSENT, so a concurrent same-key retry that already adopted + advanced
-          // the ref is never clobbered (Copilot review on #296).
-          const copied = await pushNamedRef({ git: startupGit, ref, sha: predCp.sha });
-          if (copied?.ok) {
-            try { prior = await fetchCp({ git: startupGit, ref }); } catch { prior = { ...predCp, ref }; }
-            if (!prior) prior = { ...predCp, ref };
-            logger.info?.(`${prefix} (${corr}): adopted predecessor WIP checkpoint ${predRef}@${predCp.sha.slice(0, 12)} under this run's key ${ref} (SLA-escalation resume); restoring it below.`);
-            await advanceResumePointer(predCp.sha);
-          } else if (copied?.staleLease) {
-            // A concurrent activation populated this key first — adopt what IS there
-            // rather than force over it; the ref now holds the race winner's state.
-            try { prior = await fetchCp({ git: startupGit, ref }); } catch { prior = null; }
-            if (prior) {
-              logger.info?.(`${prefix} (${corr}): a concurrent activation already populated ${ref}; adopting its checkpoint ${prior.sha ? '@' + String(prior.sha).slice(0, 12) : ''} (SLA-escalation resume); restoring it below.`);
-              // Advance the pointer to the re-read sha too: the race winner's own
-              // best-effort advance may have failed, which would leave the slot naming
-              // the bare predecessor and risk a later re-adoption of stale work.
-              await advanceResumePointer(prior.sha);
-            } else {
-              log.warn(`found predecessor WIP checkpoint ${predRef}@${predCp.sha.slice(0, 12)} but ${ref} was concurrently moved and could not be re-read — the predecessor ref is retained for explicit recovery.`);
-            }
-          } else {
-            log.warn(`found predecessor WIP checkpoint ${predRef}@${predCp.sha.slice(0, 12)} but could not copy it to ${ref} — ${copied?.error || 'unknown'}; the predecessor ref is retained for explicit recovery.`);
-          }
-        }
-      }
-    }
-    if (prior) {
-      const r = await restoreCp({ git: startupGit, checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '' });
-      if (r?.restored) {
-        restored = r;
-        logger.info?.(`${prefix} (${corr}): restored WIP checkpoint ${ref}@${prior.sha.slice(0, 12)} (${r.mode}${r.commitsRecovered ? ', local commits recovered' : ''}) as uncommitted changes.`);
-      } else {
-        const rb = r?.rollbackFailed
-          ? ' — WARNING: the workspace could NOT be rolled back to its pristine state and may hold partially-recovered content'
-          : '';
-        log.warn(`found WIP checkpoint ${ref}@${prior.sha.slice(0, 12)} but did not restore it — ${r?.reason || 'unknown'}${rb}; the ref is RETAINED (not overwritten) for this activation, so its content can still be recovered explicitly.`);
-      }
-    }
-    // Cancellation recheck: after the startup git work, bail before starting the
-    // background GC or the checkpointer if the runner was interrupted — a released
-    // slot must not leave a GC sweep or a live checkpointer overlapping the next
-    // activation on a workspace that is about to be reaped.
-    if (abortSignal?.aborted === true) {
-      log.debug('setup interrupted after restore — not starting GC/checkpointer for this (yielded) job.');
-      return null;
-    }
-    // The ref held a prior checkpoint we could NOT lay into the workspace (restore
-    // skipped): its content lives ONLY on the ref, so discarding it on ack would be
-    // the same data loss as discarding uncommitted content. Keep the ref in that case.
-    const priorNotRestored = Boolean(prior) && !restored;
-
-    // Orphan GC for this remote, throttled per worker process, in the background.
-    let gc = Promise.resolve();
-    // #296: the GC sweep's abort controller, hoisted so the force-stop recovery
-    // DEADLINE (abortRecovery) can tear the (up to 120s) sweep down too — otherwise
-    // the single shared force-stop budget would bound only the recovery git, and a
-    // still-running GC could hold close()'s drain past the supervisor's SIGKILL window.
-    let gcAbort = null;
-    const gcKey = provisioned.remote || provisioned.workspaceDir;
-    // A single overall bound on the whole GC sweep. Individual ops are already
-    // bounded (each terminal lookup CP_SDK_TIMEOUT_MS, each git op cfg.gitTimeoutMs),
-    // but a sweep chains up to maxLookups + maxDeletes of them, so a slow/unreachable
-    // remote could otherwise hold `close()`/`discard()` (awaited in job cleanup /
-    // force-stop) for many minutes and starve worker capacity. Cap the total; on the
-    // deadline we ABORT the sweep's cancellable git (below) and still AWAIT it to fully
-    // settle — never abandon it to run git against a workspace the job is about to
-    // reap. Any refs it did not reach are reclaimed on a future hourly sweep (thread
-    // 4099558206 / 4099762442).
-    const GC_OVERALL_TIMEOUT_MS = 120000;
-    if (shouldSweep(gcKey, { everyMs: cfg.gcEveryMs, now: now(), registry: deps.sweepRegistry })) {
-      // #295: a nano-managed ref (WIP or durable recovery) is an orphan only when its
-      // element is terminal AND its PROCESS instance is finished too. An element
-      // cancelled by an SLA boundary timer, inside a process that is still active (human
-      // escalation pending), must NOT be reclaimed — the TTL is the final backstop.
-      // `makeOrphanProbe` encodes that; it degrades to the legacy element-only check when
-      // the host SDK exposes no `getProcessInstance`. The sweep applies this to BOTH the
-      // `refs/nano/wip/*` and `refs/nano/recovered/*` namespaces so recovery refs cannot
-      // grow without bound once their escalation is resolved.
-      const isTerminal = makeOrphanProbe({
-        getElementInstance: typeof camunda?.getElementInstance === 'function'
-          ? (key) => withDeadline(
-              camunda.getElementInstance({ elementInstanceKey: key }, { consistency: { waitUpToMs: 0 } }),
-              CP_SDK_TIMEOUT_MS, 'getElementInstance')
-          : undefined,
-        getProcessInstance: typeof camunda?.getProcessInstance === 'function'
-          ? (pik) => withDeadline(
-              camunda.getProcessInstance({ processInstanceKey: String(pik) }, { consistency: { waitUpToMs: 0 } }),
-              CP_SDK_TIMEOUT_MS, 'getProcessInstance')
-          : null,
-      });
-      // Run the sweep in an ISOLATED throwaway scratch repo (its own `.git`), NEVER the
-      // job workspace. The sweep fetches remote WIP refs, writes local throwaway refs and
-      // push-deletes stale ones, while the workspace is concurrently driven by the harness
-      // and later by `finalizeGit` (which fetches the base and reads FETCH_HEAD). Sharing
-      // one `.git` risks ref-lock contention and FETCH_HEAD being clobbered between the
-      // finalizer's fetch and read. A scratch repo with only `origin` configured fully
-      // decouples them; its dir is reaped when the sweep settles. On the overall deadline
-      // we abort the sweep's cancellable git so the promise unwinds instead of hanging.
-      const sweepAbort = new AbortController();
-      gcAbort = sweepAbort;
-      let sweepDir = null;
-      try {
-        if (!originUrl) throw new Error('workspace had no origin URL');
-        sweepDir = mkdtempSync(join(tmpdir(), 'nano-wip-gc-'));
-        const sweepEnv = { ...(provisioned.gitEnv || process.env), GIT_TERMINAL_PROMPT: '0' };
-        delete sweepEnv.GIT_ASKPASS;
-        delete sweepEnv.GIT_TOKEN;
-        const askpass = token ? writeAskpass(sweepDir, token) : null;
-        if (askpass) { sweepEnv.GIT_ASKPASS = askpass; sweepEnv.GIT_TOKEN = token; }
-        const sweepGit = mkGit({ cwd: sweepDir, env: sweepEnv, timeoutMs: cfg.gitTimeoutMs, signal: sweepAbort.signal });
-        const init = await sweepGit(['init', '--quiet', '.']);
-        if (init.status !== 0) throw new Error(`git init failed: ${oneLineLog(init.stderr || init.stdout || '')}`);
-        // Configure origin through the protected `.git/config` (0700 tmpdir) rather than
-        // argv, so any userinfo embedded in `originUrl` never lands on `git`'s argv/`ps`.
-        const escUrl = originUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-        appendFileSync(join(sweepDir, '.git', 'config'), `[remote "origin"]\n\turl = "${escUrl}"\n`);
-        const deadlineTimer = setTimeout(() => sweepAbort.abort(), GC_OVERALL_TIMEOUT_MS);
-        deadlineTimer.unref?.();
-        // `gc` is tied to the sweep's ACTUAL completion (not a race that abandons it),
-        // so `close()`/`discard()` — which await `gc` — never reap the scratch repo while
-        // the sweep's git is still live. The deadline only bounds it by aborting the git.
-        gc = Promise.resolve(sweep({ git: sweepGit, ownRef: ref, ttlMs: cfg.ttlMs, graceMs: cfg.gcGraceMs, isTerminal, now, signal: sweepAbort.signal }))
-          .then((r) => {
-            if (r?.deleted?.length) logger.info?.(`${prefix} (${corr}): reclaimed ${r.deleted.length} orphaned checkpoint ref(s): ${r.deleted.map((d) => `${d.ref}@${String(d.sha || '') || '?'} [${d.why}]`).join(', ')}.`);
-            else if (sweepAbort.signal.aborted) log.debug(`checkpoint GC bounded at ${GC_OVERALL_TIMEOUT_MS}ms — aborted its in-flight git and drained; leftover refs reclaimed on a later sweep.`);
-            else if (r?.error) log.debug(`checkpoint GC skipped — ${redactToken(oneLineLog(r.error), token)}.`);
-          }, (err) => log.debug(`checkpoint GC threw — ${redactToken(oneLineLog(err?.message || err), token)}.`))
-          // Reclaim orphaned `nano/agent-work/*` fallback branches in the SAME scratch repo, sharing
-          // the deadline/abort (issue #231). Chained (not raced) so `close()`/`discard()` await
-          // both sweeps before the scratch dir is reaped. Never loses work: open-PR heads are kept,
-          // contained tips are deleted, unmerged tips are archived first. Failures stay debug-level.
-          .then(() => sweepAgentWork({
-            git: sweepGit, ttlMs: cfg.ttlMs, archiveTtlMs: cfg.agentWorkArchiveTtlMs, now, signal: sweepAbort.signal,
-            // gh resolves the repo from the scratch repo's `origin`. Unknown (null) => branch kept.
-            hasOpenPr: (branch) => openPr({ cwd: sweepDir, token, branch, provider: envelope?.repository?.provider || 'github', signal: sweepAbort.signal }),
-          }))
-          .then((r) => {
-            if (r?.deleted?.length) logger.info?.(`${prefix} (${corr}): reclaimed ${r.deleted.length} orphaned agent-work branch(es): ${r.deleted.map((d) => `${d.ref} [${d.why}]`).join(', ')}.`);
-            if (r?.purged?.length) logger.info?.(`${prefix} (${corr}): purged ${r.purged.length} expired agent-work archive ref(s): ${r.purged.map((d) => d.ref).join(', ')}.`);
-            if (r?.kept?.length) log.debug(`agent-work branch GC kept ${r.kept.length} stale branch(es): ${r.kept.map((k) => `${k.ref} [${k.why}]`).join(', ')}.`);
-            if (r?.deleted?.length || r?.purged?.length) return;
-            if (sweepAbort.signal.aborted) log.debug(`agent-work branch GC bounded at ${GC_OVERALL_TIMEOUT_MS}ms — aborted its in-flight git and drained; leftover branches reclaimed on a later sweep.`);
-            else if (r?.error) log.debug(`agent-work branch GC skipped — ${redactToken(oneLineLog(r.error), token)}.`);
-          }, (err) => log.debug(`agent-work branch GC threw — ${redactToken(oneLineLog(err?.message || err), token)}.`))
-          .finally(() => { clearTimeout(deadlineTimer); if (sweepDir) { try { rmSync(sweepDir, { recursive: true, force: true }); } catch { /* best effort */ } } });
-      } catch (err) {
-        if (sweepDir) { try { rmSync(sweepDir, { recursive: true, force: true }); } catch { /* best effort */ } }
-        log.debug(`WIP checkpoint GC not started — ${redactToken(oneLineLog(err?.message || err), token)}.`);
-      }
-    }
-
-    const branch = provisioned.workingBranch || null;
-    // The SHA this run currently owns on the ref: the checkpoint we restored to
-    // begin with, then each checkpoint we successfully push. `discard()` leases its
-    // delete against it so a stale activation cannot delete a newer owner's WIP.
-    let ownedSha = prior?.sha || '';
-    let varWarned = false;
-    let resumeVarWarned = false;
-    // #296 (review): the in-flight ABORT-path metadata write (`setVar` fired
-    // fire-and-forget on a force-stop flush, below). The force-stop recovery path
-    // later writes the durable recovery ref to the SAME process-scoped
-    // `resumeFromCheckpoint` slot. If this earlier WIP write is still in flight and
-    // lands AFTER the recovery-pointer write, it overwrites the recovery pointer with
-    // a stale WIP ref — and once the WIP TTL expires, auto-resume can no longer
-    // discover the still-existing recovery ref. Track the promise so the recovery
-    // path can AWAIT it (bounded) before writing the recovery pointer, guaranteeing
-    // the recovery write lands last. The WIP write still lands on its own when
-    // promotion fails (the fallback is retained); we only serialize the ordering.
-    let abortMetaWrite = null;
-    const setVar = typeof camunda?.createElementInstanceVariables === 'function' && job?.elementInstanceKey
-      ? (res, signal = null) => {
-        // #296 (review r4245278256): bind these shared process-scoped writes to the
-        // job abort signal for NON-`abort` checkpoints (periodic/`failed`). A periodic
-        // or failed checkpoint can be AWAITING this mutation (`await setVar(res).promise`
-        // below) when heartbeat lease loss interrupts the raw runner and releases the
-        // slot; a replacement activation may then publish a newer `resumeFromCheckpoint`
-        // pointer before this stale call completes and overwrites it — and the later
-        // post-flush signal recheck cannot undo a write that already landed. Passing
-        // `abortSignal` makes `withDeadline` cancel the in-flight SDK call the instant
-        // the lease is lost, so the stale write is torn down and can never land late.
-        // The `abort`-reason path deliberately passes NO signal: that write is owned by
-        // the dedicated `settleAbortMetaWrite` flow (recovery-deadline governed), which
-        // must still fire AFTER the job abort during the force-stop recovery window.
-        // #296: run the element-scope and process-scope writes CONCURRENTLY, not
-        // sequentially. Each carries its own CP_SDK_TIMEOUT_MS deadline, so a
-        // sequential pair could stall for 2× the timeout (20s) — enough to exhaust
-        // the whole FORCE_STOP_RECOVERY_MS budget during a force-stop flush and
-        // starve the recovery git promotion. Racing them caps the worst case at a
-        // single timeout, and each has an independent try/catch so one failing (or
-        // being absent, e.g. no processInstanceKey) never blocks the other.
-        // #296 (review, r4244281967): RETAIN the underlying CancelablePromise(s) so
-        // the abort path can CANCEL them when the recovery deadline fires — not just
-        // stop awaiting. Otherwise a fire-and-forget abort write whose own SDK timeout
-        // outlasts the recovery window stays in flight after the worker yields and can
-        // land LATE over a newer activation's `resumeFromCheckpoint`. The SDK returns a
-        // CancelablePromise (toCancelable); `.cancel?.()` is a no-op for a plain promise
-        // (the test stubs), so capturing the raw return is enough.
-        const rawWrites = [
-          camunda.createElementInstanceVariables({
-            elementInstanceKey: String(job.elementInstanceKey),
-            variables: { agentCheckpoint: { ref, sha: res.sha, head: res.head, at: res.at, reason: res.reason, branch } },
-            local: true,
-          }),
-        ];
-        const writes = [
-          withDeadline(rawWrites[0], CP_SDK_TIMEOUT_MS, 'createElementInstanceVariables', signal || undefined).catch((err) => {
-            if (!varWarned) { varWarned = true; log.warn(`could not set the agentCheckpoint variable — ${oneLineLog(err?.message || err)}; checkpoints still pushed to ${ref}.`); }
-          }),
-        ];
-        // #295: also record the ref at the PROCESS instance scope (local on the root
-        // scope key = the process instance key). Unlike the local `agentCheckpoint`
-        // above, this survives the element re-entry an SLA escalation triggers, so a
-        // resumed run (a NEW element instance) can find and adopt its predecessor's
-        // checkpoint via `resumeFromCheckpoint`. Best-effort and independent of the
-        // local write; a failure never blocks the push.
-        if (job?.processInstanceKey) {
-          const rawProcess = camunda.createElementInstanceVariables({
-            elementInstanceKey: String(job.processInstanceKey),
-            variables: { resumeFromCheckpoint: { ref, sha: res.sha, elementInstanceKey: String(job.elementInstanceKey ?? ''), elementId: job.elementId ?? null, branch, at: res.at } },
-            local: true,
-          });
-          rawWrites.push(rawProcess);
-          writes.push(withDeadline(rawProcess, CP_SDK_TIMEOUT_MS, 'createElementInstanceVariables', signal || undefined).catch((err) => {
-            if (!resumeVarWarned) { resumeVarWarned = true; log.warn(`could not set the resumeFromCheckpoint variable — ${oneLineLog(err?.message || err)}; a resumed run may not auto-find ${ref}.`); }
-          }));
-        }
-        const promise = Promise.all(writes);
-        // Cancel every in-flight underlying write (best-effort; no-op for plain
-        // promises). Used by the abort path when the recovery deadline fires.
-        const cancel = () => { for (const w of rawWrites) { try { w?.cancel?.(); } catch { /* best effort */ } } };
-        return { promise, cancel };
-      }
-      : null;
-
-    const checkpoint = createWorkspaceCheckpoint({
-      git,
-      ref,
-      baseSha: provisioned.startSha || '',
-      // The RAW base ref this run was provisioned against — recorded UNSANITIZED so a
-      // later restore can prove two per-run fallbacks share a base without relying on
-      // the ambiguous sanitized branch segment (see CHECKPOINT_BASEREF_TRAILER).
-      baseRefName: provisioned.baseBranch || '',
-      runId: String(runId || ''),
-      // When a prior snapshot EXISTED but could NOT be restored (branch-mismatch /
-      // detached refusal, or a diverged patch that did not apply), its content lives
-      // ONLY on the ref. Do NOT hand this run ownership of it: with `expectSha`/
-      // `priorRunId` set, the first checkpoint would `--force-with-lease` over the
-      // ref and destroy the only copy of that un-restored snapshot. Withholding
-      // ownership makes the first push a create-only that the existing ref rejects,
-      // so checkpointing disables for this activation and the old ref is left intact
-      // for explicit recovery (matching `priorNotRestored` retaining it on discard).
-      expectSha: priorNotRestored ? '' : (prior?.sha || ''),
-      priorRunId: priorNotRestored ? '' : (prior?.runId || ''),
-      startupFetchFailed,
-      maxFileBytes: cfg.maxFileBytes,
-      // Include any credential embedded in the origin URL's userinfo: provisioning
-      // preserves author-supplied userinfo (authUrl), and for such credential-bearing
-      // URLs `token` is null, so the URL password would otherwise be absent from the
-      // scan set and a changed file echoing it could enter the readable WIP ref.
-      secretValues: normalizeSecretValues([...(secretValues || []), token, ...credentialsFromUrl(originUrl)]),
-      message: `nano: WIP checkpoint for job ${job.jobKey}`,
-    });
-    const checkpointer = createCheckpointer({
-      checkpoint,
-      minIntervalMs: cfg.minIntervalMs,
-      intervalMs: cfg.intervalMs,
-      logger: log,
-      onCheckpoint: async (res) => {
-        ownedSha = res.sha;
-        log.debug(`WIP checkpoint ${ref}@${res.sha.slice(0, 12)} pushed (${res.reason})${res.excluded?.length ? `; excluded ${res.excluded.map((e) => `${e.path} [${e.why}]`).join(', ')}` : ''}.`);
-        if (!setVar) return;
-        // #296: `ownedSha` (above) is the only state preserveRecovery() needs from
-        // this callback, and it is already set. Only a FORCE-STOP (`abort`) flush
-        // fires the metadata writes off the serialized flush/promote chain: that path
-        // is bounded by FORCE_STOP_RECOVERY_MS and the worker returns early (no
-        // settle), so awaiting a hung engine there could burn the whole recovery
-        // budget before the recovery git promotion runs — and the durable recovery
-        // ref, not these vars, is the durable artifact of a force-stopped run.
-        // A `failed` flush is DIFFERENT: the job settles (settleJob.fail) right after
-        // the flush returns, and a retry/reactivation can read variables before a
-        // fire-and-forget `resumeFromCheckpoint` write is durable — worse, a delayed
-        // process-scoped write could overwrite a NEWER activation's pointer. So the
-        // failed path (and every normal checkpoint) AWAITS the write before
-        // settlement, keeping the predecessor pointer durable before the job settles.
-        // #296 (review r4245278256): and it passes `abortSignal`, so if heartbeat lease
-        // loss fires DURING this awaited write the in-flight SDK call is cancelled — a
-        // replacement activation then owns the slot and this run's now-stale pointer can
-        // never land late over its newer value.
-        // #296 (review): on the abort path, CAPTURE the fire-and-forget write (promise +
-        // cancel) so the force-stop recovery path can await it before writing the
-        // recovery pointer to the same slot — otherwise a slow WIP write lands after and
-        // clobbers the recovery ref. `.promise.catch(() => {})` keeps it fire-and-forget
-        // for the flush; the settled/rejected result is irrelevant to the caller. The
-        // retained `cancel` lets settleAbortMetaWrite tear down the in-flight SDK call
-        // when the recovery deadline fires (r4244281967), so it can never land late. This
-        // path deliberately passes NO abortSignal to setVar: the abort write is owned by
-        // settleAbortMetaWrite's recovery-deadline flow and must outlive the job abort.
-        if (res.reason === 'abort') { const w = setVar(res); abortMetaWrite = { promise: w.promise.catch(() => {}), cancel: w.cancel }; return; }
-        await setVar(res, abortSignal || undefined).promise;
-      },
-    });
-    return {
-      ref,
-      mode: cfg.mode,
-      checkpointer,
-      restored,
-      priorNotRestored,
-      flushTimeoutMs: cfg.flushTimeoutMs,
-      // #296 (review): the git SIGKILL grace window, surfaced so the force-stop path
-      // can reserve a real drain window for close() instead of the 1ms an expired
-      // shared deadline would otherwise hand it (see the force-stop block).
-      gitKillGraceMs: cfg.gitKillGraceMs,
-      // #296 (F9): abort the recovery-deadline controller — tears down an in-flight
-      // checkpoint/recovery git push so `stop()`/`close()` settle promptly. Driven by
-      // the force-stop path once the recovery budget expires (NOT by the job's
-      // abortSignal, which fires BEFORE recovery runs and would fail every recovery
-      // command). Also aborts the background GC sweep so the ONE shared force-stop
-      // deadline bounds recovery AND cleanup together — otherwise a still-running
-      // (up to 120s) sweep could hold close()'s drain past the supervisor's SIGKILL
-      // window even after recovery settled. Idempotent / best-effort; a no-op once
-      // already aborted.
-      abortRecovery() {
-        try { recoveryController.abort(); } catch { /* best effort */ }
-        try { gcAbort?.abort(); } catch { /* best effort */ }
-      },
-      // Adopt a credential the job ROTATED after this checkpointer was created —
-      // e.g. finalizeGit's push auth-failure recovery re-read a fresh gh token
-      // (its `rotatedToken`). The post-ack ref deletion (`discardAfterAck`) rebuilds
-      // its own askpass purely from `token`, so re-binding `token` here is enough
-      // to make the cleanup push authenticate with the live credential instead of
-      // the one the remote already rejected — otherwise the WIP ref lingers until a
-      // later GC (Copilot review on #293). Ignored when the token is unchanged or
-      // falsy; the live checkpointer has already stopped by the time this is called.
-      updateCredential(nextToken) {
-        if (nextToken && nextToken !== token) token = nextToken;
-      },
-      // #296 (review): await the in-flight ABORT-path metadata write (the WIP
-      // `resumeFromCheckpoint` write fired fire-and-forget on a force-stop flush),
-      // bounded, so the force-stop recovery path can guarantee ITS recovery-pointer
-      // write to the same slot lands LAST (a slow WIP write must not overwrite the
-      // durable recovery ref). Best-effort, never throws; resolves immediately when
-      // no abort write is in flight. The caller bounds the wait inside the shared
-      // force-stop budget, so a hung engine cannot stall the force-stop exit.
-      // #296 (review, r4244116341): accept the recovery-deadline `signal` so this SDK
-      // await is cancelled by the SAME deadline that tears down the recovery git — the
-      // recover chain must SETTLE (not dangle) when the budget expires, so a stale
-      // continuation can never write the old recovery pointer over a reactivated
-      // worker's newer one.
-      // #296 (review, r4244281967): stopping the AWAIT is not enough — the underlying
-      // `createElementInstanceVariables` mutation would otherwise stay in flight past
-      // the deadline and could land LATE over a newer activation's `resumeFromCheckpoint`.
-      // So when `signal` aborts we also CANCEL the retained CancelablePromise(s)
-      // (`abortMetaWrite.cancel()`), aborting the fetch so the late settle can never land.
-      async settleAbortMetaWrite(signal = null) {
-        const w = abortMetaWrite;
-        if (!w) return;
-        if (signal?.aborted) { try { w.cancel?.(); } catch { /* best effort */ } return; }
-        if (!signal) { try { await w.promise; } catch { /* best effort */ } return; }
-        let onAbort = null;
-        try {
-          await Promise.race([
-            w.promise.catch(() => {}),
-            new Promise((res) => { onAbort = () => { try { w.cancel?.(); } catch { /* best effort */ } res(); }; signal.addEventListener('abort', onAbort, { once: true }); }),
-          ]);
-        } catch { /* best effort */ } finally { if (onAbort) signal.removeEventListener('abort', onAbort); }
-      },
-      // #295: promote the latest snapshot to a durable recovery ref on an SLA
-      // cancellation or a force-stop. `refs/nano/recovered/<elementInstanceKey>`
-      // lives OUTSIDE the `refs/nano/wip/*` namespace, so it survives the
-      // per-checkpoint WIP cleanup (`discardAfterAck`, which only deletes WIP refs)
-      // and workspace reaping — long enough for the human escalation to be answered
-      // and the work recovered. It is NOT exempt from the orphan GC, though: the
-      // sweep reclaims it under the same process-terminal / 7d-TTL policy as a WIP
-      // ref (#296), sparing it only while its process is still ACTIVE. Returns
-      // `{ ref, sha }` (surfaced in the job outcome) or
-      // null when there is nothing durable to preserve / the push failed. Best-effort;
-      // never throws. The live WIP ref is kept too (this is an additional durable copy).
-      async preserveRecovery(reason = 'recovery') {
-        // Copilot review on #295: the caller invokes this right after a BOUNDED
-        // `flush()`, which can RETURN while its forced checkpoint is still in flight
-        // — and `ownedSha` is only updated later, by `onCheckpoint`, once that
-        // checkpoint's push resolves. Reading `ownedSha` immediately could therefore
-        // see `null`/the pre-flush SHA and promote an older snapshot (or nothing).
-        // DRAIN the checkpoint chain first (`stop()` resolves once the in-flight
-        // chain settles, letting `onCheckpoint` record the latest SHA) so the SHA
-        // selected below is the newest snapshot this run actually pushed. This
-        // mirrors the success path, which already `stop()`s before finalizeGit.
-        try { await checkpointer.stop(); } catch { /* best effort — fall through to the last recorded ownedSha */ }
-        if (!ownedSha) return null;
-        const recRef = recoveredCheckpointRef(job?.elementInstanceKey);
-        if (!recRef) return null;
-        try {
-          // Fence the recovery promotion against the sha we OBSERVE on the ref now,
-          // so a slower/stale activation that observed an older/absent value loses
-          // the lease once a newer run moved it, instead of blind-forcing over
-          // whatever is current (Copilot review on #296).
-          const prevRecSha = await observeRemoteRefSha({ git, ref: recRef });
-          // #296 (F7/F10): a bare CAS against the just-observed value is NOT ownership
-          // — a superseded activation can observe the newer run's `shaB` here and
-          // still overwrite it with its older `ownedShaA`. Mirror the WIP path's
-          // `Nano-Checkpoint-Run` ownership check: only overwrite an EXISTING recovery
-          // ref when it is POSITIVELY identified as either ours (a re-preservation by
-          // this same run) or the run we explicitly superseded (`prior?.runId`). An
-          // absent ref is a create-only write. FAIL CLOSED: if the owner cannot be
-          // positively identified — the ownership fetch THREW/failed, or the ref
-          // carries no `runId` trailer — refuse the overwrite rather than fall through
-          // to the CAS, so a transient read failure can never let a stale activation
-          // clobber a newer (or unknown) run's recovery point (F10). The WIP ref +
-          // TTL remain the fallback in every refused case.
-          if (prevRecSha) {
-            let ownerRunId = '';
-            let ownerKnown = false;
-            try { ownerRunId = (await fetchCheckpoint({ git, ref: recRef }))?.runId || ''; ownerKnown = true; } catch { ownerKnown = false; }
-            const myRun = String(runId || '');
-            const supersededRun = String(prior?.runId || '');
-            const mine = ownerKnown && ownerRunId && (ownerRunId === myRun || (supersededRun && ownerRunId === supersededRun));
-            if (!mine) {
-              const who = !ownerKnown ? 'could not be read (transient)' : (ownerRunId ? `owned by another run (${ownerRunId})` : 'carries no run identity');
-              log.warn(`recovery checkpoint ${recRef} ${who} — refusing to overwrite it; the WIP ref ${ref} is still retained for recovery.`);
-              return null;
-            }
-          }
-          const r = await pushNamedRef({ git, ref: recRef, sha: ownedSha, expectSha: prevRecSha });
-          if (r?.ok) {
-            logger.info?.(`${prefix} (${corr}): preserved a durable recovery checkpoint ${recRef}@${ownedSha.slice(0, 12)} (${reason}) — it survives the per-checkpoint WIP cleanup and workspace reaping (the orphan GC spares it while its process stays active, up to the ${Math.round(cfg.ttlMs / 86400000)}d TTL backstop, which reclaims it regardless of process state) so the SLA-cancelled/force-stopped run can be recovered and resumed.`);
-            return { ref: recRef, sha: ownedSha };
-          }
-          if (r?.staleLease) {
-            // A newer activation already preserved a recovery point on this ref;
-            // keep theirs. Our WIP ref is still retained as a fallback.
-            log.warn(`recovery checkpoint ${recRef} was moved by a newer activation — keeping its recovery point; the WIP ref ${ref} is still retained for recovery.`);
-            return null;
-          }
-          log.warn(`could not preserve recovery checkpoint ${recRef} — ${redactToken(r?.error || 'unknown', token)}; the WIP ref ${ref} is still retained for recovery.`);
-        } catch (err) {
-          log.warn(`could not preserve recovery checkpoint ${recRef} — ${redactToken(oneLineLog(err?.message || err), token)}; the WIP ref ${ref} is still retained for recovery.`);
-        }
-        return null;
-      },
-      // #296 (review, r4244827082): re-verify, IMMEDIATELY before the process-scoped
-      // `resumeFromCheckpoint` recovery-pointer write, that THIS run still owns the
-      // durable recovery ref it just preserved. `preserveRecovery` fences the GIT ref
-      // (CAS + `Nano-Checkpoint-Run` ownership), but the subsequent process-scoped
-      // variable write is unconditional last-writer-wins: a superseded activation that
-      // won its ref earlier can still land its stale pointer AFTER a newer activation
-      // (which re-activated the job on lease loss) published its own. Close that
-      // residual race by re-observing the recovery ref now and confirming it still
-      // resolves to the sha this run preserved AND is still owned by this run (or the
-      // run it explicitly superseded) — the same ownership rule the GIT fence applies.
-      // FAIL CLOSED: any read failure, a moved/absent ref, or an owner that is not
-      // positively this run returns false, so the caller SKIPS the variable write and
-      // leaves the newer activation's pointer intact (the pushed ref stays the durable
-      // fallback). `expectedSha` is the sha this run's preserveRecovery returned.
-      // #296 (review, r4244916101): accept a per-call `signal` and run the git reads
-      // on a DEDICATED runner bound to it (AND the recovery deadline). The caller
-      // races this against a 5s timeout; without a wired signal the losing branch
-      // left the verify's git process live on the 60s runner — untracked by
-      // checkpointer.stop()/gc — so recover() returned and the run dir was reaped
-      // under a live git. Binding the runner to the per-call signal lets the caller
-      // abort+await the verify on timeout so it is SETTLED before cleanup proceeds.
-      async verifyRecoveryOwnership(expectedSha, { signal } = {}) {
-        try {
-          const recRef = recoveredCheckpointRef(job?.elementInstanceKey);
-          if (!recRef || !expectedSha) return false;
-          // Combine the per-call abort with the recovery-deadline abort so EITHER
-          // tears the git down (whichever fires first). AbortSignal.any is Node 20+.
-          const signals = [recoveryController.signal, signal].filter(Boolean);
-          const combined = signals.length > 1 ? AbortSignal.any(signals) : (signals[0] || undefined);
-          const vgit = mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: combined });
-          const curSha = await observeRemoteRefSha({ git: vgit, ref: recRef });
-          if (!curSha || curSha !== expectedSha) return false;
-          let ownerRunId = '';
-          try { ownerRunId = (await fetchCheckpoint({ git: vgit, ref: recRef }))?.runId || ''; } catch { return false; }
-          const myRun = String(runId || '');
-          const supersededRun = String(prior?.runId || '');
-          return Boolean(ownerRunId) && (ownerRunId === myRun || (supersededRun && ownerRunId === supersededRun));
-        } catch { return false; }
-      },
-      // True when the workspace still holds checkpoint content NOT captured by a
-      // commit, so the pushed branch does not represent it (an uncommitted restored
-      // or working delta that lives only on the WIP ref). The discard-on-ack gate
-      // uses this: `gitResult.pushed` alone is not proof the WIP is durable — the
-      // agent can push an unrelated commit while restored changes stay uncommitted.
-      // Best-effort; on any git error we report "dirty" so the caller KEEPS the ref.
-      async hasUncommittedChanges() {
-        try {
-          const r = await git(['status', '--porcelain', '--untracked-files=all']);
-          if (r.status !== 0) return true;
-          return (r.stdout || '').trim().length > 0;
-        } catch { return true; }
-      },
-      // Stop snapshotting and wait for in-flight git work (checkpoint + GC) so the
-      // run dir can be reaped safely. `close()` is bounded by `closeTimeoutMs` so a
-      // force-stopped worker is never held past the supervisor's SIGKILL backstop by
-      // the (up to 120s) GC sweep: on the deadline we stop awaiting and let the
-      // caller proceed (the in-flight checkpoint git AND the GC sweep are both
-      // cancelled by the recovery DEADLINE — abortRecovery() — so the chain settles on
-      // its own). The force-stop caller passes only the REMAINING of the one shared
-      // force-stop budget, so recovery + this drain never exceed it together. Default
-      // 0 = unbounded (normal/failed paths fully drain).
-      async close({ timeoutMs = 0 } = {}) {
-        const drain = (async () => { await checkpointer.stop(); await gc; })();
-        if (!timeoutMs) return drain;
-        let t;
-        const cap = new Promise((resolve) => { t = setTimeout(resolve, timeoutMs); t?.unref?.(); });
-        try { return await Promise.race([drain, cap]); } finally { clearTimeout(t); }
-      },
-      async discard() {
-        await checkpointer.stop();
-        try {
-          const r = await deleteCp({ git, ref, expectSha: ownedSha });
-          if (r?.staleLease) log.debug(`WIP checkpoint ${ref} left intact — the ref moved to a newer activation; not deleting another owner's WIP.`);
-          else if (!r?.ok) log.warn(`could not delete WIP checkpoint ${ref} — ${r?.error || 'unknown'}.`);
-        } catch (err) {
-          log.warn(`could not delete WIP checkpoint ${ref} — ${oneLineLog(err?.message || err)}.`);
-        }
-      },
-      // Delete the ref once the engine has acknowledged the job's completion.
-      // Independent of the (by then reaped) workspace: pushes the delete from a
-      // throwaway scratch repo with its own askpass helper. Never throws; a ref left
-      // behind is reclaimed by the orphan GC once the element instance is terminal.
-      async discardAfterAck() {
-        await checkpointer.stop();
-        await gc;
-        if (!originUrl) { log.warn(`could not delete WIP checkpoint ${ref} — workspace had no origin URL; the orphan GC will reclaim it.`); return; }
-        let dir = null;
-        try {
-          dir = mkdtempSync(join(tmpdir(), 'nano-wip-'));
-          const gitEnv = { ...(provisioned.gitEnv || process.env), GIT_TERMINAL_PROMPT: '0' };
-          delete gitEnv.GIT_ASKPASS;
-          delete gitEnv.GIT_TOKEN;
-          const askpass = token ? writeAskpass(dir, token) : null;
-          if (askpass) { gitEnv.GIT_ASKPASS = askpass; gitEnv.GIT_TOKEN = token; }
-          // A plain (non-bare) repo: `safe.bareRepository=explicit` refuses implicit bare dirs.
-          const scratch = mkGit({ cwd: dir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs });
-          const init = await scratch(['init', '--quiet', '.']);
-          if (init.status !== 0) throw new Error(`git init failed: ${oneLineLog(init.stderr || init.stdout || '')}`);
-          // Configure origin through the throwaway repo's protected `.git/config`
-          // (a 0700 tmpdir) rather than passing `originUrl` positionally to
-          // `git push`: `authUrl` preserves any userinfo an author embedded in
-          // `repository.url`, and an argv URL would leak those credentials into the
-          // push process's argv / `ps` listing. Writing the config file directly
-          // keeps the URL off argv entirely (a `git remote add` would still expose
-          // it); auth still flows through GIT_ASKPASS (thread 4099558181).
-          const escUrl = originUrl.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-          appendFileSync(join(dir, '.git', 'config'), `[remote "origin"]\n\turl = "${escUrl}"\n`);
-          const r = await deleteCp({ git: scratch, ref, expectSha: ownedSha });
-          if (r?.ok) log.debug(`deleted WIP checkpoint ${ref} after the engine acknowledged completion.`);
-          else if (r?.staleLease) log.debug(`WIP checkpoint ${ref} left intact — the ref moved to a newer activation; the orphan GC will reclaim it if needed.`);
-          else log.warn(`could not delete WIP checkpoint ${ref} — ${redactToken(r?.error || 'unknown', token)}; the orphan GC will reclaim it.`);
-        } catch (err) {
-          log.warn(`could not delete WIP checkpoint ${ref} — ${redactToken(oneLineLog(err?.message || err), token)}; the orphan GC will reclaim it.`);
-        } finally {
-          if (dir) { try { rmSync(dir, { recursive: true, force: true }); } catch { /* best effort */ } }
-        }
-      },
-    };
-  } catch (err) {
-    log.warn(`WIP checkpoint setup failed — ${oneLineLog(err?.message || err)}; continuing without checkpoints.`);
-    return null;
-  }
-}
-
-// Decide the agentic/transcript relay's close reason (normal / job-killed / error)
-// for a finished job. Pure + exported so the close-reason contract is unit-tested
-// without spinning a full worker job. `error` must cover ANY hard finalization
-// failure: a killed run (`job-killed` takes precedence), a run that did not
-// complete, a failed harness result, OR a stranded-work finalize — the latter is
-// keyed off `pushFailed`, NOT `pushError`, because the branch-mismatch and
-// incomplete-scan paths set `pushFailed` (with `branchMismatch`/`scanError`)
-// WITHOUT attempting a push, so `pushError` is absent yet the work is preserved and
-// the loud error is logged (#229 relay close-reason).
-function computeRelayCloseReason(result, runCompleted, gitResult) {
-  if (result?.aborted) return 'job-killed';
-  if (!runCompleted || (result && result.ok === false) || gitResult?.pushFailed || gitResult?.pushError) return 'error';
-  return 'normal';
-}
 
 // After the harness runs: enumerate new commits, push the branch (when
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
@@ -6994,112 +3069,14 @@ function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credenti
   return { push, gitEnv, token, pushFailureToken, pushFailureTimeout };
 }
 
-function runPushSync(gen, runner = runGit) {
-  let step = gen.next();
-  while (!step.done) step = gen.next(runner(step.value.args, step.value.opts));
-  return step.value;
-}
-
-async function runPushAsync(gen, runner = runGitAsyncForPush) {
-  let step = gen.next();
-  while (!step.done) step = gen.next(await runner(step.value.args, step.value.opts));
-  return step.value;
-}
-
-// Async runGit-shaped runner (same result shape as runGit) for the broker path. The child is a
-// process-group leader (POSIX) so a timeout/abort terminates git AND its transport/askpass
-// descendants (SIGTERM, then SIGKILL after a grace window), and the promise settles only on
-// `close` — after all child I/O has closed — never on an abort `error` while git still runs.
-function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000 } = {}) {
-  return new Promise((resolveRun) => {
-    if (signal?.aborted) return resolveRun({ status: null, stdout: '', stderr: 'git push aborted', signal: null, timedOut: false, timeoutMs });
-    let child;
-    try { child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { return resolveRun({ status: null, stdout: '', stderr: e.message, signal: null, timedOut: false, timeoutMs }); }
-    let stdout = ''; let stderr = ''; let timedOut = false; let killTimer = null; let spawnError = null;
-    const killGroup = (sig) => {
-      if (process.platform !== 'win32' && typeof child.pid === 'number') { try { process.kill(-child.pid, sig); return; } catch { /* fall through */ } }
-      try { child.kill(sig); } catch { /* gone */ }
-    };
-    const terminate = () => {
-      killGroup('SIGTERM');
-      if (!killTimer) { killTimer = setTimeout(() => killGroup('SIGKILL'), killGraceMs); killTimer.unref?.(); }
-    };
-    const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
-    const onAbort = () => terminate();
-    signal?.addEventListener?.('abort', onAbort, { once: true });
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
-    child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
-    child.on('close', (code, sig) => {
-      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
-      signal?.removeEventListener?.('abort', onAbort);
-      if (spawnError) return resolveRun({ status: null, stdout, stderr: [stderr.trim(), [spawnError.code, spawnError.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs });
-      resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
-    });
-  });
-}
 
 /** `git@host:path` / `ssh://…` — the clone authenticated through the host's SSH setup. */
-function isSshRemoteUrl(url) {
-  const s = String(url ?? '').trim();
-  if (/^[^/@:]+@[^/:]+:/.test(s)) return true;
-  try { return new URL(s).protocol === 'ssh:'; } catch { return false; }
-}
 
 /**
  * #438: the broker's protected set — base names (provisioned, envelope base, baseRef) plus
  * main/master, ALWAYS kept, even when one of them is also the working branch (a job working on
  * `main` must not get a brokered mid-job push to it; finalizeGit's own policy handles that).
  */
-function brokerProtectedBranches(provisioned, envelope) {
-  return [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
-    .filter((b) => typeof b === 'string' && b.trim()).map((b) => b.trim()))];
-}
-
-// #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
-// (pushWithAuthRecovery), driven asynchronously; runs in the job worktree with the
-// host credential and the repo-local code-running/redirecting git config pinned off.
-// The push goes to an EXPLICIT url built from the policy-validated repo (never re-resolving the
-// agent-writable `origin`), with per-URL proxy/resolve/CA/rewrite pins (brokerPushUrlConfig).
-const HOST_CA_CANDIDATES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'];
-function hostGitHttp(url, env) {
-  // The host's own setting, read from a neutral cwd (no repo config in play).
-  const read = (key) => {
-    const r = spawnSync('git', ['config', '--get-urlmatch', key, url], { cwd: tmpdir(), env: { ...env, GIT_DIR: join(tmpdir(), 'nano-no-such-repo') }, encoding: 'utf8', timeout: 5000 });
-    return r.status === 0 ? String(r.stdout).trim() || null : null;
-  };
-  const caInfo = env.GIT_SSL_CAINFO || read('http.sslcainfo') || HOST_CA_CANDIDATES.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
-  // The host-approved proxy (git config from a neutral context, else the standard env vars) —
-  // pinned instead of the workspace's, so proxy-only hosts still reach GitHub.
-  const hostProxy = read('http.proxy') || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || null;
-  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath'), hostProxy };
-}
-// Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
-// time, so an older push that returns late can never overwrite a newer recorded remote tip.
-const brokerPushQueues = new Map();
-// Issue #472: worker-log diagnostics for a failed brokered push — exit status and the last
-// stderr line (token redacted), plus any askpass refusal line, so it is diagnosable without
-// the agent transcript.
-function brokeredPushFailureSummary(push, token) {
-  // Accepts one token or a list (original + an auth-recovery rotated token): redact every one.
-  const toks = (Array.isArray(token) ? token : [token]).filter((t) => typeof t === 'string' && t);
-  const red = (t) => toks.reduce((acc, k) => acc.split(k).join('***'), String(t));
-  const lines = red(push?.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
-  const parts = [`exit ${push?.status ?? 'null'}`];
-  if (push?.signal) parts.push(`signal ${push.signal}`);
-  if (push?.timedOut) parts.push(`timed out after ${push.timeoutMs}ms`);
-  const askpass = lines.find((l) => /askpass/i.test(l) && l !== lines[lines.length - 1]);
-  if (askpass) parts.push(`askpass: ${askpass.slice(0, 300)}`);
-  parts.push(`last stderr: ${lines.length ? lines[lines.length - 1].slice(0, 300) : '(none)'}`);
-  return parts.join('; ');
-}
-const TRANSIENT_PUSH_RE = /remote end hung up unexpectedly|unexpected disconnect while reading sideband|early EOF|RPC failed|Connection reset by peer|was not closed cleanly/i;
-function isTransientPushDisconnect(push, token) {
-  if (!push || push.status === 0 || push.timedOut) return false;
-  const err = String(push.stderr || '');
-  if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass:|nano credential helper:|unable to read askpass response|git \(nano broker\): refused/.test(err)) return false;
-  return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
-}
 function brokeredAgentPush(opts) {
   const key = opts?.workspaceDir || '';
   const prev = brokerPushQueues.get(key) || Promise.resolve();
@@ -7887,43 +3864,6 @@ function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch
   return out;
 }
 
-// LEGACY flat reaper (pre-issue-#205). Reaps `run-*`/`res-*` directly under the
-// runs ROOT — the shared-namespace design that caused the cross-worker data-loss
-// incident. It is NO LONGER CALLED by the worker (which now allocates a private
-// `worker-<incarnation>/` namespace and uses `reapOwnedNamespace` +
-// `reclaimOrphanNamespaces`), and is retained ONLY so that (a) a mixed-version
-// host with an OLD worker still running this code stays interoperable, and (b)
-// the mixed-version regression test can assert this flat sweep never descends
-// into a new `worker-*` namespace (it only matches the `run-`/`res-` prefixes at
-// the root, so `worker-*` dirs are invisible to it). Do not reintroduce it into
-// the worker cleanup path.
-function reapAgentRunDirs({ maxAgeMs = 0, liveRunDirs = new Set() } = {}) {
-  let reaped = 0;
-  const root = agentRunsRoot();
-  try {
-    if (!existsSync(root)) return { reaped };
-    const now = Date.now();
-    for (const name of readdirSync(root)) {
-      // Only reap the throwaway dirs this worker creates under agent-runs: the
-      // `run-*` job workspaces and the `res-*` structured-result dirs (see the
-      // `mkdtempSync(...)` calls in workAgent). Never touch unrelated files/dirs
-      // an operator may have placed under agent-runs.
-      if (!name.startsWith('run-') && !name.startsWith('res-')) continue;
-      const p = join(root, name);
-      if (liveRunDirs.has(p)) continue;
-      try {
-        const st = lstatSync(p);
-        if (!st.isDirectory()) continue; // lstat: a symlink is not a dir ⇒ skipped, never followed
-        if (maxAgeMs > 0 && now - st.mtimeMs < maxAgeMs) continue;
-        rmSync(p, { recursive: true, force: true });
-        reaped++;
-      } catch { /* skip */ }
-    }
-  } catch (err) {
-    return { reaped, error: err.message };
-  }
-  return { reaped };
-}
 
 // ---- Cross-process-safe worker run/result namespaces (issue #205) ----------
 // The old shared flat `agent-runs/{run,res}-*` layout let ANY worker process's
@@ -7952,8 +3892,6 @@ function reapAgentRunDirs({ maxAgeMs = 0, liveRunDirs = new Set() } = {}) {
 // dirs. See issue #205 and the mixed-version rollout note in the README.
 
 
-// ---- One-shot capture (shared by host + container executors) ---------------
-const MAX_CAPTURE_BYTES = 1_048_576; // 1 MiB per stream
 
 // Spawn a child, pipe `stdinData`, capture byte-capped stdout/stderr, enforce a
 // timeout (invoking `onTimeout(child)` to tear the child down), and resolve to a
@@ -8116,37 +4054,12 @@ function spawnCaptureOneShot({ command, args = [], shell = false, detached = fal
   });
 }
 
-// ---- PTY capture (C3 #42 — full terminal for roles opted into `terminal: pty`)
-// node-pty is a NATIVE, OPTIONAL dependency: a role that runs its harness on a
-// real PTY needs it, but the vast majority of workers run on plain pipes, and we
-// must never let a missing/failed native build break `npm install` or the test
-// suite on stock Node. It is therefore an optionalDependency, lazily required
-// only when a PTY role actually runs, and memoized. Returns null when it is not
-// installed so the caller can fall back to a pipe.
-let ptyModuleCache; // undefined = not tried; null = unavailable; object = loaded
-function loadPtyModule() {
-  if (ptyModuleCache !== undefined) return ptyModuleCache;
-  try {
-    ptyModuleCache = requireFromHere('node-pty');
-  } catch {
-    ptyModuleCache = null;
-  }
-  return ptyModuleCache;
-}
 
 /**
  * Whether a real PTY can be allocated on this host: node-pty is installed AND we
  * are on a POSIX platform (the PTY path spawns `sh -c <commandLine>`, mirroring
  * the container executor; Windows conpty is out of scope for this slice).
  */
-function ptyAvailable(ptyFactory) {
-  if (process.platform === 'win32') return false;
-  // An injected factory only counts if it actually looks like a node-pty
-  // factory (has a spawn()); a bad injection degrades to the pipe fallback
-  // rather than routing to the PTY path and failing the job.
-  if (ptyFactory) return typeof ptyFactory.spawn === 'function';
-  return loadPtyModule() != null;
-}
 
 // Spawn the harness on a PTY, capture byte-capped output for the job result,
 // tee every chunk to the relay tap (framed + jobKey-tagged by the caller), and
@@ -8284,100 +4197,6 @@ function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeoutMs, i
   });
 }
 
-// Split a shell command line into WORDS. A shell WORD is a contiguous run of
-// quoted and/or unquoted segments with no whitespace between them (so `FOO='a b'`
-// is ONE word), which is why a naive `\S+` split is wrong. Returns each word with
-// its shell quoting stripped (POSIX single-quotes AND double-quotes). Shared by
-// ensureAcpFlag (via unquoteShellWord) and the shell-wrapper descent below.
-function unquoteShellWord(tok) {
-  let out = '';
-  const seg = /'((?:[^']|'\\'')*)'|"((?:[^"\\]|\\.)*)"|([^\s'"]+)/g;
-  let m;
-  while ((m = seg.exec(tok)) !== null) {
-    if (m[1] !== undefined) out += m[1].replace(/'\\''/g, "'");
-    else if (m[2] !== undefined) out += m[2].replace(/\\(["\\$`])/g, '$1');
-    else out += m[3];
-  }
-  return out;
-}
-function tokenizeShellWords(commandLine) {
-  const words = commandLine.match(/(?:'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|[^\s'"]+)+/g) || [];
-  return words.map(unquoteShellWord);
-}
-
-// A shell wrapper runs its `-c <script>` argument through a shell, so an ACP
-// selector INSIDE that script is live even though the top-level tokenizer sees
-// only the wrapper (`sh -c 'nano-coder --acp'`). Return the inner <script> so the
-// selector scan can descend into what the wrapper actually launches; null when the
-// line is not a recognised `<shell> [-opts] -c <script>` wrapper (thread 4118471822).
-//
-// The shell need not be word 0: a profile may prefix it with a run of environment
-// assignments (`FOO=1 sh -c …`) or an `env` wrapper (`env FOO=1 sh -c …`,
-// `env -i sh -c …`). Skip that leading prefix — assignments, the `env` command and
-// its options/assignments — so the shell lookup lands on the real shell token
-// (thread 4118560608). Mirrors the leading-assignment skip in ensureAcpFlag.
-const WRAPPER_SHELL_BASENAMES = new Set(['sh', 'bash', 'dash', 'zsh', 'ash', 'ksh']);
-// A leading `NAME=value` environment assignment (POSIX name, `=` present).
-const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-// The shell-word tokenizer regex (a run of quoted/unquoted segments with no
-// whitespace between them). Shared so both the read (`shellWrappedScript`) and
-// the rewrite (`ensureAcpFlag`'s wrapper injection) tokenize identically.
-const SHELL_WORD_RE = /(?:'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*"|[^\s'"]+)+/g;
-// Locate the `-c <script>` payload of a shell wrapper. Returns the RAW tokens
-// (quoting preserved) and the index of the `<script>` token — or null when the
-// line is not a recognised `<prefix> <shell> [-opts] -c <script>` wrapper. The
-// prefix-skip (leading `NAME=value` assignments / an `env` wrapper) and the
-// shell/`-c` detection live here ONCE, shared by `shellWrappedScript` (which
-// just reads the inner script) and `ensureAcpFlag` (which rewrites it to inject
-// the ACP flag INSIDE the script) so the two can never drift.
-// Skip a leading `NAME=value` env-assignment run and an optional `env` wrapper
-// (`env` itself, its options `-i`/`--null`/`-u NAME`/bare `-`, and any
-// assignments it carries) to reach the index of the REAL command token. Shared
-// by `locateShellWrapperScript` (to find the wrapping shell past the prefix) and
-// `ensureAcpFlag` (to find the command token for the `*-acp` adapter check) so an
-// `env`-wrapped adapter (`env claude-agent-acp`, `env FOO=1 claude-agent-acp`) is
-// unwrapped identically on both paths — otherwise the adapter check treats `env`
-// as the executable and misses the selector (thread 4118839851).
-function commandStartIndex(tokens) {
-  let i = 0;
-  // Skip a leading run of `NAME=value` assignments (`FOO=1 sh -c …`).
-  while (i < tokens.length && ENV_ASSIGNMENT_RE.test(unquoteShellWord(tokens[i]))) i++;
-  // Skip an `env` wrapper: `env` itself, its options (`-i`, `-u NAME`, `--null`),
-  // and any `NAME=value` assignments it carries, up to the command it runs.
-  if (i < tokens.length && unquoteShellWord(tokens[i]).replace(/^.*[\\/]/, '') === 'env') {
-    i++;
-    while (i < tokens.length) {
-      const w = unquoteShellWord(tokens[i]);
-      if (ENV_ASSIGNMENT_RE.test(w)) { i++; continue; }
-      // `env` options: a switch that is not yet the command. `-u`/`--unset` take a
-      // NAME argument — skip it too. A bare `-` (env's "ignore rest") ends options.
-      if (w === '-') { i++; break; }
-      if (w.startsWith('-')) {
-        if (w === '-u' || w === '--unset') { i += 2; continue; }
-        i++;
-        continue;
-      }
-      break; // first non-option, non-assignment word is the command env runs
-    }
-  }
-  return i;
-}
-function locateShellWrapperScript(commandLine) {
-  const tokens = String(commandLine).match(SHELL_WORD_RE) || [];
-  if (tokens.length < 3) return null;
-  const i = commandStartIndex(tokens);
-  if (tokens.length - i < 3) return null;
-  const base = unquoteShellWord(tokens[i]).replace(/^.*[\\/]/, '');
-  if (!WRAPPER_SHELL_BASENAMES.has(base)) return null;
-  for (let j = i + 1; j < tokens.length; j++) {
-    const w = unquoteShellWord(tokens[j]);
-    if (!w.startsWith('-')) return null; // reached the command/script without a -c
-    // `-c` (possibly combined with other short opts, e.g. `-lc`, `-euxc`) takes
-    // the NEXT word as the script to run.
-    if (/^-[a-z]*c$/i.test(w)) return j + 1 < tokens.length ? { tokens, scriptIndex: j + 1 } : null;
-  }
-  return null;
-}
 function shellWrappedScript(commandLine) {
   const loc = locateShellWrapperScript(commandLine);
   return loc ? unquoteShellWord(loc.tokens[loc.scriptIndex]) : null;
@@ -8475,106 +4294,6 @@ function ensureAcpFlag(commandLine) {
   return `${commandLine} --acp`;
 }
 
-// The steer control byte the cockpit sends to interrupt a live ACP turn: ETX
-// (Ctrl-C, 0x03), matching terminal semantics. Any other inbound steer text is
-// treated as a mid-turn steer prompt (a fresh `session/prompt` on the live
-// session). This keeps the ACP steer surface consistent with the PTY path
-// (where Ctrl-C already interrupts) without needing a PTY.
-const ACP_INTERRUPT_BYTE = '\x03';
-
-// After the main session/prompt turn resolves we wait for the child's `close`
-// event (so $AGENT_RESULT_FILE is fully flushed before the caller reads it). A
-// well-behaved agent exits promptly once stdin closes; this bounds how long a
-// finished-but-lingering agent may hold the turn open before it is force-reaped,
-// so a completed turn is never held hostage to the full run timeout. Resolved at
-// call time (see acpPostTurnGraceMs) so tests can shrink it and exercise the
-// force-reap path without a 10s wait.
-const ACP_POST_TURN_GRACE_DEFAULT_MS = 10_000;
-function acpPostTurnGraceMs() {
-  const v = Number(process.env.NANO_ACP_POST_TURN_GRACE_MS);
-  return Number.isFinite(v) && v >= 0 ? v : ACP_POST_TURN_GRACE_DEFAULT_MS;
-}
-
-// Hard cap on a single un-terminated JSON-RPC frame. ACP frames are one compact
-// JSON object per `\n`-terminated line; a conformant agent never emits a line
-// this large. Without a cap a peer that streams bytes without a newline would
-// grow `rxBuf` without bound (and keep re-arming the idle timer), risking memory
-// exhaustion — so once the pending (newline-free) tail exceeds this we treat it
-// as a framing violation and fail the run rather than buffer forever.
-const ACP_MAX_LINE_BYTES = 8 * 1024 * 1024; // 8 MiB
-
-// Drive an ACP (Agent Client Protocol) agent over JSON-RPC 2.0 on stdio.
-//
-// This executor drives ACP end-to-end. Each `session/update` is mapped to the
-// CANONICAL transcript-chunk wire form via the shared `@nanobpm/agentic` bridge
-// (`acpUpdateToTranscriptChunk` — nanobpm/nano-ide#534) and published on the relay
-// session's transcript-chunk seam (`relayTap.relayTranscriptChunk`) — the exact
-// `{ nwfTranscriptEvent: 1, kind, … }` bytes the cockpit's `parseTranscriptEvent` +
-// `deriveView` decode into messages / tool cards. The raw relay TRANSPORT is
-// untouched (still `relaySession.relay(text)`); only the payload shape on the lane
-// changes. When an update has no canonical mapping (an `ignored` classification), or
-// the relay exposes no transcript seam (minimal mode / a plain tap), it falls back
-// to the human-TEXT chunk on the same lane (`relayTap.onData`) so nothing is
-// dropped. The raw JSON-RPC is never tee'd either way.
-//
-// Framing: ACP frames are newline-delimited JSON-RPC 2.0 messages on stdio (one
-// compact JSON object per line, `\n`-terminated). We implement a tiny inline
-// framer/parser rather than pull a dependency.
-//
-// Sequence: initialize → session/new { cwd } → session/prompt { prompt } →
-// consume session/update notifications until the prompt request resolves
-// (end-of-turn) → end stdin for a clean shutdown → wait for the child's `close`
-// to settle the promise. Settling on the real exit (rather than the instant the
-// turn resolves) avoids racing the caller's result-file read and surfaces a late
-// non-zero/early exit as a failure. The result-file merge is unchanged: the
-// agent writes `$AGENT_RESULT_FILE` (already set in `env`) and the caller reads
-// it exactly as in pipe mode.
-//
-// Permission: inbound `session/request_permission` requests are answered by the
-// `permission` policy switch — see below. `yolo` auto-allow-always is the only
-// policy enforced today; `escalate`/`filter` fall back to a warned safe interim
-// policy pending nano-workforce#559.
-//
-// Same result contract as spawnCaptureOneShot/spawnCapturePty so buildResultEnvelope
-// and every caller work unchanged. Because the raw stream is JSON-RPC (not human
-// output), `stdout` here is the accumulated human-readable transcript text (what
-// we relay), and `stderr` is the child's real stderr (agent diagnostics).
-// `session/new` params. A resumed job's prior plan rides `_meta.plan` ONLY for an agent
-// that advertises `agentCapabilities._meta.planSeed === true` (e.g. rusty-harness), so
-// every other agent gets exactly the params it always did. `planInPrompt` tells the
-// agent the resume prompt already shows the plan, so it restores it without restating
-// it to the model.
-export function acpSessionNewParams({ cwd, init, resumePlan }) {
-  const params = { cwd, mcpServers: [] };
-  if (resumePlan && typeof resumePlan === 'object' && init?.agentCapabilities?._meta?.planSeed === true) {
-    params._meta = { plan: resumePlan, planInPrompt: true };
-  }
-  return params;
-}
-
-// The agent's explicit end-of-task report, when its `session/prompt` result carries
-// `_meta.outcome` (rusty-harness's `report_outcome` tool): `{ status: 'completed' |
-// 'blocked', summary }`. Anything else — no `_meta`, another agent, a malformed
-// value — is `null`, so agents that don't send it are handled exactly as before.
-const ACP_OUTCOME_STATUSES = new Set(['completed', 'blocked']);
-const ACP_OUTCOME_SUMMARY_MAX_CHARS = 8_000;
-export function acpOutcomeFrom(promptResult) {
-  const o = promptResult?._meta?.outcome;
-  if (!isPlainObject(o) || !ACP_OUTCOME_STATUSES.has(o.status)) return null;
-  const summary = typeof o.summary === 'string' ? o.summary.trim().slice(0, ACP_OUTCOME_SUMMARY_MAX_CHARS) : '';
-  if (!summary) return null;
-  return { status: o.status, summary };
-}
-
-// Result vars implied by an ACP outcome, used ONLY when the agent wrote no result
-// file / sentinel of its own. `blocked` maps to the workforce escalation contract
-// (`status: "blocked"` with a non-blank `question`), so the job escalates instead of
-// spending a re-emit nudge turn. `completed` implies no vars: job-specific status
-// values can't be guessed, so the normal result / nudge path still applies.
-export function resultVarsFromAcpOutcome(outcome) {
-  if (outcome?.status !== 'blocked') return null;
-  return { status: 'blocked', summary: outcome.summary, question: outcome.summary };
-}
 
 function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, idleTimeoutMs, recoveryWindowMs, relayTap = null, stream = false, streamPrefix = '', onStreamOut, onStreamErr, permission = 'yolo', shell = false, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null }) {
   return new Promise((resolve) => {
@@ -8583,6 +4302,7 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
     let humanBytes = 0;
     let humanTruncated = false;
     const stderrChunks = [];
+    const sandboxScan = createSandboxLineScanner();
     let stderrBytes = 0;
     let stderrTruncated = false;
     let settled = false;
@@ -8890,7 +4610,7 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
     // status, pr), then its stderr diagnostics, then a fixed explanatory note.
     const buildFloorText = () => {
       const resultPath = env && typeof env === 'object' ? env[AGENT_RESULT_FILE_ENV] : null;
-      const res = readAgentResultFile(resultPath);
+      const res = readAgentResultFile(resultPath, resultRootFor(resultPath, cwd)); // #335: confine to workspace
       if (res && typeof res === 'object') {
         const parts = [];
         if (typeof res.summary === 'string' && res.summary.trim()) parts.push(res.summary.trim());
@@ -9087,6 +4807,8 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
       // carries protocol frames, so teeing/relaying it can't corrupt the
       // relayed human stream.
       const text = buf.toString('utf8');
+      // #335: log the sandbox mode the harness reports (once).
+      { const sb = sandboxScan.push(text); if (sb) { try { getLogger().info(`[acp] harness sandbox: ${sb.mode}${sb.source ? ` (${sb.source})` : ''}`); } catch { /* best effort */ } } }
       if (teeSink) teeErr(text, false);
       if (relayTap && typeof relayTap.onData === 'function') {
         try { relayTap.onData(text); } catch { /* relay best-effort */ }
@@ -9244,62 +4966,6 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
   });
 }
 
-function buildAgentPayload(profile, job, envelope) {
-  const variables = job.variables && typeof job.variables === 'object' ? job.variables : {};
-  return {
-    jobKey: job.jobKey,
-    jobType: job.type,
-    processInstanceKey: job.processInstanceKey ?? null,
-    elementInstanceKey: job.elementInstanceKey ?? null,
-    elementId: job.elementId ?? null,
-    bpmnProcessId: job.bpmnProcessId ?? job.processDefinitionId ?? null,
-    prompt: envelope?.task?.prompt ?? variables.prompt ?? variables.task ?? null,
-    task: envelope || null,
-    variables,
-    customHeaders: job.customHeaders ?? {},
-    profile: {
-      name: profile.name,
-      rank: profile.rank,
-      model: profile.model,
-      capabilities: profile.capabilities,
-    },
-  };
-}
-
-// Build the exact bytes handed to the harness on stdin for a run (#678).
-//
-// Normal run: the JSON job envelope from `buildAgentPayload`. Every non-ACP
-// harness (pipe/PTY/container) reads that JSON off stdin, so the shape is a
-// contract — a re-emit nudge must NOT replace it with a bare string or the
-// harness fails to parse its job. So when a `nudgePayload` (the bounded "re-emit
-// your result" prompt) is present:
-//   - ACP delivers stdin verbatim as the `session/prompt` text, so it takes the
-//     raw nudge string.
-//   - Non-ACP keeps the JSON envelope and overrides its prompt fields (top-level
-//     `prompt` and the reserved `task.task.prompt`, i.e. `envelope.task.prompt`)
-//     so a harness that dispatches on either sees the nudge. The shared envelope
-//     is copied, never mutated.
-function buildAgentStdin(profile, job, envelope, { nudgePayload = null, acp = false } = {}) {
-  if (nudgePayload == null) return JSON.stringify(buildAgentPayload(profile, job, envelope));
-  const nudgeText = String(nudgePayload);
-  if (acp) return nudgeText;
-  const base = buildAgentPayload(profile, job, envelope);
-  base.prompt = nudgeText;
-  if (isPlainObject(base.task) && isPlainObject(base.task.task)) {
-    base.task = { ...base.task, task: { ...base.task.task, prompt: nudgeText } };
-  }
-  return JSON.stringify(base);
-}
-
-function baseAgentEnv(profile, job) {
-  return {
-    AGENT_PROFILE: profile.name,
-    AGENT_RANK: profile.rank,
-    AGENT_MODEL: profile.model || '',
-    AGENT_CAPABILITIES: (profile.capabilities || []).join(','),
-    AGENT_JOB_TYPE: String(job.type ?? ''),
-  };
-}
 
 // Issue #172 retired `createSingleFlight` (the process-wide capacity-1 mutex the
 // per-type SDK pollers shared) and `startLockExtender` (the per-job broker-lock
@@ -9317,248 +4983,12 @@ function baseAgentEnv(profile, job) {
  *                       is force-removed so it never leaks a slot or disk.
  * Both paths resolve to the same result contract.
  */
-// #305: derive the harness PROVIDER timeout from the worker idle-kill budget.
-// The worker idle-kills a silent harness after `idleTimeoutMs`; if the harness's
-// own provider (LLM request) stall timeout is >= that budget, a hung model request
-// kills the WHOLE run instead of being retried inside the harness. We hand the
-// harness `NANO_CODER_PROVIDER_TIMEOUT_SECS = floor(idleMs/1000/2)` so a stalled
-// request always times out (and can retry) well inside the idle window. Returns
-// null when there is no idle kill (<= 0 / non-finite) or the budget is too small
-// to express a whole-second timeout strictly below it. Invariant (tested):
-// `secs * 1000 < idleTimeoutMs` whenever non-null.
-// Issue #328: the worker's runtime interrupt (`SupervisorFiber.interrupt`) can
-// hang forever when an uninterruptible region is stuck (e.g. a fetch with no
-// timeout to an unreachable ingress). Bound every teardown so a graceful drain
-// (or a force abort) always exits instead of sitting in `stopping` for hours.
-export const WORKER_TEARDOWN_TIMEOUT_ENV = 'NANO_WORKER_TEARDOWN_TIMEOUT_MS';
-export const DEFAULT_WORKER_TEARDOWN_TIMEOUT_MS = 30_000;
-export function workerTeardownTimeoutMs(env = process.env) {
-  const n = Number.parseInt(env?.[WORKER_TEARDOWN_TIMEOUT_ENV] ?? '', 10);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_WORKER_TEARDOWN_TIMEOUT_MS;
-}
-// #339: bound how long a drain may wait on an in-flight count the worker itself
-// no longer backs with a running job (a leaked registry counter).
-export const WORKER_DRAIN_STUCK_ENV = 'NANO_WORKER_DRAIN_STUCK_MS';
-export const DEFAULT_WORKER_DRAIN_STUCK_MS = 60_000;
-export function workerDrainStuckMs(env = process.env) {
-  const n = Number.parseInt(env?.[WORKER_DRAIN_STUCK_ENV] ?? '', 10);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_WORKER_DRAIN_STUCK_MS;
-}
-// #339: after the worker lifecycle has ended, a leftover handle (a socket, an
-// un-cleared interval, a producer flush timer) can keep the event loop alive so
-// a drained worker never exits. Arm an UNREF'D timer: a process whose loop
-// empties naturally exits first and never sees it; one that is still alive
-// after `ms` logs what is holding the loop open and force-exits.
-export const WORKER_EXIT_BACKSTOP_ENV = 'NANO_WORKER_EXIT_BACKSTOP_MS';
-export const DEFAULT_WORKER_EXIT_BACKSTOP_MS = 10_000;
-export function workerExitBackstopMs(env = process.env) {
-  const n = Number.parseInt(env?.[WORKER_EXIT_BACKSTOP_ENV] ?? '', 10);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_WORKER_EXIT_BACKSTOP_MS;
-}
-export function describeOpenHandles(proc = process) {
-  try {
-    if (typeof proc.getActiveResourcesInfo !== 'function') return 'unknown';
-    const counts = {};
-    for (const r of proc.getActiveResourcesInfo()) counts[r] = (counts[r] || 0) + 1;
-    const parts = Object.entries(counts).map(([k, v]) => `${k}×${v}`);
-    return parts.length ? parts.join(', ') : 'none';
-  } catch { return 'unknown'; }
-}
-export function armWorkerExitBackstop({
-  ms = DEFAULT_WORKER_EXIT_BACKSTOP_MS, logger = console,
-  exitProcess = (code) => process.exit(code), describe = () => describeOpenHandles(),
-  setTimer = (fn, t) => setTimeout(fn, t),
-} = {}) {
-  const t = setTimer(() => {
-    logger.warn(`worker lifecycle ended ${ms}ms ago but the process is still alive — open handles: ${describe()}; forcing exit (issue #339; tune ${WORKER_EXIT_BACKSTOP_ENV}).`);
-    exitProcess(process.exitCode ?? 0);
-  }, ms);
-  try { t?.unref?.(); } catch { /* best effort */ }
-  return t;
-}
-
-// Race `promise` against `ms`. Resolves `{ timedOut:false, error? }` when the
-// promise settles (rejections are captured, never thrown) or `{ timedOut:true }`
-// at the deadline. The timer is cleared on settle so it never holds the loop.
-// An optional AbortSignal cancels the deadline early (resolves
-// `{ timedOut:false, cancelled:true }` and clears the timer) so an abandoned
-// race never keeps the event loop alive.
-export function raceTeardown(promise, ms, signal) {
-  return new Promise((resolve) => {
-    let done = false;
-    const timer = setTimeout(() => { if (!done) { done = true; resolve({ timedOut: true }); } }, ms);
-    const cancel = () => { if (!done) { done = true; clearTimeout(timer); resolve({ timedOut: false, cancelled: true }); } };
-    if (signal) { if (signal.aborted) cancel(); else signal.addEventListener('abort', cancel, { once: true }); }
-    Promise.resolve(promise).then(
-      () => { if (!done) { done = true; clearTimeout(timer); resolve({ timedOut: false }); } },
-      (error) => { if (!done) { done = true; clearTimeout(timer); resolve({ timedOut: false, error }); } },
-    );
-  });
-}
 
 
 /**
  * Flush every given checkpointer in parallel ('pre-abort'), each bounded by
  * `timeoutMs`. Never throws. Returns the per-checkpointer results (#351).
  */
-export async function flushCheckpointersBeforeAbort(checkpointers, { timeoutMs = PRE_ABORT_CHECKPOINT_MS } = {}) {
-  return Promise.all((Array.isArray(checkpointers) ? checkpointers : []).map(async (cp) => {
-    try { return await cp.flush('pre-abort', { timeoutMs }); } catch { return null; }
-  }));
-}
-
-// #328: the worker's stop-signal state machine, extracted so its escalation
-// rules are testable. SIGUSR2 → gracefulDrain; SIGTERM/SIGINT → forceAbort. A
-// stop signal arriving while ANY teardown (graceful OR a force abort) is stuck
-// on a non-settling runtime interrupt exits immediately and arms the process
-// exit backstop, instead of being ignored until the teardown timeout.
-export function createWorkerStopLifecycle({
-  logger = console, teardownMs = DEFAULT_WORKER_TEARDOWN_TIMEOUT_MS, interrupt,
-  inFlightCount = () => 0, onDrainStart = () => {}, onDrainIdle = () => {}, onTeardownStart = () => {},
-  onCleanTeardown = () => {}, onAbortStart = () => [], yieldInflight = async () => {},
-  beforeAbort = async () => {}, beforeAbortMs = PRE_ABORT_HOOK_MS, snapshotInflight = null,
-  onExit = () => {}, pollMs = 200, backstopMs = 2_000,
-  exitProcess = (code) => process.exit(code),
-  // #339: the worker-LOCAL in-flight count (the jobs this process is actually
-  // running). `inFlightCount` reads the runtime registry; if that counter leaks
-  // (never decremented for a settled job) a drain would wait forever. When the
-  // registry still reports work but the local set has been EMPTY for
-  // `drainStuckMs`, the drain proceeds to teardown (logged). null = no guard.
-  localInFlightCount = null, drainStuckMs = DEFAULT_WORKER_DRAIN_STUCK_MS,
-  now = () => Date.now(),
-} = {}) {
-  let quiescing = false;
-  let aborting = false;
-  let finished = false; // a teardown STARTED
-  let exited = false;   // onExit actually ran
-  let backstopArmed = false;
-  // Cancels any pending teardown deadline once we exit, so an abandoned
-  // interrupt's timer can't hold the event loop open.
-  const raceAbort = new AbortController();
-  const exitNow = () => {
-    if (exited) return;
-    exited = true;
-    raceAbort.abort();
-    onExit();
-  };
-  // After a timed-out/abandoned interrupt the stuck fiber (and its sockets) can
-  // keep the event loop alive. Force the process out shortly after, unref'd so a
-  // loop that drains naturally wins.
-  const forceProcessExitSoon = () => {
-    if (backstopArmed) return;
-    backstopArmed = true;
-    try { setTimeout(() => exitProcess(process.exitCode ?? 0), backstopMs).unref(); } catch { /* best effort */ }
-  };
-  const interruptRuntime = async (what) => {
-    const r = await raceTeardown(Promise.resolve().then(() => interrupt()), teardownMs, raceAbort.signal);
-    if (r.timedOut) {
-      logger.warn(`${what}: runtime interrupt did not complete within ${teardownMs}ms (a stuck in-flight call?) — exiting anyway (issue #328; tune ${WORKER_TEARDOWN_TIMEOUT_ENV}).`);
-      forceProcessExitSoon();
-    }
-    return r;
-  };
-  const teardownAndExit = async (signal) => {
-    if (finished) return;
-    finished = true;
-    try { onTeardownStart(signal); } catch { /* best effort */ }
-    const r = await interruptRuntime('graceful stop');
-    if (exited) return; // a stop signal escalated the stuck teardown and already exited
-    if (r.error) logger.warn(`supervisor shutdown error — runtime loop may not have shut down cleanly: ${r.error?.message || r.error}`);
-    else if (!r.timedOut) logger.info('Worker stopped.');
-    try { onCleanTeardown(); } catch { /* best effort */ }
-    if (r.timedOut) logger.info('Worker stopped (teardown timed out).');
-    exitNow();
-  };
-  const forceAbort = async (signal) => {
-    if (exited) return;
-    if (aborting || finished) {
-      // A teardown is already under way but its interrupt is stuck — honour the
-      // repeated signal instead of ignoring it (persistent handlers mean the
-      // signal's default terminate action no longer applies).
-      logger.warn(`Received ${signal} during a stuck ${aborting ? 'force abort' : 'graceful teardown'} — exiting now.`);
-      forceProcessExitSoon();
-      exitNow();
-      return;
-    }
-    aborting = true;
-    logger.info(`Received ${signal} — aborting in-flight work and stopping worker...`);
-    let inflight = [];
-    try { inflight = onAbortStart(signal) || []; } catch { /* best effort */ }
-    // #351: bounded pre-abort hook (WIP checkpoint push) before the interrupt.
-    try { await raceTeardown(Promise.resolve().then(() => beforeAbort(signal)), beforeAbortMs, raceAbort.signal); } catch { /* best effort */ }
-    if (exited) return;
-    // #351 review: re-capture the in-flight set (and lease tokens) right before
-    // the interrupt — a job admitted during the pre-abort wait must be yielded too.
-    if (typeof snapshotInflight === 'function') {
-      try { inflight = snapshotInflight(signal) || inflight; } catch { /* keep the first snapshot */ }
-    }
-    const r = await interruptRuntime('force abort');
-    if (exited) return;
-    if (r.error) logger.warn(`supervisor abort error — runtime loop may not have shut down cleanly: ${r.error?.message || r.error}`);
-    try { await yieldInflight(inflight, signal); } catch { /* best effort */ }
-    finished = true;
-    if (exited) return;
-    logger.info('Worker stopped.');
-    exitNow();
-  };
-  const gracefulDrain = async (signal) => {
-    if (quiescing || aborting || finished) return;
-    quiescing = true;
-    try { onDrainStart(signal); } catch { /* best effort */ }
-    logger.info(`Received ${signal} — draining: polling stopped; waiting on ${inFlightCount()} in-flight job(s) to finish (send SIGTERM to abort).`);
-    // Wait INDEFINITELY for in-flight work — a force abort is the only escape.
-    let localIdleSince = null;
-    const tick = async () => {
-      if (aborting || finished || exited) return;
-      const n = inFlightCount();
-      // #339 review: republish the idle ack once the drain observes zero claims —
-      // a job that ended mid-drain published BEFORE its registry slot was freed.
-      if (n <= 0) { try { onDrainIdle(signal); } catch { /* best effort */ } await teardownAndExit(signal); return; }
-      if (typeof localInFlightCount === 'function' && drainStuckMs > 0) {
-        let local = 1;
-        try { local = Number(localInFlightCount()); } catch { local = 1; }
-        if (local <= 0) {
-          if (localIdleSince == null) localIdleSince = now();
-          else if (now() - localIdleSince >= drainStuckMs) {
-            logger.warn(`drain: runtime still reports ${n} in-flight job(s) but this worker has run none for ${drainStuckMs}ms — treating the count as leaked and stopping (issue #339; tune ${WORKER_DRAIN_STUCK_ENV}).`);
-            await teardownAndExit(signal);
-            return;
-          }
-        } else localIdleSince = null;
-      }
-      setTimeout(tick, pollMs);
-    };
-    setTimeout(tick, pollMs);
-  };
-  return {
-    forceAbort, gracefulDrain, inFlightCount,
-    get state() { return { quiescing, aborting, finished, exited, backstopArmed }; },
-  };
-}
-
-export const PROVIDER_TIMEOUT_ENV = 'NANO_CODER_PROVIDER_TIMEOUT_SECS';
-export function deriveProviderTimeoutSecs(idleTimeoutMs) {
-  const ms = Number(idleTimeoutMs);
-  if (!Number.isFinite(ms) || ms <= 0) return null;
-  const secs = Math.floor(ms / 1000 / 2);
-  return secs >= 1 ? secs : null;
-}
-export function providerTimeoutEnv(idleTimeoutMs) {
-  const secs = deriveProviderTimeoutSecs(idleTimeoutMs);
-  return secs == null ? {} : { [PROVIDER_TIMEOUT_ENV]: String(secs) };
-}
-// #305: startup guard — a profile-configured harness provider timeout that is
-// >= the idle budget means a hung request idle-kills the run. Returns a warning
-// string (or null).
-export function providerTimeoutWarning(env, idleTimeoutMs) {
-  const raw = env && typeof env === 'object' ? env[PROVIDER_TIMEOUT_ENV] : undefined;
-  const ms = Number(idleTimeoutMs);
-  if (raw == null || String(raw).trim() === '' || !Number.isFinite(ms) || ms <= 0) return null;
-  const secs = Number(String(raw).trim());
-  if (!Number.isFinite(secs)) return null;
-  if (secs * 1000 < ms) return null;
-  return `configured harness provider timeout ${PROVIDER_TIMEOUT_ENV}=${raw}s is >= the worker idle budget (${ms}ms) — a hung model request will idle-kill the whole run instead of being retried inside the harness; lower it below ${Math.floor(ms / 1000)}s (derived default: ${deriveProviderTimeoutSecs(ms) ?? 'unset'}s)`;
-}
 
 /**
  * Answer a job with one `nano-coder --decide -` run (`protocol: decide`,
@@ -9921,92 +5351,6 @@ function runAgentJob(profile, job, opts = {}) {
  * A single `push` effect carries the pushed SHA as its fence idempotency key (per the contract:
  * push → commit SHA), so a fence-replay on resume skips an already-landed push.
  */
-function buildWorldMarker(gitResult) {
-  if (!gitResult || !gitResult.pushed) return null;
-  const commitSha = typeof gitResult.headSha === 'string' ? gitResult.headSha.trim() : '';
-  if (!/^[0-9a-f]{40}$/i.test(commitSha)) return null;
-  const branch = gitResult.branch ? String(gitResult.branch) : null;
-  return {
-    commitSha,
-    effects: [
-      { kind: 'push', idempotencyKey: commitSha, ...(branch ? { description: `push ${branch}@${commitSha.slice(0, 12)}` } : {}) },
-    ],
-  };
-}
-
-function buildResultEnvelope(result, { sandbox, image, git, result: agentResult, promptResourceKey } = {}) {
-  const status = result.ok ? 'completed' : (result.timedOut ? 'timedOut' : 'failed');
-  const env = {
-    schemaVersion: RESULT_ENVELOPE_SCHEMA_VERSION,
-    status,
-    sandbox,
-    image: image || null,
-    output: result.stdout ?? '',
-    truncated: !!result.truncated,
-    stderrTruncated: !!result.stderrTruncated,
-    exitCode: result.exitCode ?? null,
-    signal: result.signal ?? null,
-    error: result.error ?? null,
-  };
-  // Audit: a turn that completed but whose child had to be force-reaped on
-  // shutdown (didn't exit on its own within the post-turn grace) — surfaced so
-  // consistently-hanging agents are visible rather than hidden behind a success.
-  if (result.forcedReap) env.forcedReap = true;
-  // The agent's explicit ACP end-of-task report (`_meta.outcome`), host-recorded
-  // alongside whatever result vars it returned.
-  if (result.acpOutcome) env.outcome = result.acpOutcome;
-  // #301: why the (first) ACP turn ended — `end_turn` or a budget cut-off. After a
-  // nudge this is the EFFECTIVE reason (the nudge's when it was truncated), and the
-  // nudge turn's own reason is recorded separately so the audit shows both turns.
-  if (result.stopReason) env.stopReason = result.stopReason;
-  if (result.nudgeStopReason) env.nudgeStopReason = result.nudgeStopReason;
-  if (result.budgetDowngraded) env.budgetDowngraded = true;
-  // Audit (issue #63): record which linked-resource key supplied the base prompt.
-  // The engine only keeps `latest` per resourceId (no pinning), so recording the
-  // resolved key is the only reproducibility handle for which prompt version ran.
-  if (promptResourceKey != null) env.promptResourceKey = String(promptResourceKey);
-  // The agent's structured result (as returned via $AGENT_RESULT_FILE / sentinel),
-  // preserved verbatim for auditability even when merged into the completion vars.
-  if (isPlainObject(agentResult)) env.result = agentResult;
-  if (git) {
-    env.repository = git.remote ?? null;
-    env.branch = git.branch ?? null;
-    env.baseSha = git.baseSha ?? null;
-    env.headSha = git.headSha ?? null;
-    env.commits = git.commits ?? [];
-    env.pushed = !!git.pushed;
-    if (git.pushError) env.pushError = git.pushError;
-    // Forward the explicit failure flag AND the stranded SHAs together: consumers
-    // of io.nanobpm.agentResult key off `pushFailed` for the hard "push rejected"
-    // signal, and `strandedCommits` carries the SHAs to recover (see README).
-    if (git.pushFailed) env.pushFailed = true;
-    if (git.strandedCommits && git.strandedCommits.length) env.strandedCommits = git.strandedCommits;
-    // Distinguish an INCOMPLETE local commit scan from a real rejected push. The
-    // incomplete-graph path in finalizeGit sets `pushFailed=true` even though NO push
-    // was attempted (a critical rev-list did not complete), recording the cause in
-    // `scanError` — and in that case `strandedCommits` may be only PARTIAL. Forwarding
-    // only `pushFailed`/`strandedCommits` makes (a) a rejected push and (b) an
-    // incomplete scan look identical, so a consumer cannot tell that the stranded list
-    // is best-effort and the run must be recovered manually (advisory: envelope drops
-    // scanError). Thread `scanError` through so the two are distinguishable; a plain
-    // rejected push carries `pushError`, not `scanError`.
-    if (git.scanError) env.scanError = git.scanError;
-    // Forward the branch-mismatch detail too (thread 6530): for a branch-mismatch
-    // refusal the README/finalizeGit contract lists `branchMismatch` as part of the
-    // envelope, and it is the only field carrying the expected-vs-actual ref a
-    // consumer needs to route recovery — the SHAs alone don't say which ref they sit
-    // on. Without this the mismatch reason is dropped from io.nanobpm.agentResult.
-    if (git.branchMismatch) env.branchMismatch = git.branchMismatch;
-    if (git.pr) env.pr = git.pr;
-    if (git.error) env.gitError = git.error;
-    // #295: a durable recovery ref (refs/nano/recovered/<eik>) an SLA-cancelled or
-    // force-stopped run left behind — carried in the outcome so the escalation /
-    // resume can recover the snapshot from it even after the workspace is reaped.
-    if (git.recoveryRef) env.recoveryRef = git.recoveryRef;
-    if (git.recoverySha) env.recoverySha = git.recoverySha;
-  }
-  return env;
-}
 
 /**
  * Resolve the agentic-visibility channel connection target + credentials for a
@@ -10042,58 +5386,6 @@ function buildResultEnvelope(result, { sandbox, image, git, result: agentResult,
  *   agentic/engine override is set. Threaded from the `work` call site.
  * @returns {{ url: string, token: string, credential: string, bufferCapacity: number, secure: boolean, explicitUrl: boolean } | null}
  */
-function resolveAgenticConfig(camunda) {
-  const cfg = readConfig();
-  // Explicit off-switch (env wins). Lets an operator fully opt out of visibility.
-  const offSetting = process.env.NANO_AGENTIC
-    ?? (cfg.agentic === false ? 'off' : cfg.agentic);
-  if (/^(0|off|false|no)$/i.test(String(offSetting ?? ''))) return null;
-
-  // An explicit agentic target (env NANO_AGENTIC_URL or persisted `agenticUrl`)
-  // is used verbatim and short-circuits hub auto-discovery (#75). When neither is
-  // set the base defers to the shared worker-engine resolver (explicit engine
-  // override → profile restAddress → localhost default) — NOT a re-inlined
-  // nanoUrl → NANO_BASE_URL → default chain — so agentic discovery targets the
-  // same engine the worker's jobs run on (jwulf/c8ctl-plugin-nano#107).
-  const explicitUrl = !!(process.env.NANO_AGENTIC_URL || cfg.agenticUrl);
-  const url = process.env.NANO_AGENTIC_URL
-    || cfg.agenticUrl
-    || resolveWorkerEngineBase(camunda);
-  // SECURE-mode shared secret. Named NANO_AGENTIC_SECRET to match the server's env
-  // var EXACTLY (Tab A → Slot A): set the same name + value on the server and every
-  // worker box. The worker presents it as its identity token; the hub verifies it
-  // against its own NANO_AGENTIC_SECRET. NANO_AGENTIC_TOKEN / `agenticToken` remain
-  // as a deprecated alias.
-  const secret = process.env.NANO_AGENTIC_SECRET
-    || cfg.agenticSecret
-    || process.env.NANO_AGENTIC_TOKEN
-    || cfg.agenticToken
-    || '';
-  const credential = process.env.NANO_AGENTIC_CREDENTIAL || cfg.agenticCredential || '';
-  // Outbound hub-down buffer bound (frames). Operator-tunable (C4, #43) so a
-  // long expected outage can be given more headroom; resolveBufferCapacity
-  // validates it to a positive integer and falls back to the client default.
-  const bufferCapacity = resolveBufferCapacity(
-    process.env.NANO_AGENTIC_BUFFER_CAPACITY ?? cfg.agenticBufferCapacity,
-  );
-
-  // SECURE mode: an explicit shared secret means the operator opted into a real
-  // per-peer secret. The capability credential was removed from the hub contract
-  // (accept-any → pure friction), so it is OPTIONAL — forwarded only if still
-  // configured. A credential set without a secret is meaningless and falls through
-  // to LOCAL mode.
-  if (secret) {
-    return { url, token: secret, credential, bufferCapacity, secure: true, explicitUrl };
-  }
-
-  // LOCAL mode (default): well-known token, no capability credential.
-  return { url, token: LOCAL_AGENTIC_TOKEN, credential: '', bufferCapacity, secure: false, explicitUrl };
-}
-
-// Total budget for zero-config hub auto-discovery (#75): the projects-API read
-// and every WS upgrade probe must degrade to a "not discoverable" advisory
-// within this window so discovery never meaningfully delays job polling.
-const AGENTIC_DISCOVERY_TIMEOUT_MS = 2_000;
 
 /**
  * Is `hostname` a loopback address? Discovery reads the engine's projects API
@@ -10106,12 +5398,6 @@ const AGENTIC_DISCOVERY_TIMEOUT_MS = 2_000;
  * @param {string} hostname a URL hostname (e.g. `127.0.0.1`, `localhost`, `[::1]`)
  * @returns {boolean}
  */
-function isLoopbackHost(hostname) {
-  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
-  if (!h) return false;
-  if (h === 'localhost' || h === '::1') return true;
-  return /^127(?:\.\d{1,3}){3}$/.test(h);
-}
 
 /**
  * Format a hostname for the authority component of a `ws://`/`http://` URL:
@@ -10123,10 +5409,6 @@ function isLoopbackHost(hostname) {
  * @param {string} host a hostname from `URL.hostname` or a normalized loopback
  * @returns {string}
  */
-function wsHostPart(host) {
-  const h = String(host || '');
-  return h.includes(':') && !h.startsWith('[') ? `[${h}]` : h;
-}
 
 /**
  * URL-encode the zone id of an IPv6 scoped address so it is safe to embed in a
@@ -10140,10 +5422,6 @@ function wsHostPart(host) {
  * @param {string} host a raw address, possibly `<ipv6>%<zone>`
  * @returns {string}
  */
-function encodeIpZoneId(host) {
-  const h = String(host || '');
-  return h.replace(/%(25)?/g, '%25');
-}
 
 /**
  * Normalise the engine's `GET /console/api/projects` payload into the running
@@ -10157,45 +5435,12 @@ function encodeIpZoneId(host) {
  * @param {unknown} projects the parsed projects-API body
  * @returns {Array<{ project: string, port: number, label?: string }>}
  */
-function normalizeProjectApps(projects) {
-  if (!projects || typeof projects !== 'object') return [];
-  let entries;
-  if (Array.isArray(projects)) {
-    entries = projects.map((p) => [p?.name ?? p?.project ?? p?.id, p]);
-  } else if (Array.isArray(projects.projects)) {
-    entries = projects.projects.map((p) => [p?.name ?? p?.project ?? p?.id, p]);
-  } else {
-    entries = Object.entries(projects);
-  }
-  const apps = [];
-  for (const [name, proj] of entries) {
-    const ui = proj?.appUi;
-    if (ui && ui.enabled === true && Number.isInteger(ui.port) && ui.port > 0) {
-      apps.push({
-        project: String(name ?? ui.label ?? ui.port),
-        port: ui.port,
-        label: ui.label,
-      });
-    }
-  }
-  return apps;
-}
 
 /**
  * Map a `ws(s)://` (or `http(s)://`) URL to its HTTP origin, or null.
  * @param {string} url
  * @returns {string|null}
  */
-function agenticWsHttpOrigin(url) {
-  try {
-    const u = new URL(String(url));
-    const proto = u.protocol === 'wss:' ? 'https:' : u.protocol === 'ws:' ? 'http:' : u.protocol;
-    if (proto !== 'http:' && proto !== 'https:') return null;
-    return `${proto}//${u.host}`;
-  } catch {
-    return null;
-  }
-}
 
 /**
  * Registry of discovered tunnel credential aliases (issue #365), keyed by the
@@ -10204,20 +5449,6 @@ function agenticWsHttpOrigin(url) {
  * live client's reconnect depends on. `lookup(wsUrl)` returns the alias for
  * that exact routed origin (or null); the same-origin gate still applies.
  */
-function createAgenticAuthAliasRegistry() {
-  const byOrigin = new Map();
-  return {
-    record(cfg) {
-      if (!cfg || !cfg.authUrl || !cfg.url) return;
-      const o = agenticWsHttpOrigin(cfg.url);
-      if (o) byOrigin.set(o, { authUrl: cfg.authUrl, routedUrl: cfg.url });
-    },
-    lookup(wsUrl) {
-      const o = agenticWsHttpOrigin(wsUrl);
-      return (o && byOrigin.get(o)) || null;
-    },
-  };
-}
 
 /**
  * Resolve the engine auth headers for an agentic WebSocket upgrade to `wsUrl`
@@ -10273,21 +5504,6 @@ async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders, authUr
  * report a 401/403. Any other outcome / error → null. Bounded by `timeoutMs`.
  * @returns {Promise<number|null>}
  */
-async function probeAgenticAuthStatus(httpUrl, { fetchImpl = globalThis.fetch, headers, timeoutMs = AGENTIC_DISCOVERY_TIMEOUT_MS } = {}) {
-  if (typeof fetchImpl !== 'function') return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const res = await fetchImpl(httpUrl, { signal: controller.signal, ...(headers ? { headers } : {}) });
-    try { if (res && res.body && typeof res.body.cancel === 'function') await res.body.cancel(); } catch { /* best effort */ }
-    const status = res && Number(res.status);
-    return status === 401 || status === 403 ? status : null;
-  } catch {
-    return null;
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 /**
  * Probe whether a `/agentic` endpoint answers a WebSocket upgrade. Connects to
@@ -10314,40 +5530,6 @@ async function probeAgenticAuthStatus(httpUrl, { fetchImpl = globalThis.fetch, h
  * @param {{ host?: string, token?: string, WebSocketImpl?: Function, timeoutMs?: number, pathPrefix?: string, secure?: boolean, headers?: Record<string,string> }} [opts]
  * @returns {Promise<boolean>}
  */
-function probeAgenticChannel(port, {
-  host = '127.0.0.1',
-  token = LOCAL_AGENTIC_TOKEN,
-  WebSocketImpl = globalThis.WebSocket,
-  timeoutMs = AGENTIC_DISCOVERY_TIMEOUT_MS,
-  pathPrefix = '',
-  secure = false,
-  headers,
-} = {}) {
-  if (typeof WebSocketImpl !== 'function') return Promise.resolve(false);
-  const hasHeaders = !!(headers && typeof headers === 'object' && Object.keys(headers).length > 0);
-  const wsScheme = secure ? 'wss' : 'ws';
-  const url = `${wsScheme}://${wsHostPart(host)}:${port}${pathPrefix}/agentic?token=${encodeURIComponent(token)}`;
-  return new Promise((resolve) => {
-    let done = false;
-    let ws;
-    const finish = (ok) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try { ws?.close(); } catch { /* best-effort cleanup */ }
-      resolve(ok);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      ws = hasHeaders ? new WebSocketImpl(url, { headers }) : new WebSocketImpl(url);
-      ws.onopen = () => finish(true);
-      ws.onerror = () => finish(false);
-      ws.onclose = () => finish(false);
-    } catch {
-      finish(false);
-    }
-  });
-}
 
 /**
  * Is `address` a link-local address? Node's default `dns.lookup` can return an
@@ -10359,16 +5541,6 @@ function probeAgenticChannel(port, {
  * @param {string} address
  * @returns {boolean}
  */
-function isLinkLocalAddress(address) {
-  const a = String(address || '')
-    .trim().toLowerCase()
-    .replace(/^\[|\]$/g, '')
-    .replace(/%.*$/, '');
-  // IPv6 link-local is the full fe80::/10 block, whose first hextet spans
-  // fe80–febf (the low byte's top two bits are `10`), not just the fe80:
-  // prefix — match the whole range so e.g. fe90::/fea0::/febf:: are covered too.
-  return /^fe[89ab][0-9a-f]:/.test(a) || /^169\.254\./.test(a);
-}
 
 /**
  * Is `host` an IP literal (v4 or bracketed/bare v6) that needs no DNS
@@ -10376,12 +5548,6 @@ function isLinkLocalAddress(address) {
  * @param {string} host
  * @returns {boolean}
  */
-function isIpLiteral(host) {
-  const h = String(host || '').trim().replace(/^\[|\]$/g, '');
-  if (!h) return false;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) return true; // IPv4 dotted-quad
-  return h.includes(':'); // any colon → IPv6 literal
-}
 
 /**
  * Order resolved connect candidates routable-first (#133, fix B). Ranks a
@@ -10391,13 +5557,6 @@ function isIpLiteral(host) {
  * @param {Array<{address:string, family?:number}>} addresses
  * @returns {Array<{address:string, family?:number}>} a new, rank-sorted array
  */
-function orderProbeAddresses(addresses) {
-  const list = Array.isArray(addresses) ? addresses.filter((a) => a && a.address) : [];
-  return list
-    .map((a, i) => ({ a, i, rank: isLinkLocalAddress(a.address) ? 1 : 0 }))
-    .sort((x, y) => (x.rank - y.rank) || (x.i - y.i))
-    .map((x) => x.a);
-}
 
 /**
  * Resolve a probe host to an ordered list of candidate host strings to try,
@@ -10411,19 +5570,6 @@ function orderProbeAddresses(addresses) {
  * @param {{ lookupImpl?: Function }} [opts]
  * @returns {Promise<string[]>}
  */
-async function resolveProbeCandidates(host, { lookupImpl = dnsLookup } = {}) {
-  const h = String(host || '').trim();
-  if (!h) return [];
-  if (isLoopbackHost(h) || isIpLiteral(h) || typeof lookupImpl !== 'function') return [h];
-  try {
-    const all = await lookupImpl(h, { all: true });
-    const hosts = orderProbeAddresses(Array.isArray(all) ? all : [])
-      .map((a) => wsHostPart(encodeIpZoneId(String(a.address))));
-    return hosts.length ? hosts : [h];
-  } catch {
-    return [h];
-  }
-}
 
 /**
  * Race a WS `/agentic` probe across ordered candidate hosts (Happy-Eyeballs,
@@ -10437,50 +5583,6 @@ async function resolveProbeCandidates(host, { lookupImpl = dnsLookup } = {}) {
  * @param {{ hosts?: string[], token?: string, timeoutMs?: number, wsProbe?: Function, staggerMs?: number, pathPrefix?: string, secure?: boolean }} [opts]
  * @returns {Promise<string|null>} the winning host, or null
  */
-async function raceProbeCandidates(port, {
-  hosts = [],
-  token = LOCAL_AGENTIC_TOKEN,
-  timeoutMs = AGENTIC_DISCOVERY_TIMEOUT_MS,
-  wsProbe = probeAgenticChannel,
-  staggerMs = 250,
-  pathPrefix = '',
-  secure = false,
-  headers,
-} = {}) {
-  const list = Array.isArray(hosts) ? hosts.filter(Boolean) : [];
-  if (list.length === 0) return null;
-  if (list.length === 1) {
-    try {
-      return (await wsProbe(port, { host: list[0], token, timeoutMs, pathPrefix, secure, ...(headers ? { headers } : {}) })) ? list[0] : null;
-    } catch {
-      return null;
-    }
-  }
-  return new Promise((resolve) => {
-    let pending = list.length;
-    let settled = false;
-    const timers = [];
-    const done = (host) => {
-      if (settled) return;
-      settled = true;
-      timers.forEach(clearTimeout);
-      resolve(host);
-    };
-    const start = (host) => {
-      Promise.resolve()
-        .then(() => wsProbe(port, { host, token, timeoutMs, pathPrefix, secure, ...(headers ? { headers } : {}) }))
-        .catch(() => false)
-        .then((ok) => {
-          if (ok) done(host);
-          else if (--pending === 0) done(null);
-        });
-    };
-    list.forEach((host, idx) => {
-      if (idx === 0) start(host);
-      else timers.push(setTimeout(() => start(host), staggerMs * idx));
-    });
-  });
-}
 
 /**
  * Auto-discover the embedded nwf agentic hub(s) reachable from an engine base
@@ -10754,29 +5856,6 @@ async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {
   };
 }
 
-// Worker-side liveness watchdog defaults (jwulf/c8ctl-plugin-nano#144). A
-// previously-connected agentic channel that has been `disconnected` for longer
-// than the stale threshold — because the client lib's own reconnect never
-// brought it back (e.g. a half-open drop after a server restart/crash/partition,
-// or a reconnect that keeps failing) — is force-healed: the wedged channel is
-// torn down and full discovery + reopen is re-armed, instead of trusting the
-// client lib alone. Overridable via NANO_AGENTIC_STALE_MS / NANO_AGENTIC_WATCHDOG_MS.
-const DEFAULT_AGENTIC_STALE_MS = 60_000;
-const DEFAULT_AGENTIC_WATCHDOG_INTERVAL_MS = 15_000;
-// #147 presence-keyed staleness. #144's stale trigger keys on a SUSTAINED socket
-// drop (`disconnectedSince` ages past the threshold). On a lossy WiFi/NAT link
-// that drops `1006` repeatedly, the client lib reconnects and re-announces, but
-// each brief reconnect clears the drop clock — so the sustained-drop trigger
-// never fires even though presence never actually re-lands on the hub (the
-// worker stays absent from the Workers view). The presence-keyed trigger closes
-// that gap: a connection only counts as "presence confirmed" once it HOLDS for
-// the grace window, so a reconnect that immediately re-drops cannot mask an
-// unrecovered presence. When presence has not been confirmed within the stale
-// threshold — regardless of transient reconnect flapping — the watchdog forces a
-// full re-discovery + reopen. Overridable via NANO_AGENTIC_PRESENCE_STALE_MS /
-// NANO_AGENTIC_PRESENCE_GRACE_MS.
-const DEFAULT_AGENTIC_PRESENCE_STALE_MS = DEFAULT_AGENTIC_STALE_MS;
-const DEFAULT_AGENTIC_PRESENCE_GRACE_MS = 5_000;
 
 /**
  * Decide whether a worker's agentic channel is *stale* — i.e. it once connected,
@@ -10796,20 +5875,6 @@ const DEFAULT_AGENTIC_PRESENCE_GRACE_MS = 5_000;
  * }} opts
  * @returns {boolean}
  */
-function agenticChannelIsStale({
-  connected,
-  everConnected,
-  disconnectedSince,
-  now = () => Date.now(),
-  staleAfterMs = DEFAULT_AGENTIC_STALE_MS,
-}) {
-  if (typeof connected !== 'function' || typeof everConnected !== 'function') return false;
-  if (!everConnected()) return false; // never opened → the initial connect owns it
-  if (connected()) return false; // healthy
-  const since = typeof disconnectedSince === 'function' ? disconnectedSince() : null;
-  if (since == null) return false; // no recorded drop → nothing to heal
-  return now() - since >= staleAfterMs;
-}
 
 /**
  * Decide whether a worker's agentic channel is *presence-stale* (#147) — i.e. it
@@ -10837,18 +5902,6 @@ function agenticChannelIsStale({
  * }} opts
  * @returns {boolean}
  */
-function agenticPresenceIsStale({
-  everConnected,
-  presenceHealthySince,
-  now = () => Date.now(),
-  staleAfterMs = DEFAULT_AGENTIC_PRESENCE_STALE_MS,
-}) {
-  if (typeof everConnected !== 'function') return false;
-  if (!everConnected()) return false; // never opened → the initial connect owns it
-  const since = typeof presenceHealthySince === 'function' ? presenceHealthySince() : null;
-  if (since == null) return false; // never confirmed / freshly reset → give the open its grace
-  return now() - since >= staleAfterMs;
-}
 
 /**
  * Equal-jitter backoff (#147). Given a base backoff `baseMs`, keep half of it and
@@ -10863,12 +5916,6 @@ function agenticPresenceIsStale({
  * @param {{ rand?: () => number }} [opts]
  * @returns {number} the jittered delay in ms (0 when baseMs is non-positive)
  */
-function jitteredDelay(baseMs, { rand = Math.random } = {}) {
-  const b = Number.isFinite(baseMs) && baseMs > 0 ? baseMs : 0;
-  if (b === 0) return 0;
-  const half = b / 2;
-  return Math.round(half + rand() * half);
-}
 
 /**
  * Build a reconnect `schedule` function that applies {@link jitteredDelay} to the
@@ -10879,9 +5926,6 @@ function jitteredDelay(baseMs, { rand = Math.random } = {}) {
  * @param {{ rand?: () => number, timer?: (fn: () => void, ms: number) => any }} [opts]
  * @returns {(fn: () => void, ms: number) => void}
  */
-function makeJitteredReconnectSchedule({ rand = Math.random, timer = setTimeout } = {}) {
-  return (fn, ms) => { timer(fn, jitteredDelay(ms, { rand })); };
-}
 
 /**
  * Start the worker-side agentic-channel liveness watchdog (#144). On a fixed
@@ -11028,28 +6072,6 @@ function startAgenticChannelWatchdog({
  * @param {unknown} x diagnostic input (close info, Error, or string)
  * @returns {string|null} a human-readable reason, or null when nothing useful
  */
-function normalizeAgenticMessage(x) {
-  // Collapse an agentic disconnect/failure detail into the single short string
-  // the marker's `agentic.message` field carries (#99 contract). Accepts the
-  // close `info` the work channel's onDisconnect passes (transport-dependent
-  // shape, e.g. `{ code, reason, local }`), a thrown Error, or a bare string,
-  // and returns a human-readable reason or null when there is nothing useful.
-  if (x == null) return null;
-  if (typeof x === 'string') return x.trim() || null;
-  if (x instanceof Error) return x.message ? String(x.message) : String(x);
-  if (typeof x === 'object') {
-    const reason = typeof x.reason === 'string' ? x.reason.trim() : '';
-    const code = x.code != null && x.code !== '' ? String(x.code) : '';
-    if (reason && code) return `${reason} (code ${code})`;
-    if (reason) return reason;
-    if (code) return `close code ${code}`;
-    if (x.message) return String(x.message);
-    if (x.local === true) return 'closed locally';
-    if (x.local === false) return 'connection dropped';
-    return null;
-  }
-  return String(x);
-}
 
 /**
  * Map a resolved `resolveAgenticTarget` result to the INITIAL agentic-channel
@@ -11064,26 +6086,6 @@ function normalizeAgenticMessage(x) {
  * @param {{ status?: string, config?: any, message?: string }} target
  * @param {(u: string) => (string|null)} [safeUrl]
  */
-function agenticStateForTarget(target, safeUrl = (u) => u) {
-  switch (target?.status) {
-    case 'connect': {
-      const cfg = target.config || {};
-      return {
-        status: 'connecting',
-        mode: cfg.secure ? 'secure' : 'local',
-        url: safeUrl(cfg.url),
-        discovered: cfg.discovered || null,
-      };
-    }
-    case 'advisory':
-      // Retain the discovery diagnostic so the supervisor can distinguish a
-      // missing projects API, a timeout, or a non-Nano endpoint (#99).
-      return { status: 'advisory', message: target.message || null };
-    case 'off':
-    default:
-      return { status: 'off' };
-  }
-}
 
 /**
  * Build the supervisor activity-marker payload the worker atomically writes for
@@ -11101,53 +6103,6 @@ function agenticStateForTarget(target, safeUrl = (u) => u) {
  * without making an idle worker look busy or inflating the drain's in-flight count.
  * @param {{ pid:number, updatedAt:number, jobs:Array<{key:string,type:string,since:number,settlementPending?:boolean}>, engine:(string|null), agentic:object, readyAt:(number|null), ghAuth:(object|null), watchdogPid:(number|null|undefined), signalReadyAt?:(number|null) }} fields
  */
-function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked }) {
-  const jobList = Array.isArray(jobs) ? jobs : [];
-  return {
-    pid,
-    // #467: { reason, sinceMs } while the secret preflight holds the activation
-    // loop shut (a required secret is unresolvable); null otherwise.
-    blocked: blocked && blocked.blocked ? { reason: String(blocked.reason || ''), sinceMs: Number.isFinite(blocked.sinceMs) ? blocked.sinceMs : null } : null,
-    updatedAt,
-    busy: jobList.some((j) => j && !j.settlementPending),
-    jobs: jobList,
-    engine: engine ?? null,
-    agentic,
-    // When the worker's activation loop has started (it has imported, built its
-    // SDK client and begun leasing), the producer stamps this; null until then.
-    // The supervisor's rolling reload gates on it (a spawn/PID is not readiness).
-    readyAt: readyAt ?? null,
-    // #309 review: stamped once this worker's SIGUSR2 handler is INSTALLED —
-    // independent of leasing readiness (`readyAt` needs a nonempty poll set, so
-    // a healthy `--auto` worker with no deployed types never stamps it). The
-    // daemon-upgrade handoff gates its retarget SIGUSR2 on THIS, not readyAt.
-    signalReadyAt: signalReadyAt ?? null,
-    // #339 review: stamped only while DRAINING with no local in-flight job — the
-    // worker's explicit idle acknowledgement the daemon's wedge escalation requires.
-    drainIdleAt: drainIdleAt ?? null,
-    // #293: the cached gh auth token's observable identity — { present,
-    // fingerprint, scopes, since, ageMs, lastCheckAgoMs }, NEVER the value — so
-    // `supervisor status` can show the credential's age/scopes per worker. Null
-    // on a worker that has not primed the cache yet (or predates the field).
-    ghAuth: ghAuth ?? null,
-    // #309: the daemon pid this worker's parent-death watchdog currently guards.
-    // A rolling daemon upgrade SIGUSR2s each worker to RETARGET that watchdog at
-    // the successor daemon before the old one exits; the old daemon waits
-    // (bounded) for this stamp to name the successor — the ack that the worker
-    // survives the handoff — so it never exits while a worker would still read
-    // the (expected) reparent-to-init as an orphan event and self-reap.
-    watchdogPid: Number.isInteger(watchdogPid) ? watchdogPid : null,
-    // #340: how many job types this worker is actually polling — the rolling
-    // reload counts a replacement ready only when it polls at least one.
-    // Omitted (key absent) when unknown, so older readers fall back to readyAt.
-    ...(Number.isInteger(jobTypeCount) && jobTypeCount >= 0 ? { jobTypeCount } : {}),
-    // #340: the plugin code version this worker process loaded, so `status` can
-    // show old-code vs new-code workers during a roll.
-    version: typeof version === 'string' && version ? version : null,
-    // #340: when this worker began a graceful drain (null while serving).
-    drainStartedAt: Number.isFinite(drainStartedAt) ? drainStartedAt : null,
-  };
-}
 
 /**
  * Enable Happy-Eyeballs (RFC 8305) dual-stack connect for the engine client so a
@@ -11175,38 +6130,6 @@ function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, 
  * @param {{ net?: object, attemptTimeoutMs?: number }} [opts] injection seam for tests
  * @returns {boolean} true if the net default was (re)asserted to Happy-Eyeballs
  */
-function enableEngineHappyEyeballs(opts = {}) {
-  try {
-    // Destructure INSIDE the try so a non-object arg (e.g. `null`) fails open
-    // like any other throw rather than blowing up before the guard.
-    const { net = nodeNet, attemptTimeoutMs = 250 } = opts || {};
-    if (net && typeof net.setDefaultAutoSelectFamily === 'function') {
-      net.setDefaultAutoSelectFamily(true);
-      // The attempt timeout is an optional refinement: once the primary family
-      // default is asserted the contract is satisfied, so a throw here must not
-      // retract our `true`. Swallow it independently.
-      try {
-        if (typeof net.setDefaultAutoSelectFamilyAttemptTimeout === 'function'
-            && Number.isFinite(attemptTimeoutMs) && attemptTimeoutMs > 0) {
-          net.setDefaultAutoSelectFamilyAttemptTimeout(attemptTimeoutMs);
-        }
-      } catch {
-        // Fail-open on the optional timeout setter; the family default still holds.
-      }
-      return true;
-    }
-  } catch {
-    // Fail-open: Happy-Eyeballs is a connectivity optimisation, never a start gate.
-  }
-  return false;
-}
-
-// The Node DNS result-order token that ranks any A (IPv4) record ahead of an
-// AAAA (IPv6) one, so a host advertised over mDNS (`*.local`) that answers with
-// an unreachable IPv6 link-local `fe80::…` FIRST is still connected over its
-// reachable IPv4 A record. Used both process-wide (setDefaultResultOrder) and as
-// the `--dns-result-order` value propagated into the forked agent's NODE_OPTIONS.
-const DNS_RESULT_ORDER_IPV4_FIRST = 'ipv4first';
 
 /**
  * Prefer IPv4 whenever an A record exists, PROCESS-WIDE, by flipping Node's
@@ -11229,20 +6152,6 @@ const DNS_RESULT_ORDER_IPV4_FIRST = 'ipv4first';
  * @param {{ dns?: object, order?: string }} [opts] injection seam for tests
  * @returns {boolean} true if the default DNS result order was (re)asserted
  */
-function preferIpv4Resolution(opts = {}) {
-  try {
-    // Destructure INSIDE the try so a non-object arg (e.g. `null`) fails open
-    // like any other throw rather than blowing up before the guard.
-    const { dns = nodeDns, order = DNS_RESULT_ORDER_IPV4_FIRST } = opts || {};
-    if (dns && typeof dns.setDefaultResultOrder === 'function') {
-      dns.setDefaultResultOrder(order);
-      return true;
-    }
-  } catch {
-    // Fail-open: DNS ordering is a connectivity optimisation, never a start gate.
-  }
-  return false;
-}
 
 /**
  * Merge `--dns-result-order=ipv4first` into an existing `NODE_OPTIONS` string so
@@ -11259,13 +6168,6 @@ function preferIpv4Resolution(opts = {}) {
  * @param {string} [existing] the incoming NODE_OPTIONS value (may be empty)
  * @returns {string} the NODE_OPTIONS value with an ordering flag guaranteed
  */
-function ipv4FirstNodeOptions(existing = '') {
-  const flag = `--dns-result-order=${DNS_RESULT_ORDER_IPV4_FIRST}`;
-  const cur = typeof existing === 'string' ? existing.trim() : '';
-  // An explicit operator ordering (any `--dns-result-order=…`) wins untouched.
-  if (/--dns-result-order[=\s]/.test(cur)) return cur;
-  return cur ? `${cur} ${flag}` : flag;
-}
 
 /**
  * Return a shallow copy of an env map whose `NODE_OPTIONS` carries the
@@ -11276,20 +6178,12 @@ function ipv4FirstNodeOptions(existing = '') {
  * @param {Record<string,string>} [env] the env map about to be handed to a child
  * @returns {Record<string,string>} a new env map with NODE_OPTIONS hardened
  */
-function withIpv4FirstNodeOptions(env) {
-  const base = env && typeof env === 'object' ? env : {};
-  return { ...base, NODE_OPTIONS: ipv4FirstNodeOptions(base.NODE_OPTIONS) };
-}
 
 /**
  * True when THIS process is running under the supervisor's launchd LaunchAgent
  * (the `gui/$UID` service, macOS). Keyed off the inherited `XPC_SERVICE_NAME`.
  * @param {Record<string,string|undefined>} [env]
  */
-function isUnderLaunchdSupervisorService(env = process.env) {
-  const xpc = env?.XPC_SERVICE_NAME;
-  return typeof xpc === 'string' && xpc.startsWith(SUPERVISOR_SERVICE_LABEL_PREFIX);
-}
 
 /**
  * True when `address` is a private (RFC1918) or link-local IPv4 — i.e. a *local
@@ -11299,31 +6193,6 @@ function isUnderLaunchdSupervisorService(env = process.env) {
  * and must not trip the heuristic. Loopback and public addresses are excluded.
  * @param {unknown} address
  */
-function isPrivateLanIPv4(address) {
-  if (typeof address !== 'string') return false;
-  const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(address);
-  if (!m) return false;
-  const a = Number(m[1]);
-  const b = Number(m[2]);
-  if (a > 255 || b > 255 || Number(m[3]) > 255 || Number(m[4]) > 255) return false;
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local
-  return false;
-}
-
-// Walk an error and its `.cause` chain (undici wraps the OS-level `code`/`address`
-// under `.cause`), returning the first defined value of `field`. Bounded depth so
-// a self-referential cause can't loop.
-function errorChainField(error, field, maxDepth = 6) {
-  let e = error;
-  for (let i = 0; i < maxDepth && e && typeof e === 'object'; i++) {
-    if (e[field] !== undefined && e[field] !== null) return e[field];
-    e = e.cause;
-  }
-  return undefined;
-}
 
 /**
  * Heuristic: does this engine-read / activation failure look like a macOS Local
@@ -11341,32 +6210,8 @@ function errorChainField(error, field, maxDepth = 6) {
  * Injection seams (`platform`, `env`) keep it unit-testable without a Mac.
  * @param {{ error?: unknown, platform?: string, env?: Record<string,string|undefined> }} [opts]
  */
-function isLikelyLocalNetworkTccBlock({ error, platform = osPlatform(), env = process.env } = {}) {
-  if (platform !== 'darwin') return false;
-  if (!isUnderLaunchdSupervisorService(env)) return false;
-  if (errorChainField(error, 'code') !== 'EHOSTUNREACH') return false;
-  return isPrivateLanIPv4(errorChainField(error, 'address'));
-}
 
 /** Actionable multi-line hint shown when {@link isLikelyLocalNetworkTccBlock}. */
-function localNetworkTccHint() {
-  return [
-    '↳ This looks like macOS Local Network Privacy blocking the supervisor service.',
-    '  The gui/$UID LaunchAgent has no Local Network grant, so it cannot reach a LAN',
-    '  engine (an interactive SSH/Terminal session can). Common fixes (see the',
-    '  README "macOS Local Network Privacy" section for the full list, including',
-    '  running the daemon as root):',
-    '    • System Settings → Privacy & Security → Local Network → enable Node.js',
-    '      (may show as "Node.js Foundation" / "App Background Activity"), then',
-    '      `c8ctl nano supervisor stop && c8ctl nano supervisor start`.',
-    '    • Route over Tailscale (utun is exempt): point the engine at the tailnet',
-    '      address, e.g. NANO_REST_URL=http://<host>.<tailnet>.ts.net:8080',
-    '    • Or run in the SSH session (`c8ctl nano supervisor uninstall`) and pin a',
-    '      tmux/SSH session so the fleet does not die on logout. Note: over SSH,',
-    '      `supervisor start` auto-reparents back under launchd (same block) unless',
-    '      you set C8CTL_NANO_NO_LAUNCHD=1 or start from a local Terminal.',
-  ].join('\n');
-}
 
 /**
  * #222 — setup-phase abort gate. #221 makes the dispatch heartbeat `raceFirst`
@@ -11388,26 +6233,6 @@ function localNetworkTccHint() {
  * @param {{ jobType?: string, jobKey?: string|number, stage?: string, logger?: { warn?: (msg: string) => void } }} [ctx]
  * @returns {boolean} true iff the run was aborted during setup and must stop
  */
-function checkSetupAbort(abortSignal, { jobType, jobKey, stage, logger } = {}) {
-  if (!abortSignal || abortSignal.aborted !== true) return false;
-  // The invariant that holds at EVERY stage is the same: we stop and DO NOT settle,
-  // so the job is yielded for retry. What has already happened by this point is NOT
-  // the same across stages, though — the earlier "no repo side effects / no transcript
-  // husk" wording was inaccurate at `agent-instance` (an instance may have minted, then
-  // discarded here) and especially at `repo-provisioning`/`relay-open` (the throwaway
-  // clone + config + branch setup may already exist). Describe only what is TRUE for
-  // this stage so operators investigating a cleaned-up but partially-provisioned run
-  // are not misled (issue #222).
-  const sideEffectNote = stage === 'prompt'
-    ? 'stopping before any side effect (no transcript, no repo work, no settle)'
-    : stage === 'agent-instance'
-      ? 'any AgentInstance minted this run is discarded (no COMPLETED update); stopping without a settle'
-      : stage === 'repo-provisioning' || stage === 'relay-open'
-        ? 'any partially-provisioned throwaway workspace is removed best-effort on the way out (a failed removal is left for the age-gated reaper; the entry gate may have created none yet) and no transcript is completed; stopping without a settle'
-        : 'stopping without a settle';
-  logger?.warn?.(`[${jobType}] job ${jobKey} aborted during setup (${stage}) — lease loss/force-stop won the race; ${sideEffectNote} (the job is being yielded for retry).`);
-  return true;
-}
 
 /**
  * work — turn a hire profile into live Nano job workers (one per job-type in
@@ -13363,6 +8188,8 @@ async function workAgent(req, flags, ctx) {
               try { mkdirSync(dir, { recursive: true, mode: 0o700 }); jobTmpDir = dir; } catch { jobTmpDir = null; }
               if (jobTmpDir) ({ path: jobTmpPath, alias: jobTmpAlias } = boundJobTmpPath(jobTmpDir));
             }
+            // #335: the result file must be writable under nano-coder's workspace sandbox.
+            if (resultFile && cwd) resultFile = prepareAgentResultFile({ cwd, resultDir, fallback: resultFile });
             // #433: broker `gh` through the worker — the sandbox can't read the
             // host's gh credentials (and must not), so a credential-less shim on
             // PATH forwards each call over a per-job socket to a repo-scoped policy.
@@ -13843,7 +8670,7 @@ async function workAgent(req, flags, ctx) {
           if (result.ok) {
             const { stdout, nudged, truncated, acpOutcome, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason } = await resolveAgentResultWithNudge({
               result,
-              resultFile,
+              resultFile, resultRoot: resultFile && cwd && dirname(resultFile) !== resultDir ? cwd : null,
               logger,
               logPrefix: `[${jobType}] job ${job.jobKey}:`,
               rerun: (nudgeText) => runAgentJob(profile, job, {
@@ -13934,6 +8761,8 @@ async function workAgent(req, flags, ctx) {
             logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired while draining the push broker — yielding WITHOUT finalizeGit/settle (lease lost or force-stopped).`);
             return;
           }
+          // #335: copy a workspace-held result into the result dir before the run dir is reaped.
+          if (resultDir && resultFile) resultFile = collectAgentResultFile(resultFile, resultDir, { root: cwd });
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({
@@ -14757,1053 +9586,6 @@ async function workAgent(req, flags, ctx) {
 }
 
 
-// ---------------------------------------------------------------------------
-// workforce — declarative workforce manifests (issue #117). A manifest is a
-// named, user-curated document (`<stateHome>/workforce/<name>.json`) describing
-// a fleet of supervised workers you compose once (`workforce add`) and bring up
-// convergently with one command (`workforce start`). It is deliberately a
-// SEPARATE file per manifest — a portable artifact meant to be read, edited,
-// diffed and copied between machines — not a key in `config.json` (plugin
-// state). `workforce start` reconciles the running supervisor to the manifest
-// using deterministic `wf-<manifest>-<profile>-<index>` worker names, so a
-// second start with an unchanged manifest starts/stops/restarts nothing.
-// ---------------------------------------------------------------------------
-
-const WORKFORCE_MANIFEST_VERSION = 1;
-const DEFAULT_WORKFORCE_MANIFEST = 'default';
-
-/** The directory holding per-name workforce manifests. */
-function getWorkforceDir() {
-  return join(getStateHome(), 'workforce');
-}
-
-/** The manifest file for a given manifest name (`<stateHome>/workforce/<name>.json`). */
-function getWorkforceManifestFile(name) {
-  return join(getWorkforceDir(), `${name}.json`);
-}
-
-/**
- * A manifest name is valid iff it is a non-empty string of `[A-Za-z0-9._-]`
- * whose first character is alphanumeric (`[A-Za-z0-9]`; same charset and rule
- * as a profile name). It rides in both a filename and the deterministic
- * `wf-<name>-` worker-name prefix, so this charset keeps it safe on disk and as
- * a broker/supervisor worker id. Pure.
- */
-function isValidManifestName(name) {
-  return typeof name === 'string' && /^[a-z0-9][a-z0-9._-]*$/i.test(name);
-}
-
-/** An empty v1 manifest with the given name. Pure. */
-function emptyWorkforceManifest(name) {
-  return { version: WORKFORCE_MANIFEST_VERSION, name: String(name), workers: [] };
-}
-
-// A workforce role name (a capability token): starts with a letter/digit, then
-// letters/digits/`. _ + -`. No `:` (that delimits rank↔role in the mapped job
-// type). Roles are lowercased to match `normalizeCapabilities`.
-const WORKFORCE_ROLE_RE = /^[a-z0-9][a-z0-9._+-]*$/i;
-
-/**
- * Parse a `--roles a,b,c` value (string | string[]) into a deduped, validated,
- * lowercased list of role names. Returns `{ roles, errors }`. Pure.
- */
-function parseRolesList(raw) {
-  const fromArray = Array.isArray(raw);
-  const rawItems = fromArray ? raw : [raw];
-  const seen = new Set();
-  const roles = [];
-  const errors = [];
-  for (const rawItem of rawItems) {
-    if (typeof rawItem !== 'string') {
-      // Array elements must all be strings. For a lone scalar, a nullish value
-      // means "no roles supplied" (empty result, no error), but any other
-      // non-string (e.g. boolean `true` from a value-less `--roles` flag, or a
-      // torn JSON value) is a malformed value, not a role — reject it rather
-      // than coerce it into a phantom role like "true".
-      if (fromArray || rawItem != null) {
-        errors.push(`invalid role ${JSON.stringify(rawItem)} (expected a role-name string)`);
-      }
-      continue;
-    }
-    // A single value may itself be comma-separated (`--roles a,b`); repeated
-    // flags arrive as an array whose elements may also be comma-separated
-    // (`--roles a,b --roles c`), so split every element on commas.
-    for (const item of rawItem.split(',')) {
-      const r = item.trim().toLowerCase();
-      if (!r) continue;
-      if (!WORKFORCE_ROLE_RE.test(r)) { errors.push(`invalid role "${item.trim()}" (use letters, digits, and . _ + -)`); continue; }
-      if (seen.has(r)) continue;
-      seen.add(r);
-      roles.push(r);
-    }
-  }
-  return { roles, errors };
-}
-
-/**
- * Map an explicit role list to repeatable `--job-type <rank>:<role>` tokens,
- * resolved AT START TIME from the manifest and the hired profile's rank —
- * independent of what the profile was hired with (the install script hires with
- * `--capabilities ""`). `["pr-review"]` × rank `senior` → `["senior:pr-review"]`.
- * Pure and unit-tested.
- */
-function rolesToJobTypes(roles, rank) {
-  if (!Array.isArray(roles)) return [];
-  const r = String(rank || '').trim();
-  return roles.map((role) => `${r}:${String(role).trim()}`);
-}
-
-/**
- * Translate one manifest entry (+ the resolved hired-profile rank) into the
- * `nano work` argv tail a supervised worker runs with:
- *   - `roles: "auto"` → `--auto [--auto-scope <s>]` (no capability gate; serves
- *     every deployed agent job type — what the install script sets).
- *   - `roles: [...]`  → repeatable `--job-type <rank>:<role>` per role.
- * Then any verbatim `entry.args` escape-hatch flags are appended. Neither form
- * mutates the hired profile. Pure and unit-tested.
- */
-function manifestEntryToWorkArgs(entry, rank) {
-  const out = [];
-  const roles = entry?.roles;
-  if (roles === 'auto' || roles == null) {
-    out.push('--auto');
-    const scope = typeof entry?.autoScope === 'string' ? entry.autoScope.trim() : '';
-    if (scope) out.push('--auto-scope', scope);
-  } else if (Array.isArray(roles)) {
-    for (const jt of rolesToJobTypes(roles, rank)) out.push('--job-type', jt);
-  }
-  for (const a of normalizeArgList(entry?.args)) out.push(a);
-  return out;
-}
-
-/** The ownership prefix for a manifest's workforce-owned workers. Pure. */
-function workforceOwnerPrefix(manifest) {
-  return `wf-${manifest}-`;
-}
-
-/** The deterministic worker name for the Nth instance of a profile. Pure. */
-function workforceWorkerName(manifest, profile, index) {
-  return `${workforceOwnerPrefix(manifest)}${profile}-${index}`;
-}
-
-/**
- * Is worker `id` owned by `manifest`? A worker name is
- * `wf-<manifest>-<profile>-<index>`, and BOTH the manifest name and the profile
- * may contain `-` (see `isValidManifestName`), so a bare `wf-<manifest>-` prefix
- * test is ambiguous: manifest `a` would otherwise claim `wf-a-b-...` workers that
- * actually belong to manifest `a-b`, letting `workforce start/stop/status`
- * stop or report another manifest's workers. We disambiguate by LONGEST-prefix
- * ownership against the manifest names that exist on this machine
- * (`manifestNames`): `id` belongs to `manifest` only when no OTHER existing
- * manifest name is a longer `wf-<name>-` prefix of `id`. When `manifestNames` is
- * absent/empty this degrades to the plain prefix test (unchanged behaviour), so
- * a worker whose more-specific owner no longer exists on disk stays claimable as
- * an orphan under its prefix. Pure.
- */
-function isWorkforceOwnedWorker(id, manifest, manifestNames) {
-  if (typeof id !== 'string' || !id.startsWith(workforceOwnerPrefix(manifest))) return false;
-  const names = Array.isArray(manifestNames) ? manifestNames : [];
-  for (const other of names) {
-    if (other === manifest) continue;
-    if (other.length > manifest.length && id.startsWith(workforceOwnerPrefix(other))) return false;
-  }
-  return true;
-}
-
-/**
- * Parse the `<profile>` embedded in a deterministic
- * `wf-<manifest>-<profile>-<index>` worker id, given the owning manifest.
- * Returns the profile string, or `null` when `id` does not carry this manifest's
- * `wf-<manifest>-` prefix or does not end in a `-<index>` counter (a hand-added
- * id that merely shares the prefix). A profile name may itself contain dashes,
- * so we peel the trailing `-<digits>` index and treat the remainder as the
- * profile. Pure — mirrors `workforceWorkerName`'s construction.
- */
-function workforceProfileFromWorkerName(manifest, id) {
-  const prefix = workforceOwnerPrefix(manifest);
-  if (typeof id !== 'string' || !id.startsWith(prefix)) return null;
-  const rest = id.slice(prefix.length);
-  const m = rest.match(/^(.+)-(\d+)$/);
-  return m ? m[1] : null;
-}
-
-/**
- * Expand a manifest into the flat list of desired workers it describes:
- * `[{ name, profile, index, entry }]`, one per instance. Pure.
- */
-function expandWorkforceDesired(manifest) {
-  const name = manifest?.name;
-  const entries = Array.isArray(manifest?.workers) ? manifest.workers : [];
-  const out = [];
-  for (const entry of entries) {
-    const profile = entry?.profile;
-    const instances = Number(entry?.instances) || 0;
-    for (let i = 1; i <= instances; i++) {
-      out.push({ name: workforceWorkerName(name, profile, i), profile, index: i, entry });
-    }
-  }
-  return out;
-}
-
-/**
- * The convergent reconcile diff for `workforce start`, factored as a PURE
- * function over (desired workers, live supervisor workers, manifest name) so it
- * is unit-testable directly (mirroring how `diffJobTypes` is factored):
- *   - `toStart`   — desired workers not currently running (by exact name).
- *   - `toStop`    — live workers OWNED by this manifest (the `wf-<manifest>-`
- *                   name prefix) that are no longer desired (entry removed or
- *                   `instances` reduced).
- *   - `toRestart` — desired workers present in supervisor status under the same
- *                   profile but NOT actually running (e.g. `state: "down"` while
- *                   crashed / mid-backoff). Restarting them lets `workforce
- *                   start` converge back to the desired *running* fleet instead
- *                   of counting a down worker as "unchanged". A live worker with
- *                   no `state` field (older status payloads) is assumed running.
- *   - `unchanged` — desired workers already running under the same profile.
- *   - `collisions`— a desired name is already taken by a worker running a
- *                   DIFFERENT profile (a hand-added worker that clashes): it is
- *                   neither started (don't clobber) nor stopped (not ours).
- * Workers NOT owned by this manifest (added by hand with `supervisor add`, or
- * owned by another manifest) are never in `toStop`. `desired` is
- * `[{ name, profile, ... }]`; `live` is `[{ id, profile }]`.
- *
- * `skippedProfiles` names manifest entries whose profile could not be resolved
- * this run (a local config error, e.g. a deleted hire). Such an entry produces
- * NO desired workers, so its already-running `wf-<manifest>-<profile>-*` workers
- * would otherwise be swept into `toStop` — turning a validation error into a
- * destructive teardown. We PROTECT those workers instead: they are left running
- * (reported under `protected`) so a config problem never tears down part of the
- * live fleet. Pure.
- */
-function reconcileWorkforce({ desired, live, manifest, skippedProfiles, manifestNames }) {
-  const liveList = Array.isArray(live) ? live : [];
-  const liveById = new Map();
-  for (const w of liveList) { if (w && typeof w.id === 'string') liveById.set(w.id, w); }
-  const desiredList = Array.isArray(desired) ? desired : [];
-  const desiredNames = new Set(desiredList.map((d) => d.name));
-  const protectedProfiles = new Set(Array.isArray(skippedProfiles) ? skippedProfiles : []);
-  // Compare the worker id's EMBEDDED profile exactly against skippedProfiles.
-  // A prefix `startsWith` check would over-match when profile names contain '-'
-  // (e.g. skipping "a" must not protect "a-b"'s `wf-<manifest>-a-b-*` workers).
-  const isProtected = (id) => protectedProfiles.has(workforceProfileFromWorkerName(manifest, id));
-  const toStart = [];
-  const toRestart = [];
-  const unchanged = [];
-  const collisions = [];
-  for (const d of desiredList) {
-    const existing = liveById.get(d.name);
-    if (!existing) { toStart.push(d); continue; }
-    if (existing.profile != null && d.profile != null && existing.profile !== d.profile) {
-      collisions.push({ name: d.name, wantProfile: d.profile, haveProfile: existing.profile });
-      continue;
-    }
-    // A worker known to the supervisor but NOT running (state present and not
-    // "running", e.g. "down" while crashed/mid-backoff) is restarted so `start`
-    // converges to the desired *running* fleet. Missing state ⇒ assume running.
-    if (existing.state != null && existing.state !== 'running') { toRestart.push(d); continue; }
-    unchanged.push(d);
-  }
-  const toStop = [];
-  const protectedWorkers = [];
-  for (const w of liveList) {
-    if (!w || typeof w.id !== 'string') continue;
-    if (!isWorkforceOwnedWorker(w.id, manifest, manifestNames) || desiredNames.has(w.id)) continue;
-    if (isProtected(w.id)) { protectedWorkers.push(w.id); continue; }
-    toStop.push(w.id);
-  }
-  return { toStart, toRestart, toStop, unchanged, collisions, protected: protectedWorkers };
-}
-
-/**
- * Validate + normalize one stored manifest entry, returning `{ entry }` or
- * `{ error }`. Enforces: a profile string, `instances` in `[1, MAX_ADD_INSTANCES]`,
- * and `roles` being either `"auto"` (with an optional `autoScope`) or a
- * non-empty array of valid role names. Pure — no config/hire I/O (the profile's
- * EXISTENCE is checked at add/start against `hires`, not here). Pure.
- */
-function normalizeManifestEntry(entry) {
-  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return { error: 'entry is not an object' };
-  const profile = String(entry.profile || '').trim();
-  if (!profile) return { error: 'entry is missing a profile' };
-  // A manifest is hand-editable, so enforce the same safe charset as a hired
-  // profile name here: the profile rides into the deterministic
-  // `wf-<manifest>-<profile>-<index>` worker id, and a torn value like "bad
-  // name" would otherwise pass and fail later in a less obvious place.
-  if (!isValidProfileName(profile)) {
-    return { error: `entry "${profile}": invalid profile name (use letters, digits, dot, dash or underscore)` };
-  }
-  const { count, error } = parseInstancesCount(entry.instances, 'workforce add');
-  if (error) return { error: `entry "${profile}": ${error}` };
-  let roles;
-  let autoScope;
-  // Distinguish an ABSENT `roles` field (a legitimate "default to auto") from a
-  // field that is PRESENT but malformed — including an explicit `null`, which is
-  // a torn value, not "auto". Keying on presence (mirrors the strict `workers:
-  // null` rejection above) surfaces the corruption instead of silently
-  // broadening the worker to `--auto` serving.
-  const rolesAbsent = !('roles' in entry) || entry.roles === undefined;
-  if (entry.roles === 'auto' || rolesAbsent) {
-    roles = 'auto';
-    const scope = typeof entry.autoScope === 'string' ? entry.autoScope.trim() : '';
-    if (scope) autoScope = scope;
-  } else if (Array.isArray(entry.roles)) {
-    const { roles: rs, errors } = parseRolesList(entry.roles);
-    if (errors.length) return { error: `entry "${profile}": ${errors.join('; ')}` };
-    if (rs.length === 0) return { error: `entry "${profile}": roles array is empty` };
-    roles = rs;
-  } else {
-    return { error: `entry "${profile}": roles must be "auto" or an array of role names` };
-  }
-  // `args` is documented as an array of extra verbatim `work` flags. Like
-  // roles/workers above, distinguish an ABSENT `args` (legitimately "no extra
-  // flags") from one that is PRESENT but malformed. Left to normalizeArgList, a
-  // torn/hand-edited value such as { "args": [true] } (or an empty string) would
-  // be silently dropped/coerced, so the flag looks accepted when it was actually
-  // discarded — contradicting the "malformed manifests are refused" contract and
-  // making debugging hard. Reject non-string / empty values here, naming the
-  // entry, rather than normalize them away.
-  const argsAbsent = !('args' in entry) || entry.args === undefined;
-  let args = [];
-  if (!argsAbsent) {
-    if (!Array.isArray(entry.args)) {
-      return { error: `entry "${profile}": args must be an array of flag strings` };
-    }
-    for (const a of entry.args) {
-      if (typeof a !== 'string') {
-        return { error: `entry "${profile}": invalid arg ${JSON.stringify(a)} (expected a flag string)` };
-      }
-      if (a.length === 0) {
-        return { error: `entry "${profile}": args contains an empty string (expected a flag string)` };
-      }
-    }
-    args = normalizeArgList(entry.args);
-  }
-  const out = { profile, instances: count, roles };
-  if (autoScope) out.autoScope = autoScope;
-  if (args.length) out.args = args;
-  return { entry: out };
-}
-
-/**
- * Validate a parsed manifest object against the v1 schema, THROWING a clear
- * error naming the file path on any problem (mirroring `readConfigStrict()`'s
- * "absent vs unreadable" distinction — a torn/unknown manifest is never silently
- * treated as empty). Refuses an unknown `version` rather than best-effort
- * parsing. Returns the normalized manifest.
- */
-function validateWorkforceManifest(parsed, file, expectedName) {
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error(`workforce manifest ${file} is malformed (expected a JSON object).`);
-  }
-  if (parsed.version !== WORKFORCE_MANIFEST_VERSION) {
-    throw new Error(`workforce manifest ${file} has unsupported version ${JSON.stringify(parsed.version)} (this build understands version ${WORKFORCE_MANIFEST_VERSION}).`);
-  }
-  // Distinguish an ABSENT `workers` field (a legitimately empty manifest) from
-  // one that is PRESENT but not an array — including an explicit `null`, which
-  // is a malformed value, not "empty". `!= null` used to let `null` slip
-  // through as empty; keying on presence surfaces the corruption instead.
-  if ('workers' in parsed && parsed.workers !== undefined && !Array.isArray(parsed.workers)) {
-    throw new Error(`workforce manifest ${file} has a malformed "workers" field (expected an array, got ${parsed.workers === null ? 'null' : typeof parsed.workers}).`);
-  }
-  const workersRaw = Array.isArray(parsed.workers) ? parsed.workers : [];
-  const workers = [];
-  const seenProfiles = new Set();
-  for (const raw of workersRaw) {
-    const norm = normalizeManifestEntry(raw);
-    if (norm.error) throw new Error(`workforce manifest ${file}: ${norm.error}.`);
-    // Reject duplicate profiles: two entries for the same profile expand to the
-    // same deterministic `wf-<manifest>-<profile>-<index>` worker names, so
-    // `workforce start` would try `supervisor add` for the same worker id twice
-    // and fail non-deterministically. Surface the corruption here (naming the
-    // path) — use "instances" to run multiple copies of one profile.
-    if (seenProfiles.has(norm.entry.profile)) {
-      throw new Error(`workforce manifest ${file} has a duplicate profile ${JSON.stringify(norm.entry.profile)} — each profile may appear at most once (use "instances" to run more than one).`);
-    }
-    seenProfiles.add(norm.entry.profile);
-    workers.push(norm.entry);
-  }
-  const onDiskName = typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : '';
-  // When loaded by name, the file's identity (its path) is authoritative: a
-  // hand-edited `name` that disagrees would make writeWorkforceManifest() target
-  // a *different* file, silently corrupting an unrelated manifest. Refuse it
-  // rather than trust the field (mirrors the strict "surface corruption" ethos).
-  const expected = String(expectedName || '').trim();
-  if (expected && onDiskName && onDiskName !== expected) {
-    throw new Error(`workforce manifest ${file} declares name ${JSON.stringify(onDiskName)} but was loaded as ${JSON.stringify(expected)} — the manifest name must match its filename.`);
-  }
-  const name = onDiskName || expected;
-  return { version: WORKFORCE_MANIFEST_VERSION, name, workers };
-}
-
-/**
- * Read + validate a manifest by name. Returns the normalized manifest, or
- * `null` when the file is absent. THROWS (naming the path) on an unreadable
- * file, torn/non-JSON content, or a schema/version violation — so callers never
- * mistake "unreadable" for "empty".
- */
-function readWorkforceManifestStrict(name) {
-  const file = getWorkforceManifestFile(name);
-  if (!existsSync(file)) return null;
-  let raw;
-  try { raw = readFileSync(file, 'utf-8'); }
-  catch (err) { throw new Error(`could not read workforce manifest ${file}: ${err.message}`); }
-  let parsed;
-  try { parsed = JSON.parse(raw); }
-  catch (err) { throw new Error(`workforce manifest ${file} is not valid JSON: ${err.message}`); }
-  return validateWorkforceManifest(parsed, file, name);
-}
-
-/** Atomically persist a manifest to `<stateHome>/workforce/<name>.json`. */
-function writeWorkforceManifest(manifest) {
-  mkdirSync(getWorkforceDir(), { recursive: true });
-  const target = getWorkforceManifestFile(manifest.name);
-  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  // Owner-only (0600): manifests record forwarded `work` flags via `args`
-  // (e.g. `--env NAME=VALUE`), so keep them out of world-readable view on
-  // multi-user machines, consistent with supervisor.json.
-  writeFileSync(tmp, JSON.stringify(manifest, null, 2), { mode: 0o600 });
-  try { renameSync(tmp, target); }
-  catch (err) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } throw err; }
-}
-
-/** All manifest names that exist on disk (sorted). Best-effort IO. */
-function listWorkforceManifestNames() {
-  let entries;
-  try { entries = readdirSync(getWorkforceDir()); }
-  catch { return []; }
-  return entries
-    .filter((f) => f.endsWith('.json'))
-    .map((f) => f.slice(0, -'.json'.length))
-    .filter((n) => n && isValidManifestName(n))
-    .sort();
-}
-
-/**
- * Append or update-in-place a manifest entry, matched by `profile` (idempotent,
- * matching `hire`'s update-in-place semantics). Returns a new manifest. Pure.
- */
-function upsertManifestEntry(manifest, entry) {
-  const workers = Array.isArray(manifest.workers) ? manifest.workers.slice() : [];
-  const idx = workers.findIndex((w) => w && w.profile === entry.profile);
-  if (idx >= 0) workers[idx] = entry; else workers.push(entry);
-  return { ...manifest, workers };
-}
-
-/**
- * Drop a manifest entry by profile, or clear ALL entries when `profile` is
- * `"all"`. Returns `{ manifest, removed }` where `removed` lists the dropped
- * profiles. Pure.
- */
-function removeManifestEntry(manifest, profile) {
-  const workers = Array.isArray(manifest.workers) ? manifest.workers : [];
-  if (profile === 'all') {
-    return { manifest: { ...manifest, workers: [] }, removed: workers.map((w) => w && w.profile).filter(Boolean) };
-  }
-  const kept = [];
-  let removed = null;
-  for (const w of workers) {
-    if (w && w.profile === profile) removed = w.profile;
-    else kept.push(w);
-  }
-  return { manifest: { ...manifest, workers: kept }, removed: removed ? [removed] : [] };
-}
-
-/** Human-readable one-line summary of an entry's roles. Pure. */
-function describeEntryRoles(entry) {
-  if (Array.isArray(entry?.roles)) return entry.roles.join(', ');
-  const scope = typeof entry?.autoScope === 'string' && entry.autoScope ? ` (scope ${entry.autoScope})` : '';
-  return `auto${scope}`;
-}
-
-/** Render a manifest as an aligned text table for `workforce list`. Pure. */
-function formatWorkforceManifest(manifest) {
-  const lines = [];
-  lines.push(`Workforce "${manifest.name}" (v${manifest.version ?? WORKFORCE_MANIFEST_VERSION}):`);
-  const entries = Array.isArray(manifest.workers) ? manifest.workers : [];
-  if (entries.length === 0) {
-    lines.push('  (empty — add workers with: c8ctl nano workforce add <profile> --instances N [--auto|--roles a,b])');
-    return lines.join('\n');
-  }
-  const rows = entries.map((e) => ({
-    profile: String(e.profile),
-    instances: String(e.instances ?? 1),
-    roles: describeEntryRoles(e),
-    args: Array.isArray(e.args) && e.args.length ? e.args.join(' ') : '-',
-  }));
-  const head = { profile: 'PROFILE', instances: 'INSTANCES', roles: 'ROLES', args: 'ARGS' };
-  const cols = ['profile', 'instances', 'roles', 'args'];
-  const width = {};
-  for (const c of cols) width[c] = Math.max(head[c].length, ...rows.map((r) => r[c].length));
-  const fmt = (r) => '  ' + cols.map((c) => r[c].padEnd(width[c])).join('  ');
-  lines.push(fmt(head));
-  for (const r of rows) lines.push(fmt(r));
-  return lines.join('\n');
-}
-
-/**
- * Build the `workforce status` report — the manifest's entries joined against
- * the live supervisor worker set — as a plain data object (also the `--json`
- * shape). For each entry it reports desired vs actual instance counts and the
- * per-instance worker (present/state/pid/uptime/restarts); plus `extra` workers
- * owned by this manifest (the `wf-<name>-` prefix) that no entry desires. Pure
- * over its inputs. `live` is an array of summarized supervisor workers.
- */
-function buildWorkforceStatus(manifest, name, live, supervisorRunning, manifestNames) {
-  const liveList = Array.isArray(live) ? live : [];
-  const liveById = new Map();
-  for (const w of liveList) { if (w && typeof w.id === 'string') liveById.set(w.id, w); }
-  const entriesRaw = Array.isArray(manifest?.workers) ? manifest.workers : [];
-  const desiredNames = new Set();
-  const entries = entriesRaw.map((e) => {
-    const workers = [];
-    let running = 0;
-    for (let i = 1; i <= (Number(e.instances) || 0); i++) {
-      const wname = workforceWorkerName(name, e.profile, i);
-      desiredNames.add(wname);
-      const w = liveById.get(wname) || null;
-      // Mirror reconcile's collision rule: a live worker occupying the desired
-      // NAME but running a DIFFERENT profile does NOT satisfy this instance
-      // (workforce start skips such a name collision rather than clobbering it).
-      // Treat it as a collision — the desired instance is effectively absent —
-      // and surface the intruding profile so status doesn't mask the clash by
-      // reporting the instance as "running".
-      const collision = w && w.profile != null && e.profile != null && String(w.profile) !== String(e.profile)
-        ? String(w.profile)
-        : null;
-      const eff = collision ? null : w;
-      // Mirror reconcile: a live worker with no `state` (older supervisor
-      // status payloads) is assumed running, not "undefined".
-      const state = eff ? (eff.state != null ? String(eff.state) : 'running') : 'absent';
-      if (state === 'running') running++;
-      workers.push({
-        name: wname,
-        present: Boolean(eff),
-        state,
-        pid: eff && eff.pid != null ? eff.pid : null,
-        uptimeMs: eff && Number.isFinite(eff.uptimeMs) ? eff.uptimeMs : null,
-        restarts: eff ? Number(eff.restarts) || 0 : 0,
-        collision,
-      });
-    }
-    return {
-      profile: e.profile,
-      roles: e.roles,
-      autoScope: e.autoScope ?? null,
-      desired: Number(e.instances) || 0,
-      running,
-      workers,
-    };
-  });
-  const extra = liveList
-    .filter((w) => w && typeof w.id === 'string' && isWorkforceOwnedWorker(w.id, name, manifestNames) && !desiredNames.has(w.id))
-    .map((w) => ({ name: w.id, profile: w.profile ?? null, state: w.state != null ? String(w.state) : 'running', pid: w.pid ?? null }));
-  return {
-    name,
-    exists: Boolean(manifest),
-    supervisorRunning: Boolean(supervisorRunning),
-    entries,
-    extra,
-  };
-}
-
-/** Render a `buildWorkforceStatus` report as an aligned text table. Pure. */
-function formatWorkforceStatus(report) {
-  const lines = [];
-  lines.push(`Workforce "${report.name}":`);
-  if (!report.exists) {
-    lines.push('  (no manifest — create one with: c8ctl nano workforce add <profile> ...)');
-    return lines.join('\n');
-  }
-  lines.push(`  supervisor: ${report.supervisorRunning ? 'running' : 'not running'}`);
-  const entries = Array.isArray(report.entries) ? report.entries : [];
-  if (entries.length === 0) {
-    lines.push('  (empty manifest)');
-    return lines.join('\n');
-  }
-  const rows = [];
-  for (const e of entries) {
-    for (const w of e.workers) {
-      rows.push({
-        worker: w.name,
-        profile: String(e.profile),
-        desired: `${e.running}/${e.desired}`,
-        state: w.collision ? `collision(${w.collision})` : w.state,
-        pid: w.pid ? String(w.pid) : '-',
-        restarts: String(w.restarts),
-        uptime: w.state === 'running' && w.uptimeMs != null ? formatDuration(w.uptimeMs) : '-',
-      });
-    }
-  }
-  if (rows.length > 0) {
-    const head = { worker: 'WORKER', profile: 'PROFILE', desired: 'RUN/WANT', state: 'STATE', pid: 'PID', restarts: 'RESTARTS', uptime: 'UPTIME' };
-    const cols = ['worker', 'profile', 'desired', 'state', 'pid', 'restarts', 'uptime'];
-    const width = {};
-    for (const c of cols) width[c] = Math.max(head[c].length, ...rows.map((r) => r[c].length));
-    const fmt = (r) => '  ' + cols.map((c) => r[c].padEnd(width[c])).join('  ');
-    lines.push('');
-    lines.push(fmt(head));
-    for (const r of rows) lines.push(fmt(r));
-  }
-  const missing = entries.filter((e) => e.running < e.desired);
-  if (missing.length > 0) {
-    lines.push('');
-    lines.push(`  Missing: ${missing.map((e) => `${e.profile} (${e.running}/${e.desired})`).join(', ')} — run: c8ctl nano workforce start${report.name === DEFAULT_WORKFORCE_MANIFEST ? '' : ` --manifest ${report.name}`}`);
-  }
-  if (Array.isArray(report.extra) && report.extra.length > 0) {
-    lines.push('');
-    lines.push(`  Extra (owned by this workforce, not desired): ${report.extra.map((w) => w.name).join(', ')} — will be stopped on next start.`);
-  }
-  return lines.join('\n');
-}
-
-/** Resolve the manifest name from `--manifest` (default `default`). Pure. */
-function lastManifestValue(flags) {
-  // A repeated `--manifest` flag arrives as a string[]; honor the last value.
-  let manifest = flags?.manifest;
-  if (Array.isArray(manifest)) manifest = manifest.length ? manifest[manifest.length - 1] : '';
-  return typeof manifest === 'string' ? manifest.trim() : '';
-}
-
-function workforceManifestName(flags) {
-  return lastManifestValue(flags) || DEFAULT_WORKFORCE_MANIFEST;
-}
-
-async function workforceAddCmd(req, flags, manifestName) {
-  const logger = getLogger();
-  const profile = req.positional[1];
-  if (!profile) {
-    logger.error('Usage: c8ctl nano workforce add <profile> [--instances <n>] [--auto [--auto-scope <s>] | --roles a,b,c] [--arg <flag> ...] [--manifest <manifest>]');
-    process.exit(1);
-  }
-  if (!isValidProfileName(profile)) {
-    logger.error(`Invalid profile name "${profile}". Use letters, digits, dot, dash or underscore.`);
-    process.exit(1);
-  }
-  // The profile must be a hired profile — validated here at `add` and again at
-  // `start`. readHiresStrict throws on a torn config (surfaced by the handler).
-  const hires = readHiresStrict();
-  if (!hires[profile]) {
-    logger.error(`No hired profile "${profile}". Create one first with: c8ctl nano hire --name ${profile} --rank <r> --command <cmd>`);
-    process.exit(1);
-  }
-  const { count, error } = parseInstancesCount(flags?.instances, 'workforce add');
-  if (error) { logger.error(error); process.exit(1); }
-  const auto = coerceBool(flags?.auto, false);
-  const rolesFlag = flags?.roles;
-  // A bare `--roles` (no value) is parsed as boolean `true` by the flag layer;
-  // reject it rather than let `String(true)` create a phantom role named "true"
-  // (mirrors how `--instances` rejects a non-numeric value).
-  if (rolesFlag === true) {
-    logger.error('--roles requires a comma-separated list of role names (e.g. --roles pr-review,fix).');
-    process.exit(1);
-  }
-  // An explicitly provided but empty `--roles` (e.g. `--roles ""`, or an empty
-  // array from the flag layer) is a user error, not an implicit "auto": reject
-  // it rather than silently defaulting the entry to `roles: "auto"`.
-  if (rolesFlag != null && String(rolesFlag).trim() === '') {
-    logger.error('--roles requires a comma-separated list of role names (e.g. --roles pr-review,fix).');
-    process.exit(1);
-  }
-  const hasRoles = rolesFlag != null;
-  if (flags?.['auto-scope'] === true) {
-    logger.error('--auto-scope requires a value.');
-    process.exit(1);
-  }
-  const autoScope = flags?.['auto-scope'] != null ? String(flags['auto-scope']).trim() : '';
-  if (auto && hasRoles) {
-    logger.error('--auto and --roles are mutually exclusive: an entry is either "auto" (serve all deployed job types) or an explicit role list.');
-    process.exit(1);
-  }
-  if (autoScope && !auto) {
-    logger.error('--auto-scope requires --auto.');
-    process.exit(1);
-  }
-  let entry;
-  if (hasRoles) {
-    const { roles, errors } = parseRolesList(rolesFlag);
-    if (errors.length) { logger.error(errors.join('; ')); process.exit(1); }
-    if (roles.length === 0) { logger.error('--roles must name at least one role.'); process.exit(1); }
-    entry = { profile, instances: count, roles };
-  } else {
-    // Neither --auto nor --roles → default to "auto" (serve every deployed agent
-    // job type), the onboarding/install-script happy path.
-    entry = { profile, instances: count, roles: 'auto' };
-    if (autoScope) entry.autoScope = autoScope;
-  }
-  // A value-less `--arg` (a bare flag with no following value) arrives as
-  // boolean `true` from the flag layer; normalizeArgList would silently drop it,
-  // making a malformed invocation look like it accepted the intended arg. Reject
-  // it up front (mirrors the `--roles`/`--auto-scope` value-less validation).
-  if (hasValuelessArg(flags?.arg)) {
-    logger.error('--arg requires a value (e.g. --arg "--allow-all-tools").');
-    process.exit(1);
-  }
-  const extraArgs = normalizeArgList(flags?.arg);
-  if (extraArgs.length) entry.args = extraArgs;
-
-  let manifest = readWorkforceManifestStrict(manifestName) || emptyWorkforceManifest(manifestName);
-  const existed = (manifest.workers || []).some((w) => w && w.profile === profile);
-  manifest = upsertManifestEntry(manifest, entry);
-  writeWorkforceManifest(manifest);
-  logger.info(`${existed ? 'Updated' : 'Added'} "${profile}" in workforce "${manifestName}": instances ${count}, roles ${describeEntryRoles(entry)}${extraArgs.length ? `, args ${redactWorkArgs(extraArgs).join(' ')}` : ''}.`);
-  logger.info(`Bring it up with: c8ctl nano workforce start${manifestName === DEFAULT_WORKFORCE_MANIFEST ? '' : ` --manifest ${manifestName}`}`);
-}
-
-async function workforceRemoveCmd(req, flags, manifestName) {
-  const logger = getLogger();
-  const profile = req.positional[1];
-  if (!profile) {
-    logger.error('Usage: c8ctl nano workforce remove <profile|all> [--stop [--force]] [--manifest <manifest>]');
-    process.exit(1);
-  }
-  const stop = coerceBool(flags?.stop, false);
-  const manifest = readWorkforceManifestStrict(manifestName);
-  let removed = [];
-  if (!manifest) logger.warn(`Workforce "${manifestName}" does not exist — nothing to remove.`);
-  else {
-    const r = removeManifestEntry(manifest, profile);
-    removed = r.removed;
-    if (removed.length === 0) logger.warn(`No entry for "${profile}" in workforce "${manifestName}".`);
-    else {
-      writeWorkforceManifest(r.manifest);
-      if (profile === 'all') logger.info(`Cleared workforce "${manifestName}" (${removed.length} entr${removed.length === 1 ? 'y' : 'ies'} removed).`);
-      else logger.info(`Removed "${profile}" from workforce "${manifestName}".`);
-    }
-  }
-  // #216: `--stop` additionally stops the matching LIVE owned workers atomically
-  // (drain by default, `--force` aborts) without touching the rest of the fleet.
-  if (!stop) return;
-  if (!await liveSupervisor()) { logger.info('Supervisor is not running — no live workers to stop.'); return; }
-  const { running, reachable, workers: live } = await fetchSupervisorWorkers();
-  if (!running) { logger.info('Supervisor is not running — no live workers to stop.'); return; }
-  if (!reachable) { logger.error('Supervisor status socket is unreachable — cannot enumerate live workers to stop.'); process.exit(1); }
-  const ids = selectWorkforceLiveWorkers(live, manifestName, listWorkforceManifestNames(), profile);
-  if (ids.length === 0) { logger.info(`No live "${profile}" workers from workforce "${manifestName}" are running.`); return; }
-  const force = coerceBool(flags?.force, false);
-  let hadError = false;
-  const stopped = [];
-  const liveProfile = new Map((live || []).filter((w) => w && typeof w.id === 'string').map((w) => [w.id, w.profile ?? workforceProfileFromWorkerName(manifestName, w.id)]));
-  for (const id of ids) {
-    const res = await supervisorRequest(buildRemoveRequest(id, { force }, { exact: true, profile: liveProfile.get(id) }));
-    if (res && res.ok) { stopped.push(id); logger.info(force ? `Removed worker "${id}" (aborted in-flight work).` : `Draining worker "${id}"...`); }
-    else { logger.error(`Could not ${force ? 'remove' : 'drain'} "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
-  }
-  if (!force && stopped.length > 0) {
-    const drained = await waitForWorkersDrained(stopped, logger, { label: `"${profile}" in workforce "${manifestName}"` });
-    if (!drained) { logger.error('Supervisor became unreachable while draining — could not confirm the workers stopped; check `nano supervisor status`.'); hadError = true; }
-  }
-  if (hadError) process.exit(1);
-}
-
-/**
- * #216: live worker ids owned by `manifestName` whose profile matches `profile`
- * (or every owned worker for `all`). Same ownership rules as `workforce stop`:
- * longest-prefix manifest match + live-profile name-collision guard.
- */
-export function selectWorkforceLiveWorkers(live, manifestName, manifestNames, profile) {
-  return (live || [])
-    .filter((w) => w && typeof w.id === 'string' && isWorkforceOwnedWorker(w.id, manifestName, manifestNames))
-    .filter((w) => {
-      const embedded = workforceProfileFromWorkerName(manifestName, w.id);
-      if (embedded != null && w.profile != null && w.profile !== embedded) return false;
-      if (profile === 'all') return true;
-      return (w.profile ?? embedded) === profile;
-    })
-    .map((w) => w.id);
-}
-
-async function workforceListCmd(req, flags, manifestName) {
-  const logger = getLogger();
-  const json = flags?.json === false ? false : (coerceBool(flags?.json, false) || hostOutputIsJson());
-  const explicitManifest = lastManifestValue(flags) !== '';
-  const manifest = readWorkforceManifestStrict(manifestName);
-  const others = explicitManifest ? null : listWorkforceManifestNames();
-  if (json) {
-    const payload = { manifest: manifest || null };
-    if (others) payload.manifests = others;
-    logger.output(JSON.stringify(payload, null, 2));
-    return;
-  }
-  if (!manifest) {
-    logger.info(`Workforce "${manifestName}" does not exist. Create it with: c8ctl nano workforce add <profile> --instances N [--auto|--roles a,b]`);
-  } else {
-    logger.output(formatWorkforceManifest(manifest));
-  }
-  if (others && others.length > 0) {
-    logger.info('');
-    logger.info(`Manifests on this machine: ${others.join(', ')}`);
-  }
-}
-
-async function workforceStartCmd(req, flags, manifestName, ctx) {
-  const logger = getLogger();
-  const manifest = readWorkforceManifestStrict(manifestName);
-  if (!manifest || !Array.isArray(manifest.workers) || manifest.workers.length === 0) {
-    logger.info(`Workforce "${manifestName}" is empty — nothing to start. Add workers with: c8ctl nano workforce add <profile> --instances N [--auto|--roles a,b]`);
-    return; // friendly, exit 0
-  }
-  // Resolve each entry's profile → rank and its work args. A profile deleted
-  // since it was added yields a clear error, is skipped, and forces a non-zero
-  // exit at the end — a partial start never leaves a half-reconciled fleet
-  // silently.
-  const hires = readHiresStrict();
-  const desired = [];
-  const skippedProfiles = [];
-  let hadError = false;
-  for (const entry of manifest.workers) {
-    const stored = hires[entry.profile];
-    if (!stored) {
-      logger.error(`Skipping "${entry.profile}": no such hired profile (create it with c8ctl nano hire --name ${entry.profile} ...).`);
-      skippedProfiles.push(entry.profile);
-      hadError = true;
-      continue;
-    }
-    const norm = normalizeStoredProfile(entry.profile, stored);
-    if (norm.error) {
-      logger.error(`Skipping "${entry.profile}": ${norm.error}.`);
-      skippedProfiles.push(entry.profile);
-      hadError = true;
-      continue;
-    }
-    const args = manifestEntryToWorkArgs(entry, norm.profile.rank);
-    for (let i = 1; i <= entry.instances; i++) {
-      desired.push({ name: workforceWorkerName(manifestName, entry.profile, i), profile: entry.profile, args });
-    }
-  }
-
-  // If every manifest entry was skipped (missing/invalid profiles), `desired` is
-  // empty and there is nothing to reconcile. Starting the supervisor daemon here
-  // would spin up (and leave behind) an empty daemon purely as a side effect of
-  // an all-error run. Report the failure, render current status without starting
-  // anything, and exit non-zero.
-  if (desired.length === 0) {
-    logger.error(`Workforce "${manifestName}": every entry was skipped (${skippedProfiles.join(', ')}) — nothing to start. Not starting a supervisor daemon.`);
-    await workforceStatusCmd(req, { ...flags, json: false }, manifestName);
-    process.exit(1);
-  }
-
-  const state = await startSupervisorWithServicePolicy(logger);
-  logger.info(`Supervisor daemon running (pid ${state.pid}).`);
-  const { reachable, workers: live } = await fetchSupervisorWorkers();
-  // A running daemon with an unreachable status socket reports `live: []`, which
-  // would make reconcile think the fleet is empty — duplicating workers it can't
-  // see or "stopping" surplus it can't enumerate. Refuse to reconcile blindly
-  // and exit non-zero (mirrors `workforce stop`).
-  if (!reachable) {
-    logger.error('Supervisor daemon is running but its status socket is unreachable — cannot enumerate live workers to reconcile against. Refusing to reconcile blindly; try again once the socket responds.');
-    process.exit(1);
-  }
-  const { toStart, toRestart, toStop, unchanged, collisions, protected: protectedWorkers } = reconcileWorkforce({ desired, live, manifest: manifestName, skippedProfiles, manifestNames: listWorkforceManifestNames() });
-
-  for (const c of collisions) {
-    logger.warn(`Skipping "${c.name}": a worker with that name already runs profile "${c.haveProfile}" (manifest wants "${c.wantProfile}") — not clobbering a hand-added worker.`);
-    hadError = true;
-  }
-  for (const id of protectedWorkers) {
-    logger.warn(`  = kept "${id}" running (its profile could not be resolved this run — not tearing it down over a config error).`);
-  }
-  for (const id of toStop) {
-    const res = await supervisorRequest({ op: 'remove', target: id });
-    if (res && res.ok) logger.info(`  - stopped "${id}" (no longer desired)`);
-    else { logger.error(`  ! could not stop "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
-  }
-  for (const d of toStart) {
-    const res = await supervisorRequest({ op: 'add', profile: d.profile, name: d.name, args: withConnectionProfileArg(d.args, ctx) });
-    if (res && res.ok) logger.info(`  + started "${d.name}" (profile ${d.profile})`);
-    else { logger.error(`  ! could not start "${d.name}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
-  }
-  for (const d of toRestart) {
-    const res = await supervisorRequest({ op: 'restart', target: d.name });
-    if (res && res.ok) logger.info(`  ↻ restarted "${d.name}" (was not running)`);
-    else { logger.error(`  ! could not restart "${d.name}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
-  }
-  logger.info(`Workforce "${manifestName}" reconciled: ${toStart.length} started, ${toRestart.length} restarted, ${toStop.length} stopped, ${unchanged.length} unchanged${protectedWorkers.length ? `, ${protectedWorkers.length} kept (profile unresolved)` : ''}.`);
-
-  // `--json` is documented for `workforce list/status` only; forcing it off here
-  // keeps `workforce start --json` from appending a stray JSON blob to start's
-  // human-readable log (which would be neither pure text nor machine-readable).
-  await workforceStatusCmd(req, { ...flags, json: false }, manifestName);
-  if (hadError) process.exit(1);
-}
-
-async function workforceStatusCmd(req, flags, manifestName) {
-  const logger = getLogger();
-  const json = flags?.json === false ? false : (coerceBool(flags?.json, false) || hostOutputIsJson());
-  const manifest = readWorkforceManifestStrict(manifestName);
-  const { running, reachable, workers: live } = await fetchSupervisorWorkers();
-  // When the daemon is up but its status socket can't be reached, `live` is
-  // empty and the report would falsely show every worker as absent — misleading
-  // a human and any automation consuming `--json`. Fail non-zero instead of
-  // rendering a phantom "everything down" status (mirrors `workforce stop`).
-  if (running && !reachable) {
-    logger.error('Supervisor is running but its status socket is unreachable — cannot report worker status. Try again once the socket responds.');
-    process.exit(1);
-  }
-  const report = buildWorkforceStatus(manifest, manifestName, live, running, listWorkforceManifestNames());
-  if (json) { logger.output(JSON.stringify(report, null, 2)); return; }
-  logger.output(formatWorkforceStatus(report));
-}
-
-async function workforceStopCmd(req, flags, manifestName) {
-  const logger = getLogger();
-  const running = await liveSupervisor();
-  if (!running) { logger.warn('Supervisor is not running — nothing to stop.'); return; }
-  const manifestNames = listWorkforceManifestNames();
-  const { running: stillRunning, reachable, workers: live } = await fetchSupervisorWorkers();
-  // The daemon can exit between the liveSupervisor() check above and this call;
-  // fetchSupervisorWorkers() then reports running:false (not merely
-  // unreachable). Treat that as "nothing to stop" rather than erroring out with
-  // a misleading "socket unreachable" message.
-  if (!stillRunning) { logger.warn('Supervisor is not running — nothing to stop.'); return; }
-  if (!reachable) {
-    logger.error('Supervisor is running but its status socket is unreachable — cannot enumerate workers. Leaving the daemon and its workers untouched.');
-    process.exit(1);
-  }
-  const owned = live
-    // Ownership is decided by longest-prefix match against the manifests that
-    // exist on this machine, so manifest `a` never claims manifest `a-b`'s
-    // `wf-a-b-...` workers even though its `wf-a-` prefix technically matches.
-    .filter((w) => w && typeof w.id === 'string' && isWorkforceOwnedWorker(w.id, manifestName, manifestNames))
-    // A worker id that carries our prefix but whose LIVE profile disagrees with
-    // the profile embedded in its deterministic name is a hand-added worker that
-    // merely collides on the name (the same case `workforce start` skips): it is
-    // NOT ours, so never remove it. Skip only on a positive disagreement — an
-    // id we can't parse a profile from, or a live worker with no reported
-    // profile, stays owned (unchanged from prior behaviour).
-    .filter((w) => {
-      const embedded = workforceProfileFromWorkerName(manifestName, w.id);
-      if (embedded != null && w.profile != null && w.profile !== embedded) {
-        logger.info(`Skipping "${w.id}" — it runs profile "${w.profile}", not the "${embedded}" this manifest owns (name collision); not removing.`);
-        return false;
-      }
-      return true;
-    })
-    .map((w) => w.id);
-  let hadError = false;
-  const force = coerceBool(flags?.force, false);
-  if (owned.length === 0) {
-    logger.info(`No workers from workforce "${manifestName}" are running.`);
-  } else if (force) {
-    for (const id of owned) {
-      const res = await supervisorRequest({ op: 'remove', target: id, force: true });
-      if (res && res.ok) logger.info(`Removed worker "${id}" (aborted in-flight work).`);
-      else { logger.error(`Could not remove "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
-    }
-  } else {
-    // #202 graceful drain: ask the daemon to quiesce each owned worker (finish
-    // in-flight jobs, then exit) and poll status until they've all drained away.
-    for (const id of owned) {
-      const res = await supervisorRequest({ op: 'remove', target: id, force: false });
-      if (res && res.ok) logger.info(`Draining worker "${id}"...`);
-      else { logger.error(`Could not drain "${id}": ${(res && res.error) || 'unknown error'}`); hadError = true; }
-    }
-    const drained = await waitForWorkersDrained(owned, logger, { label: `workforce "${manifestName}"` });
-    if (!drained) { logger.error('Supervisor became unreachable while draining — could not confirm the workers stopped; check `nano supervisor status`.'); hadError = true; }
-  }
-  // If no supervised workers remain, stop the daemon too — but only when the
-  // status socket actually answered. A `{ workers: [] }` from an *unreachable*
-  // socket is ambiguous, and treating it as "empty" would wrongly kill the
-  // daemon (and any foreign workers it still supervises).
-  const { running: daemonStillRunning, reachable: stillReachable, workers: remaining } = await fetchSupervisorWorkers();
-  if (!daemonStillRunning) {
-    // The daemon exited/crashed between the removals and this re-check (its pid
-    // is no longer live), so there is nothing left to stop and reporting an
-    // unreachable *socket* would misdescribe a dead daemon as merely unanswered.
-    logger.warn('Supervisor daemon is no longer running.');
-  } else if (!stillReachable) {
-    logger.warn('Supervisor status socket became unreachable; leaving the daemon running.');
-  } else if (remaining.length === 0) {
-    logger.info('No supervised workers remain — stopping the supervisor daemon.');
-    await supervisorStopCmd(force);
-  } else {
-    logger.info(`${remaining.length} other supervised worker(s) remain; leaving the daemon running.`);
-  }
-  // A worker that could not be removed means the workforce is NOT fully stopped:
-  // exit non-zero so automation doesn't mistake a partial stop for success
-  // (consistent with `supervisor remove`, which also exits non-zero on failure).
-  if (hadError) process.exit(1);
-}
-
-/**
- * Hot-adopt new plugin code into a workforce's running workers with zero
- * downtime: roll through the manifest-owned workers, gracefully draining and
- * respawning each so the new child re-reads the updated plugin from disk.
- * Mirrors `workforce stop`'s ownership resolution (longest-prefix match + a
- * live-profile collision guard) so it only ever reloads workers this manifest
- * owns.
- */
-async function workforceReloadCmd(req, flags, manifestName) {
-  const logger = getLogger();
-  const running = await liveSupervisor();
-  if (!running) { logger.error('Supervisor is not running.'); process.exit(1); }
-  const manifestNames = listWorkforceManifestNames();
-  const { running: stillRunning, reachable, workers: live } = await fetchSupervisorWorkers();
-  if (!stillRunning) { logger.warn('Supervisor is not running — nothing to reload.'); return; }
-  if (!reachable) {
-    logger.error('Supervisor is running but its status socket is unreachable — cannot enumerate workers.');
-    process.exit(1);
-  }
-  const owned = live
-    .filter((w) => w && typeof w.id === 'string' && isWorkforceOwnedWorker(w.id, manifestName, manifestNames))
-    .filter((w) => {
-      const embedded = workforceProfileFromWorkerName(manifestName, w.id);
-      if (embedded != null && w.profile != null && w.profile !== embedded) return false;
-      return true;
-    })
-    .map((w) => w.id);
-  if (owned.length === 0) { logger.info(`No workers from workforce "${manifestName}" are running.`); return; }
-  const socketPath = running.socket || getSupervisorSocketPath();
-  const outcome = await streamSupervisorReload(socketPath, { op: 'reload', targets: owned, ...(flags?.surge != null && flags.surge !== '' ? { surge: String(flags.surge) } : {}) }, logger, { label: `workforce "${manifestName}"` });
-  if (outcome === 'unreachable') { logger.error('Could not reach the supervisor control socket to reload it.'); process.exit(1); }
-  if (outcome === 'closed') { logger.error('The supervisor closed the connection before the reload finished (daemon crash or concurrent stop?) — the roll may be incomplete. Rerun `nano supervisor status` to check the fleet.'); process.exit(1); }
-  if (outcome === 'error') process.exit(1);
-}
-
-async function workforceCommand(req, flags, ctx) {
-  const logger = getLogger();
-  const action = (req.positional[0] || '').toLowerCase();
-  // A bare `--manifest` (no value) is parsed as boolean `true`; reject it so we
-  // fail fast instead of silently operating on the default manifest.
-  if (flags?.manifest === true) {
-    logger.error('--manifest requires a manifest name.');
-    process.exit(1);
-  }
-  const manifestName = workforceManifestName(flags);
-  if (!isValidManifestName(manifestName)) {
-    logger.error(`Invalid --manifest "${manifestName}". Use letters, digits, dot, dash or underscore.`);
-    process.exit(1);
-  }
-  switch (action) {
-    case 'add':
-      await workforceAddCmd(req, flags, manifestName);
-      return;
-    case 'remove':
-    case 'rm':
-      await workforceRemoveCmd(req, flags, manifestName);
-      return;
-    case 'list':
-    case 'ls':
-      await workforceListCmd(req, flags, manifestName);
-      return;
-    case 'start':
-    case 'up':
-      await workforceStartCmd(req, flags, manifestName, ctx);
-      return;
-    case 'status':
-      await workforceStatusCmd(req, flags, manifestName);
-      return;
-    case 'stop':
-    case 'down':
-      await workforceStopCmd(req, flags, manifestName);
-      return;
-    case 'reload':
-      await workforceReloadCmd(req, flags, manifestName);
-      return;
-    default:
-      logger.error(`Unknown workforce action "${action}". Use: add|remove|list|start|status|stop|reload`);
-      process.exit(1);
-  }
-}
 
 // ---------------------------------------------------------------------------
 // metadata + commands

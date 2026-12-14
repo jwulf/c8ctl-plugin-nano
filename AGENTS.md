@@ -199,6 +199,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   under `<os.tmpdir()>`, falling back to `/tmp` (non-Windows) when that base is itself too
   long; if no candidate alias fits in bytes it fails open and keeps the long path. The
   alias is removed in the job finally.
+- **Result file inside the sandbox (issue #335, `work/agent-result-path.mjs`).** nano-coder >= 1.30
+  confines writes to the job workspace, so a host job's `$AGENT_RESULT_FILE` is
+  `<clone>/.git/nano-result/result.json` (outside the worktree; `<cwd>/.nano-result/` for a
+  repo-less run dir; the `res-*` dir only without a cwd). It is copied into the `res-*` dir
+  (`collectAgentResultFile`) before finalization reaps the workspace. The ACP path logs the
+  `nano-coder: sandbox <mode>` line from the harness stderr as `[acp] harness sandbox: …`.
 - **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the
   data table `BUILD_ENV_TOOLCHAINS` (`resolveBuildEnvConfig` merges config.json `buildEnv` +
   `NANO_BUILD_*`): class-1 per-run output under `jobBuildDirFor` (beside the TMPDIR), class-2
@@ -234,6 +240,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   file positionals — the shim inlines sandbox files as stdin), caller `-q/--jq` and `-t/--template`
   (gh's evaluators can read the credentialed env), and foreign hosts (`--hostname`, `GH_HOST`, a
   host-qualified `-R`, `gh api` URLs) — every deny names the reason and says "credential isolation".
+  Since issue #510 it also denies commands that create **lasting credentials or reach secrets**
+  (`ssh-key`/`gpg-key`/`repo deploy-key` add|delete, `secret`/`variable` set|delete, and `gh api`
+  writes — any method but GET/HEAD, after `normalizeApiPath` — to `/user/*`, `/authorizations`,
+  `/applications/*`, `repos/*/keys`, Actions/Dependabot/Codespaces/environment secrets+variables,
+  repo/org hooks, collaborators/invitations, org members; GraphQL mutations by name,
+  `DENIED_GRAPHQL_MUTATIONS`, incl. a `--input -` body) with "the operator must do this".
   The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`) with `brokerExecEnv` (`GH_HOST` pinned
   to github.com, prompts off, git config neutralized); the agent's repo reaches it as `GH_REPO`
   (the shim's `GH_REPO`, else the cwd's github.com `origin`), and a selector-less `gh pr <x>` /

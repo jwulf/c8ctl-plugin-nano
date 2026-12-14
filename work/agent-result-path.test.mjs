@@ -106,3 +106,27 @@ test('createSandboxLineScanner (review)', async (t) => {
     assert.equal(createSandboxLineScanner().push('nano-coder: sandbox work'), null);
   });
 });
+
+test('symlinked ancestor of the result file is refused (review #335)', async (t) => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { isResultPathConfined } = await import('./agent-result-path.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'arp-anc-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const ws = path.join(base, 'ws'); const res = path.join(base, 'res'); const outside = path.join(base, 'outside');
+  for (const d of [path.join(ws, '.git'), res, outside]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(outside, 'result.json'), '{"status":"stolen"}');
+  fs.symlinkSync(outside, path.join(ws, '.git', 'nano-result'));
+  const f = path.join(ws, '.git', 'nano-result', 'result.json');
+  assert.equal(isResultPathConfined(f, ws), false);
+  assert.equal(collectAgentResultFile(f, res, { root: ws }), null);
+  assert.equal(fs.existsSync(path.join(res, 'result.json')), false);
+  // a path outside the root is refused too
+  assert.equal(isResultPathConfined(path.join(outside, 'result.json'), ws), false);
+  // a real directory chain is accepted
+  fs.unlinkSync(path.join(ws, '.git', 'nano-result'));
+  fs.mkdirSync(path.join(ws, '.git', 'nano-result'));
+  fs.writeFileSync(f, '{"status":"ok"}');
+  assert.equal(isResultPathConfined(f, ws), true);
+  assert.equal(readFileSync(collectAgentResultFile(f, res, { root: ws }), 'utf8'), '{"status":"ok"}');
+});

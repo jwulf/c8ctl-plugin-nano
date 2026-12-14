@@ -9,8 +9,8 @@
 // sees: `<workspace>/.git/nano-result/result.json` for a clone (inside the
 // workspace, outside the worktree, like the #336 TMPDIR), `<cwd>/.nano-result/`
 // for a repo-less run dir. Without a cwd it stays in the result dir.
-import { closeSync, constants as fsc, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, constants as fsc, fstatSync, lstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 
 export const AGENT_RESULT_BASENAME = 'result.json';
 
@@ -63,6 +63,24 @@ export function createSandboxLineScanner() {
   };
 }
 
+// True when `file` lies under `root` and no directory between them is a symlink
+// (or missing / not a directory). The agent controls the workspace, so a planted
+// symlinked ancestor would otherwise redirect a read outside it.
+export function isResultPathConfined(file, root) {
+  if (typeof file !== 'string' || typeof root !== 'string' || !file || !root) return false;
+  const rel = relative(root, dirname(file));
+  if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return false;
+  let cur = root;
+  for (const part of rel ? rel.split(sep) : []) {
+    cur = join(cur, part);
+    try {
+      const st = lstatSync(cur);
+      if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    } catch { return false; }
+  }
+  return true;
+}
+
 export const MAX_AGENT_RESULT_BYTES = 1_048_576;
 
 // Copies a result file held outside `resultDir` (in the workspace) into it, so it
@@ -70,9 +88,14 @@ export const MAX_AGENT_RESULT_BYTES = 1_048_576;
 // when the source is unsafe (a symlink, not a regular file, or over the cap):
 // the file is agent-controlled, so it is opened with O_NOFOLLOW and validated
 // on the open descriptor before any byte is copied.
-export function collectAgentResultFile(file, resultDir) {
+//
+// `root` (the trusted job workspace) confines the source: O_NOFOLLOW guards only
+// the final component, so every directory between `root` and the file must be a
+// real directory (no symlinked `.git/nano-result` pointing outside).
+export function collectAgentResultFile(file, resultDir, { root = null } = {}) {
   const dest = join(resultDir, AGENT_RESULT_BASENAME);
   if (!file || file === dest) return file;
+  if (root && !isResultPathConfined(file, root)) return null;
   let fd;
   try {
     fd = openSync(file, fsc.O_RDONLY | (fsc.O_NOFOLLOW || 0) | (fsc.O_NONBLOCK || 0));

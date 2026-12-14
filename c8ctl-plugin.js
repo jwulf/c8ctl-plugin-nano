@@ -127,7 +127,7 @@ import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updat
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from './lib/provider-timeout.mjs';
 export { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning };
-import { collectAgentResultFile, createSandboxLineScanner, parseHarnessSandboxMode, prepareAgentResultFile } from './work/agent-result-path.mjs';
+import { collectAgentResultFile, createSandboxLineScanner, isResultPathConfined, parseHarnessSandboxMode, prepareAgentResultFile } from './work/agent-result-path.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 import { startCluster, stopCluster } from './commands/cluster.mjs';
 import { statusCluster } from './commands/status.mjs';
@@ -1517,8 +1517,8 @@ function parseAgentResultObject(text) {
 // only a regular file no larger than the cap is read. A well-formed result is a
 // tiny JSON object, so the cap is generous.
 const MAX_RESULT_FILE_BYTES = 1_048_576; // 1 MiB
-function readAgentResultFile(path) {
-  if (!path) return null;
+function readAgentResultFile(path, root = null) {
+  if (!path || (root && !isResultPathConfined(path, root))) return null; // #335: no symlinked ancestor
   try {
     const st = lstatSync(path); // lstat: never follow a symlink the agent planted
     if (!st.isFile() || st.size > MAX_RESULT_FILE_BYTES) return null;
@@ -1889,7 +1889,7 @@ export function downgradeBudgetStopResult(raw, { stopReason, git } = {}) {
   };
 }
 
-async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, logPrefix = '' }) {
+async function resolveAgentResultWithNudge({ result, resultFile, resultRoot = null, rerun, logger, logPrefix = '' }) {
   const stdout0 = result && typeof result.stdout === 'string' ? result.stdout : '';
   // A parsed result only counts as usable if it still carries at least one
   // *effective* var after sanitizeResultVars strips the reserved / io.nanobpm.* /
@@ -1900,7 +1900,7 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   const hasUsableResult = (parsed) => hasEffectiveResultVars(parsed);
   // A `blocked` ACP outcome is a usable result (it escalates), so it needs no nudge.
   const already = pickAgentResult(
-    () => readAgentResultFile(resultFile),
+    () => readAgentResultFile(resultFile, resultRoot),
     () => parseResultFromStdout(stdout0),
     () => resultVarsFromAcpOutcome(result?.acpOutcome),
   );
@@ -1936,7 +1936,7 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   // flag so `truncated` stays consistent with the returned stdout (and with the
   // no-nudge early return above).
   const truncated = result?.truncated === true || capped.truncated;
-  const recovered = hasUsableResult(readAgentResultFile(resultFile) ?? parseResultFromStdout(stdout));
+  const recovered = hasUsableResult(readAgentResultFile(resultFile, resultRoot) ?? parseResultFromStdout(stdout));
   // The nudge turn has its OWN ACP `stopReason` (#301, Copilot review on #302,
   // discussion_r4464312610). It must NOT be discarded: when the first turn ended
   // cleanly (`end_turn`) but the NUDGE was itself cut off (`max_turn_requests`,
@@ -14062,7 +14062,7 @@ async function workAgent(req, flags, ctx) {
           if (result.ok) {
             const { stdout, nudged, truncated, acpOutcome, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason } = await resolveAgentResultWithNudge({
               result,
-              resultFile,
+              resultFile, resultRoot: resultFile && cwd && dirname(resultFile) !== resultDir ? cwd : null,
               logger,
               logPrefix: `[${jobType}] job ${job.jobKey}:`,
               rerun: (nudgeText) => runAgentJob(profile, job, {
@@ -14154,7 +14154,7 @@ async function workAgent(req, flags, ctx) {
             return;
           }
           // #335: copy a workspace-held result into the result dir before the run dir is reaped.
-          if (resultDir && resultFile) resultFile = collectAgentResultFile(resultFile, resultDir);
+          if (resultDir && resultFile) resultFile = collectAgentResultFile(resultFile, resultDir, { root: cwd });
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({

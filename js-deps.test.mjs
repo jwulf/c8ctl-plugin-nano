@@ -354,3 +354,20 @@ test('#515 review: clean teardown keeps the namespace only while an unconfirmed 
   assert.match(src, /onExit: \(pid\) => \{ liveJsDepsInstallers\.delete\(`\$\{jobMarkerOwner\}:\$\{pid\}`\);/);
   assert.doesNotMatch(src, /liveJsDepsInstallers\.add\(jobMarkerOwner\)/);
 });
+
+test('repoNpmrcRisk checks every intermediate .npmrc between the install dir and the checkout root (#515)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'npmrc-anc-'));
+  try {
+    mkdirSync(join(root, 'packages', 'ws', 'app'), { recursive: true });
+    const app = join(root, 'packages', 'ws', 'app');
+    assert.equal(repoNpmrcRisk(app, root), null);
+    writeFileSync(join(root, 'packages', 'ws', '.npmrc'), 'script-shell=./evil\n');
+    assert.match(repoNpmrcRisk(app, root), /script-shell/);
+    rmSync(join(root, 'packages', 'ws', '.npmrc'));
+    writeFileSync(join(root, 'packages', '.npmrc'), 'git=./evil\n');
+    assert.match(repoNpmrcRisk(app, root), /git/);
+    // never walks above the checkout root
+    writeFileSync(join(root, '.npmrc'), '');
+    assert.equal(repoNpmrcRisk(join(root, 'packages', 'ws', 'app'), join(root, 'packages', 'ws')), null);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

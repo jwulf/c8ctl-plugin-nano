@@ -26,7 +26,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync } from 'node:fs';
 import { cp, rename, rm } from 'node:fs/promises';
-import { delimiter, isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 
 // Ordered: the first lockfile present picks the manager.
 export const JS_LOCKFILES = Object.freeze([
@@ -134,8 +134,16 @@ export function unsafeNpmrcKeys(text) {
   return bad;
 }
 export function repoNpmrcRisk(dir, workspaceDir = dir) {
+  // Every ancestor from the install dir up to the checkout root: npm reads the
+  // .npmrc of an intermediate workspace root too (nested workspaces).
   const dirs = [dir];
-  if (workspaceDir && workspaceDir !== dir) dirs.push(workspaceDir);
+  if (workspaceDir && workspaceDir !== dir) {
+    const rel = relative(workspaceDir, dir);
+    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+      for (let d = dirname(dir); d !== workspaceDir && relative(workspaceDir, d) && !relative(workspaceDir, d).startsWith('..'); d = dirname(d)) dirs.push(d);
+    }
+    dirs.push(workspaceDir);
+  }
   for (const d of dirs) {
     let text;
     try { text = readRepoFile(join(d, '.npmrc'), 'utf8'); } catch (e) { if (e?.code === 'ENOENT') continue; return `unreadable .npmrc (${e?.code || 'error'})`; }

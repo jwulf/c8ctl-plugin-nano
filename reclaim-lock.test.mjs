@@ -138,3 +138,49 @@ test('two sweeps recovering the same dead takeover marker: exactly one acquires 
   assert.equal(readFileSync(s.p, 'utf8'), dead, 'a marker is never deleted/recreated by another sweep');
   s.done();
 });
+
+// Review answer on #483: an empty/truncated takeover marker (a write that failed or
+// crashed under the old non-atomic writer) must not wedge reclamation for good.
+for (const [label, body] of [['empty', ''], ['truncated JSON', '{"pid":8888']]) {
+  test(`an ${label} stale takeover marker is treated as stale (one warning) and does not wedge the lock`, () => {
+    const s = leftoverTakeover({ pid: 888888, start: 'lx:X' });
+    writeFileSync(s.p, body);
+    const t = (Date.now() - 2 * HOUR) / 1000; utimesSync(s.p, t, t);
+    const warnings = [];
+    const logger = { warn: (m) => warnings.push(m), info() {} };
+    assert.equal(acquireReclaimLock(s.ns, opts({ isAlive: (pid) => pid === process.pid, logger })), true);
+    assert.equal(JSON.parse(readFileSync(join(s.lock, 'holder.json'), 'utf8')).pid, process.pid);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /unparsable takeover marker/);
+    assert.equal(readFileSync(s.p, 'utf8'), body, 'the marker is moved past, never deleted');
+    s.done();
+  });
+}
+
+test('a young unparsable takeover marker is still respected', () => {
+  const s = leftoverTakeover({ pid: 888888, start: 'lx:X' }, 0);
+  writeFileSync(s.p, '');
+  assert.equal(acquireReclaimLock(s.ns, opts({ logger: { warn() {} } })), false);
+  s.done();
+});
+
+test('a crash between temp write and publish leaves no marker: the next sweep acquires', () => {
+  const s = staleLock({ pid: 999999, start: 'lx:A' });
+  // Simulate the crash: a complete temp file whose link() to the marker never ran.
+  const raw = readFileSync(join(s.lock, 'holder.json'), 'utf8');
+  const id = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  writeFileSync(join(s.lock, `takeover-${id}.deadbeef.tmp`), JSON.stringify({ pid: 777777, start: 'lx:Z' }));
+  const lt = (Date.now() - 2 * HOUR) / 1000; utimesSync(s.lock, lt, lt);
+  assert.equal(acquireReclaimLock(s.ns, opts()), true);
+  assert.equal(JSON.parse(readFileSync(join(s.lock, 'holder.json'), 'utf8')).pid, process.pid);
+  s.done();
+});
+
+test('markers and holder records are published complete (no temp files left behind)', () => {
+  const s = staleLock({ pid: 999999, start: 'lx:A' });
+  assert.equal(acquireReclaimLock(s.ns, opts()), true);
+  const entries = readdirSync(s.lock);
+  assert.deepEqual(entries.filter((e) => e.endsWith('.tmp')), []);
+  for (const e of entries) JSON.parse(readFileSync(join(s.lock, e), 'utf8'));
+  s.done();
+});

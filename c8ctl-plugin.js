@@ -127,6 +127,7 @@ import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updat
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 import { hostGitHttp } from './lib/host-git-http.mjs';
+import { isSshRemoteUrl } from './lib/ssh-remote-url.mjs';
 
 // ---------------------------------------------------------------------------
 // start
@@ -7951,12 +7952,6 @@ function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killG
   });
 }
 
-/** `git@host:path` / `ssh://…` — the clone authenticated through the host's SSH setup. */
-function isSshRemoteUrl(url) {
-  const s = String(url ?? '').trim();
-  if (/^[^/@:]+@[^/:]+:/.test(s)) return true;
-  try { return new URL(s).protocol === 'ssh:'; } catch { return false; }
-}
 
 /**
  * #438: the broker's protected set — base names (provisioned, envelope base, baseRef) plus

@@ -8174,7 +8174,15 @@ function removeNamespaceOwnerLast(nsDir, { root, removeTree = forceRemoveTree } 
   let firstErr = null;
   for (const n of names) {
     if (n === OWNER_RECORD || n === RECLAIM_LOCK) continue;
-    try { removeTree(join(nsDir, n), { root }); } catch (err) { firstErr = firstErr || err; }
+    const child = join(nsDir, n);
+    // A partial removal refreshes the surviving child's mtime; restore it so the
+    // workspace-age gate (youngestWorkspaceAgeMs) does not restart the reclaim delay.
+    let st = null;
+    try { st = lstatSync(child); } catch { st = null; }
+    try { removeTree(child, { root }); } catch (err) {
+      firstErr = firstErr || err;
+      if (st && !st.isSymbolicLink()) { try { utimesSync(child, st.atime, st.mtime); } catch { /* best effort */ } }
+    }
   }
   if (firstErr) throw firstErr;
   rmSync(join(nsDir, OWNER_RECORD), { force: true });

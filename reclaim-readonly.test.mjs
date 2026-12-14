@@ -103,6 +103,23 @@ test('a namespace whose reclamation fails part-way keeps owner.json and is recla
   } finally { cleanup(); }
 });
 
+test('a partial deletion INSIDE a workspace keeps its age, so the next sweep still reclaims it', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: '999-a-d', pid: 999999, root });
+    mkdirSync(join(nsDir, 'run-a', 'sub'), { recursive: true }); writeFileSync(join(nsDir, 'run-a', 'f'), 'x');
+    age(join(nsDir, 'run-a'), 2 * HOUR); age(nsDir, 2 * HOUR);
+    // Delete an entry inside the workspace (refreshing its mtime), then fail.
+    const faulty = (p) => { rmSync(join(p, 'f'), { force: true }); const e = new Error('injected'); e.code = 'EACCES'; throw e; };
+    const r1 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false, removeTree: faulty });
+    assert.equal(r1.reclaimed.length, 0);
+    assert.equal(existsSync(join(nsDir, 'run-a')), true);
+    const r2 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false });
+    assert.equal(r2.reclaimed.length, 1);
+    assert.equal(existsSync(nsDir), false);
+  } finally { cleanup(); }
+});
+
 test('a fresh stranded-commit recovery hold retains an old production-named namespace; an expired one does not', () => {
   const { root, cleanup } = freshRoot();
   try {

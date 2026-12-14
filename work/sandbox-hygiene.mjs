@@ -92,6 +92,15 @@ export function boundJobTmpPath(dir, { maxLen = JOB_TMP_MAX_PATH, base = tmpdir(
   return { path: dir, alias: null }; // fail open: long path beats no TMPDIR
 }
 
+// Issue #482: Go makes its module cache read-only (0555), so a job workspace
+// holding one can't be removed by rmSync. `-modcacherw` makes Go write a
+// deletable cache. Appended to any GOFLAGS already exported (idempotent).
+export function goModCacheRwEnv(existing = '') {
+  const cur = String(existing || '').trim();
+  if (/(^|\s)-modcacherw(=\S*)?(\s|$)/.test(cur)) return { GOFLAGS: cur };
+  return { GOFLAGS: cur ? `${cur} -modcacherw` : '-modcacherw' };
+}
+
 export function jobTmpEnv(dir) {
   if (!dir) return {};
   return Object.fromEntries(JOB_TMP_ENV_KEYS.map((k) => [k, dir]));

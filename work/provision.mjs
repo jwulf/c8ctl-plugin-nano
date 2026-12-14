@@ -10,6 +10,7 @@ import { ProvisionError, authUrl, credArgs, describeGitFailure, gitErrorDetail, 
 import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { CONVENTIONAL_BASE_BRANCHES, isGitAuthFailure, resolveCommitterIdentity } from './git-identity.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
+import { hydratePartialClone, runHydrateSync, describeHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
 
 export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, logger = null, corr = '', abortSignal = null, credentialSource = null, _runGit = null }) {
   // Test-only seam mirroring finalizeGit: route every git call through `runGitFn` so a
@@ -733,6 +734,8 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   // exactly when a real work branch was resolved that is not the base itself
   // (false for a read-only base checkout with push disabled, or a detached HEAD).
   const hasPrBranch = !!workingBranch && workingBranch !== effectiveBase;
+  // #505: a partial clone gets origin/<base> plus every blob of HEAD/base/merge-base now, so the sandboxed agent's rebase/diff never lazy-fetches.
+  if (repo.filter) { const h = runHydrateSync(hydratePartialClone({ base: effectiveBase, fetchBase: true, refs: base ? [base] : [] }), { local: (a) => runGitFn(a, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: provTimeoutMs(), maxBuffer: HYDRATE_LIST_MAX_BUFFER }), fetch: (a) => runGitFn([...credArgs(), 'fetch', ...a], { cwd: workspaceDir, env: gitEnv, timeoutMs: provTimeoutMs() }) }); if (!h.skipped) log.info?.(`partial clone hydrated${cs}: ${redactToken(describeHydrate(h), token)}`); }
   // Authentication is not synonymous with a token: an author-embedded HTTPS
   // userinfo URL or an SSH remote authenticates the push with no `token`. Stamp
   // the authoritative result so eligibility (auto checkpointing) doesn't

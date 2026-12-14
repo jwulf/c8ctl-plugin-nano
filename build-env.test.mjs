@@ -304,7 +304,7 @@ test('worker releases the build env on every exit path, before the TMPDIR (holdi
   const calls = src.split('await releaseJobBuildEnv();').length - 1;
   assert.ok(calls >= 2, 'finally (abort/exception) + post-run (preserved run dir) paths');
   const fin = src.indexOf('await releaseJobBuildEnv();');
-  const tmpRm = src.indexOf('if (jobTmpDir) { try { rmSync(jobTmpDir', fin - 2000);
+  const tmpRm = src.indexOf('if (jobTmpDir) { removeRunTree(jobTmpDir', fin - 2000);
   assert.ok(fin < tmpRm, 'stop sccache before deleting the TMPDIR');
 });
 

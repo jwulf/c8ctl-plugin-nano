@@ -47,6 +47,7 @@
     "decide.mjs",
     "build-env.mjs",
     "js-deps.mjs",
+    "toolchain-provision.mjs",
     "xml-cache.mjs",
     "recovered-pr.mjs",
     "supervisor.dist.js",

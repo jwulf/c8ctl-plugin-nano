@@ -12,11 +12,12 @@ import { parsePrCreateAttempt } from '../recovered-pr.mjs';
 import { sessionAcp as agenticSessionAcp } from '../agentic.mjs';
 import { createAgentInstanceProducer, isExternalAgentJob } from '../agent-instance.mjs';
 import { resolveEffectiveEnvelope } from '../agent-resume.mjs';
-import { brokerGhEnv, brokerSetupBlocked, brokerTokenStripNames, buildGhScope, ghBrokerEnabled, gitPushBrokerEnabled, installGhShim, installGitShim, startGhBroker, withGhBrokerNote } from '../gh-broker.mjs';
+import { brokerGhEnv, brokerSetupBlocked, brokerTokenStripNames, buildGhScope, ghBrokerEnabled, brokerPushEnv, gitPushBrokerEnabled, installGhShim, installGitShim, startGhBroker, withGhBrokerNote } from '../gh-broker.mjs';
 import { c8ctlTamperMessage, checkC8ctlTamper, fingerprintC8ctlState, hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync } from '../c8ctl-isolation.mjs';
 import { createSecretPreflight, requiredPreflightSecrets, secretPreflightEnabled } from '../secret-preflight.mjs';
 import { ensureJsDeps, resolveJsDepsConfig } from '../js-deps.mjs';
 import { buildJobEnv, checkSharedDirs, effectiveCacheDirs, jobBuildDirFor, killSccacheServersFor, liveJobsSince, readRecordedCaches, recordEffectiveCaches, recordLiveHarnessPid, resolveBuildEnvConfig, unrecordLiveHarnessPid, sccacheBinary, sccacheCleanupSupported, sccacheLifecycleEnv, sccacheStopTimeoutMs, stopJobSccache, sweepSharedCaches, sweepTargets, waitSccacheServersExit } from '../build-env.mjs';
+import { provisionPinnedToolchains, toolchainEnv, toolchainProvisionEnabled, toolchainStoreLock, withToolchainNote } from '../toolchain-provision.mjs';
 import { withCheckpointNote } from '../agent-checkpoint.mjs';
 import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.mjs';
 import { FORCE_STOP_RECOVERY_MS, PRE_ABORT_CHECKPOINT_MS, SUPERVISOR_DRAIN_SIGNAL, agentRunsRoot, agentRunsWhitespaceWarning, enableWorkerLogTimestamps, getLogger, getStateHome, syncWorkerLogTimestamps, workerLogTimestamps } from '../lib/paths.mjs';
@@ -33,14 +34,15 @@ import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBud
 import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
-import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
-import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, settleRunError } from './git-exec.mjs';
+import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
+import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
+import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
 import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, primedGhAuthTokenValue } from './gh-auth.mjs';
 import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvName } from './git-identity.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './worker-lifecycle.mjs';
-import { allocateWorkerNamespace, newIncarnationId, reapOwnedNamespace, recordHarnessPid, removeJobMarker, unrecordHarnessPid, writeJobMarker } from './run-dirs.mjs';
+import { RECOVERY_HOLD, allocateWorkerNamespace, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
 import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegistry, normalizeAgenticMessage, resolveAgenticConfig } from './agentic.mjs';
@@ -53,10 +55,10 @@ import { checkWorkerSecrets, credentialValuesFor, resolveJobSecrets } from './jo
 import { githubCloneTokenWithSource, primeGhAuthToken, refreshGhAuthTokenAsync, startGhAuthTokenRefresh } from './gh-token.mjs';
 import { provisionRepo } from './provision.mjs';
 import { brokeredAgentPush, finalizeGit } from './finalize.mjs';
-import { reclaimOrphanNamespaces } from './orphan-namespaces.mjs';
 import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
+import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
 import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionProfile } from '../lib/worker-names.mjs';
 
 /**
@@ -1587,7 +1589,7 @@ export async function workAgent(req, flags, ctx) {
           try { mkdirSync(workerNsDir, { recursive: true }); decideDir = mkdtempSync(join(workerNsDir, 'res-')); liveRunDirs.add(decideDir); } catch { decideDir = null; }
           const decideC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir: decideDir }));
           if (!decideC8ctlEnv.C8CTL_DATA_DIR) {
-            if (decideDir) { try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(decideDir); }
+            if (decideDir) { removeRunTree(decideDir, { root: decideDir }); liveRunDirs.delete(decideDir); }
             const retries = Math.max(1, Number(job.retries) || 1);
             logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
             return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
@@ -1621,7 +1623,7 @@ export async function workAgent(req, flags, ctx) {
           } finally {
             const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
             if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
-            try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ }
+            removeRunTree(decideDir, { root: decideDir });
             liveRunDirs.delete(decideDir);
           }
           if (settlement.kind === 'aborted') return;
@@ -1912,7 +1914,7 @@ export async function workAgent(req, flags, ctx) {
               GIT_COMMITTER_EMAIL: provisioned.committer.email,
             };
           } catch (err) {
-            if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); }
+            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
             if (isContainer) liveRunIds.delete(runId);
             // #222: guard the abort/error exit BEFORE settling. `provisionRepo` runs
             // blocking spawnSync clone/fetch/checkout ops and only observes the signal
@@ -1952,7 +1954,7 @@ export async function workAgent(req, flags, ctx) {
             liveRunDirs.add(runDir);
             cwd = runDir;
           } catch (err) {
-            if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); runDir = null; }
+            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); runDir = null; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
@@ -2027,7 +2029,7 @@ export async function workAgent(req, flags, ctx) {
           // orphaned instance after the runner exits, and an active one stays
           // unfinalized. This return only reaped the run dir before.
           await discardAgentInstanceProducer();
-          if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -2052,7 +2054,7 @@ export async function workAgent(req, flags, ctx) {
           // activation on the about-to-be-reaped workspace.
           if (checkpointing?.close) { try { await checkpointing.close(); } catch { /* best effort */ } }
           await discardAgentInstanceProducer();
-          if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -2081,7 +2083,7 @@ export async function workAgent(req, flags, ctx) {
         let jobTmpPath = null;
         let jobTmpAlias = null;
         let jobBuildDir = null; // #413: class-1 per-run build output
-        let jobBuildEnv = {};
+        let jobBuildEnv = {}, jobToolchainEnv = {}, jobToolchainLockedEnv = {};
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
@@ -2151,7 +2153,7 @@ export async function workAgent(req, flags, ctx) {
           // container sandbox sees it through the same /nano-agent mount).
           if (resultDir) {
             try {
-              const reg = await fences.register(job, join(resultDir, 'fence'));
+              const reg = await fences.register(job, (!isContainer && cwd && workspaceFencePath(cwd)) || join(resultDir, 'fence')); // #530
               fenceToken = reg.token;
               fenceEnv = reg.env;
             } catch { fenceEnv = null; }
@@ -2184,7 +2186,7 @@ export async function workAgent(req, flags, ctx) {
               if (jobTmpDir) ({ path: jobTmpPath, alias: jobTmpAlias } = boundJobTmpPath(jobTmpDir));
             }
             // #335: the result file must be writable under nano-coder's workspace sandbox.
-            if (resultFile && cwd) resultFile = prepareAgentResultFile({ cwd, resultDir, fallback: resultFile });
+            if (resultFile && cwd) resultFile = prepareAgentResultFile({ cwd, resultDir, fallback: resultFile }); if (fenceEnv && cwd) fenceEnv = withWorkspaceFenceCheck(fenceEnv, cwd); // #530: fence-check readable in the sandbox
             // #433: broker `gh` through the worker — the sandbox can't read the
             // host's gh credentials (and must not), so a credential-less shim on
             // PATH forwards each call over a per-job socket to a repo-scoped policy.
@@ -2228,6 +2230,8 @@ export async function workAgent(req, flags, ctx) {
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
               }) : null;
+              const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
+              const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, serialKey: provisioned.workspaceDir, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGitAsyncForPush(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER, signal }), /* async: never blocks the event loop */ fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
               try {
                 {
                   const socketPath = join(jobTmpPath, 'ghb.sock');
@@ -2240,13 +2244,13 @@ export async function workAgent(req, flags, ctx) {
                     env: brokerGhEnv({ repoToken, scope }),
                     audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
                     signal: abortSignal,
-                    gitPush,
+                    gitPush, gitFetch,
                     pushRoots: provisioned?.workspaceDir ? [provisioned.workspaceDir] : [],
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
                   // Every runner gets the git shim (only `push` is brokered; the rest is the real git).
-                  if (gitPush && !installGitShim(join(resultDir, 'bin'), { socketPath, basePath })) {
+                  if ((gitPush || gitFetch) && !installGitShim(join(resultDir, 'bin'), { socketPath, basePath })) {
                     logger.warn?.(`[${jobType}] job ${job.jobKey}: git push broker unavailable (no real git on PATH); the supervisor still pushes after the job`);
                   }
                   // #443: tell the agent which gh actions the broker never performs.
@@ -2265,6 +2269,8 @@ export async function workAgent(req, flags, ctx) {
                 ghStripEnv = ghFailClosedStrip();
               }
             }
+            // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
+            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
             // #413: per-job build environment (class-1 dirs under the run dir, shared
             // class-2 cache paths, class-3 daemons disabled or per-run). Host only.
             if (buildEnvConf.enabled) {
@@ -2306,7 +2312,7 @@ export async function workAgent(req, flags, ctx) {
           // signal); the finally below unregisters the fence and reaps the run dirs.
           if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'fence-register', logger })) {
             checkpointFinalized = true;
-            if (resultDir) { try { rmSync(resultDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(resultDir); resultDir = null; }
+            if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); resultDir = null; }
             await discardAgentInstanceProducer();
             return;
           }
@@ -2339,9 +2345,9 @@ export async function workAgent(req, flags, ctx) {
             cwd,
             extraEnv,
             fenceEnv,
-            tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
+            tmpEnv: { ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
-            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv, ...ghBrokerEnv },
+            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is
             // on (not only when this job's broker started), and values are matched too.
             ...(() => {
@@ -2898,7 +2904,7 @@ export async function workAgent(req, flags, ctx) {
           if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
           // #336: always release the per-job TMPDIR — aborted returns and exceptions
           // skip the success-path cleanup, and --keep-runs retains the workspace.
-          if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }
+          if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); jobTmpDir = null; }
           if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
           if (checkpointing?.checkpointer) liveCheckpointers.delete(checkpointing.checkpointer);
           if (isContainer) liveRunIds.delete(runId);
@@ -2917,7 +2923,7 @@ export async function workAgent(req, flags, ctx) {
           // diagnostics to the AgentInstance / relay timelines even with concurrent
           // jobs — jobKey alone is not enough, so carry the process + element keys.
           const corr = `instance ${job.processInstanceKey ?? '-'}/elem ${job.elementInstanceKey ?? '-'}`;
-          if (runDir && !keepRuns && !preserveForRecovery) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+          if (runDir && !keepRuns && !preserveForRecovery) { removeRunTree(runDir, { root: runDir }); }
           else if (runDir && preserveForRecovery) {
             // Refresh the run dir's mtime so the age-gated reaper grants it a FULL
             // recovery window from NOW. The reaper deletes `run-*`/`res-*` dirs whose
@@ -2931,7 +2937,7 @@ export async function workAgent(req, flags, ctx) {
             // already-aged namespace as old and delete it WHOLE — taking the just-preserved
             // recovery workspace with it (thread 9056). Best-effort — a failed touch
             // must never mask the recovery log below.
-            try { const t = new Date(); utimesSync(runDir, t, t); if (workerNsDir) utimesSync(workerNsDir, t, t); } catch { /* best effort */ }
+            try { const t = new Date(); utimesSync(runDir, t, t); if (workerNsDir) { utimesSync(workerNsDir, t, t); writeFileSync(join(workerNsDir, RECOVERY_HOLD), t.toISOString()); } } catch { /* best effort */ }
             // Label the stranded location accurately: an `offBranch` mismatch means
             // HEAD is BACK on the work branch but commits were left on ANOTHER local
             // branch, so "HEAD left the work branch" would be wrong for it; a moved
@@ -2983,9 +2989,9 @@ export async function workAgent(req, flags, ctx) {
             result.budgetDowngraded = true;
           }
         }
-        if (resultDir) { try { rmSync(resultDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(resultDir); }
+        if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); }
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
-        if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+        if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); }
         await releaseJobBuildEnv();
         const resultVars = sanitizeResultVars(rawResult);
 
@@ -3439,7 +3445,7 @@ export async function workAgent(req, flags, ctx) {
       onCleanTeardown: () => {
         // #205: tear down this worker's own namespace on a clean exit (skipped
         // under --keep-runs so kept workspaces age out via reclamation).
-        if (workerNsDir && !keepRuns) { try { rmSync(workerNsDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+        if (workerNsDir && !keepRuns) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
       },
       onAbortStart: (signal) => {
         draining = true;

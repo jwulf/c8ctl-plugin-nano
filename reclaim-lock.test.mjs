@@ -59,3 +59,13 @@ test('young lock of a dead holder is preserved', () => {
   assert.equal(acquireReclaimLock(s.ns, opts({ now: Date.now() - 2 * HOUR + 1000 })), false);
   s.done();
 });
+
+test('break-stale race: a lock re-claimed by another sweep after our holder read is put back, not stolen', () => {
+  const { ns, lock, done } = staleLock({ pid: 999999, start: 'old', at: 1 });
+  const live = { pid: 4242, start: 'L', at: 2 };
+  // While we judge the dead holder, another sweep breaks the stale lock and re-claims it.
+  const isAlive = () => { rmSync(lock, { recursive: true, force: true }); mkdirSync(lock); writeFileSync(join(lock, 'holder.json'), JSON.stringify(live)); return false; };
+  assert.equal(acquireReclaimLock(ns, opts({ isAlive })), false);
+  assert.deepEqual(JSON.parse(readFileSync(join(lock, 'holder.json'), 'utf8')), live);
+  done();
+});

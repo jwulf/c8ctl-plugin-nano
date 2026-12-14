@@ -144,6 +144,13 @@ test('#505 review: fetchRefspecDestinations / fetchedTips read refspec destinati
     const tips = await fetchedTips(['origin', 'refs/pull/1/head'], async () => ({ status: 0, stdout: fh }));
     assert.deepEqual(tips, ['1'.repeat(40), '2'.repeat(40)]);
     assert.deepEqual(await fetchedTips(['--no-write-fetch-head', 'origin'], async () => assert.fail('no read')), []);
+    // last option wins (#505 review r11): re-enabled FETCH_HEAD is read; through the broker too
+    assert.deepEqual(await fetchedTips(['--no-write-fetch-head', '--write-fetch-head', 'origin'], async () => ({ status: 0, stdout: fh })), ['1'.repeat(40), '2'.repeat(40)]);
+    assert.deepEqual(await fetchedTips(['--write-fetch-head', '--no-write-fetch-head', 'origin'], async () => assert.fail('no read')), []);
+    let readFh = false;
+    await brokeredFetchAndHydrate({ fetchArgs: ['--no-write-fetch-head', '--write-fetch-head', 'origin'], fetch: async () => ({ status: 0, stdout: '', stderr: '' }),
+      local: async (a) => { if (a.includes('--git-path')) { readFh = true; return { status: 0, stdout: fh }; } return a[0] === 'config' ? { status: 0, stdout: 'true' } : a[0] === 'rev-parse' ? { status: 0, stdout: 'a'.repeat(40) } : { status: 0, stdout: '' }; } });
+    assert.ok(readFh, 'FETCH_HEAD read after --no-write-fetch-head --write-fetch-head');
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -168,7 +175,7 @@ test('#505 review r2: hydration diagnostics strip URL userinfo (every scheme)', 
 });
 
 test('#505 review r2: `git fetch -n` (--no-tags) is a real fetch and is hydrated; --dry-run is not', async () => {
-  for (const [args, want] of [[['-n', 'origin'], true], [['--dry-run', 'origin'], false]]) {
+  for (const [args, want] of [[['-n', 'origin'], true], [['--dry-run', 'origin'], false], [['--dry-run', '--no-dry-run', 'origin'], true], [['--no-dry-run', '--dry-run', 'origin'], false]]) {
     let listed = false;
     const local = async (a) => { if (a[0] === 'rev-list') listed = true; return a[0] === 'config' ? { status: 0, stdout: 'true' } : a[0] === 'rev-parse' ? { status: 0, stdout: 'a'.repeat(40) } : { status: 0, stdout: '' }; };
     await brokeredFetchAndHydrate({ fetchArgs: args, fetch: async () => ({ status: 0, stdout: '', stderr: '' }), local });

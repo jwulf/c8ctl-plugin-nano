@@ -1299,6 +1299,8 @@ const PUSH_DENY = {
 /** Restricted long options git also accepts as unambiguous abbreviations (e.g. `--rec`, `--sig`). */
 const PUSH_RESTRICTED_LONG = ['--receive-pack', '--exec', '--signed', '--recurse-submodules'];
 const PUSH_KNOWN_LONG = new Set(['--repo', '--delete', '--all', '--branches', '--mirror', '--tags', '--force', '--force-with-lease', '--dry-run', '--porcelain', '--prune', '--verbose', '--quiet', '--progress', '--set-upstream', '--push-option', '--atomic', '--follow-tags', '--no-verify', '--verify', '--force-if-includes', '--no-force-if-includes', '--thin', '--no-thin', '--ipv4', '--ipv6']);
+/** Known short fetch flags that take no value (`-j`/`-o` take one; `-u`/`-m` are refused). */
+const FETCH_SHORT_FLAGS = new Set(['a', 'f', 'k', 'n', 'p', 'P', 'q', 'v', 't', '4', '6']);
 /** Expand an abbreviation of a restricted option to its full name, so the deny-list cannot be bypassed. */
 export function canonicalPushOption(name) {
   if (!name.startsWith('--') || PUSH_KNOWN_LONG.has(name) || PUSH_RESTRICTED_LONG.includes(name)) return name;
@@ -1444,7 +1446,10 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
       // short cluster: -u (--upload-pack) is refused, -j takes a value
       for (let j = 1; j < a.length; j++) {
         if (a[j] === 'u') return deny(FETCH_DENY['--upload-pack']);
+        if (a[j] === 'm') return deny(FETCH_DENY['--multiple']);
         if (a[j] === 'j' || a[j] === 'o') { if (j === a.length - 1) i++; break; }
+        // fail closed: only known flag letters (#505 review r7)
+        if (!FETCH_SHORT_FLAGS.has(a[j])) return deny(`unknown short option -${a[j]}; spell the option out in full`);
       }
       continue;
     }

@@ -29,13 +29,13 @@ test('channel validation rejects anything that is not a version/channel', () => 
   assert.match(parseRustToolchain('[toolchain]\n').error, /no toolchain channel/);
 });
 
-function fakeRustup({ installed = false, installCode = 0 } = {}) {
+function fakeRustup({ installed = false, installCode = 0, extraComponents = '' } = {}) {
   const calls = [];
   let have = installed;
   const run = async (cmd, args) => {
     calls.push([cmd, ...args]);
     if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: have ? '1.100.1-x86_64-unknown-linux-gnu\n' : 'stable-x86_64-unknown-linux-gnu (default)\n', stderr: '' };
-    if (args[0] === 'component') return { code: 0, stdout: 'clippy-x86_64-unknown-linux-gnu\nrustfmt-x86_64-unknown-linux-gnu\nrustc-x86_64-unknown-linux-gnu\n', stderr: '' };
+    if (args[0] === 'component') return { code: 0, stdout: 'clippy-x86_64-unknown-linux-gnu\nrustfmt-x86_64-unknown-linux-gnu\nrustc-x86_64-unknown-linux-gnu\n' + extraComponents, stderr: '' };
     if (args[0] === 'toolchain' && args[1] === 'install') { if (installCode === 0) have = true; return { code: installCode, stdout: '', stderr: installCode ? 'error: could not download\n' : '' }; }
     return { code: 1, stdout: '', stderr: '' };
   };
@@ -318,4 +318,20 @@ test('provision: rust results carry the pinned channel', async () => {
   const run = async (cmd, args) => (args[0] === 'toolchain' && args[1] === 'list' ? { code: 0, stdout: '1.80.0-x86_64-unknown-linux-gnu\n', stderr: '' } : { code: 0, stdout: '', stderr: '' });
   const res = await prov(d, { run, logger: quietStore });
   assert.equal(res[0].channel, '1.80.0');
+});
+
+test('#514: a -preview component pin matches rustup\'s renamed listing (skip install)', async () => {
+  for (const [pinned, listed] of [['llvm-tools-preview', 'llvm-tools'], ['rust-analyzer-preview', 'rust-analyzer'], ['llvm-tools', 'llvm-tools-preview']]) {
+    const d = tmp(); writeFileSync(join(d, 'rust-toolchain.toml'), `[toolchain]\nchannel = "1.100.1"\ncomponents = ["${pinned}"]\n`);
+    const { run, calls } = fakeRustup({ installed: true, extraComponents: `${listed}-x86_64-unknown-linux-gnu\n` });
+    let locked = 0;
+    const r = await provisionPinnedToolchains(d, { run, lockDir: tmp(), lock: async (_p, fn) => { locked++; return fn(); }, logger: quiet });
+    assert.equal(r[0].status, 'present', pinned);
+    assert.equal(locked, 0);
+    assert.ok(!calls.some((c) => c[2] === 'install'));
+  }
+  const d = tmp(); writeFileSync(join(d, 'rust-toolchain.toml'), '[toolchain]\nchannel = "1.100.1"\ncomponents = ["llvm-tools-preview"]\n');
+  const { run } = fakeRustup({ installed: true });
+  const r = await provisionPinnedToolchains(d, { run, lockDir: tmp(), lock: async (_p, fn) => fn(), logger: quiet });
+  assert.notEqual(r[0].status, 'present');
 });

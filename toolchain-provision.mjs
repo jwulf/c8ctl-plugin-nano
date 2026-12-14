@@ -260,6 +260,12 @@ export function rustupNameMatches(installed, name) {
   return installed === name || (installed.startsWith(`${name}-`) && TRIPLE_RE.test(installed.slice(name.length + 1)));
 }
 
+/** rustup lists renamed `-preview` components under their stable name (e.g. `llvm-tools-preview` as `llvm-tools`). */
+export function rustupComponentAliases(name) {
+  const base = name.endsWith('-preview') ? name.slice(0, -'-preview'.length) : name;
+  return [...new Set([name, base, `${base}-preview`])];
+}
+
 /** Is `channel` installed (with every component/target)? Uses `rustup toolchain list`/`component list --installed`. */
 async function rustInstalled(pin, run) {
   const list = await run('rustup', ['toolchain', 'list']);
@@ -269,7 +275,7 @@ async function rustInstalled(pin, run) {
   const comps = await run('rustup', ['component', 'list', '--installed', '--toolchain', pin.channel]);
   if (comps.code !== 0) return false;
   const have = comps.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-  const has = (name) => have.some((h) => rustupNameMatches(h, name));
+  const has = (name) => rustupComponentAliases(name).some((n) => have.some((h) => rustupNameMatches(h, n)));
   if (!pin.components.every(has)) return false;
   if (pin.targets.length) {
     const tg = await run('rustup', ['target', 'list', '--installed', '--toolchain', pin.channel]);

@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtempSync, existsSync, readFileSync, writeFileSync, symlinkSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
-import { createFenceRegistry, runFenceCheck, writeFence, readFence, FENCE_READ_MAX, FENCE_CHECK_SCRIPT } from "./nano-fence.mjs";
+import { createFenceRegistry, runFenceCheck, writeFence, readFence, FENCE_READ_MAX, FENCE_CHECK_SCRIPT, installFenceCheckCopy } from "./nano-fence.mjs";
 import { createSupervisorDeps } from "./c8ctl-plugin.js";
 
 const BASIC = `Basic ${Buffer.from("u:p").toString("base64")}`;
@@ -380,4 +380,54 @@ test("#320 fence socket: extra requests on one connection are not handled", asyn
   assert.equal(calls, 1);
   assert.equal(out.trim().split("\n").length, 1);
   reg.close();
+});
+
+// Issue #530: the agent runs a COPY of fence-check in its run dir.
+test("#530: fence-check.mjs imports only Node built-ins (self-contained copy)", () => {
+  const src = readFileSync(FENCE_CHECK_SCRIPT, "utf8");
+  const specs = [...src.matchAll(/(?:import\s[^'"]*|import\s*\(\s*)['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.ok(specs.length > 0);
+  for (const s of specs) assert.match(s, /^node:/, `non-builtin import ${s}`);
+});
+
+async function runScript(path, env) {
+  const { spawn } = await import("node:child_process");
+  return new Promise((resolve) => {
+    const c = spawn(process.execPath, [path], { env, cwd: dirname(path) });
+    let err = "";
+    c.stderr.on("data", (d) => { err += d; });
+    c.on("close", (code) => resolve({ code, err }));
+  });
+}
+
+test("#530: NANO_FENCE_CHECK is a copy in the run dir that works with the plugin file gone", async () => {
+  const runDir = mkdtempSync(join(tmpdir(), "fence-530-"));
+  const fencePath = join(runDir, "fence");
+  let state = "held";
+  const fences = createFenceRegistry({ check: async () => ({ state, reason: "lease-lost: 409" }) });
+  try {
+    const { env } = await fences.register(job, fencePath);
+    assert.equal(env.NANO_FENCE_CHECK, join(runDir, "fence-check.mjs"));
+    assert.notEqual(env.NANO_FENCE_CHECK, FENCE_CHECK_SCRIPT);
+    // Simulate an unreadable/replaced plugin dir: the copy must not need it.
+    const isolated = mkdtempSync(join(tmpdir(), "fence-530-iso-"));
+    const copy = join(isolated, "fence-check.mjs");
+    writeFileSync(copy, readFileSync(env.NANO_FENCE_CHECK, "utf8"));
+    const held = await runScript(copy, env);
+    assert.equal(held.code, 0, held.err);
+    state = "lost";
+    const lost = await runScript(env.NANO_FENCE_CHECK, env);
+    assert.equal(lost.code, 1, lost.err);
+    assert.doesNotMatch(lost.err, /EACCES|MODULE_NOT_FOUND|ERR_MODULE/);
+  } finally {
+    fences.close();
+  }
+});
+
+test("#530: installFenceCheckCopy writes from the source captured at load, falls back when unwritable", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fence-530-cp-"));
+  assert.equal(installFenceCheckCopy(dir, "// x\n"), join(dir, "fence-check.mjs"));
+  assert.equal(readFileSync(join(dir, "fence-check.mjs"), "utf8"), "// x\n");
+  assert.equal(installFenceCheckCopy(join(dir, "missing", "deeper"), "// x\n"), FENCE_CHECK_SCRIPT);
+  assert.equal(installFenceCheckCopy(null), FENCE_CHECK_SCRIPT);
 });

@@ -16,10 +16,10 @@
 // 75 (EX_TEMPFAIL) = unknown — transient engine/network error or the worker is
 // unreachable; retry briefly, then decide.
 import { createServer, connect } from 'node:net';
-import { openSync, readSync, fstatSync, closeSync, writeFileSync, rmSync, constants as fsc } from 'node:fs';
+import { openSync, readSync, fstatSync, closeSync, writeFileSync, readFileSync, rmSync, constants as fsc } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const FENCE_EXIT_HELD = 0;
@@ -33,6 +33,33 @@ export const FENCE_TOKEN_ENV = 'NANO_FENCE_TOKEN';
 
 /** Absolute path of the standalone fence-check script shipped with the plugin. */
 export const FENCE_CHECK_SCRIPT = fileURLToPath(new URL('./fence-check.mjs', import.meta.url));
+
+// Issue #530: the script source, read ONCE when the worker loads this module, so
+// a later on-disk plugin upgrade (file moved/replaced) can't break a job.
+let fenceCheckSource = null;
+try { fenceCheckSource = readFileSync(FENCE_CHECK_SCRIPT, 'utf8'); } catch { /* fall back to the installed path */ }
+
+/** Basename of the per-job fence-check copy (beside the fence file). */
+export const FENCE_CHECK_COPY_NAME = 'fence-check.mjs';
+
+/**
+ * Issue #530: write the self-contained fence-check script into `dir` (the job's
+ * run dir, which the sandbox may read; the plugin dir is not). Returns the copy's
+ * path, or the installed script's path when the copy can't be written.
+ */
+export function installFenceCheckCopy(dir, source = fenceCheckSource) {
+  if (!dir || typeof source !== 'string') return FENCE_CHECK_SCRIPT;
+  const dest = join(dir, FENCE_CHECK_COPY_NAME);
+  try {
+    writeFileSync(dest, source, { mode: 0o644, flag: 'wx' });
+    return dest;
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      try { if (readFileSync(dest, 'utf8') === source) return dest; } catch { /* ignore */ }
+    }
+    return FENCE_CHECK_SCRIPT;
+  }
+}
 
 /** Write the fence file (best effort, never throws). First reason wins. */
 export function writeFence(path, reason) {
@@ -226,7 +253,7 @@ export function createFenceRegistry({ check, socketPath = defaultSocketPath(), l
       const token = randomBytes(16).toString('hex');
       byToken.set(token, { job, fencePath, lostReason: null });
       const ok = await ensureServer();
-      const env = { [FENCE_ENV]: fencePath, [FENCE_CHECK_ENV]: FENCE_CHECK_SCRIPT };
+      const env = { [FENCE_ENV]: fencePath, [FENCE_CHECK_ENV]: installFenceCheckCopy(fencePath ? dirname(fencePath) : null) };
       if (ok) { env[FENCE_SOCKET_ENV] = socketPath; env[FENCE_TOKEN_ENV] = token; }
       return { token, env };
     },

@@ -52,7 +52,8 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
     sccache: true,
   },
   node: {
-    perRun: {},
+    // #507: Biome otherwise mkdirs ~/.biome (EACCES in the sandbox); keep it per-run.
+    perRun: { BIOME_HOME: 'biome', BIOME_LOG_PATH: 'biome/logs' },
     shared: {
       npm: { env: 'npm_config_cache', path: '.npm', capBytes: 5 * GiB, unitDepth: 1 },
       pnpm: { env: 'npm_config_store_dir', path: '.local/share/pnpm/store', capBytes: 10 * GiB, unitDepth: 1 },

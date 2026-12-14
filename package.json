@@ -44,6 +44,7 @@
     "fence-check.mjs",
     "decide.mjs",
     "build-env.mjs",
+    "js-deps.mjs",
     "xml-cache.mjs",
     "recovered-pr.mjs",
     "supervisor.dist.js",

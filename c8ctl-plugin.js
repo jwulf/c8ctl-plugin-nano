@@ -101,6 +101,7 @@ import { resolveEffectiveEnvelope } from './agent-resume.mjs';
 import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript, brokerCredentialScope, brokerCredentialConfig, brokerCredentialHelperScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
+import { ensureJsDeps, resolveJsDepsConfig } from './js-deps.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
@@ -14423,13 +14424,11 @@ async function workAgent(req, flags, ctx) {
         let resultFile = null;
         let fenceToken = null;
         let fenceEnv = null;
-        let jobTmpDir = null;
-        let jobTmpPath = null;
+        let jobTmpDir = null, jobTmpPath = null;
         let jobTmpAlias = null;
         let jobBuildDir = null; // #413: class-1 per-run build output
         let jobBuildEnv = {};
-        let jobSccacheSocket = null;
-        let jobLiveMarker = null;
+        let jobSccacheSocket = null, jobLiveMarker = null;
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
         let lastPrCreateAttempt = null; // #477
         let ghBroker = null; // #433: per-job gh broker (shim on PATH, real gh in the worker)
@@ -14640,6 +14639,7 @@ async function workAgent(req, flags, ctx) {
               }
             }
           }
+          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, logger, prefix: `[${jobType}] job ${job.jobKey}:` }).catch((e) => logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`)); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
           // force-stop may have won the race. Stop BEFORE the job marker and the
           // harness spawn (executors spawn before observing an already-aborted

@@ -74,7 +74,7 @@ import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
-import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs';
+import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs'; import { createCpuAffinityBalancer } from './lib/cpu-affinity.mjs';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
 import { buildRecoveredPrContent, agentSucceeded, parsePrCreateAttempt, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
@@ -16253,7 +16253,7 @@ function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = readWor
     id: w.id,
     profile: w.profile,
     pid: alive ? w.pid : null,
-    state: w.stopping ? 'stopping' : alive ? 'running' : 'down',
+    state: w.stopping ? 'stopping' : alive ? 'running' : 'down', cpus: alive && typeof w.cpus === 'string' ? w.cpus : null,
     restarts: Number(w.restarts) || 0,
     // True when the worker last exited with NANO_EXIT_CONFIG (a NON-RESTARTABLE
     // configuration failure) — the daemon left it down rather than restart-looping
@@ -16738,7 +16738,7 @@ function formatSupervisorStatus(status) {
     agentic: supervisorAgenticCell(w),
     ghAuth: supervisorGhAuthCell(w),
     job: supervisorJobCell(w),
-    pid: w.pid ? String(w.pid) : '-',
+    pid: w.pid ? String(w.pid) : '-', cpus: w.cpus ? String(w.cpus) : '-',
     restarts: String(w.restarts),
     uptime: w.state === 'running' ? formatDuration(w.uptimeMs) : '-',
     last: w.lastExit ? String(w.lastExit) : '-',
@@ -16746,8 +16746,8 @@ function formatSupervisorStatus(status) {
   // ENGINE + AGENTIC sit early (just after STATE) so the pinned live view's
   // width clamp (which trims from the right) drops the least-critical columns
   // (LAST EXIT, UPTIME) first and keeps the visibility diagnostics visible.
-  const head = { id: 'ID', profile: 'PROFILE', state: 'STATE', engine: 'ENGINE', agentic: 'AGENTIC', ghAuth: 'GH AUTH', job: 'JOB', pid: 'PID', restarts: 'RESTARTS', uptime: 'UPTIME', last: 'LAST EXIT' };
-  const cols = ['id', 'profile', 'state', 'engine', 'agentic', 'ghAuth', 'job', 'pid', 'restarts', 'uptime', 'last'];
+  const head = { id: 'ID', profile: 'PROFILE', state: 'STATE', engine: 'ENGINE', agentic: 'AGENTIC', ghAuth: 'GH AUTH', job: 'JOB', pid: 'PID', cpus: 'CPUS', restarts: 'RESTARTS', uptime: 'UPTIME', last: 'LAST EXIT' };
+  const cols = ['id', 'profile', 'state', 'engine', 'agentic', 'ghAuth', 'job', 'pid', 'cpus', 'restarts', 'uptime', 'last'];
   const width = {};
   for (const c of cols) width[c] = Math.max(head[c].length, ...rows.map((r) => r[c].length));
   const fmt = (r) => '  ' + cols.map((c) => r[c].padEnd(width[c])).join('  ');
@@ -18276,7 +18276,7 @@ async function runSupervisorDaemon() {
     };
   };
 
-  let surgeIncarnationSeq = 0;
+  let surgeIncarnationSeq = 0; const cpuBalancer = createCpuAffinityBalancer({ workers: () => [...workers.values()], log: dlog }); // #511 split CPUs among workers
   const startWorker = (w, { fresh = false } = {}) => {
     // A fresh (re)start attempts the profile again, so clear any prior
     // non-restartable config-failure latch — the operator may have fixed the
@@ -18382,7 +18382,7 @@ async function runSupervisorDaemon() {
     w.child = child;
     w.pid = child.pid || null;
     w.startedAt = new Date().toISOString();
-    w.spawnedAt = Date.now();
+    w.spawnedAt = Date.now(); try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
     dlog(`worker '${w.id}' (profile ${w.profile}) started pid ${w.pid}: work ${[w.profile, ...redactWorkArgs(w.args)].join(' ')}`);
     broadcast({ type: 'event', event: 'worker-start', worker: workerPublic(w) });
 
@@ -18396,7 +18396,7 @@ async function runSupervisorDaemon() {
       if (w.child !== child || settled) return;
       settled = true;
       w.pid = null;
-      w.lastExit = reason;
+      w.lastExit = reason; try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
       // Drop the activity marker — a dead worker services no job.
       try { rmSync(w.activityFile || supervisorWorkerActivityFile(w.id), { force: true }); } catch { /* best effort */ }
       const ranMs = Date.now() - (w.spawnedAt || Date.now());

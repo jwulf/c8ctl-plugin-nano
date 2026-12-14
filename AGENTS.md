@@ -309,6 +309,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   commit subject + commit bodies + the report `summary`, keeping the commits' closing keyword
   (`buildRecoveredPrContent`); ready only when the agent succeeded (`agentSucceeded`: clean harness exit + a success report status), else draft (blocked, needs_input, escalated, failed, crashed, timed out, no report) or when the agent asked for a draft; always ends with
   `RECOVERED_PR_FOOTER`. Tests: `recovered-pr.test.mjs`, `agent-workers.test.mjs` (#477).
+- **CPU split by affinity (issue #511, `lib/cpu-affinity.mjs`).** On Linux the supervisor daemon
+  splits the host CPUs among its live workers (`planCpuAffinity`: 8 CPUs, 2 workers → 0-3 / 4-7) and
+  pins each worker's threads and descendants with `taskset -a -p -c` (jobs inherit it, so Node/cargo/
+  nextest size themselves to the share). It re-splits on every worker start/death and re-applies on a
+  15s timer (adopted workers, jobs started mid-change). `NANO_SUPERVISOR_CPU_RESERVE` / config
+  `supervisor.cpuReserve` keeps the first n CPUs free; config `supervisor.workerCpus: {id: "0-3"}`
+  pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. `supervisor status` shows a
+  CPUS column. Tests: `cpu-affinity.test.mjs`.
 - **Adopted-worker stdio (issue #459, `worker-stdio.mjs`).** On the ringed log path a
   worker's stdout/stderr are pipes into the daemon that SPAWNED it; an upgrade successor
   only adopts it and cannot inherit those pipe ends. The daemon passes the log path as

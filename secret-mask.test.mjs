@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { registerExplicitSecret } from './lib/secret-mask.mjs';
 import { createSecretMasker, secretValuesFromEnv, maskSettleJob, maskAgentResult, maskChunk, maskSecrets } from './lib/secret-mask.mjs';
 import { createLogRing } from './supervisor-log-ring.mjs';
 
@@ -145,7 +146,7 @@ _test('#509 r1: runOpts carries the masker; stream tee + producer prompt + short
   _assert.match(src, /runAgentJob\(profile, job, runOpts\)/);
   _assert.match(src, /logger\.info\(jobMasker\.mask\(line\)\)/);
   _assert.match(src, /logger\.warn\(jobMasker\.mask\(line\)\)/);
-  _assert.match(src, /envelope: jobMasker\.maskDeep\(envelope\)/);
+  _assert.match(src, /envelope: jobMasker\.maskDeep\(\(registerExplicitSecret\(jobMasker, [^\n]*githubCloneTokenWithSource[^\n]*, envelope\)\)/);
   _assert.match(src, /secretValues: \[\.\.\.Object\.values\(resolved/);
 });
 
@@ -181,4 +182,32 @@ test('#509: a rotated token added later is masked alongside the old one', () => 
   const b64 = Buffer.from('newTokenValue2').toString('base64');
   assert.ok(!m.mask(`oldTokenValue1 ${b64}`).includes('oldTokenValue1'));
   assert.ok(!m.mask(b64).includes(b64));
+});
+test('#509 review: every Authorization scheme masks its full credential (text + structured)', () => {
+  const m = createSecretMasker();
+  for (const [t, leak] of [
+    ['Authorization: Negotiate TlRMTVNTUAABAAAAB4IIog==', 'TlRMTVNT'],
+    ['Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==', 'TlRMTVNT'],
+    ['Proxy-Authorization: Digest username="a", response="6629fae49393a05397450978507c4ef1"', '6629fae4'],
+    ['{"Authorization":"Bearer abcdefghijkl","x":1}', 'abcdefghijkl'],
+  ]) { const out = m.mask(t); assert.ok(!out.includes(leak), out); assert.match(out, /\[redacted:authorization\]/); }
+  assert.equal(JSON.parse(m.mask('{"Authorization":"Bearer abcdefghijkl","x":1}')).x, 1);
+  const d = m.maskDeep({ authorization: 'Digest username="a", response="6629fae49393a05397450978507c4ef1"', Authorization: 'Negotiate TlRMTVNTUAABAAAAB4IIog==' });
+  assert.ok(!JSON.stringify(d).includes('6629fae4') && !JSON.stringify(d).includes('TlRMTVNT'));
+});
+test('#509 review: JSON-escaped keyed credentials in formatted text/stdout are masked, escapes kept', () => {
+  const m = createSecretMasker();
+  const once = `decision: ${JSON.stringify({ password: 'Very.Strong123' })}`;
+  assert.ok(!m.mask(once).includes('Very.Strong123'));
+  const twice = `::nano:result:: ${JSON.stringify({ status: 'ok', summary: JSON.stringify({ password: 'Very.Strong123' }) })}`;
+  const out = m.mask(twice);
+  assert.ok(!out.includes('Very.Strong123'));
+  assert.equal(JSON.parse(out.slice('::nano:result:: '.length)).status, 'ok');
+});
+test('#509 review: registerExplicitSecret registers a resolved credential before a durable sink; resolver errors are swallowed', () => {
+  const m = createSecretMasker();
+  registerExplicitSecret(m, () => 'cloneTok42');
+  registerExplicitSecret(m, () => { throw new Error('x'); });
+  registerExplicitSecret(m, () => null);
+  assert.equal(m.mask('prompt cloneTok42'), 'prompt [redacted:known]');
 });

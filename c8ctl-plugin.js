@@ -89,7 +89,7 @@ import { sessionAcp as agenticSessionAcp } from './agentic.mjs';
 // deltas into coherent blocks and keeps distinct same-speaker messages apart —
 // falling back to byte-identical bridge output when the provider omits identity.
 import { acpUpdateToDisplayChunk } from './acp-transcript-producer.mjs';
-import { createJobSecretMasker, maskSettleJob, maskAgentResult, maskChunk, maskTranscriptChunk, maskLogger } from './lib/secret-mask.mjs';
+import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskChunk, maskTranscriptChunk, maskLogger } from './lib/secret-mask.mjs';
 // Engine-native AgentInstance / AgentHistory durable-transcript producer (issue
 // #194): mints an AgentInstance for an `external` agent job and appends each ACP
 // turn to the engine's append-only AgentHistory via the host SDK client.
@@ -14035,7 +14035,7 @@ async function workAgent(req, flags, ctx) {
             if (isContainer) liveRunIds.delete(runId);
             return;
           }
-          agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep(envelope), logger, runtimeVersion: pluginVersion, agentCliVersion });
+          agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep((registerExplicitSecret(jobMasker, () => envelope.repository?.url && githubCloneTokenWithSource({ provider: envelope.repository.provider || 'github', authRef: envelope.repository.authRef, secretResolver: jobSecretResolver, ghAuthToken: () => null }).token), envelope)), logger, runtimeVersion: pluginVersion, agentCliVersion });
           try {
             // `createAgentInstanceProducer` always returns an object — including a
             // DISABLED facade when the host SDK lacks createAgentInstance/

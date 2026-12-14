@@ -243,3 +243,24 @@ test('unrecord helpers drop an exited PID from both markers', async () => {
   assert.deepEqual(JSON.parse(readFileSync(m, 'utf8')).harnessPids, []);
   rmSync(ns, { recursive: true, force: true });
 });
+
+test('reclaimStaging removes abandoned .tmp-/.evict- dirs of dead or stale owners only (#507)', async () => {
+  const { reclaimStaging, stagingOwnerPid } = await import('./js-deps.mjs');
+  const { mkdtempSync, mkdirSync: mk, existsSync: ex, utimesSync: ut } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join: j } = await import('node:path');
+  const root = mkdtempSync(j(tmpdir(), 'jsd-stg-'));
+  const mkd = (n) => { mk(j(root, n, 'node_modules'), { recursive: true }); return j(root, n); };
+  const deadTmp = mkd('.tmp-abc123-999991-1');
+  const deadEvict = mkd('.evict-999992-1-x');
+  const liveTmp = mkd('.tmp-abc123-999993-1');
+  const staleLive = mkd('.evict-999994-1-y');
+  ut(staleLive, new Date(0), new Date(0));
+  const ownTmp = mkd(`.tmp-abc123-${process.pid}-1`);
+  const entry = mkd('abc123');
+  assert.equal(stagingOwnerPid('.tmp-abc-12-3'), 12);
+  assert.equal(stagingOwnerPid('abc'), null);
+  await reclaimStaging(root, { alive: (pid) => pid === 999993 || pid === 999994 });
+  assert.ok(!ex(deadTmp)); assert.ok(!ex(deadEvict)); assert.ok(!ex(staleLive));
+  assert.ok(ex(liveTmp)); assert.ok(ex(ownTmp)); assert.ok(ex(entry));
+});

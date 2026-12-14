@@ -241,7 +241,33 @@ function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, o
   });
 }
 
-async function pruneCache(root, keep) {
+const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
+function pidAlive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+// Owner pid of a `.tmp-<hash>-<pid>-<t0>` / `.evict-<pid>-…` staging dir, else null.
+export function stagingOwnerPid(name) {
+  const m = /^\.tmp-[0-9a-f]+-(\d+)-\d+$/.exec(name) || /^\.evict-(\d+)-/.exec(name);
+  return m ? Number(m[1]) : null;
+}
+// Reclaim staging dirs abandoned by a killed worker (#507): owner pid dead, or older
+// than a day (pid reuse). Our own pid's dirs may belong to a concurrent job: age only.
+export async function reclaimStaging(root, { now = Date.now(), alive = pidAlive } = {}) {
+  let names;
+  try { names = readdirSync(root); } catch { return; }
+  for (const n of names) {
+    const pid = stagingOwnerPid(n);
+    if (pid == null) continue;
+    const p = join(root, n);
+    let age;
+    try { age = now - statSync(p).mtimeMs; } catch { continue; }
+    if (age <= STAGING_MAX_AGE_MS && (pid === process.pid || alive(pid))) continue;
+    try { await rm(p, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
+}
+
+export async function pruneCache(root, keep) {
+  await reclaimStaging(root);
   let entries;
   try { entries = readdirSync(root).filter((n) => !n.startsWith('.')).map((n) => { const p = join(root, n); return { p, m: statSync(p).mtimeMs }; }); } catch { return; }
   entries.sort((a, b) => b.m - a.m);

@@ -253,3 +253,36 @@ test('#509: unquoted keyed $-prefixed literals are masked; $NAME/${X}/$(cmd) ref
     assert.equal(m.mask(s), s);
   }
 });
+
+// Round 5 review (#509).
+import { createSecretMasker as _cm5 } from './lib/secret-mask.mjs';
+import { test as _t5 } from 'node:test';
+import _a5 from 'node:assert/strict';
+_t5('doubly encoded JSON: interior escaped quote does not end the value (keyed + Authorization)', () => {
+  for (const inner of [{ password: 'Long.Strong123"suffixSecret456' }, { Authorization: 'Digest username="bob", response="6629fae49393a05397450978507c4ef1"' }]) {
+    const twice = JSON.stringify(JSON.stringify(inner));
+    const m = _cm5();
+    const out = m.mask(twice);
+    _a5.doesNotMatch(out, /suffixSecret456|6629fae4/);
+    const back = JSON.parse(JSON.parse(out));
+    _a5.match(Object.values(back)[0], /\[redacted:/);
+  }
+});
+_t5('maskDeep classifies by the original key name even when the key itself is a known value', () => {
+  const m = _cm5({ values: ['password', 'Authorization'] });
+  const out = m.maskDeep({ password: 'Hunter2Hunter2', Authorization: 'Bearer abcdefgh12345' });
+  _a5.doesNotMatch(JSON.stringify(out), /Hunter2Hunter2|abcdefgh12345/);
+});
+_t5('GitHub Actions ${{ … }} expressions are placeholders', () => {
+  const m = _cm5();
+  const s = 'token: "${{ secrets.GITHUB_TOKEN }}"';
+  _a5.equal(m.mask(s), s);
+  _a5.deepEqual(m.maskDeep({ token: '${{ secrets.GITHUB_TOKEN }}' }), { token: '${{ secrets.GITHUB_TOKEN }}' });
+});
+_t5('uncapped log ring (NANO_SUPERVISOR_LOG_MAX_BYTES=0) still masks', async () => {
+  const { createLogRing } = await import('./supervisor-log-ring.mjs');
+  const fs = await import('node:fs'); const os = await import('node:os'); const path = await import('node:path');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'lr-')); const f = path.join(d, 'w.log');
+  const r = createLogRing(f, 0); r.write(`x ghp_${'a'.repeat(36)}\n`); r.close();
+  _a5.doesNotMatch(fs.readFileSync(f, 'utf8'), /ghp_a/); fs.rmSync(d, { recursive: true, force: true });
+});

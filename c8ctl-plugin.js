@@ -18254,7 +18254,7 @@ async function runSupervisorDaemon() {
   // the disk. When capped (the default), the daemon OWNS the bytes: it pipes the
   // child's stdout/stderr through a rotating ring (see `supervisor-log-ring.mjs`)
   // that keeps the newest output and bounds on-disk usage to ~2x the cap. Set
-  // `NANO_SUPERVISOR_LOG_MAX_BYTES=0` to opt out (legacy raw-fd append).
+  // `NANO_SUPERVISOR_LOG_MAX_BYTES=0` disables rotation (still piped + masked, #509).
   const workerLogMaxBytes = resolveLogMaxBytes(process.env.NANO_SUPERVISOR_LOG_MAX_BYTES);
   // #340 review: ONE daemon-owned, ref-counted log ring per log path. A surge
   // reload runs two incarnations of a worker at once against the same
@@ -18286,7 +18286,7 @@ async function runSupervisorDaemon() {
     // With a cap we pipe stdout/stderr through the daemon so the ring can bound
     // them; unbounded (opt-out) keeps the legacy direct-fd append. `fd` is only
     // used on the direct-fd path.
-    const ringed = workerLogMaxBytes > 0;
+    const ringed = true; // #509: always ringed so the masker sees every line (cap 0 = no rotation)
     let fd = 'ignore';
     if (!ringed) { try { fd = openSync(w.logFile, 'a'); } catch { fd = 'ignore'; } }
     // Clear any stale activity marker from a previous incarnation so a freshly

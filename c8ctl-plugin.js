@@ -8126,11 +8126,22 @@ export function parseNamespaceName(name) {
   return { pid, createdMs };
 }
 
-// Wall-clock start time (ms) of `pid`, via `ps -o etimes=` (Linux + macOS). Null if unknown.
+// Parse POSIX `ps -o etime` elapsed time `[[dd-]hh:]mm:ss` to seconds. Null if malformed.
+export function parsePsEtime(text) {
+  const m = /^(?:(?:(\d+)-)?(\d{1,2}):)?(\d{1,2}):(\d{2})$/.exec(String(text ?? '').trim());
+  if (!m) return null;
+  const [, d, h, mi, se] = m;
+  if (d != null && h == null) return null;
+  return (Number(d || 0) * 86400) + (Number(h || 0) * 3600) + Number(mi) * 60 + Number(se);
+}
+
+// Wall-clock start time (ms) of `pid`, via POSIX `ps -o etime=` (stock macOS has
+// no `etimes`). Null if unknown.
 function pidStartEpochMs(pid, now = Date.now()) {
   try {
-    const out = execFileSync('ps', ['-o', 'etimes=', '-p', String(pid)], { encoding: 'utf-8', timeout: 5_000, env: { ...process.env, LC_ALL: 'C' } }).trim();
-    if (/^\d+$/.test(out)) return now - Number(out) * 1000;
+    const out = execFileSync('ps', ['-o', 'etime=', '-p', String(pid)], { encoding: 'utf-8', timeout: 5_000, env: { ...process.env, LC_ALL: 'C' } }).trim();
+    const secs = parsePsEtime(out);
+    if (secs != null) return now - secs * 1000;
   } catch { /* */ }
   return null;
 }
@@ -8177,11 +8188,43 @@ function removeNamespaceOwnerLast(nsDir, { root } = {}) {
 // part-way; on that error walk the tree (lstat — symlinks are never followed),
 // `chmod u+w` (+x) every directory that stays under `root`, and retry. Throws
 // the final error so callers can log it instead of swallowing it.
-export function forceRemoveTree(path, { root = null, rm = rmSync } = {}) {
+// Before ANY removal, every ancestor between the trusted anchor (`trust`, default
+// the agent-runs root when `path` is under it, else `path`'s parent) and `path`
+// must be a real directory: a harness that swaps e.g. `.git` for a symlink must
+// not redirect removal/chmod into an external tree (lexical containment alone
+// cannot see that). `path` itself may be a symlink (rm unlinks it, never follows).
+export function assertNoSymlinkAncestors(path, trust = null) {
+  const target = resolvePath(path);
+  let anchor = trust ? resolvePath(trust) : null;
+  if (!anchor) {
+    let runs = null;
+    try { runs = resolvePath(agentRunsRoot()); } catch { runs = null; }
+    anchor = runs && target.startsWith(runs + sep) ? runs : dirname(target);
+  }
+  if (target !== anchor && !target.startsWith(anchor.endsWith(sep) ? anchor : anchor + sep)) {
+    const e = new Error(`refusing to remove ${target}: outside trusted root ${anchor}`); e.code = 'ESYMLINKESCAPE'; throw e;
+  }
+  const rel = target.slice(anchor.length).split(sep).filter(Boolean);
+  let cur = anchor;
+  for (let i = 0; i < rel.length - 1; i++) {
+    cur = join(cur, rel[i]);
+    let st;
+    try { st = lstatSync(cur); } catch (err) { if (err?.code === 'ENOENT') return; throw err; }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      const e = new Error(`refusing to remove ${target}: ancestor ${cur} is not a real directory`); e.code = 'ESYMLINKESCAPE'; throw e;
+    }
+  }
+}
+
+export function forceRemoveTree(path, { root = null, trust = null, rm = rmSync } = {}) {
+  assertNoSymlinkAncestors(path, trust);
   try { rm(path, { recursive: true, force: true }); return; } catch (err) {
     if (!err || (err.code !== 'EACCES' && err.code !== 'EPERM' && err.code !== 'ENOTEMPTY')) throw err;
   }
   const base = resolvePath(root || path);
+  assertNoSymlinkAncestors(path, trust);
+  let realBase;
+  try { realBase = realpathSync(base); } catch { realBase = base; }
   const inside = (p) => { const r = resolvePath(p); return r === base || r.startsWith(base.endsWith(sep) ? base : base + sep); };
   const stack = [path];
   while (stack.length) {
@@ -8190,6 +8233,7 @@ export function forceRemoveTree(path, { root = null, rm = rmSync } = {}) {
     let st;
     try { st = lstatSync(d); } catch { continue; }
     if (!st.isDirectory()) continue;
+    try { const rd = realpathSync(d); if (rd !== realBase && !rd.startsWith(realBase + sep)) continue; } catch { continue; }
     try { chmodSync(d, (st.mode & 0o7777) | 0o700); } catch { /* best effort */ }
     let names = [];
     try { names = readdirSync(d); } catch { continue; }
@@ -8287,7 +8331,12 @@ function reclaimOrphanNamespaces({
     let st;
     try { st = lstatSync(nsDir); } catch (err) { note(name, `could not lstat (${err.code || err.message}) — retained`, null); continue; }
     if (!st.isDirectory()) { note(name, 'not a directory (symlink?) — skipped', null); continue; }
-    if (minAgeMs > 0 && now - st.mtimeMs < minAgeMs) { note(name, 'younger than min reclaim age', null); continue; }
+    // Age gate on a STABLE timestamp: the name-encoded creation time when present
+    // (reclamation attempts, lock mkdir/rmdir and child deletions refresh the dir
+    // mtime, which would postpone a retry after a transient failure), else mtime.
+    const parsedAge = parseNamespaceName(name);
+    const bornMs = parsedAge ? Math.min(parsedAge.createdMs, st.mtimeMs) : st.mtimeMs;
+    if (minAgeMs > 0 && now - bornMs < minAgeMs) { note(name, 'younger than min reclaim age', null); continue; }
     // Containment: the resolved namespace must sit directly under the resolved root.
     let nsReal;
     try { nsReal = realpathSync(nsDir); } catch (err) { note(name, `could not resolve real path (${err.code || err.message}) — retained`, null); continue; }

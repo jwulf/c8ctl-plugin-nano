@@ -8,7 +8,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, chmodSync, u
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  forceRemoveTree, goModCacheRwEnv, parseNamespaceName, ownerlessNamespaceLiveness,
+  forceRemoveTree, assertNoSymlinkAncestors, parsePsEtime, goModCacheRwEnv, parseNamespaceName, ownerlessNamespaceLiveness,
   reclaimOrphanNamespaces, reapOwnedNamespace, allocateWorkerNamespace, writeJobMarker, namespaceHasLiveHarness,
 } from './c8ctl-plugin.js';
 
@@ -167,4 +167,45 @@ test('goModCacheRwEnv appends -modcacherw to an existing GOFLAGS once', () => {
   assert.deepEqual(goModCacheRwEnv(undefined), { GOFLAGS: '-modcacherw' });
   assert.deepEqual(goModCacheRwEnv('-mod=mod'), { GOFLAGS: '-mod=mod -modcacherw' });
   assert.deepEqual(goModCacheRwEnv('-modcacherw -x'), { GOFLAGS: '-modcacherw -x' });
+});
+
+test('forceRemoveTree refuses a path whose ancestor (.git) is a symlink to an external tree', () => {
+  const { home, cleanup } = freshRoot();
+  try {
+    const external = join(home, 'external');
+    mkdirSync(join(external, 'nano-tmp', 'keep'), { recursive: true });
+    writeFileSync(join(external, 'nano-tmp', 'keep', 'f'), 'x');
+    const ws = join(home, 'run-z', 'workspace');
+    mkdirSync(ws, { recursive: true });
+    symlinkSync(external, join(ws, '.git'));
+    const tmp = join(ws, '.git', 'nano-tmp');
+    assert.throws(() => forceRemoveTree(tmp, { root: tmp, trust: home }), /not a real directory/);
+    assert.equal(existsSync(join(external, 'nano-tmp', 'keep', 'f')), true);
+    // default anchor (parent dir) still catches an ancestor deeper than one level
+    assert.throws(() => assertNoSymlinkAncestors(join(tmp, 'x'), ws), /not a real directory/);
+    assert.throws(() => assertNoSymlinkAncestors(join(home, 'elsewhere'), ws), /outside trusted root/);
+  } finally { cleanup(); }
+});
+
+test('parsePsEtime parses POSIX etime formats (macOS has no etimes)', () => {
+  assert.equal(parsePsEtime('00:05'), 5);
+  assert.equal(parsePsEtime('  12:34 '), 754);
+  assert.equal(parsePsEtime('01:02:03'), 3723);
+  assert.equal(parsePsEtime('2-01:02:03'), 2 * 86400 + 3723);
+  assert.equal(parsePsEtime('2-02:03'), null);
+  assert.equal(parsePsEtime(''), null);
+  assert.equal(parsePsEtime('123'), null);
+});
+
+test('reclaim age gate uses the name-encoded creation time, not a refreshed mtime', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const now = Date.now();
+    const name = `worker-999999-${(now - 5 * HOUR).toString(36)}-abcd`;
+    const ns = join(root, name);
+    mkdirSync(ns); // fresh mtime, as after a failed attempt
+    const res = reclaimOrphanNamespaces({ root, now, minAgeMs: HOUR, ownerlessLiveness: () => 'dead', harnessAlive: () => false });
+    assert.ok(!res.retained.some((r) => /younger/.test(r.reason)), JSON.stringify(res));
+    assert.equal(existsSync(ns), false);
+  } finally { cleanup(); }
 });

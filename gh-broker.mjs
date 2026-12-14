@@ -1039,8 +1039,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const pushRemote = ctxCwd ? await gitPushRemoteOf(ctxCwd, pctx.cwdBranch) : null;
       if (closing) return finish(1, 'git (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
-      const implicit = ctxCwd ? await gitImplicitPushDests(ctxCwd, pctx.cwdBranch, pushRemote, gitOut, Object.keys(remoteRepos)) : { configuredPush: [], implicitDests: [], configuredPushByRemote: {} };
-      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, remoteRepos, pushRemote, ...implicit });
+      const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, remoteRepos, pushRemote });
       if (!decision.allow) {
         const reason = redactText(decision.reason, secretVals);
         logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — ${reason}`);
@@ -1055,7 +1054,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       let r;
       pushAborts.add(kill);
       const rawUrls = decision.trackingRemote ? await remoteRawUrls(ctxCwd, decision.trackingRemote) : [decision.remote];
-      const p = Promise.resolve().then(() => gitPush({ pushArgs: decision.pushArgs, remote: decision.remote, rawUrls, cwd: pctx.cwd, branches: decision.branches, repo: decision.repo, trackingRemote: decision.trackingRemote, signal: ac.signal }));
+      const p = Promise.resolve().then(() => gitPush({ protectedBranches: scope.protectedBranches, pushArgs: decision.pushArgs, remote: decision.remote, rawUrls, cwd: pctx.cwd, branches: decision.branches, repo: decision.repo, trackingRemote: decision.trackingRemote, signal: ac.signal }));
       activePushes.add(p);
       try { r = await p; }
       catch (e) { r = { status: 1, stdout: '', stderr: `git push failed (${e?.message})` }; }
@@ -1527,25 +1526,15 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     const plusDest = (raw) => { const sp = raw.slice(1); let d = sp.includes(':') ? sp.slice(sp.indexOf(':') + 1) : sp; if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch; return d.replace(/^refs\/heads\//, ''); };
     const anyForced = allForced || pos.some((r) => r.startsWith('+'));
     // Destinations the broker cannot enumerate statically fail closed on a forced push: the
-    // matching refspec (`:`/`+:`), wildcard refspecs, and configured `remote.<r>.push` refspecs.
+    // matching refspec (`:`/`+:`) and wildcard refspecs. Everything git resolves from config
+    // (refspec-less pushes, push.default, remote.<r>.push/mirror, --prune) is checked exactly by
+    // the host pre-push guard (protectedRefGuardScript), so it is not guessed at here.
     const opaque = (raw) => { const sp = raw.replace(/^\+/, ''); return sp === ':' || sp.includes('*'); };
     const forcedOpaque = (allForced && pos.some(opaque)) || pos.some((r) => r.startsWith('+') && opaque(r));
-    // A refspec-less push goes where git's config sends it (remote.<r>.push, the upstream or
-    // `%(push)` of the branch): check those too, and fail closed on wildcards/matching there.
-    // The config is read for the DESTINATION remote (positional / --repo / pushRemote); when the
-    // broker could not read it for that remote, fail closed on any forced refspec-less push.
-    const byRemote = ctx.configuredPushByRemote && typeof ctx.configuredPushByRemote === 'object' ? ctx.configuredPushByRemote : null;
-    const cfgKnown = byRemote ? Object.prototype.hasOwnProperty.call(byRemote, remote) : (remote === (ctx.pushRemote ?? 'origin'));
-    const rawCfg = byRemote ? byRemote[remote] : ctx.configuredPush;
-    const cfgPush = Array.isArray(rawCfg) ? rawCfg : [];
-    // A configured refspec with a leading '+' forces even without a force flag.
-    const forcedCfg = allForced ? cfgPush : cfgPush.filter((r) => r.startsWith('+'));
-    const sameRemote = remote === (ctx.pushRemote ?? 'origin');
-    const upstreamDests = allForced && sameRemote && Array.isArray(ctx.implicitDests) ? ctx.implicitDests : [];
-    const implicit = !pos.length ? [...forcedCfg.map((r) => plusDest(`+${r.replace(/^\+/, '')}`)), ...upstreamDests] : [];
-    const implicitOpaque = !pos.length && ((allForced && !cfgKnown) || forcedCfg.some(opaque));
-    const forcedHeads = [...(allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest)), ...deletedHeads, ...implicit];
-    const hit = ((allForced && wholesale) || forcedOpaque || implicitOpaque) ? [...protectedSet] : forcedHeads.filter((h) => protectedSet.has(h));
+    const forcedHeads = [...(allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest)), ...deletedHeads];
+    // --no-verify would skip the pre-push guard that sees git's resolved ref updates.
+    if (flags.some((f) => f.startsWith('--') && longName(f).length > 4 && '--no-verify'.startsWith(longName(f)))) return deny('--no-verify is not available through the broker (the protected-branch guard runs as a pre-push hook)');
+    const hit = ((allForced && wholesale) || forcedOpaque) ? [...protectedSet] : forcedHeads.filter((h) => protectedSet.has(h));
     if (hit.length) return deny(`forced update or deletion of protected branch '${hit[0]}' is not allowed; force-push only the job's own work branch`);
   }
   // The agent's own argv after `push` (harmless `-c` overrides dropped; the host pins its config).
@@ -1645,25 +1634,6 @@ export async function gitPushRemoteOf(cwd, branch, _gitOut = gitOut) {
   return String(await _gitOut(cwd, ['config', '--get', 'remote.pushDefault'])).trim() || 'origin';
 }
 
-/**
- * Where a refspec-less `git push` may send the current branch (issue #523 protected-branch guard):
- * `remote.<r>.push` refspecs, plus the branch's upstream merge ref and `%(push)` ref (as branch names).
- */
-export async function gitImplicitPushDests(cwd, branch, remote, _gitOut = gitOut, remotes = []) {
-  const lines = async (args) => String(await _gitOut(cwd, args)).split('\n').map((x) => x.trim()).filter(Boolean);
-  const configuredPush = remote ? await lines(['config', '--get-all', `remote.${remote}.push`]) : [];
-  // Every configured remote's push refspecs, so the policy checks the remote the push targets.
-  const configuredPushByRemote = {};
-  if (remote) configuredPushByRemote[remote] = configuredPush;
-  for (const r of remotes) if (!Object.prototype.hasOwnProperty.call(configuredPushByRemote, r)) configuredPushByRemote[r] = await lines(['config', '--get-all', `remote.${r}.push`]);
-  const implicitDests = [];
-  if (branch) {
-    for (const m of await lines(['config', '--get', `branch.${branch}.merge`])) implicitDests.push(m.replace(/^refs\/heads\//, ''));
-    for (const p of await lines(['for-each-ref', '--format=%(push)', `refs/heads/${branch}`])) implicitDests.push(remote && p.startsWith(`refs/remotes/${remote}/`) ? p.slice(`refs/remotes/${remote}/`.length) : p.replace(/^refs\/heads\//, ''));
-  }
-  return { configuredPush, implicitDests, configuredPushByRemote };
-}
-
 /** The raw (pre-rewrite) url + pushurl values configured for remote `name`. */
 export async function remoteRawUrls(cwd, name, _gitOut = gitOut) {
   const get = async (k) => String(await _gitOut(cwd, ['config', '--get-all', `remote.${name}.${k}`])).split('\n').map((u) => u.trim()).filter(Boolean);
@@ -1690,7 +1660,7 @@ export const PUSH_DENY_DOCS = [
   ['remote-named-like-url', 'a configured remote named like the destination URL'],
   ['remote-helper', 'a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set'],
   ['client-cert', 'repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)'],
-  ['protected-force', 'a forced update (`--force`, `--force-with-lease`, `+refspec`, `--mirror`) or deletion of a protected/base branch (the job\'s base, `branch.base`, `repository.baseRef`, `main`, `master`); force-pushing the job\'s own work branch is allowed'],
+  ['protected-force', 'a forced update (`--force`, `--force-with-lease`, `+refspec`, `--mirror`) or deletion of a protected/base branch (the job\'s base, `branch.base`, `repository.baseRef`, `main`, `master`); force-pushing the job\'s own work branch is allowed; `--no-verify` and a `remote.<name>.mirror` destination are refused because they would bypass the host pre-push guard that checks git\'s resolved ref updates'],
 ];
 
 /** Find the real `git` on PATH (never inside `excludeDir`, so the shim can't recurse). */
@@ -1916,6 +1886,50 @@ export function sshPushGateScript() {
     + `if (!allows(argv, process.env.NANO_SSH_ONLY_REPO || '', process.env.NANO_SSH_GATE_SERVICE || 'git-receive-pack')) { process.stderr.write('git (nano broker): refused — the destination changed after validation\\n'); process.exit(128); }\n`
     + `const r = spawnSync('ssh', argv, { stdio: 'inherit' });\n`
     + `process.exit(r.status == null ? 128 : r.status);\n`;
+}
+
+/**
+ * Issue #523: the exact protected-branch guard. Runs as the brokered push's pre-push hook, so it
+ * sees every ref update AFTER git resolved refspecs, push.default, remote.<r>.push/mirror, --all,
+ * --prune and --mirror. `lines` = the hook's stdin lines (`<lref> <lsha> <rref> <rsha>`);
+ * `isAncestor(old, new)` is true when `new` fast-forwards `old` (false when unknown). Returns the
+ * refused branch, or null. A creation is allowed; a deletion or non-fast-forward is refused. Pure.
+ */
+export function protectedRefUpdateViolation(lines, protectedBranches, isAncestor) {
+  const prot = new Set(Array.isArray(protectedBranches) ? protectedBranches : []);
+  const zero = (s) => /^0+$/.test(s);
+  for (const line of lines) {
+    const [, lsha, rref, rsha] = String(line).trim().split(/\s+/);
+    if (!rref || !rref.startsWith('refs/heads/') || !prot.has(rref.slice('refs/heads/'.length))) continue;
+    if (!rsha || zero(rsha)) continue;
+    if (!lsha || zero(lsha) || !isAncestor(rsha, lsha)) return rref.slice('refs/heads/'.length);
+  }
+  return null;
+}
+
+/** The pre-push hook script (node) for protectedRefUpdateViolation; NANO_PROTECTED_BRANCHES = JSON list. */
+export function protectedRefGuardScript() {
+  return `const { spawnSync } = require('node:child_process');\n`
+    + `const violation = ${protectedRefUpdateViolation.toString()};\n`
+    + `let prot = []; try { prot = JSON.parse(process.env.NANO_PROTECTED_BRANCHES || '[]'); } catch { process.stderr.write('git (nano broker): refused — unreadable protected-branch list\\n'); process.exit(1); }\n`
+    + `const input = require('node:fs').readFileSync(0, 'utf8').split('\\n').filter(Boolean);\n`
+    + `const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { stdio: 'ignore' }).status === 0;\n`
+    + `const hit = violation(input, prot, isAncestor);\n`
+    + `if (hit) { process.stderr.write(\`git (nano broker): refused — forced update or deletion of protected branch '\${hit}' is not allowed; force-push only the job's own work branch\\n\`); process.exit(1); }\n`;
+}
+
+/**
+ * Install the guard into a fresh hooks dir `dir` (0700) and return the config pins + env for the
+ * push (`core.hooksPath` overrides the safe `/dev/null` pin, which comes earlier). Null when there
+ * is nothing to protect.
+ */
+export function installProtectedRefGuard(dir, protectedBranches, nodePath = process.execPath) {
+  if (!Array.isArray(protectedBranches) || !protectedBranches.length) return null;
+  const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
+  const script = join(dir, 'guard.cjs');
+  writeFileSync(script, protectedRefGuardScript(), { mode: 0o600 });
+  writeFileSync(join(dir, 'pre-push'), `#!/bin/sh\nexec ${q(nodePath)} ${q(script)}\n`, { mode: 0o700 });
+  return { pins: [['core.hooksPath', dir]], env: { NANO_PROTECTED_BRANCHES: JSON.stringify(protectedBranches) } };
 }
 
 /**

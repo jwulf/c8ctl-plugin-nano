@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
-import { CLIENT_CERT_CONFIG_RE, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript } from '../gh-broker.mjs';
+import { CLIENT_CERT_CONFIG_RE, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
 import { prepareIsolatedFetch, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
@@ -88,7 +88,7 @@ export function brokeredAgentPush(opts) {
 // connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
 // `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
 // per-push nonce username, at which the transport/proxy/TLS config is pinned.
-export async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+export async function brokeredAgentPushOnce({ protectedBranches = null, verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
@@ -115,6 +115,7 @@ export async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, t
   // A remote helper (`remote.<n>.vcs`) would run a host program with the credential.
   // A receive-pack override is multi-valued (git uses the FIRST, i.e. the repo's), so refuse it.
   if (trackingRemote && localGit(['config', '--get', `remote.${trackingRemote}.vcs`]).status === 0) return refuse(`remote '${trackingRemote}' sets a remote helper (vcs); not available through the broker`);
+  if (trackingRemote && protectedBranches?.length && localGit(['config', '--get', `remote.${trackingRemote}.mirror`]).status === 0) return refuse(`remote '${trackingRemote}' sets mirror; a mirror push could delete protected branches`); // #523: pre-push never sees mirror deletions
   { const why = brokerRemoteConfigRefusal(localGit, { verb, trackingRemote, dest }); if (why) return refuse(why); }
   // Refuse when agent-writable config carries a rewrite EQUAL to a URL we pin (equal-length
   // rewrites keep the first one read, i.e. the repo's, over our pin).
@@ -170,7 +171,9 @@ export async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, t
       return refuse(`could not install the scoped credential helper (${e?.message || e})`);
     }
   }
-  const pushEnv = brokerPushEnv(baseEnv, pins);
+  let guardDir = null; let guard = null; // issue #523: exact protected-branch guard (pre-push hook)
+  try { if (protectedBranches?.length) { guardDir = mkdtempSync(join(tmpdir(), 'nano-guard-')); guard = installProtectedRefGuard(guardDir, protectedBranches); } } catch (e) { for (const d of [guardDir, credDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } return refuse(`could not install the protected-branch guard (${e?.message || e})`); }
+  const pushEnv = { ...brokerPushEnv(baseEnv, [...pins, ...(guard?.pins || [])]), ...(guard?.env || {}) };
   if (credScope) {
     Object.assign(pushEnv, credEnv);
     delete pushEnv.SSH_ASKPASS;
@@ -195,8 +198,7 @@ export async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, t
       pushEnv.GIT_SSH_VARIANT = 'ssh';
       Object.assign(pushEnv, { NANO_SSH_ONLY_REPO: sshRepo, NANO_SSH_GATE_SERVICE: verb === 'fetch' ? 'git-upload-pack' : 'git-receive-pack' }); // #505: fetch needs upload-pack
     } catch (e) {
-      if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
-      if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
+      for (const d of [gateDir, credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
       return refuse(`could not install the ssh destination gate (${e?.message || e})`);
     }
   }
@@ -222,8 +224,7 @@ export async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, t
     return fetchIso?.privDir ? publishFetchResult(fetchIso, outcome.push, (m) => logger?.warn?.(`${label}: ${m}`)) : outcome.push;
   } finally {
     cleanupIsolatedFetch(fetchIso); // FIRST: never leaves the private git dir behind
-    if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
-    if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    for (const d of [gateDir, credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
   }
 }
 

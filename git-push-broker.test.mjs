@@ -8,7 +8,7 @@ import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
 import {
-  evaluatePushPolicy, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
+  evaluatePushPolicy, protectedRefUpdateViolation, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
   brokerPushEnv, brokerPushUrlConfig, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
   pushWorktreeOf, originPushRepo, GIT_PUSH_SAFE_CONFIG, PUSH_DENY_DOCS, agentClientCertConfig,
 } from './gh-broker.mjs';
@@ -799,32 +799,68 @@ test('#523: empty-source deletions and abbreviated force options cannot touch pr
   assert.equal(evaluatePushPolicy(['push', '--forc', 'origin', 'feat/x'], scope, c).allow, true);
 });
 
-test('#523: abbreviated --delete, matching/wildcard refspecs and configured destinations cannot force protected branches', () => {
+test('#523: abbreviated --delete and matching/wildcard refspecs cannot force protected branches; --no-verify is refused', () => {
   const c = { ...ctx, cwdBranch: 'feat/x' };
-  for (const [argv, extra] of [
-    [['push', '--del', 'origin', 'main']], [['push', '--dele', 'origin', 'master']],
-    [['push', '--force', 'origin', ':']], [['push', 'origin', '+:']],
-    [['push', 'origin', '+refs/heads/*:refs/heads/*']], [['push', '--force', 'origin', 'refs/heads/*:refs/heads/*']],
-    [['push', '--force'], { configuredPush: ['refs/heads/feat/x:refs/heads/main'] }],
-    [['push', '--force'], { configuredPush: ['refs/heads/*:refs/heads/*'] }],
-    [['push', '--force-with-lease'], { implicitDests: ['main'] }],
-  ]) assert.equal(evaluatePushPolicy(argv, scope, { ...c, ...(extra || {}) }).allow, false, argv.join(' '));
+  for (const argv of [
+    ['push', '--del', 'origin', 'main'], ['push', '--dele', 'origin', 'master'],
+    ['push', '--force', 'origin', ':'], ['push', 'origin', '+:'],
+    ['push', 'origin', '+refs/heads/*:refs/heads/*'], ['push', '--force', 'origin', 'refs/heads/*:refs/heads/*'],
+    ['push', '--no-verify', 'origin', 'feat/x'], ['push', '--no-ver', 'origin', 'feat/x'],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, false, argv.join(' '));
   assert.equal(evaluatePushPolicy(['push', '--del', 'origin', 'feat/x'], scope, c).allow, true);
-  assert.equal(evaluatePushPolicy(['push', '--force-with-lease'], scope, { ...c, implicitDests: ['feat/x'] }).allow, true);
   assert.equal(evaluatePushPolicy(['push', 'origin', 'refs/heads/*:refs/heads/*'], scope, c).allow, true);
+  // Config-resolved destinations are left to the exact pre-push guard: no false positives from an
+  // unrelated pull upstream (push.default=current, explicit push mapping, tag-only pushes).
+  for (const argv of [['push', '--force-with-lease'], ['push', '--force', '--tags', 'origin'], ['push']]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, true, argv.join(' '));
 });
 
-test('#523: a configured "+" push refspec forces without a flag, and config is read for the destination remote', () => {
-  const c = { ...ctx, cwdBranch: 'feat/x', remoteRepos: { origin: 'owner/repo', fork: 'owner/repo' }, pushRemote: 'origin' };
-  for (const [argv, extra] of [
-    [['push'], { configuredPush: ['+refs/heads/feat/x:refs/heads/main'] }],
-    [['push'], { configuredPush: ['+refs/heads/*:refs/heads/*'] }],
-    [['push', 'origin'], { configuredPushByRemote: { origin: ['+feat/x:main'], fork: [] } }],
-    [['push', '--force', 'fork'], { configuredPushByRemote: { origin: [], fork: ['feat/x:main'] } }],
-    [['push', '--force', '--repo=fork'], { configuredPushByRemote: { origin: [], fork: ['feat/x:main'] } }],
-    [['push', '--force', 'fork'], { configuredPush: [] }],
-  ]) assert.equal(evaluatePushPolicy(argv, scope, { ...c, ...extra }).allow, false, `${argv.join(' ')} ${JSON.stringify(extra)}`);
-  assert.equal(evaluatePushPolicy(['push'], scope, { ...c, configuredPush: ['refs/heads/feat/x:refs/heads/main'] }).allow, true);
-  assert.equal(evaluatePushPolicy(['push', '--force', 'fork'], scope, { ...c, configuredPushByRemote: { origin: ['feat/x:main'], fork: [] } }).allow, true);
-  assert.equal(evaluatePushPolicy(['push'], scope, { ...c, configuredPush: ['+refs/heads/feat/x:refs/heads/feat/x'] }).allow, true);
+test('#523: protectedRefUpdateViolation refuses deletions and non-fast-forwards of protected refs only', () => {
+  const Z = '0'.repeat(40); const A = 'a'.repeat(40); const B = 'b'.repeat(40);
+  const ff = (o, n) => o === A && n === B;
+  const v = (lines) => protectedRefUpdateViolation(lines, ['main', 'master'], ff);
+  assert.equal(v([`(delete) ${Z} refs/heads/main ${A}`]), 'main');
+  assert.equal(v([`refs/heads/x ${A} refs/heads/master ${B}`]), 'master', 'non-ff');
+  assert.equal(v([`refs/heads/x ${B} refs/heads/main ${A}`]), null, 'fast-forward');
+  assert.equal(v([`refs/heads/x ${B} refs/heads/main ${Z}`]), null, 'creation');
+  assert.equal(v([`refs/heads/x ${A} refs/heads/feat/x ${B}`, `(delete) ${Z} refs/tags/main ${A}`]), null, 'unprotected / tags');
+  assert.equal(protectedRefUpdateViolation([`refs/heads/x ${A} refs/heads/main ${B}`], ['main'], () => false), 'main', 'unknown ancestry fails closed');
+});
+
+test('#523: the pre-push guard refuses config-resolved protected deletions and forced updates on a real push', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    const push = (pushArgs) => brokeredAgentPush({ protectedBranches: ['main'], pushArgs, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    const mainSha = () => execFileSync('git', ['--git-dir', f.bare, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
+    const before = mainSha();
+    git(f.ws, 'branch', '-q', '-D', 'main');
+    // --prune with a wildcard deletes remote main when no local main exists.
+    let r = await push(['--prune', 'origin', 'refs/heads/*:refs/heads/*']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    // A configured empty-source refspec deletes without any force flag.
+    git(f.ws, 'config', 'remote.origin.push', ':refs/heads/main');
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    // A configured '+' refspec forcing an unrelated commit over main.
+    git(f.ws, 'config', '--replace-all', 'remote.origin.push', '+refs/heads/feat/x:refs/heads/main');
+    git(f.ws, 'commit', '-q', '--amend', '-m', 'diverge');
+    git(f.ws, 'checkout', '-q', '--orphan', 'other'); git(f.ws, 'commit', '-q', '-m', 'orphan');
+    git(f.ws, 'checkout', '-q', 'feat/x');
+    git(f.ws, 'config', '--replace-all', 'remote.origin.push', '+refs/heads/other:refs/heads/main');
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    // remote.origin.mirror=true forces and deletes without a flag.
+    git(f.ws, 'config', '--unset-all', 'remote.origin.push');
+    git(f.ws, 'config', 'remote.origin.mirror', 'true');
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /sets mirror/);
+    assert.equal(mainSha(), before, 'remote main untouched');
+    // The job's own branch still force-pushes (push.default=current, unrelated upstream = main).
+    git(f.ws, 'config', '--unset', 'remote.origin.mirror');
+    git(f.ws, 'config', 'push.default', 'current');
+    git(f.ws, 'config', 'branch.feat/x.remote', 'origin'); git(f.ws, 'config', 'branch.feat/x.merge', 'refs/heads/main');
+    r = await push(['--force', 'origin']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(mainSha(), before);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
 });

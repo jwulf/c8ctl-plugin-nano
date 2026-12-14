@@ -2220,11 +2220,10 @@ export async function workAgent(req, flags, ctx) {
               // Only a GitHub primary clone's credential may be reused for a GitHub push (mirrors brokerGhEnv).
               const pushBrokered = !!(scope.primary && provisioned?.workspaceDir && provisioned.workingBranch && gitPushBrokerEnabled());
               scope.pushAllowed = envelope?.branch?.push !== false;
-              // Informational only since #449 (pass-through push policy): GitHub branch
-              // protection, not the broker, guards protected branches.
+              // Issue #523: forced updates/deletions of these are refused (policy + pre-push guard).
               scope.protectedBranches = brokerProtectedBranches(provisioned, envelope);
-              const gitPush = pushBrokered ? ({ pushArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredAgentPush({
-                pushArgs, signal, repo, trackingRemote, remote, rawUrls, workspaceDir: provisioned.workspaceDir,
+              const gitPush = pushBrokered ? ({ protectedBranches, pushArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredAgentPush({
+                protectedBranches, pushArgs, signal, repo, trackingRemote, remote, rawUrls, workspaceDir: provisioned.workspaceDir,
                 transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,

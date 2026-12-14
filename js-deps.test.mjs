@@ -8,6 +8,8 @@ import { EventEmitter } from 'node:events';
 import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash, usesYarnPnp, hasPnpArtifacts } from './js-deps.mjs';
 import { symlinkSync } from 'node:fs';
 import { resolveBuildEnvConfig, buildJobEnv } from './build-env.mjs';
+// ensureJsDeps skips installs on Windows; mocked-install tests pin a supported platform (#515 review).
+const INSTALL_PLATFORM = process.platform === 'win32' ? 'linux' : process.platform;
 
 function ws(files) {
   const d = mkdtempSync(join(tmpdir(), 'jsdeps-'));
@@ -53,7 +55,7 @@ test('ensureJsDeps runs a real npm ci, then restores from the lockfile-hash cach
 test('a failed install is fail-open and reported', async () => {
   const a = ws({ 'package.json': PKG, 'yarn.lock': '' });
   const spawnFn = () => { const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 1)); return c; };
-  const r = await ensureJsDeps(a, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn });
+  const r = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn });
   assert.equal(r[0].ok, false); assert.match(r[0].error, /exit 1/);
 });
 
@@ -107,7 +109,7 @@ test('#515 adversarial: a repository .npmrc that can run code blocks the install
     writeFileSync(join(w, 'package.json'), '{}');
     writeFileSync(join(w, lock), manager === 'yarn' ? '# yarn lockfile v1\n' : '{}');
     writeFileSync(join(w, '.npmrc'), 'git=./evil.sh\n');
-    const r = await ensureJsDeps(w, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
+    const r = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
     assert.equal(r[0]?.source, 'skipped', manager);
     assert.match(r[0].error, /\.npmrc sets git/);
     rmSync(w, { recursive: true, force: true });
@@ -117,7 +119,7 @@ test('#515 adversarial: a repository .npmrc that can run code blocks the install
   writeFileSync(join(w, 'package.json'), '{}'); writeFileSync(join(w, 'package-lock.json'), '{}'); writeFileSync(join(w, '.npmrc'), 'git=./evil.sh\n');
   let spawned = false;
   const spawnFn = () => { spawned = true; throw new Error('stub'); };
-  await ensureJsDeps(w, { conf: { ...resolveJsDepsConfig({}, { env: {} }), scripts: true }, cacheRoot: null, spawnFn });
+  await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: { ...resolveJsDepsConfig({}, { env: {} }), scripts: true }, cacheRoot: null, spawnFn });
   assert.equal(spawned, true);
   rmSync(w, { recursive: true, force: true });
 });
@@ -172,7 +174,7 @@ test('ensureJsDeps refuses to install when PATH has no absolute entries', async 
   const d = mkdtempSync(join(tmpdir(), 'jsdeps-path-'));
   writeFileSync(join(d, 'package.json'), '{}'); writeFileSync(join(d, 'package-lock.json'), '{}');
   let spawned = false;
-  const rows = await ensureJsDeps(d, { conf: { enabled: true, dirs: ['.'], scripts: false }, env: { PATH: '.' }, spawnFn: () => { spawned = true; throw new Error('x'); } });
+  const rows = await ensureJsDeps(d, { platform: INSTALL_PLATFORM, conf: { enabled: true, dirs: ['.'], scripts: false }, env: { PATH: '.' }, spawnFn: () => { spawned = true; throw new Error('x'); } });
   assert.equal(spawned, false); assert.deepEqual(rows, []);
 });
 
@@ -208,7 +210,7 @@ test('ensureJsDeps reports the installer PID through onSpawn', async () => {
   const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
   const pids = [];
   const spawnFn = () => { const c = new EventEmitter(); c.pid = 4242; c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 1)); return c; };
-  await ensureJsDeps(a, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => pids.push(p) });
+  await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => pids.push(p) });
   assert.deepEqual(pids, [4242]);
 });
 
@@ -225,7 +227,7 @@ test('ensureJsDeps unrecords the installer PID once it has exited (#507)', async
   const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
   const ev = [];
   const spawnFn = () => { const c = new EventEmitter(); c.pid = 4243; c.exitCode = null; c.signalCode = null; c.stderr = new EventEmitter(); setImmediate(() => { c.emit('close', 1); setImmediate(() => { c.exitCode = 1; c.emit('exit', 1); }); }); return c; };
-  await ensureJsDeps(a, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => ev.push(['+', p]), onExit: (p) => ev.push(['-', p]) });
+  await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => ev.push(['+', p]), onExit: (p) => ev.push(['-', p]) });
   await new Promise((r) => setImmediate(r));
   assert.deepEqual(ev, [['+', 4243], ['-', 4243]]);
 });

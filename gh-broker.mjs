@@ -1518,7 +1518,13 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     // match any prefix of the full name; an ambiguous prefix is rejected by git anyway (fail closed).
     const longName = (f) => (f.includes('=') ? f.slice(0, f.indexOf('=')) : f);
     const abbrevOf = (f, full) => { const n = longName(f); return n.length > 3 && full.startsWith(n); };
-    const allForced = del || flags.some((f) => (f.startsWith('--') ? ['--force', '--force-with-lease', '--mirror'].some((o) => abbrevOf(f, o)) : /^-[^-]*f/.test(f)));
+    // Force applies per ref: --force/-f/--mirror and a bare --force-with-lease force every pushed
+    // ref, but `--force-with-lease=<ref>[:<expect>]` forces only <ref> (other refs still need a
+    // fast-forward, which the pre-push guard checks exactly).
+    const isLease = (f) => f.startsWith('--') && abbrevOf(f, '--force-with-lease');
+    const allForced = del || flags.some((f) => (f.startsWith('--') ? ['--force', '--mirror'].some((o) => abbrevOf(f, o)) || (isLease(f) && !f.includes('=')) : /^-[^-]*f/.test(f)));
+    const leaseHeads = flags.filter((f) => isLease(f) && f.includes('=')).map((f) => { let r = f.slice(f.indexOf('=') + 1); r = r.includes(':') ? r.slice(0, r.indexOf(':')) : r; if ((r === 'HEAD' || r === '@') && ctx.cwdBranch) r = ctx.cwdBranch; return r; })
+      .filter((r) => r && !r.startsWith('refs/tags/') && (r.startsWith('refs/heads/') || !r.startsWith('refs/'))).map((r) => r.replace(/^refs\/heads\//, ''));
     const wholesale = flags.some((f) => f.startsWith('--') && ['--mirror', '--all', '--branches'].some((o) => abbrevOf(f, o)));
     // An empty-source refspec (`:dst`, `+:dst`) deletes its destination.
     const emptySrcDest = (raw) => { const sp = raw.replace(/^\+/, ''); if (!sp.startsWith(':') || sp === ':') return null; let d = sp.slice(1); if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch; return d.replace(/^refs\/heads\//, ''); };
@@ -1531,7 +1537,11 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     // the host pre-push guard (protectedRefGuardScript), so it is not guessed at here.
     const opaque = (raw) => { const sp = raw.replace(/^\+/, ''); return sp === ':' || sp.includes('*'); };
     const forcedOpaque = (allForced && pos.some(opaque)) || pos.some((r) => r.startsWith('+') && opaque(r));
-    const forcedHeads = [...(allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest)), ...deletedHeads];
+    // Only EXPLICIT refspecs are judged here: a refspec-less push (current branch, push.default,
+    // remote.<r>.push, `--tags` alone) is resolved by git and checked exactly by the pre-push guard,
+    // so a tag-only push from a protected branch is not mistaken for a forced update of it.
+    const explicitHeads = pos.length ? heads : [];
+    const forcedHeads = [...(allForced ? explicitHeads : [...pos.filter((r) => r.startsWith('+')).map(plusDest), ...leaseHeads.filter((h) => explicitHeads.includes(h))]), ...deletedHeads];
     // --no-verify would skip the pre-push guard that sees git's resolved ref updates.
     if (flags.some((f) => f.startsWith('--') && longName(f).length > 4 && '--no-verify'.startsWith(longName(f)))) return deny('--no-verify is not available through the broker (the protected-branch guard runs as a pre-push hook)');
     const hit = ((allForced && wholesale) || forcedOpaque) ? [...protectedSet] : forcedHeads.filter((h) => protectedSet.has(h));

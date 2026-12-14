@@ -1,6 +1,7 @@
 // Issue #340: zero-capacity-loss rolling reload — surge-then-drain orchestration
 // (`runSurgeRoll`), readiness that requires ≥1 polled job type, surge parsing,
 // and the status drain/version visibility lines.
+import { supervisorSource } from './test-support/supervisor-source.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -167,7 +168,7 @@ test('#340 review: a surge that cannot start (not aborting) is still a failure',
 
 test('#340 review: daemon upgrade is refused while old-code children are still draining', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   assert.match(src, /!upgrading && liveRetiringIds\(\)\.length > 0\) \{\s*sock\.write\(encodeFrame\(\{ ok: false, code: 'UPGRADE_RETIRING_BUSY'/);
   assert.match(src, /if \(liveRetiringIds\(\)\.length > 0\) \{\s*rollbackFromUpgrade\(/);
   assert.match(src, /prep\.code === 'UPGRADE_RETIRING_BUSY'/);
@@ -175,7 +176,7 @@ test('#340 review: daemon upgrade is refused while old-code children are still d
 
 test('#340 review: removing/stopping a reloading worker covers its retiring children', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   // drain-remove keeps the record until current AND retiring children exit
   assert.match(src, /const finishDrainRemove = \(w\) => \{[\s\S]*?if \(liveRetiring\(w\)\.length > 0\) return;/);
   assert.match(src, /for \(const p of stopRetiringOf\(w, false\)\) p\.catch/);
@@ -185,7 +186,7 @@ test('#340 review: removing/stopping a reloading worker covers its retiring chil
 
 test('#340 review: rollback is skipped when stop/shutdown owns the worker, and cancels replacement retries', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   const body = src.slice(src.indexOf('const abandonSurge ='), src.indexOf('const drainRetiring ='));
   assert.ok(body.indexOf('clearTimeout(w.restartTimer)') < body.indexOf('w.child = old.child'));
   assert.match(body, /if \(w\.stopping \|\| w\.removeOnExit \|\| shuttingDown \|\| upgrading \|\| workers\.get\(id\) !== w\) return;/);
@@ -195,7 +196,7 @@ test('#340 review: rollback is skipped when stop/shutdown owns the worker, and c
 
 test('#340 review: concurrent incarnations share one ref-counted log ring per path', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   assert.match(src, /ring = acquireLogRing\(w\.logFile\);/);
   assert.doesNotMatch(src, /ring = createLogRing\(w\.logFile/);
 });
@@ -242,7 +243,7 @@ test('#340 review: retiring drain/wedge transitions change the monitor signature
 });
 
 test('#340 review: a worker with a pending upgrade retarget is never surged (reported skipped)', async () => {
-  const src = (await import('node:fs')).readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   const surge = src.slice(src.indexOf('const surgeWorker = (id) =>'), src.indexOf('const waitSurgeReady ='));
   assert.match(surge, /if \(retargetPending\.has\(id\)\) return null;/);
   assert.match(src, /shouldAbort: \(id\) => [^\n]*retargetPending\.has\(id\)/);
@@ -260,7 +261,7 @@ test('#340 review: a worker with a pending upgrade retarget is never surged (rep
 
 test('#347: surge rollback clears the retirement poll and detaches the exit listener', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   const surge = src.slice(src.indexOf('const surgeWorker ='), src.indexOf('const waitSurgeReady ='));
   assert.match(surge, /old\.poll = setInterval\(/);
   assert.match(surge, /old\.onExit = done;/);

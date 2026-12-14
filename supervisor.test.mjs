@@ -2038,7 +2038,8 @@ test('reloadReadyTimeoutMsFor covers a poll window longer than the default deadl
 
 test('workforce start threads ctx so an explicit --profile override is pinned (#351 review)', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = ['./c8ctl-plugin.js', './commands/workforce.mjs']
+    .map((f) => readFileSync(new URL(f, import.meta.url), 'utf8')).join('\n');
   assert.match(src, /await workforceCommand\(req, flags, ctx\)/);
   assert.match(src, /await workforceStartCmd\(req, flags, manifestName, ctx\)/);
   assert.match(src, /args: withConnectionProfileArg\(d\.args, ctx\)/);

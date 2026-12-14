@@ -1,0 +1,318 @@
+// Git command execution, token redaction, askpass, credential args and push runners. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
+
+import { spawn, spawnSync } from 'node:child_process';
+import { chmodSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { isGitAuthFailure } from './git-identity.mjs';
+
+// Redact a token that may have been embedded in a URL or surfaced in git output,
+// plus any https userinfo (x-access-token:secret@host), before it hits a log or
+// the result envelope.
+export function redactToken(text, token) {
+  let s = String(text ?? '');
+  if (token) s = s.split(token).join('***');
+  return s.replace(/(https?:\/\/)[^@/\s]+@/gi, '$1');
+}
+
+// Build an operator-actionable diagnostic from one or more runGit results.
+// git splits its output unpredictably across stdout/stderr, so preferring one
+// stream (`stderr || stdout`) can drop the only useful line — the root of the
+// "stub reason"/"opaque exit 128" incidents. Combine BOTH streams of every
+// command, redact the token, and always append status/signal context (from the
+// last, i.e. failing, command) so an empty-output failure still says something.
+export function gitErrorDetail(results, token, limit = 500) {
+  const list = Array.isArray(results) ? results : [results];
+  const body = redactToken(
+    list
+      .flatMap((r) => [r?.stderr, r?.stdout])
+      .map((s) => String(s ?? '').trim())
+      .filter(Boolean)
+      .join('\n'),
+    token,
+  ).trim().slice(0, limit);
+  const last = list[list.length - 1] || {};
+  const ctx = [];
+  if (last.status != null) ctx.push(`exit ${last.status}`);
+  if (last.signal) ctx.push(`signal ${last.signal}`);
+  const ctxStr = ctx.length ? `(${ctx.join(', ')})` : '';
+  return [body, ctxStr].filter(Boolean).join(' ') || 'unknown error';
+}
+
+export function runGit(args, { cwd, env, timeoutMs = 120_000 } = {}) {
+  try {
+    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout: timeoutMs });
+    // spawnSync does not throw on timeout — it returns with `error.code` set to
+    // 'ETIMEDOUT' and the child SIGTERM-killed (signal set, status null). Surface
+    // that as `timedOut` so callers can report a timeout instead of an
+    // uninformative "exit 128" (ties to #89).
+    const timedOut = !!(r.error && r.error.code === 'ETIMEDOUT');
+    // A non-timeout spawn failure (e.g. ENOENT when `git` is missing, EACCES)
+    // comes back via `r.error` with empty stdout/stderr; discarding
+    // `r.error.message` leaves callers reporting an empty/"unknown error"
+    // detail. Fold the spawn error (code + message) into stderr so
+    // `gitErrorDetail` still surfaces something actionable.
+    let stderr = r.stderr || '';
+    if (r.error && !timedOut) {
+      const spawnMsg = [r.error.code, r.error.message].filter(Boolean).join(': ');
+      stderr = [stderr.trim(), spawnMsg].filter(Boolean).join('\n');
+    }
+    return { status: r.status ?? (r.signal ? 128 : null), stdout: r.stdout || '', stderr, signal: r.signal || null, timedOut, timeoutMs };
+  } catch (err) {
+    return { status: null, stdout: '', stderr: err.message, signal: null, timedOut: false, timeoutMs };
+  }
+}
+
+// Bound a git output string without decapitating it: a hard `.slice(0, max)`
+// drops the tail, but the real reason can live at either end of a long
+// multiline git error (the `fatal:` up top, wrapping/hint detail below). Keep a
+// head+tail window joined by an elision marker so both survive.
+export function boundGitOutput(text, max = 500) {
+  const s = String(text ?? '').trim();
+  if (s.length <= max) return s;
+  const marker = ' […] ';
+  // When max is too small to fit even the elision marker the head+tail budget
+  // goes negative, making the slices behave unexpectedly and return MORE than
+  // max — so hard-cap to max (never below zero) in that degenerate case.
+  if (max <= marker.length) return s.slice(0, Math.max(0, max));
+  const budget = max - marker.length;
+  const head = Math.ceil(budget * 0.6);
+  const tail = budget - head;
+  return `${s.slice(0, head)}${marker}${s.slice(s.length - tail)}`;
+}
+
+// Collapse every line-break / vertical-whitespace run into a single space so an
+// error string (git stderr/stdout, an SDK message) that carries CR/LF can never
+// split one correlated worker-log record into uncorrelated continuation lines
+// (remote git output is repository-controlled — a log-spoofing/dilution vector).
+export const oneLineLog = (v) => String(v ?? '').replace(/[\r\n\t\f\v\u0085\u2028\u2029]+/g, ' ');
+
+// #282 (class fix): settle the runner's OUTER catch — an unexpected throw anywhere
+// on the settlement path (e.g. the preGuardDrainTimedOut ReferenceError this issue
+// fixed) must FAIL the job rather than escape to the supervisor's `run failed` log
+// and leave the job to time out and re-activate forever. Extracted from the runner's
+// catch so the production behavior (abort → no settle; unexpected throw → settleJob.fail
+// with retries preserved; a rejected fallback fail → contained, left for the broker)
+// is exercised directly by tests (empty-job-guard.test.mjs) rather than only scanned
+// in source. Returns the settleJob.fail result on the fail path, and undefined when the
+// run was aborted or the fallback fail itself rejected (matching the runner's `return;`).
+export async function settleRunError({ err, abortSignal, settleJob, profileName, jobType, jobKey, retries, logger }) {
+  // An ABORTED run (force-stop / lock-loss) must NOT be failed here: its lease is
+  // already being yielded/transferred, so return WITHOUT settling and let the
+  // force-stop yield win — exactly as the setup-abort gates do.
+  if (abortSignal?.aborted === true) {
+    logger.warn(`[${jobType}] job ${jobKey} aborted mid-settlement — lease loss/force-stop won the race; stopping without a settle (the job is being yielded for retry).`);
+    return undefined;
+  }
+  const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);
+  logger.error(`[${jobType}] job ${jobKey}: settlement-path error — failing job rather than leaving it unsettled (retries left ${retries}) — ${oneLineLog(errMsg)}`);
+  try {
+    return await settleJob.fail({
+      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(err?.message || err)}`.slice(0, 2000),
+      retries,
+    });
+  } catch (settleErr) {
+    // The fail-settle itself rejected (e.g. the lease already lapsed and the broker
+    // reclaimed the job — a 409/404). There is nothing more this worker can do: log
+    // and return so the error does not propagate as a SECOND, masking failure. The
+    // job is then the broker's to re-deliver.
+    logger.error(`[${jobType}] job ${jobKey}: settlement-path fail also failed — job left for the broker to re-deliver — ${oneLineLog(settleErr?.message || settleErr)}`);
+    return undefined;
+  }
+}
+
+// Build an informative, token-redacted failure reason from a runGit result.
+// Two things the old `stderr || stdout`.slice(0,500) message threw away:
+//   1. On a timeout Node SIGTERM-kills git (status→128, signal='SIGTERM') — say
+//      so, and after how long, instead of surfacing only git's flushed
+//      "Cloning into '…'..." progress line as if it were the failure.
+//   2. `stderr || stdout` let a non-empty-but-useless stderr mask a real reason
+//      on stdout — capture BOTH streams (stderr then stdout) so either survives.
+export function describeGitFailure(action, result, { token, timeoutMs } = {}) {
+  const combined = boundGitOutput(
+    redactToken([result && result.stderr, result && result.stdout].filter(Boolean).join('\n'), token),
+  );
+  // spawnSync's timeout kill lands as SIGTERM (its default killSignal); runGit
+  // maps the null status to 128. Only SIGTERM means "timed out" — any OTHER
+  // signal (e.g. SIGKILL from an OOM kill) is a distinct termination that we
+  // must not misreport as a timeout.
+  const signal = result && result.signal;
+  if (signal === 'SIGTERM') {
+    const secs = timeoutMs ? Math.round(timeoutMs / 1000) : null;
+    const dur = secs ? ` after ${secs}s` : '';
+    return `${action} timed out${dur} (SIGTERM)${combined ? `; last output: ${combined}` : ''}`;
+  }
+  if (signal) {
+    return `${action} terminated by signal ${signal}${combined ? `: ${combined}` : ''}`;
+  }
+  const exit = result && result.status != null ? result.status : '?';
+  return `${action} failed (exit ${exit})${combined ? `: ${combined}` : ''}`;
+}
+
+// Write a GIT_ASKPASS helper that echoes $GIT_TOKEN, so the token reaches git
+// via the child's ENV — never on argv or in the remote URL. Uses a Node helper
+// (askpass.js reads GIT_TOKEN and writes it verbatim), launched by a per-OS
+// shim: git can't exec a POSIX `.sh` on Windows, and a raw `.cmd` would let
+// cmd.exe re-parse token metacharacters (&, |, ^). The shim keeps the token in
+// env only and never expands it in a shell.
+export const ASKPASS_JS_SOURCE = [
+  'const only = process.env.NANO_ASKPASS_ONLY;',
+  'const prompt = String(process.argv[2] || "");',
+  'if (only && !prompt.includes(only)) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (answers only " + only + "); the push URL lost its per-push nonce user\\n"); process.exit(1); }',
+  'if (!process.env.GIT_TOKEN) { process.stderr.write("nano askpass: no GIT_TOKEN in the environment for prompt " + JSON.stringify(prompt) + "\\n"); process.exit(1); }',
+  'process.stdout.write(process.env.GIT_TOKEN);',
+  '',
+].join('\n');
+export function writeAskpass(dir, token) {
+  if (!token) return null;
+  const js = join(dir, 'askpass.js');
+  // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
+  // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
+  // its config after validation (no nonce) gets no token.
+  // Issue #472: every refusal is LOUD on stderr (git relays it; the broker logs it), so an
+  // "unable to read askpass response" names its cause. The prompt never carries a secret.
+  writeFileSync(js, ASKPASS_JS_SOURCE, { mode: 0o600 });
+  // Launch via this process's own Node (process.execPath) rather than bare
+  // `node`, which may not be on PATH when Node was invoked by absolute path.
+  const node = process.execPath;
+  if (process.platform === 'win32') {
+    const p = join(dir, 'askpass.cmd');
+    writeFileSync(p, `@"${node}" "%~dp0askpass.js"\r\n`, { mode: 0o700 });
+    return p;
+  }
+  const p = join(dir, 'askpass.sh');
+  writeFileSync(p, `#!/bin/sh\nexec "${node}" "$(dirname "$0")/askpass.js" "$@"\n`, { mode: 0o700 });
+  try { chmodSync(p, 0o700); } catch { /* best effort */ }
+  return p;
+}
+
+// For https URLs, embed a username (no secret) so git asks GIT_ASKPASS for the
+// password. Non-https URLs and author-supplied credentials are left untouched.
+export function authUrl(url, provider, hasToken) {
+  if (!hasToken) return url;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== 'https:') return url;
+    if (u.username || u.password) return url; // author already embedded creds
+    u.username = provider === 'github' ? 'x-access-token' : 'git';
+    return u.toString();
+  } catch {
+    return url;
+  }
+}
+
+export class ProvisionError extends Error {}
+
+// Never let git invoke the host's configured credential helper for our clone/
+// push. Reset the helper list ("") so no helper runs — even when we DO have a
+// token, because helpers like `store`/keychain would persist the job's repo
+// token to disk. GIT_ASKPASS supplies the secret directly, so no helper is
+// needed. Combined with GIT_TERMINAL_PROMPT=0 this keeps tokens ephemeral and
+// an absent-token clone genuinely anonymous.
+// Issue #472: a brokered push carries its OWN reset + repo-scoped helper in GIT_CONFIG_* (marked by
+// NANO_CRED_SCOPE); a command-line `-c credential.helper=` is read after those and would clear it.
+export function credArgs(env = null) {
+  if (env && env.NANO_CRED_SCOPE) return [];
+  return ['-c', 'credential.helper='];
+}
+
+export function runPushSync(gen, runner = runGit) {
+  let step = gen.next();
+  while (!step.done) step = gen.next(runner(step.value.args, step.value.opts));
+  return step.value;
+}
+
+export async function runPushAsync(gen, runner = runGitAsyncForPush) {
+  let step = gen.next();
+  while (!step.done) step = gen.next(await runner(step.value.args, step.value.opts));
+  return step.value;
+}
+
+// Async runGit-shaped runner (same result shape as runGit) for the broker path. The child is a
+// process-group leader (POSIX) so a timeout/abort terminates git AND its transport/askpass
+// descendants (SIGTERM, then SIGKILL after a grace window), and the promise settles only on
+// `close` — after all child I/O has closed — never on an abort `error` while git still runs.
+export function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000 } = {}) {
+  return new Promise((resolveRun) => {
+    if (signal?.aborted) return resolveRun({ status: null, stdout: '', stderr: 'git push aborted', signal: null, timedOut: false, timeoutMs });
+    let child;
+    try { child = spawn('git', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { return resolveRun({ status: null, stdout: '', stderr: e.message, signal: null, timedOut: false, timeoutMs }); }
+    let stdout = ''; let stderr = ''; let timedOut = false; let killTimer = null; let spawnError = null;
+    const killGroup = (sig) => {
+      if (process.platform !== 'win32' && typeof child.pid === 'number') { try { process.kill(-child.pid, sig); return; } catch { /* fall through */ } }
+      try { child.kill(sig); } catch { /* gone */ }
+    };
+    const terminate = () => {
+      killGroup('SIGTERM');
+      if (!killTimer) { killTimer = setTimeout(() => killGroup('SIGKILL'), killGraceMs); killTimer.unref?.(); }
+    };
+    const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
+    const onAbort = () => terminate();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
+    child.stdout.on('data', (d) => { stdout += d; });
+    child.stderr.on('data', (d) => { stderr += d; });
+    child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
+    child.on('close', (code, sig) => {
+      clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
+      signal?.removeEventListener?.('abort', onAbort);
+      if (spawnError) return resolveRun({ status: null, stdout, stderr: [stderr.trim(), [spawnError.code, spawnError.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs });
+      resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
+    });
+  });
+}
+
+export function isSshRemoteUrl(url) {
+  const s = String(url ?? '').trim();
+  if (/^[^/@:]+@[^/:]+:/.test(s)) return true;
+  try { return new URL(s).protocol === 'ssh:'; } catch { return false; }
+}
+
+export function brokerProtectedBranches(provisioned, envelope) {
+  return [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
+    .filter((b) => typeof b === 'string' && b.trim()).map((b) => b.trim()))];
+}
+
+// #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
+// (pushWithAuthRecovery), driven asynchronously; runs in the job worktree with the
+// host credential and the repo-local code-running/redirecting git config pinned off.
+// The push goes to an EXPLICIT url built from the policy-validated repo (never re-resolving the
+// agent-writable `origin`), with per-URL proxy/resolve/CA/rewrite pins (brokerPushUrlConfig).
+export const HOST_CA_CANDIDATES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'];
+export function hostGitHttp(url, env) {
+  // The host's own setting, read from a neutral cwd (no repo config in play).
+  const read = (key) => {
+    const r = spawnSync('git', ['config', '--get-urlmatch', key, url], { cwd: tmpdir(), env: { ...env, GIT_DIR: join(tmpdir(), 'nano-no-such-repo') }, encoding: 'utf8', timeout: 5000 });
+    return r.status === 0 ? String(r.stdout).trim() || null : null;
+  };
+  const caInfo = env.GIT_SSL_CAINFO || read('http.sslcainfo') || HOST_CA_CANDIDATES.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
+  // The host-approved proxy (git config from a neutral context, else the standard env vars) —
+  // pinned instead of the workspace's, so proxy-only hosts still reach GitHub.
+  const hostProxy = read('http.proxy') || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || null;
+  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath'), hostProxy };
+}
+// Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
+// time, so an older push that returns late can never overwrite a newer recorded remote tip.
+export const brokerPushQueues = new Map();
+// Issue #472: worker-log diagnostics for a failed brokered push — exit status and the last
+// stderr line (token redacted), plus any askpass refusal line, so it is diagnosable without
+// the agent transcript.
+export function brokeredPushFailureSummary(push, token) {
+  // Accepts one token or a list (original + an auth-recovery rotated token): redact every one.
+  const toks = (Array.isArray(token) ? token : [token]).filter((t) => typeof t === 'string' && t);
+  const red = (t) => toks.reduce((acc, k) => acc.split(k).join('***'), String(t));
+  const lines = red(push?.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  const parts = [`exit ${push?.status ?? 'null'}`];
+  if (push?.signal) parts.push(`signal ${push.signal}`);
+  if (push?.timedOut) parts.push(`timed out after ${push.timeoutMs}ms`);
+  const askpass = lines.find((l) => /askpass/i.test(l) && l !== lines[lines.length - 1]);
+  if (askpass) parts.push(`askpass: ${askpass.slice(0, 300)}`);
+  parts.push(`last stderr: ${lines.length ? lines[lines.length - 1].slice(0, 300) : '(none)'}`);
+  return parts.join('; ');
+}
+export const TRANSIENT_PUSH_RE = /remote end hung up unexpectedly|unexpected disconnect while reading sideband|early EOF|RPC failed|Connection reset by peer|was not closed cleanly/i;
+export function isTransientPushDisconnect(push, token) {
+  if (!push || push.status === 0 || push.timedOut) return false;
+  const err = String(push.stderr || '');
+  if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass:|nano credential helper:|unable to read askpass response|git \(nano broker\): refused/.test(err)) return false;
+  return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
+}

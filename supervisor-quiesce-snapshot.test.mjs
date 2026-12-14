@@ -1,10 +1,11 @@
 // #331 review: the forced quiesce snapshot must fail CLOSED — a failed write
 // must never be acked as `quiesced` (the successor would adopt a stale file).
+import { supervisorSource } from './test-support/supervisor-source.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
-const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+const src = supervisorSource();
 
 test('persist reports write success/failure instead of swallowing it', () => {
   const body = src.slice(src.indexOf('const persist = (force = false) => {'), src.indexOf('const broadcast = (frame) =>'));

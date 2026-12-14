@@ -1,6 +1,7 @@
 // Issue #431: agent jobs get a private C8CTL_DATA_DIR; host c8ctl state is tamper-checked.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -159,7 +160,7 @@ test('async prepare (worker path): copies + dereferences links without blocking,
 
 test('checkpoint git runners share the private C8CTL_DATA_DIR and drain before it is removed', async () => {
   const { readFileSync: rf } = await import('node:fs');
-  const src = rf(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   assert.ok(src.includes("abortSignal, liveEnv: checkpointGitEnv });"));
   assert.match(src, /const gitEnv = Object\.assign\(liveEnv \|\| \{\}, \{/);
   const prep = src.indexOf('await prepareJobC8ctlDataDirAsync(');

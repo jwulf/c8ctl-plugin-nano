@@ -4,7 +4,7 @@
 import './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, chmodSync, utimesSync, symlinkSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, chmodSync, utimesSync, symlinkSync, statSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -183,7 +183,7 @@ test('an empty-harnessPids marker older than the reap age no longer pins the nam
     const { nsDir } = allocateWorkerNamespace({ incarnation: '9-a-b', pid: 999999, root });
     writeJobMarker(nsDir, { jobKey: 'j1' });
     assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: Date.now() }), true, 'young marker retains');
-    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: Date.now() + 2 * HOUR }), false);
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: Date.now() + 2 * HOUR, dirInUse: () => false }), false);
     assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: 0, now: Date.now() + 2 * HOUR }), true, 'no age gate ⇒ conservative');
   } finally { cleanup(); }
 });
@@ -214,7 +214,8 @@ test('processCwdInsideDir sees a live child whose cwd is inside the dir', { skip
     await new Promise((r) => child.once('exit', r));
     const { mkdtempSync } = await import('node:fs');
     const empty = mkdtempSync(join(root, 'e-'));
-    assert.equal(processCwdInsideDir(empty), false);
+    // false, or null when some same-uid process's cwd is unreadable (e.g. a sandbox)
+    assert.notEqual(processCwdInsideDir(empty), true);
   } finally { try { child.kill('SIGKILL'); } catch {} cleanup(); }
 });
 
@@ -303,4 +304,18 @@ test('an old worker exiting does not reclaim a fresh workspace: each workspace k
     assert.equal(reclaimOrphanNamespaces({ ...opts, ownerlessLiveness: () => 'dead' }).reclaimed.length, 1);
     assert.equal(existsSync(nsDir), false);
   } finally { cleanup(); }
+});
+
+test('processCwdInsideDir: an unreadable cwd of our own uid is unknown (null), not outside', { skip: process.platform !== 'linux' }, () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'cwdprobe-')));
+  try {
+    const eacces = () => { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; };
+    const enoent = () => { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; };
+    const base = { platform: 'linux', listPids: () => ['1', '2'], myUid: 1000 };
+    assert.equal(processCwdInsideDir(root, { ...base, readCwd: eacces, ownerUid: () => 1000 }), null);
+    assert.equal(processCwdInsideDir(root, { ...base, readCwd: eacces, ownerUid: eacces }), null);
+    assert.equal(processCwdInsideDir(root, { ...base, readCwd: eacces, ownerUid: () => 0 }), false);
+    assert.equal(processCwdInsideDir(root, { ...base, readCwd: enoent }), false);
+    assert.equal(processCwdInsideDir(root, { ...base, readCwd: (p) => (p === '1' ? eacces() : root), ownerUid: () => 1000 }), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -315,7 +315,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   retries) and logs failures at warn. `reclaimOrphanNamespaces` deletes `owner.json` LAST, and
   reclaims an OWNERLESS namespace whose name-encoded pid is dead/reused
   (`parseNamespaceName`/`ownerlessNamespaceLiveness`, only when `minAgeMs` > 0). A live marker with
-  no harness pid older than `minAgeMs` no longer pins a namespace; harness pids record a start token
+  no harness pid older than `minAgeMs` no longer pins a namespace unless a process's cwd is inside it
+  (`processCwdInsideDir`; an unreadable same-uid cwd counts as unknown, so it stays pinned); harness pids record a start token
   (`harnessStarts`) to detect reuse. Host jobs get `GOFLAGS=… -modcacherw` (`goModCacheRwEnv`,
   layered under profile env). Tests: `reclaim-readonly.test.mjs`.
 - **Adopted-worker stdio (issue #459, `worker-stdio.mjs`).** On the ringed log path a

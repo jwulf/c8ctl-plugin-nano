@@ -181,3 +181,23 @@ t3('containerCpusetArgs skips rootless runtimes without a delegated cpuset contr
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'docker', uid: 1000 }), ['--cpuset-cpus', '0-3']);
   assert3.deepEqual(containerCpusetArgs({ ...base, env: { NANO_CONTAINER_CPUSET: 'off' }, readFile: rf('0-3'), engine: 'docker', uid: 0 }), []);
 });
+
+t3('resume() resets the real setter cache so rollback re-applies the original mask (#511)', async () => {
+  const { makeSetAffinity: mk } = await import('./lib/cpu-affinity.mjs');
+  const runs = [];
+  const setAffinity = mk({ tree: (p) => [p], run: async (p, l) => { runs.push(`${p}:${l}`); return true; } });
+  const ws = [{ id: 'a', pid: 11 }, { id: 'b', pid: 12 }];
+  const bal = mkBal({ workers: () => ws, enabled: true, cpuIds: () => [0, 1, 2, 3], settings: () => ({}), setAffinity, intervalMs: 0 });
+  await bal.rebalance();
+  const first = runs.length;
+  assert3.ok(first >= 2);
+  bal.suspend();
+  await bal.resume(); // a successor may have changed masks meanwhile: taskset must run again
+  assert3.equal(runs.length, first * 2);
+  bal.stop?.();
+});
+
+t3('container jobs check the effective container env for rootless docker (#511)', async () => {
+  const { readFileSync: rfs } = await import('node:fs');
+  assert3.match(rfs(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8'), /containerCpusetArgs\(\{ engine, env: containerEnv \}\)/);
+});

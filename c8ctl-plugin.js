@@ -11029,7 +11029,7 @@ function runAgentJob(profile, job, opts = {}) {
     '--label', `nano.jobKey=${job.jobKey}`,
     '--label', `nano.run=${runId}`,
     '--log-opt', 'max-size=10m',
-    '--log-opt', 'max-file=3', ...containerCpusetArgs({ engine }), // #511: containers don't inherit worker affinity
+    '--log-opt', 'max-file=3', ...containerCpusetArgs({ engine, env: containerEnv }), // #511: containers don't inherit worker affinity
     ...mountArgs,
     ...envArgs,
     image,

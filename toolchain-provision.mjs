@@ -266,6 +266,16 @@ export function rustupComponentAliases(name) {
   return [...new Set([name, base, `${base}-preview`])];
 }
 
+/** rustup's configured default host triple (`Default host:` of `rustup show`), or null when unknown. */
+export async function rustDefaultHost(run) {
+  try {
+    const r = await run('rustup', ['show'], { env: { ...process.env, RUSTUP_AUTO_INSTALL: '0' } });
+    if (r.code !== 0) return null;
+    const m = /^Default host:\s*(\S+)\s*$/m.exec(String(r.stdout || ''));
+    return m && TRIPLE_RE.test(m[1]) ? m[1] : null;
+  } catch { return null; }
+}
+
 /**
  * Inspect `channel`: { present, missingComponents, missingTargets }, or null when rustup can't be
  * queried. Uses `rustup toolchain list` / `component|target list --installed`.
@@ -274,7 +284,14 @@ async function rustState(pin, run) {
   const list = await run('rustup', ['toolchain', 'list']);
   if (list.code !== 0) return null;
   const names = list.stdout.split('\n').map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
-  if (!names.some((n) => rustupNameMatches(n, pin.channel))) return { present: false, missingComponents: [...pin.components], missingTargets: [...pin.targets] };
+  // rustup resolves `--toolchain <channel>` against its DEFAULT HOST, so a foreign-host build
+  // (`<channel>-<other triple>`) is not the requested toolchain: require the exact host identity
+  // when it is known, and treat a foreign-only channel as missing (installed, never updated).
+  const host = await rustDefaultHost(run);
+  const present = host
+    ? names.some((n) => n === pin.channel || n === `${pin.channel}-${host}`)
+    : names.some((n) => rustupNameMatches(n, pin.channel));
+  if (!present) return { present: false, missingComponents: [...pin.components], missingTargets: [...pin.targets] };
   const comps = await run('rustup', ['component', 'list', '--installed', '--toolchain', pin.channel]);
   if (comps.code !== 0) return null;
   const have = comps.stdout.split('\n').map((l) => l.trim()).filter(Boolean);

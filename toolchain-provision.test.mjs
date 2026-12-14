@@ -359,3 +359,33 @@ test('#506 rustInstall installs a missing toolchain', async () => {
   await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
   assert.ok(calls.some((c) => c.startsWith('toolchain install 1.80.0')));
 });
+
+test('#506: a foreign-host-only toolchain is missing on this host and gets installed, not inspected', async () => {
+  for (const listed of ['1.80.0-aarch64-unknown-linux-gnu\n', 'stable-x86_64-unknown-linux-gnu\n1.80.0-aarch64-apple-darwin\n']) {
+    const calls = [];
+    const run = async (cmd, args) => {
+      calls.push(args.join(' '));
+      if (args[0] === 'show') return { code: 0, stdout: 'Default host: x86_64-unknown-linux-gnu\nrustup home:  /h\n', stderr: '' };
+      if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: listed, stderr: '' };
+      if (args[0] === 'component') return { code: 1, stdout: '', stderr: 'toolchain not installed' };
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const r = await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
+    assert.equal(r.code, 0);
+    assert.ok(calls.some((c) => c.startsWith('toolchain install 1.80.0')), calls.join('|'));
+    assert.ok(!calls.some((c) => c.startsWith('component')), calls.join('|'));
+  }
+});
+test('#506: the default-host toolchain is present (no install) when a foreign build also exists', async () => {
+  const calls = [];
+  const run = async (cmd, args) => {
+    calls.push(args.join(' '));
+    if (args[0] === 'show') return { code: 0, stdout: 'Default host: x86_64-unknown-linux-gnu\n', stderr: '' };
+    if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: '1.80.0-aarch64-unknown-linux-gnu\n1.80.0-x86_64-unknown-linux-gnu\n', stderr: '' };
+    if (args[0] === 'component') return { code: 0, stdout: 'clippy-x86_64-unknown-linux-gnu\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const r = await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
+  assert.equal(r.code, 0);
+  assert.ok(!calls.some((c) => c.startsWith('toolchain install')), calls.join('|'));
+});

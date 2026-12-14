@@ -343,8 +343,12 @@ test('#515 review: a stale activation cannot delete a retry\'s job marker; retry
   assert.ok(!existsSync(jobMarkerPath(ns, 'k')));
 });
 
-test('#515 review: clean teardown keeps the namespace while a run dir is still live', async () => {
+test('#515 review: clean teardown keeps the namespace only while an unconfirmed installer is live', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
-  assert.match(src, /workerNsDir && !keepRuns && liveRunDirs\.size === 0\) \{ removeRunTree\(workerNsDir/);
+  // Keyed on outstanding installers, not liveRunDirs (an early-return activation can leave a res-* entry).
+  assert.match(src, /workerNsDir && !keepRuns && liveJsDepsInstallers\.size === 0\) \{ removeRunTree\(workerNsDir/);
+  assert.doesNotMatch(src, /liveRunDirs\.size === 0/);
+  assert.match(src, /if \(jsDepsInstallerAlive && !jsDepsInstallerExited\) liveJsDepsInstallers\.add\(jobMarkerOwner\)/);
+  assert.match(src, /jsDepsInstallerExited = true; liveJsDepsInstallers\.delete\(jobMarkerOwner\)/);
 });

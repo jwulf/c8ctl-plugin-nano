@@ -414,6 +414,8 @@ export async function workAgent(req, flags, ctx) {
   // Tracks per-job workspace dirs currently in use so the run-dir reaper never
   // deletes a workspace out from under an in-flight host job.
   const liveRunDirs = new Set();
+  // #515 review: jobs whose killed JS deps installer has not confirmed its exit (teardown guard).
+  const liveJsDepsInstallers = new Set();
   let reaperTimer = null;
   let runDirTimer = null;
 
@@ -2313,7 +2315,8 @@ export async function workAgent(req, flags, ctx) {
           // #205: in-flight marker BEFORE the JS deps installer (#507) and the harness; orphan
           // reclamation probes the recorded PIDs (none yet ⇒ conservative retention).
           writeJobMarker(workerNsDir, { jobKey: job.jobKey, workerPid: process.pid, incarnation: workerIncarnation, owner: jobMarkerOwner });
-          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) jsDepsInstallerAlive = (await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); if (jsDepsInstallerAlive) { jsDepsInstallerExited = true; for (const fn of jsDepsDeferred.splice(0)) { Promise.resolve().then(fn).catch(() => { /* best effort */ }); } } }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; })).some((r) => r?.unconfirmed);
+          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) jsDepsInstallerAlive = (await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); if (jsDepsInstallerAlive) { jsDepsInstallerExited = true; liveJsDepsInstallers.delete(jobMarkerOwner); for (const fn of jsDepsDeferred.splice(0)) { Promise.resolve().then(fn).catch(() => { /* best effort */ }); } } }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; })).some((r) => r?.unconfirmed);
+          if (jsDepsInstallerAlive && !jsDepsInstallerExited) liveJsDepsInstallers.add(jobMarkerOwner);
           if (jsDepsInstallerAlive) throw new Error('JS deps installer did not exit after SIGKILL; not starting the harness (workspace preserved)'); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
           // force-stop may have won the race. Stop BEFORE the job marker and the
@@ -3455,9 +3458,11 @@ export async function workAgent(req, flags, ctx) {
       onCleanTeardown: () => {
         // #205: tear down this worker's own namespace on a clean exit (skipped
         // under --keep-runs so kept workspaces age out via reclamation).
-        // #515 review: an unconfirmed JS deps installer still holds a run dir
-        // (liveRunDirs): keep the namespace for orphan reclamation instead.
-        if (workerNsDir && !keepRuns && liveRunDirs.size === 0) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
+        // #515 review: an unconfirmed JS deps installer may still write into a run
+        // dir: keep the namespace for orphan reclamation instead. Keyed on the
+        // installers themselves, not liveRunDirs (which an early-return activation
+        // path can leave populated without any surviving process).
+        if (workerNsDir && !keepRuns && liveJsDepsInstallers.size === 0) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
       },
       onAbortStart: (signal) => {
         draining = true;

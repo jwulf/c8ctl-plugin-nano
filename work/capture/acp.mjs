@@ -746,7 +746,11 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
         sessionId,
         prompt: [{ type: 'text', text: String(stdinData ?? '') }],
       });
-      acpOutcome = acpOutcomeFrom(prompted);
+      // #509: mask the full summary before acpOutcomeFrom's 8,000-char cut.
+      const promptedOutcome = prompted?._meta?.outcome;
+      acpOutcome = acpOutcomeFrom(promptedOutcome && typeof promptedOutcome.summary === 'string'
+        ? { ...prompted, _meta: { ...prompted._meta, outcome: { ...promptedOutcome, summary: maskDiag(promptedOutcome.summary) } } }
+        : prompted);
       acpStopReason = acpStopReasonFrom(prompted);
       // End-of-turn: the main session/prompt request resolved. Mark it so the
       // `close` handler can tell a completed turn from an early/handshake exit.

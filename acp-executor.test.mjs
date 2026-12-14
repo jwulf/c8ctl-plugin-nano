@@ -1539,3 +1539,12 @@ test('#509: spawnCaptureAcp masks a framing-violation preview before truncating 
     rmSync(resDir, { recursive: true, force: true });
   }
 });
+
+test('#509 r17: spawnCaptureAcp masks the outcome summary before the 8,000-char cut', async () => {
+  const { createSecretMasker } = await import('./lib/secret-mask.mjs');
+  const secret = 'KnownBoundarySecret42';
+  const summary = `${'x'.repeat(8_000 - 5)}${secret}`;
+  const r = await spawnCaptureAcp({ command: 'node', args: [FAKE_AGENT], cwd: workRoot, env: { ...baseEnv(), FAKE_OUTCOME: JSON.stringify({ status: 'blocked', summary }) }, stdinData: 'go', timeoutMs: 20_000, secretMasker: createSecretMasker({ values: [secret] }) });
+  assert.equal(r.ok, true, r.error || r.stderr);
+  assert.ok(!r.acpOutcome.summary.includes(secret.slice(0, 5)), r.acpOutcome.summary.slice(-40));
+});

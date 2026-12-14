@@ -113,12 +113,12 @@ export async function settleRunError({ err, abortSignal, settleJob, profileName,
     return undefined;
   }
   const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);
-  logger.error(`[${jobType}] job ${jobKey}: settlement-path error — failing job rather than leaving it unsettled (retries left ${retries}) — ${oneLineLog(errMsg)}`);
+  logger.error(`[${jobType}] job ${jobKey}: settlement-path error — failing job rather than leaving it unsettled (retries left ${retries}) — ${oneLineLog(maskFull(errMsg, secretMasker))}`);
   try {
     // #509: mask the COMPLETE message before the 2000-char cut (a cut through a
     // known secret would leave an unrecognisable prefix behind).
     return await settleJob.fail({
-      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(err?.message || err)}`.replace(/^[\s\S]*$/, (m) => maskFull(m, secretMasker)).slice(0, 2000),
+      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(maskFull(String(err?.message || err), secretMasker))}`.slice(0, 2000),
       retries,
     });
   } catch (settleErr) {
@@ -126,7 +126,7 @@ export async function settleRunError({ err, abortSignal, settleJob, profileName,
     // reclaimed the job — a 409/404). There is nothing more this worker can do: log
     // and return so the error does not propagate as a SECOND, masking failure. The
     // job is then the broker's to re-deliver.
-    logger.error(`[${jobType}] job ${jobKey}: settlement-path fail also failed — job left for the broker to re-deliver — ${oneLineLog(settleErr?.message || settleErr)}`);
+    logger.error(`[${jobType}] job ${jobKey}: settlement-path fail also failed — job left for the broker to re-deliver — ${oneLineLog(maskFull(String(settleErr?.message || settleErr), secretMasker))}`);
     return undefined;
   }
 }

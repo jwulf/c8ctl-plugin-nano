@@ -451,3 +451,24 @@ test('#509 r15: settleRunError masks the full message before truncating', async 
   await settleRunError({ err, settleJob: { fail: async (o) => { seen = o; } }, profileName: 'p', jobType: 't', jobKey: '1', retries: 1, logger: { error() {}, warn() {} }, secretMasker: m });
   assert.ok(!seen.errorMessage.includes(secret.slice(0, 5)));
 });
+
+test('#509 r17: agent-supplied secretRedactions is discarded when nothing was masked', async () => {
+  const m = createSecretMasker();
+  let got; let failed;
+  const s = maskSettleJob({ complete: (v) => { got = v; }, fail: (o) => { failed = o; } }, m);
+  await s.complete({ output: 'hi', secretRedactions: { github: 99 } });
+  assert.deepEqual(got, { output: 'hi' });
+  await s.fail({ errorMessage: 'x', variables: { secretRedactions: { github: 1 } } });
+  assert.deepEqual(failed.variables, {});
+});
+
+test('#509 r17: settleRunError masks a multiline secret before whitespace normalization (message + logs)', async () => {
+  const secret = 'line-one-SECRET\nline-two-SECRET';
+  const m = createSecretMasker({ values: [secret] });
+  let seen; const logs = [];
+  const logger = { error: (l) => logs.push(l), warn: (l) => logs.push(l) };
+  await settleRunError({ err: new Error(`boom ${secret}`), settleJob: { fail: async (o) => { seen = o; throw new Error(`again ${secret}`); } }, profileName: 'p', jobType: 't', jobKey: '1', retries: 1, logger, secretMasker: m });
+  const all = JSON.stringify([seen, logs]);
+  assert.ok(!all.includes('line-one-SECRET'), all);
+  assert.ok(!all.includes('line-two-SECRET'), all);
+});

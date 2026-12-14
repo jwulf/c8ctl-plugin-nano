@@ -267,7 +267,7 @@ test('every staged manifest is validated before any upload', async () => {
 
 test('--with-root refuses a root manifest that is not the requested version', async () => {
   const { rootManifestMismatch } = await import('./scripts/publish-platform-packages.mjs');
-  const { ROOT_PKG } = await import('./platforms.mjs');
+  const { ROOT_PKG } = await import('./lib/platforms.mjs');
   const dir = mkdtempSync(join(tmpdir(), 'relroot-'));
   const { writeFileSync } = await import('node:fs');
   writeFileSync(join(dir, 'package.json'), JSON.stringify({ name: ROOT_PKG, version: '0.1.0' }));

@@ -24,6 +24,43 @@ command (includes `start|status|stop|logs|restart|hire|work`).
 - The command name is `nano`; do not rename it to a built-in (`list`, `get`,
   `create`, `deploy`, …) — built-ins always win.
 
+## Module layout (the monolith is being split)
+
+`c8ctl-plugin.js` grew to ~29k lines and nearly every change touched it, so
+parallel agent branches conflicted constantly. It is being split into raw-JS
+ES modules, one area at a time (still build-free `.mjs`; the TypeScript rule
+above is unchanged). The target layout:
+
+```
+c8ctl-plugin.js   entry only: metadata, the command table, re-exports
+lib/              shared leaves: config, paths, argument parsing, process helpers
+commands/         one module per engine command (start, stop, status, update, processos, workforce, …)
+work/             the `nano hire` / `nano work` harness, split by concern
+supervisor/       the supervisor daemon, client and service (next to the TypeScript core in supervisor/src)
+```
+
+Rules (guarded by `module-structure.test.mjs`):
+
+- **New code goes into a module, not into `c8ctl-plugin.js`.** The entry file
+  has a line budget (`ENTRY_MAX_LINES`) that only goes down. A change that needs
+  to add code to the monolith moves that code (or the area it belongs to) into a
+  module instead; move PRs lower the budget by what they move.
+- **No module imports `c8ctl-plugin.js`.** Dependencies point from the entry to
+  modules, never back. Tests may import the entry.
+- **No import cycles** between local modules.
+- **`lib/` is the bottom layer:** a `lib/` module imports only other `lib/`
+  modules (plus Node built-ins and npm packages).
+- **Move PRs are moves only.** No behaviour change in the same PR, so review is
+  `git diff --color-moved`. The entry keeps re-exporting every symbol it
+  exported before, so existing tests and importers keep working; new tests
+  import from the module directly.
+- **Module-level state moves with its owner.** Importers cannot assign to an
+  imported `let`; if tests or other modules need to replace a hook, the owning
+  module exports a setter.
+- **Publish directories, not files:** `package.json` `files` lists the module
+  directories; `packaging.test.mjs` checks every module the entry reaches is
+  published.
+
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)
 
 `nano tls init|issue|status` wraps the bundled server's `cluster-tls init|issue`

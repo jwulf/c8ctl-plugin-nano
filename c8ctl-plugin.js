@@ -15495,7 +15495,7 @@ async function workAgent(req, flags, ctx) {
         const retries = Math.max(0, (Number(job.retries) || 1) - 1);
         return await settleRunError({
           err, abortSignal, settleJob, profileName: profile.name,
-          jobType, jobKey: job.jobKey, retries, logger,
+          jobType, jobKey: job.jobKey, retries, logger: jobLogger, // #509: catch path masked too
         });
       } finally {
         clearSettleInFlight(settleMark);

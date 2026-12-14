@@ -190,6 +190,10 @@ export const DENY_HINT = 'denied by the nano gh broker (credential isolation); e
 /** gh built-in top-level commands. Anything else is an alias or extension (host code) — denied. */
 const GH_BUILTINS = new Set(['agent-task', 'api', 'attestation', 'auth', 'browse', 'cache', 'codespace', 'completion', 'config', 'gist', 'gpg-key', 'issue', 'label', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset', 'run', 'search', 'secret', 'ssh-key', 'status', 'variable', 'workflow']);
 
+const OPERATOR_ONLY = 'the operator must do this, not an agent job';
+const LASTING_CRED = `creates or changes a lasting credential on the operator's account; ${OPERATOR_ONLY}`;
+const SECRETS = `plants or changes Actions secrets/variables; ${OPERATOR_ONLY}`;
+
 /** Whole commands (or `cmd sub`) denied: credential exfiltration, host code execution, host filesystem I/O. */
 const DENIED = new Map([
   ['auth token', 'prints the credential'],
@@ -219,6 +223,12 @@ const DENIED = new Map([
   ['run download', 'writes files on the host'],
   ['attestation download', 'writes files on the host'],
   ['gist clone', 'clones into a host directory'],
+  // Issue #510: lasting credentials / secrets — workforce jobs never need these.
+  ['ssh-key add', LASTING_CRED], ['ssh-key delete', LASTING_CRED],
+  ['gpg-key add', LASTING_CRED], ['gpg-key delete', LASTING_CRED],
+  ['repo deploy-key add', LASTING_CRED], ['repo deploy-key delete', LASTING_CRED],
+  ['secret set', SECRETS], ['secret delete', SECRETS],
+  ['variable set', SECRETS], ['variable delete', SECRETS],
 ]);
 
 /** Commands where a bare positional names a host file (only stdin `-` is allowed). */
@@ -362,6 +372,67 @@ function hoistRepoFlag(argv) {
   return [cmd, ...path, ...moved, ...argv.slice(i + depth)];
 }
 
+// ── issue #510: `gh api` writes that create lasting credentials or reach secrets ──
+const API_BODY_FLAGS = ['-f', '--raw-field', '-F', '--field', '--input'];
+/** Write endpoints (normalized path) denied for any non-GET/HEAD method. */
+const SENSITIVE_API_PATHS = [
+  [/^user(\/|$)/, 'account settings and keys (/user/*)'],
+  [/^authorizations(\/|$)/, 'OAuth authorizations'],
+  [/^applications(\/|$)/, 'OAuth application grants/tokens'],
+  [/^repos\/[^/]+\/[^/]+\/keys(\/|$)/, 'repository deploy keys'],
+  [/^(repos\/[^/]+\/[^/]+|orgs\/[^/]+)\/(actions|dependabot|codespaces)\/(secrets|variables)(\/|$)/, 'Actions secrets/variables'],
+  [/^repos\/[^/]+\/[^/]+\/environments\/[^/]+\/(secrets|variables)(\/|$)/, 'environment secrets/variables'],
+  [/^(repos\/[^/]+\/[^/]+|orgs\/[^/]+)\/hooks(\/|$)/, 'webhooks'],
+  [/^repos\/[^/]+\/[^/]+\/collaborators(\/|$)/, 'repository collaborators'],
+  [/^repos\/[^/]+\/[^/]+\/invitations(\/|$)/, 'repository invitations'],
+  [/^orgs\/[^/]+\/(members|memberships|invitations|outside_collaborators|credential-authorizations|personal-access-tokens?)(\/|$)/, 'organization membership/credentials'],
+];
+/** GraphQL mutations denied by name (case-insensitive). */
+export const DENIED_GRAPHQL_MUTATIONS = [
+  'addDeployKey', 'deleteDeployKey',
+  'createIpAllowListEntry', 'updateIpAllowListEntry', 'deleteIpAllowListEntry',
+  'updateIpAllowListEnabledSetting', 'updateIpAllowListForInstalledAppsEnabledSetting',
+  'updateRepositoryCollaborator', 'addCollaborator', 'removeCollaborator', 'inviteEnterpriseAdmin', 'addEnterpriseAdmin',
+  'createRepositoryRuleset', 'updateRepositoryRuleset', 'deleteRepositoryRuleset',
+  'updateOrganizationAllowPrivateRepositoryForkingSetting', 'updateEnterpriseOwnerOrganizationRole',
+];
+const GRAPHQL_DENY_RE = new RegExp(`\\b(${DENIED_GRAPHQL_MUTATIONS.join('|')})\\b`, 'i');
+
+/** Normalize a `gh api` endpoint to a lowercase relative path (no host, query, %-escapes, dup/edge slashes). */
+export function normalizeApiPath(ep) {
+  let s = String(ep ?? '').trim();
+  for (let i = 0; i < 5; i++) { let d; try { d = decodeURIComponent(s); } catch { break; } if (d === s) break; s = d; }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) { try { s = new URL(s).pathname; } catch { /* keep */ } }
+  s = s.replace(/[?#].*$/, '').replace(/\\/g, '/').replace(/\/+/g, '/').replace(/^\/|\/$/g, '');
+  s = s.replace(/^api\/v3\//i, '');
+  const parts = [];
+  for (const seg of s.split('/')) { if (seg === '.' || seg === '') continue; if (seg === '..') parts.pop(); else parts.push(seg); }
+  return parts.join('/').toLowerCase();
+}
+
+/** The effective HTTP method of a `gh api` call (gh: -X wins, else POST when a body flag is present). */
+export function apiMethod(flags) {
+  const m = flagValues(flags, '-X', '--method').filter((v) => typeof v === 'string').pop();
+  if (m) return m.trim().toUpperCase();
+  return flags.some((f) => API_BODY_FLAGS.includes(f.name)) ? 'POST' : 'GET';
+}
+
+/** Deny reason for a `gh api` call that writes credentials/secrets (issue #510), else null. */
+export function sensitiveApiWrite(ep, flags, stdin) {
+  if (typeof ep !== 'string') return null;
+  const path = normalizeApiPath(ep);
+  const method = apiMethod(flags);
+  if (path === 'graphql') {
+    const text = [...flags.filter((f) => API_BODY_FLAGS.includes(f.name)).map((f) => String(f.value)), typeof stdin === 'string' ? stdin : ''].join('\n');
+    const m = GRAPHQL_DENY_RE.exec(text);
+    if (m) return `gh api graphql mutation ${m[1]}: creates or changes lasting access or credentials; ${OPERATOR_ONLY}`;
+    return null;
+  }
+  if (method === 'GET' || method === 'HEAD') return null;
+  for (const [re, what] of SENSITIVE_API_PATHS) if (re.test(path)) return `gh api ${method} /${path}: writes ${what} (lasting credentials/secrets); ${OPERATOR_ONLY}`;
+  return null;
+}
+
 function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   if (!Array.isArray(argv) || argv.some((a) => typeof a !== 'string')) return deny('malformed argv');
   const env = ctx.env || {};
@@ -442,6 +513,8 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   if (isApi) {
     for (const v of flagValues(flags, '-F', '--field')) if (/^[^=]*=@/.test(String(v)) && !/^[^=]*=@-$/.test(String(v))) return deny(`gh api -F ${v}: @file references are resolved on the host; inline the value or use @-`);
     const ep = positionals[0];
+    const sensitive = sensitiveApiWrite(ep, flags, ctx.stdin);
+    if (sensitive) return deny(sensitive);
     if (typeof ep === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(ep)) {
       if (!/^https:\/\//i.test(ep)) return deny('gh api: only https:// URLs are brokered (a plaintext URL would expose the credential)');
       let u; try { u = new URL(ep); } catch { return deny('gh api: bad URL'); }
@@ -955,7 +1028,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if ((req.cwd != null && typeof req.cwd !== 'string') || (req.stdin != null && typeof req.stdin !== 'string')) return finish(2, 'gh broker: malformed request');
       if (req.kind === GIT_PUSH_REQUEST) return handlePush(req);
       const argv = req.argv;
-      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)) };
+      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)), stdin: typeof req.stdin === 'string' ? req.stdin : undefined };
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       const decision = evaluateGhPolicy(argv, scope, ctx);
       // One sanitized env for BOTH the head lookup and the execution, so they target the

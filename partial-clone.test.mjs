@@ -175,3 +175,29 @@ test('#505 review r2: `git fetch -n` (--no-tags) is a real fetch and is hydrated
     assert.equal(listed, want, args.join(' '));
   }
 });
+
+test('#505 review r3: brokered fetch + FETCH_HEAD read + hydration are serialized per workspace', async () => {
+  const events = [];
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const mk = (id, wait) => brokeredFetchAndHydrate({
+    fetchArgs: ['origin'], serialKey: '/ws',
+    fetch: async () => { events.push(`fetch-${id}`); if (wait) await gate; return { status: 0, stdout: '', stderr: '' }; },
+    local: async (a) => { events.push(`local-${id}`); return a[0] === 'config' ? { status: 0, stdout: 'true' } : { status: 1, stdout: '' }; },
+  });
+  const a = mk('a', true);
+  const b = mk('b', false);
+  await new Promise((r) => setTimeout(r, 10));
+  assert.deepEqual(events, ['fetch-a'], 'b waits for a');
+  release();
+  await Promise.all([a, b]);
+  const firstB = events.indexOf('fetch-b');
+  assert.ok(events.slice(0, firstB).every((e) => e.endsWith('-a')) && events.slice(firstB).every((e) => e.endsWith('-b')), events.join(','));
+});
+
+test('#505 review r3: a failed serialized fetch does not wedge the next one', async () => {
+  const bad = brokeredFetchAndHydrate({ fetchArgs: ['origin'], serialKey: '/ws2', fetch: async () => { throw new Error('boom'); }, local: async () => ({ status: 1 }) });
+  await assert.rejects(bad, /boom/);
+  const ok = await brokeredFetchAndHydrate({ fetchArgs: ['origin'], serialKey: '/ws2', fetch: async () => ({ status: 3 }), local: async () => ({ status: 1 }) });
+  assert.equal(ok.status, 3);
+});

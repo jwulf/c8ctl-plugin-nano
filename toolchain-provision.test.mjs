@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { tryReclaimMutex, takeBreaker,
+import { tryReclaimMutex, takeBreaker, ownerWriteRetryable,
   parseRustToolchain, validRustChannel, provisionPinnedToolchains, withHostLock,
   toolchainFailureNote, withToolchainNote, toolchainEnv, toolchainProvisionEnabled, TOOLCHAIN_PROVIDERS, readPinFile, runCommand,
 } from './toolchain-provision.mjs';
@@ -251,29 +251,36 @@ test('#504: a fresh breaker is never removed by a waiter', () => {
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('#504: a breaker that turns fresh between stat and rename is restored, not deleted', () => {
+test('#504: an existing breaker, even an old one, is never removed or renamed by a waiter', () => {
   const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
   try {
     const b = join(d, 'l.reclaim.break');
     mkdirSync(b);
+    writeFileSync(join(b, 'marker'), 'live');
     const old = new Date(Date.now() - 60_000);
     utimesSync(b, old, old);
-    let calls = 0;
-    const now = () => { if (++calls === 1) { rmSync(b, { recursive: true }); mkdirSync(b); } return Date.now(); };
-    assert.equal(takeBreaker(b, now), false);
-    assert.ok(existsSync(b), 'fresh breaker restored');
+    assert.equal(takeBreaker(b), false);
+    assert.ok(existsSync(join(b, 'marker')), 'breaker untouched (a replacement holder is never displaced)');
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('#504: an abandoned breaker AND an abandoned mutex are both recovered', async () => {
+test('#504: an abandoned breaker bounds waiters by the timeout and the error names it', async () => {
   const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
   try {
     const lock = join(d, 'l');
     const old = new Date(Date.now() - 60 * 60_000);
     for (const p of [lock, `${lock}.reclaim`, `${lock}.reclaim.break`]) { mkdirSync(p); utimesSync(p, old, old); }
+    await assert.rejects(withHostLock(lock, async () => {}, { timeoutMs: 100, pollMs: 5 }), (e) => e.message.includes(`${lock}.reclaim.break`));
+    assert.ok(existsSync(`${lock}.reclaim.break`), 'breaker left for the operator');
+    rmSync(`${lock}.reclaim.break`, { recursive: true });
     let ran = false;
     await withHostLock(lock, async () => { ran = true; }, { timeoutMs: 2000, pollMs: 5 });
-    assert.ok(ran, 'lock acquired after recovering the stale breaker and mutex');
-    assert.ok(!existsSync(lock) && !existsSync(`${lock}.reclaim`) && !existsSync(`${lock}.reclaim.break`));
+    assert.ok(ran, 'recovers once the breaker is removed');
   } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('#504: an EEXIST/ENOENT owner-token write is a hand-over (retry), never a cleanup', () => {
+  assert.equal(ownerWriteRetryable({ code: 'EEXIST' }), true, 'another worker re-acquired: its lock must not be deleted');
+  assert.equal(ownerWriteRetryable({ code: 'ENOENT' }), true);
+  assert.equal(ownerWriteRetryable({ code: 'ENOSPC' }), false);
 });

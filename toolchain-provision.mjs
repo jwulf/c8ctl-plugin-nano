@@ -165,25 +165,23 @@ const LOCK_OWNER = 'owner';
 const MUTEX_STALE_MS = 10_000;
 
 /**
- * Take the breaker mutex, recovering one abandoned by a crash. The old breaker is RENAMED to a
- * unique tombstone (atomic: only one waiter wins), then the tombstone is re-checked: if it turns
- * out fresh (a holder took it between our stat and rename) it is restored and we back off, so a
- * live breaker is never deleted. Returns whether the breaker is now held by us.
+ * Take the breaker mutex. An existing breaker is NEVER touched: any check-then-remove or
+ * rename-away of it can displace a live holder that replaced it after the staleness check.
+ * A breaker abandoned by a crash (held for microseconds, so practically never) is therefore
+ * left for an operator: waiters stay bounded by withHostLock's timeout, whose error names the
+ * stale breaker to remove (staleBreakerHint).
  */
-export function takeBreaker(breaker, now) {
-  try { mkdirSync(breaker); return true; } catch (e) { if (e?.code !== 'EEXIST') return false; }
+export function takeBreaker(breaker) {
+  try { mkdirSync(breaker); return true; } catch { return false; }
+}
+
+/** A message naming an abandoned breaker for `lockDir`, or '' when there is none. */
+export function staleBreakerHint(lockDir, now = Date.now) {
+  const breaker = `${lockDir}.reclaim.break`;
   try {
-    if (now() - statSync(breaker).mtimeMs <= MUTEX_STALE_MS) return false;
-    const tomb = `${breaker}.dead-${process.pid}-${randomBytes(4).toString('hex')}`;
-    renameSync(breaker, tomb);
-    if (now() - statSync(tomb).mtimeMs <= MUTEX_STALE_MS) {
-      try { renameSync(tomb, breaker); } catch { rmSync(tomb, { recursive: true, force: true }); }
-      return false;
-    }
-    rmSync(tomb, { recursive: true, force: true });
-    mkdirSync(breaker);
-    return true;
-  } catch { return false; /* raced: another waiter recovered or took it */ }
+    if (now() - statSync(breaker).mtimeMs > MUTEX_STALE_MS) return `; a crash left the reclaim breaker ${breaker} behind: remove it once no toolchain provisioning is running`;
+  } catch { /* absent */ }
+  return '';
 }
 
 /** Try to take the reclaim mutex (also held by release); clears an abandoned one. Returns whether taken. */
@@ -196,9 +194,7 @@ export function tryReclaimMutex(mutex, now) {
     try {
       if (now() - statSync(mutex).mtimeMs <= MUTEX_STALE_MS) return false;
       const breaker = `${mutex}.break`;
-      // A breaker is held for microseconds, so an old one was abandoned by a crash mid-break;
-      // left alone it would wedge reclamation forever. Recover it without check-then-remove.
-      if (!takeBreaker(breaker, now)) return false;
+      if (!takeBreaker(breaker)) return false;
       try {
         if (now() - statSync(mutex).mtimeMs > MUTEX_STALE_MS) rmSync(mutex, { recursive: true, force: true });
       } finally { try { rmdirSync(breaker); } catch { /* best effort */ } }
@@ -206,6 +202,9 @@ export function tryReclaimMutex(mutex, now) {
     return false;
   }
 }
+
+/** An owner-token write error that means the lock changed hands under us: retry, never clean up. */
+export function ownerWriteRetryable(e) { return e?.code === 'ENOENT' || e?.code === 'EEXIST'; }
 
 /** Reclaim a stale lock dir: rename it away atomically (only one reclaimer wins), then delete the tombstone. Returns whether it reclaimed. */
 function reclaimStale(lockDir, staleMs, now) {
@@ -235,14 +234,20 @@ export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_00
       if (e?.code === 'ENOENT') { mkdirSync(join(lockDir, '..'), { recursive: true }); continue; }
       if (e?.code !== 'EEXIST') throw e;
       try { if (now() - statSync(lockDir).mtimeMs > staleMs && reclaimStale(lockDir, staleMs, now)) continue; } catch { /* raced */ }
-      if (now() - start > timeoutMs) throw new Error(`timed out waiting for toolchain lock ${lockDir}`);
+      if (now() - start > timeoutMs) throw new Error(`timed out waiting for toolchain lock ${lockDir}${staleBreakerHint(lockDir, now)}`);
       await sleep(pollMs);
       continue;
     }
     try { writeFileSync(join(lockDir, LOCK_OWNER), token, { flag: 'wx' }); break; } catch (e) {
-      if (e?.code === 'ENOENT') continue; // reclaimed under us; retry
-      // Don't leave an owner-less lock behind for everyone to wait on until staleMs.
-      try { rmSync(join(lockDir, LOCK_OWNER), { force: true }); rmdirSync(lockDir); } catch { /* raced */ }
+      // ENOENT: reclaimed under us. EEXIST: reclaimed AND re-acquired by another worker, whose
+      // owner token that is — retry without touching its lock.
+      if (ownerWriteRetryable(e)) continue;
+      // Don't leave an owner-less lock behind for everyone to wait on until staleMs, but remove
+      // only an owner file that is ours (partial/empty), never a foreign token.
+      try {
+        let cur = null; try { cur = readFileSync(join(lockDir, LOCK_OWNER), 'utf8'); } catch { /* absent */ }
+        if (cur === null || cur === '' || token.startsWith(cur)) { rmSync(join(lockDir, LOCK_OWNER), { force: true }); rmdirSync(lockDir); }
+      } catch { /* raced */ }
       throw e;
     }
   }

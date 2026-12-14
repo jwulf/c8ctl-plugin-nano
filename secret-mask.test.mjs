@@ -340,3 +340,24 @@ test('#509 review: quoted credentials longer than the old detector limits are st
     assert.ok(!m.mask(text).includes(long), text.slice(0, 30));
   }
 });
+
+// #509 review round 10
+test('form-urlencoded variant of a known secret is masked', () => {
+  const m = createSecretMasker({ values: ['alpha beta+123!'] });
+  assert.ok(!m.mask('body=alpha+beta%2B123%21').includes('alpha+beta'));
+});
+test('a known secret clipped at the head-kept end of truncated stdout is redacted', () => {
+  const m = createSecretMasker({ values: ['supersecretvalue123'] });
+  const r = maskAgentResult({ stdout: 'log line supersecr', truncated: true, stderr: 'X' }, m);
+  assert.ok(!r.stdout.includes('supersecr'));
+});
+test('a known secret clipped at the tail-kept start of truncated stderr is redacted', () => {
+  const m = createSecretMasker({ values: ['supersecretvalue123'] });
+  const r = maskAgentResult({ stdout: '', stderr: 'value123 more', stderrTruncated: true }, m);
+  assert.ok(!r.stderr.includes('value123'));
+  assert.ok(r.stderr.endsWith(' more'));
+});
+test('untruncated output keeps ordinary edges', () => {
+  const m = createSecretMasker({ values: ['supersecretvalue123'] });
+  assert.equal(maskAgentResult({ stdout: 'supe' }, m).stdout, 'supe');
+});

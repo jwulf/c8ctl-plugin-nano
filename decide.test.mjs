@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { buildDecideRequest, decideArgs, interpretDecideRun, DECIDE_DEFAULT_VARIABLE } from './decide.mjs';
+import { createSecretMasker } from './lib/secret-mask.mjs';
 import { runDecideJob, PROTOCOLS } from './c8ctl-plugin.js';
 
 const QUESTIONS = { questions: { team: { type: 'choice', instructions: 'Which team?', criteria: ['billing', 'technical'] } } };
@@ -228,4 +229,11 @@ test('interpretDecideRun masks diagnostics before truncating them (#509)', () =>
   assert.ok(!r2.message.includes(known), r2.message);
   const r3 = interpretDecideRun({ exitCode: 0, stdout: `no answers ${tok}` });
   assert.ok(!r3.message.includes(tok), r3.message);
+});
+
+test('interpretDecideRun masks with the shared job masker before cutting (#509)', () => {
+  const masker = createSecretMasker({ values: ['ordinary-resolved-secret-xyz'] });
+  const r = interpretDecideRun({ exitCode: 1, stderr: `${'x'.repeat(1490)}ordinary-resolved-secret-xyz` }, 'd', { masker });
+  assert.ok(!r.message.includes('ordinary-resolved'));
+  assert.ok(masker.total() > 0);
 });

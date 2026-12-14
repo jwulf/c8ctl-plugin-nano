@@ -89,7 +89,7 @@ import { sessionAcp as agenticSessionAcp } from './agentic.mjs';
 // deltas into coherent blocks and keeps distinct same-speaker messages apart —
 // falling back to byte-identical bridge output when the provider omits identity.
 import { acpUpdateToDisplayChunk } from './acp-transcript-producer.mjs';
-import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskChunk, maskTranscriptChunk, maskLogger, secretValuesFromEnv } from './lib/secret-mask.mjs';
+import { createJobSecretMasker, createSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskChunk, maskTranscriptChunk, maskLogger, secretValuesFromEnv } from './lib/secret-mask.mjs';
 // Engine-native AgentInstance / AgentHistory durable-transcript producer (issue
 // #194): mints an AgentInstance for an `external` agent job and appends each ACP
 // turn to the engine's append-only AgentHistory via the host SDK client.
@@ -10741,8 +10741,7 @@ export async function runDecideJob(profile, job, opts = {}) {
     logger?.warn(`${logPrefix} decision input invalid — ${req.error}`);
     return { kind: 'fail', fail: { errorMessage: req.error.slice(0, 2000), retries: 0 } };
   }
-  // #470: decide harnesses are host harnesses too — strip credential env and
-  // refuse to spawn if a credential value still leaks.
+  // #470: decide harnesses are host harnesses too — strip credential env; refuse to spawn on a leak.
   const decideEnv = { ...process.env, ...env, ...baseAgentEnv(profile, job) };
   const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
   // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
@@ -10772,10 +10771,11 @@ export async function runDecideJob(profile, job, opts = {}) {
     logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
     return { kind: 'aborted' };
   }
-  const outcome = interpretDecideRun(run, req.resultVariable, { secretValues: secretValuesFromEnv(decideEnv) });
+  const masker = opts.secretMasker || createSecretMasker(); masker.addValues(secretValuesFromEnv(decideEnv)); // #509
+  const outcome = interpretDecideRun(run, req.resultVariable, { masker });
   const ms = Date.now() - started;
   if (outcome.kind === 'complete') {
-    logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(outcome.variables[req.resultVariable]).slice(0, 500)}`);
+    logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(masker.maskDeep(outcome.variables[req.resultVariable])).slice(0, 500)}`);
     return { kind: 'complete', variables: outcome.variables };
   }
   const retries = outcome.retryable ? retriesLeft : 0;
@@ -13945,7 +13945,7 @@ async function workAgent(req, flags, ctx) {
           try {
           settlement = await runDecideJob(profile, job, {
             envelope,
-            args: effectiveArgs,
+            secretMasker: jobMasker, args: effectiveArgs, // #509: shared job masker
             // #470 review: unmerged layers so setup/resolved overrides can't hide an aliased credential.
             credentialEnvLayers: [profile.env, workEnv, envelope?.setup?.env, resolved],
             secretsFile: jobSecretResolver?.filePath,
@@ -15013,7 +15013,7 @@ async function workAgent(req, flags, ctx) {
               resultFile,
               logger,
               logPrefix: `[${jobType}] job ${job.jobKey}:`,
-              rerun: (nudgeText) => runAgentJob(profile, job, {
+              rerun: async (nudgeText) => maskAgentResult(await runAgentJob(profile, job, {
                 ...runOpts,
                 // The nudge re-emits a result; it continues no plan.
                 resumePlan: null,
@@ -15027,9 +15027,9 @@ async function workAgent(req, flags, ctx) {
                 // 120s idle bound and delay convergence on a wedged second turn.
                 recoveryWindowMs: Math.min(effectiveRecoveryWindowMs || NUDGE_IDLE_TIMEOUT_MS, NUDGE_IDLE_TIMEOUT_MS),
                 timeoutMs: Math.min(effectiveHardCapMs || NUDGE_HARD_CAP_MS, NUDGE_HARD_CAP_MS) || NUDGE_HARD_CAP_MS,
-              }),
+              }), jobMasker),
             });
-            result.stdout = stdout;
+            result.stdout = truncated ? jobMasker.maskEdges(stdout) : stdout; // #509: the tail cap may cut a secret
             // Recompute the floor-only signal over the COMBINED (first + nudge) stdout
             // so a nudge that added real output is no longer classed floor-only, and a
             // still-empty husk stays floor-only for the guard (thread 4118913047).

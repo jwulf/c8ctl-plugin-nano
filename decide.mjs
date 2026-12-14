@@ -123,8 +123,8 @@ const tail = (s, n = 1500, mask = (x) => maskSecrets(x)) => {
  *
  * @returns {{ kind: 'complete', variables: object } | { kind: 'fail', message: string, retryable: boolean }}
  */
-export function interpretDecideRun(run, resultVariable = DECIDE_DEFAULT_VARIABLE, { secretValues = [] } = {}) {
-  const mask = (x) => maskSecrets(x, { values: secretValues });
+export function interpretDecideRun(run, resultVariable = DECIDE_DEFAULT_VARIABLE, { secretValues = [], masker = null } = {}) {
+  const mask = masker ? (x) => masker.mask(x) : (x) => maskSecrets(x, { values: secretValues });
   const cut = (x) => tail(x, 1500, mask);
   if (!run || run.exitCode === null || run.exitCode === undefined) {
     return { kind: 'fail', retryable: true, message: `decide run did not finish: ${mask(String(run?.error || 'no exit status'))}` };

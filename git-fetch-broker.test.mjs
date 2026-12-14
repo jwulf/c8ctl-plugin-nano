@@ -307,3 +307,37 @@ test('#505 r5: readRegularFileNoFollow refuses a FIFO / non-regular file without
     assert.equal(readRegularFileNoFollow(join(d, 'f')), 'ok\n');
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test('#505 review r9: fetch refuses symlinked shared metadata (reflog, shallow) and per-worktree config', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const { symlinkSync, writeFileSync, readFileSync, mkdirSync, unlinkSync } = await import('node:fs');
+  const root = mkdtempSync(join(process.env.TMPDIR || '/tmp', 'r9-'));
+  try {
+    const bare = join(root, 'b.git'); const ws = join(root, 'ws'); const victim = join(root, 'victim');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', ['-C', ws, 'push', '-q', bare, 'HEAD:refs/heads/main']);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', `file://${bare}`]);
+    writeFileSync(victim, 'worker secret\n');
+    mkdirSync(join(ws, '.git', 'nano-tmp'), { recursive: true });
+    symlinkSync(victim, join(ws, '.git', 'nano-tmp', 'link')); // harness dir: ignored
+    const go = () => brokeredAgentPush({ verb: 'fetch', pushArgs: ['origin', 'main'], trackingRemote: 'origin', workspaceDir: ws, _remoteUrl: `file://${bare}`, _hostCa: {}, gitEnv: process.env, token: null, credentialSource: null });
+    const logDir = join(ws, '.git', 'logs', 'refs', 'remotes', 'origin');
+    mkdirSync(logDir, { recursive: true });
+    for (const link of [join(logDir, 'main'), join(ws, '.git', 'shallow')]) {
+      symlinkSync(victim, link);
+      const r = await go();
+      assert.notEqual(r.status, 0, link);
+      assert.match(r.stderr, /symlink/);
+      assert.equal(readFileSync(victim, 'utf8'), 'worker secret\n');
+      unlinkSync(link);
+    }
+    execFileSync('git', ['-C', ws, 'config', 'extensions.worktreeConfig', 'true']);
+    const w = await go();
+    assert.notEqual(w.status, 0);
+    assert.match(w.stderr, /per-worktree config/);
+    execFileSync('git', ['-C', ws, 'config', '--unset', 'extensions.worktreeConfig']);
+    assert.equal((await go()).status, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

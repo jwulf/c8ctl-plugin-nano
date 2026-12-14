@@ -320,3 +320,23 @@ test('a known value overlapping a key label cannot expose the labelled credentia
     assert.ok(!out.includes(secret), `${text} -> ${out}`);
   }
 });
+
+test('#509 review: stdout result channels stay parseable when a numeric known secret is masked', () => {
+  const m = createSecretMasker({ values: ['98765432109876'] });
+  const stdout = 'log 98765432109876\n::nano:result:: {"status":"addressed","n":98765432109876}\n```json\n{"code":98765432109876,"ok":true}\n```\n';
+  const r = maskAgentResult({ stdout }, m);
+  assert.ok(!r.stdout.includes('98765432109876'));
+  const line = r.stdout.split('\n').find((l) => l.startsWith('::nano:result::'));
+  assert.deepEqual(JSON.parse(line.slice('::nano:result::'.length)), { status: 'addressed', n: '[redacted:known]' });
+  const fence = r.stdout.match(/```json\n([\s\S]*?)```/)[1];
+  assert.deepEqual(JSON.parse(fence), { code: '[redacted:known]', ok: true });
+  assert.ok(r.stdout.startsWith('log [redacted:known]\n'));
+});
+
+test('#509 review: quoted credentials longer than the old detector limits are still masked', () => {
+  const m = createSecretMasker();
+  const long = 'aB3' + 'x'.repeat(3000);
+  for (const text of [`password="${long}"`, `{\\"password\\":\\"${long}\\"}`, `{\\"Authorization\\":\\"Bearer ${long}\\"}`]) {
+    assert.ok(!m.mask(text).includes(long), text.slice(0, 30));
+  }
+});

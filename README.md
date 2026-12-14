@@ -1942,6 +1942,21 @@ and the history cap.
 > ⚠️ With `--in-memory`, restart recovers nothing, and Raft/replicated logs are
 > not persisted. Use it for stress/throughput testing, not durability testing.
 
+### JS dependencies before the agent starts
+
+When a host job's workspace (its root, or a directory listed in `config.json`
+`jsDeps.dirs` / `NANO_JS_DEPS_DIRS=a,b`) has `package.json` and a lockfile
+(`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`) but no `node_modules`, the job gets
+its locked dependencies first. **By default the install runs inside the agent sandbox:**
+the worker restores a cached tree if it has one, otherwise it appends the exact install
+command to the prompt (`npm ci` / `pnpm|yarn install --frozen-lockfile`, always
+`--ignore-scripts`, credential variables unset). Installing on the host instead is an
+explicit opt-in (`jsDeps.host: true` or `NANO_JS_DEPS_HOST=on`); only then can the host
+enable install scripts (`jsDeps.scripts: true`). `NANO_JS_DEPS=off` disables it. See
+[docs/js-deps.md](docs/js-deps.md).
+Biome's home and logs (`BIOME_HOME`, `BIOME_LOG_PATH`) point into the per-run build dir,
+so Biome never writes `~/.biome`.
+
 ### Per-job build environment (build output, shared caches, build daemons)
 
 Every HOST `nano work` job gets a per-job build environment (issue #413), extending

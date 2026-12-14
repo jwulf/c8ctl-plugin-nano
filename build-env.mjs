@@ -52,7 +52,8 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
     sccache: true,
   },
   node: {
-    perRun: {},
+    // #507: Biome otherwise mkdirs ~/.biome (EACCES in the sandbox); keep it per-run.
+    perRun: { BIOME_HOME: 'biome', BIOME_LOG_PATH: 'biome/logs' },
     shared: {
       npm: { env: 'npm_config_cache', path: '.npm', capBytes: 5 * GiB, unitDepth: 1 },
       pnpm: { env: 'npm_config_store_dir', path: '.local/share/pnpm/store', capBytes: 10 * GiB, unitDepth: 1 },
@@ -678,6 +679,18 @@ export function recordLiveHarnessPid(marker, pid) {
     const pids = Array.isArray(j.harnessPids) ? j.harnessPids : [];
     if (!pids.includes(pid)) pids.push(pid);
     writeFileSync(marker, JSON.stringify({ harnessPids: pids }));
+    utimesSync(marker, st.atime, st.mtime);
+  } catch { /* best effort */ }
+}
+
+// Drop an exited PID (a finished JS deps installer, #507) from a live marker; keeps mtime.
+export function unrecordLiveHarnessPid(marker, pid) {
+  if (!marker || !Number.isInteger(pid) || pid <= 0) return;
+  try {
+    const st = statSync(marker);
+    const j = JSON.parse(readFileSync(marker, 'utf8') || '{}') || {};
+    if (!Array.isArray(j.harnessPids) || !j.harnessPids.includes(pid)) return;
+    writeFileSync(marker, JSON.stringify({ harnessPids: j.harnessPids.filter((x) => x !== pid) }));
     utimesSync(marker, st.atime, st.mtime);
   } catch { /* best effort */ }
 }

@@ -44,4 +44,4 @@ export function reapAgentRunDirs({ maxAgeMs = 0, liveRunDirs = new Set() } = {})
 
 
 // Cross-process worker namespaces live in lib/worker-namespace.mjs (issue #482); re-exported for importers of this module.
-export { LIVE_MARKER_DIR, OWNER_RECORD, RECLAIM_LOCK, WORKER_NS_PREFIX, allocateWorkerNamespace, incarnationLiveness, jobMarkerPath, namespaceHasLiveHarness, newIncarnationId, readJobMarkers, readOwnerRecord, reapChildRunDirs, reapOwnedNamespace, recordHarnessPid, removeJobMarker, workerNamespaceDir, writeJobMarker } from '../lib/worker-namespace.mjs';
+export { LIVE_MARKER_DIR, OWNER_RECORD, RECLAIM_LOCK, WORKER_NS_PREFIX, allocateWorkerNamespace, incarnationLiveness, jobMarkerPath, namespaceHasLiveHarness, newIncarnationId, readJobMarkers, readOwnerRecord, reapChildRunDirs, reapOwnedNamespace, recordHarnessPid, removeJobMarker, unrecordHarnessPid, workerNamespaceDir, writeJobMarker } from '../lib/worker-namespace.mjs';

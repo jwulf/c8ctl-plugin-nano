@@ -301,12 +301,15 @@ export function isTransientPushDisconnect(push, token) {
  * branch), so the work branch never gets `refs/remotes/origin/<branch>` — and a later
  * `git push --force-with-lease` (the agent amending its own PR branch) is rejected as
  * "stale info" because git has no lease to compare against. Add the work branch to the fetch
- * refspecs so a push updates its tracking ref and a lease force-push behaves like on a full clone.
+ * refspecs (as a glob, so fetching before the first push still works) so a push updates its tracking ref and a lease force-push behaves like on a full clone.
  * Best-effort and local only (no network).
  */
 export function trackWorkBranch(runGitFn, workspaceDir, gitEnv, branch, timeoutMs = 5000) {
   if (typeof branch !== 'string' || !branch || branch.startsWith('-') || /[\s*:?[\\^~]/.test(branch)) return false;
-  const want = `+refs/heads/${branch}:refs/remotes/origin/${branch}`;
+  // A glob (`<branch>*`), not an exact refspec: an exact configured refspec makes every plain
+  // `git fetch origin` fail with "couldn't find remote ref" until the work branch is first pushed,
+  // whereas a glob matching nothing is fine. Over-matching only tracks a few extra branches.
+  const want = `+refs/heads/${branch}*:refs/remotes/origin/${branch}*`;
   const cur = runGitFn(['config', '--get-all', 'remote.origin.fetch'], { cwd: workspaceDir, env: gitEnv, timeoutMs });
   if (cur.status !== 0) return false; // no origin fetch config at all — leave it alone
   const specs = String(cur.stdout || '').split('\n').map((s) => s.trim().replace(/^\+/, '')).filter(Boolean);

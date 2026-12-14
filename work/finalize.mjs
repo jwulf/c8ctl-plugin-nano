@@ -115,7 +115,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
   // A remote helper (`remote.<n>.vcs`) would run a host program with the credential.
   // A receive-pack override is multi-valued (git uses the FIRST, i.e. the repo's), so refuse it.
   if (trackingRemote && localGit(['config', '--get', `remote.${trackingRemote}.vcs`]).status === 0) return refuse(`remote '${trackingRemote}' sets a remote helper (vcs); not available through the broker`);
-  if (trackingRemote && protectedBranches?.length && localGit(['config', '--get', `remote.${trackingRemote}.mirror`]).status === 0) return refuse(`remote '${trackingRemote}' sets mirror; a mirror push could delete protected branches`); // #523: pre-push never sees mirror deletions
+  if (trackingRemote && protectedBranches?.length && ((m) => m.status === 0 ? String(m.stdout).trim() !== 'false' : m.status !== 1)(localGit(['config', '--type=bool', '--get', `remote.${trackingRemote}.mirror`]))) return refuse(`remote '${trackingRemote}' sets mirror; a mirror push could delete protected branches`); // #523: pre-push never sees mirror deletions; only mirror=false passes (an unreadable value fails closed)
   { const why = brokerRemoteConfigRefusal(localGit, { verb, trackingRemote, dest }); if (why) return refuse(why); }
   // Refuse when agent-writable config carries a rewrite EQUAL to a URL we pin (equal-length
   // rewrites keep the first one read, i.e. the repo's, over our pin).

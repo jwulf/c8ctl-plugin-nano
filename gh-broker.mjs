@@ -1892,7 +1892,8 @@ export function sshPushGateScript() {
  * Issue #523: the exact protected-branch guard. Runs as the brokered push's pre-push hook, so it
  * sees every ref update AFTER git resolved refspecs, push.default, remote.<r>.push/mirror, --all,
  * --prune and --mirror. `lines` = the hook's stdin lines (`<lref> <lsha> <rref> <rsha>`);
- * `isAncestor(old, new)` is true when `new` fast-forwards `old` (false when unknown). Returns the
+ * `isAncestor(old, new)` is true when `new` fast-forwards `old` (false when unknown); the hook's
+ * check ignores refs/replace and grafts so it sees the graph push actually transfers. Returns the
  * refused branch, or null. A creation is allowed; a deletion or non-fast-forward is refused. Pure.
  */
 export function protectedRefUpdateViolation(lines, protectedBranches, isAncestor) {
@@ -1913,7 +1914,7 @@ export function protectedRefGuardScript() {
     + `const violation = ${protectedRefUpdateViolation.toString()};\n`
     + `let prot = []; try { prot = JSON.parse(process.env.NANO_PROTECTED_BRANCHES || '[]'); } catch { process.stderr.write('git (nano broker): refused — unreadable protected-branch list\\n'); process.exit(1); }\n`
     + `const input = require('node:fs').readFileSync(0, 'utf8').split('\\n').filter(Boolean);\n`
-    + `const isAncestor = (a, b) => spawnSync('git', ['merge-base', '--is-ancestor', a, b], { stdio: 'ignore' }).status === 0;\n`
+    + `const isAncestor = (a, b) => spawnSync('git', ['--no-replace-objects', 'merge-base', '--is-ancestor', a, b], { stdio: 'ignore', env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' } }).status === 0;\n`
     + `const hit = violation(input, prot, isAncestor);\n`
     + `if (hit) { process.stderr.write(\`git (nano broker): refused — forced update or deletion of protected branch '\${hit}' is not allowed; force-push only the job's own work branch\\n\`); process.exit(1); }\n`;
 }

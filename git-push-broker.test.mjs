@@ -6,7 +6,7 @@ import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import {
   evaluatePushPolicy, protectedRefUpdateViolation, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
   brokerPushEnv, brokerPushUrlConfig, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
@@ -771,6 +771,9 @@ test('#523: an amended commit force-pushed with --force-with-lease from a single
     git(f.ws, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main');
     assert.equal(trackWorkBranch(runGit, f.ws, process.env, 'feat/x'), true);
     assert.equal(trackWorkBranch(runGit, f.ws, process.env, 'feat/x'), false, 'idempotent');
+    // A plain fetch before the work branch exists remotely still succeeds (no exact refspec).
+    const fe = spawnSync('git', ['fetch', 'origin'], { cwd: f.ws, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: f.hostGlobal } });
+    assert.equal(fe.status, 0, fe.stderr);
     const push = (pushArgs) => brokeredAgentPush({ pushArgs, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
     let r = await push(['-u', 'origin', 'feat/x']);
     assert.equal(r.status, 0, r.stderr);
@@ -849,6 +852,12 @@ test('#523: the pre-push guard refuses config-resolved protected deletions and f
     git(f.ws, 'config', '--replace-all', 'remote.origin.push', '+refs/heads/other:refs/heads/main');
     r = await push(['origin']);
     assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    // A replacement ref grafting the orphan onto main must not fool the ancestry check.
+    const otherSha = git(f.ws, 'rev-parse', 'other').trim();
+    git(f.ws, 'replace', '--graft', 'other', before);
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    git(f.ws, 'replace', '-d', otherSha);
     // remote.origin.mirror=true forces and deletes without a flag.
     git(f.ws, 'config', '--unset-all', 'remote.origin.push');
     git(f.ws, 'config', 'remote.origin.mirror', 'true');
@@ -856,6 +865,10 @@ test('#523: the pre-push guard refuses config-resolved protected deletions and f
     assert.notEqual(r.status, 0); assert.match(r.stderr, /sets mirror/);
     assert.equal(mainSha(), before, 'remote main untouched');
     // The job's own branch still force-pushes (push.default=current, unrelated upstream = main).
+    // mirror=false is explicitly disabled: not refused.
+    git(f.ws, 'config', 'remote.origin.mirror', 'false');
+    r = await push(['origin', 'feat/x']);
+    assert.doesNotMatch(r.stderr, /sets mirror/);
     git(f.ws, 'config', '--unset', 'remote.origin.mirror');
     git(f.ws, 'config', 'push.default', 'current');
     git(f.ws, 'config', 'branch.feat/x.remote', 'origin'); git(f.ws, 'config', 'branch.feat/x.merge', 'refs/heads/main');

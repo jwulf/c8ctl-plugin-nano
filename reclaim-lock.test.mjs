@@ -184,3 +184,33 @@ test('markers and holder records are published complete (no temp files left behi
   for (const e of entries) JSON.parse(readFileSync(join(s.lock, e), 'utf8'));
   s.done();
 });
+
+test('a chain of more than TAKEOVER_MAX_HOPS dead takeover links is recovered across sweeps', async () => {
+  const { TAKEOVER_MAX_HOPS } = await import('./lib/worker-namespace.mjs');
+  const raw = JSON.stringify({ pid: 999999, start: 'lx:A' });
+  const s = staleLock(raw);
+  let id = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const t = (Date.now() - 2 * HOUR) / 1000;
+  for (let i = 0; i < TAKEOVER_MAX_HOPS * 2 + 5; i++) {
+    const traw = JSON.stringify({ pid: 888000 + i, start: 'lx:X' });
+    const p = join(s.lock, `takeover-${id}`);
+    writeFileSync(p, traw); utimesSync(p, t, t);
+    id = createHash('sha256').update(`${id}\n${traw}`).digest('hex').slice(0, 16);
+  }
+  utimesSync(s.lock, t, t);
+  const o = opts({ isAlive: (pid) => pid === process.pid });
+  let got = false, sweeps = 0;
+  while (!got && sweeps < 10) { got = acquireReclaimLock(s.ns, o); sweeps++; }
+  assert.equal(got, true);
+  assert.equal(sweeps, 3);
+  assert.equal(JSON.parse(readFileSync(join(s.lock, 'holder.json'), 'utf8')).pid, process.pid);
+  s.done();
+});
+
+test('a takeover cursor whose link is missing is ignored (walk restarts from the chain head)', () => {
+  const s = leftoverTakeover({ pid: 888888, start: 'lx:X' });
+  writeFileSync(join(s.lock, 'cursor.json'), JSON.stringify({ base: 'x', id: '0123456789abcdef' }));
+  const lt = (Date.now() - 2 * HOUR) / 1000; utimesSync(s.lock, lt, lt);
+  assert.equal(acquireReclaimLock(s.ns, opts({ isAlive: (pid) => pid === process.pid })), true);
+  s.done();
+});

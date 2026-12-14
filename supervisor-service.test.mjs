@@ -6,6 +6,7 @@
 // systemctl IO itself is best-effort and exercised only on the target platform,
 // but the *decisions* around it (which verbs run, in what order, and when we
 // give up) are covered here through an injected runner.
+import { supervisorSource } from './test-support/supervisor-source.mjs';
 import { HERMETIC_SERVICE_DIR } from './test-support/hermetic-service.mjs'; // issue #325: no real LaunchAgents/units
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -266,7 +267,7 @@ test('every daemon-starting command path goes through the service-policy seam', 
   // tore down — or raced the launchd-owned one for the socket. The cure is the
   // single `startSupervisorWithServicePolicy` seam (reparent/kickstart → adopt).
   // This repo has no ESLint, so this test IS the lint: a new direct caller fails it.
-  const src = readFileSync(join(HERE, 'c8ctl-plugin.js'), 'utf8');
+  const src = supervisorSource();
   const count = (re) => (src.match(re) || []).length;
 
   // 1 definition + exactly 1 caller (the seam itself).

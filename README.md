@@ -1199,7 +1199,10 @@ one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
   `gh` with the host credentials only when `evaluateGhPolicy` allows it (repo
   scope = `repository.url` + `variables.repo` + `task.repos`; read/comment verbs,
   `pr create/edit` for the job's own branch; `auth`, `secret`, `repo`, `release`,
-  `pr merge`, … are refused). Off switch: `NANO_GH_BROKER=off`.
+  `pr merge`, … are refused). Since issue #510 commands that create lasting
+  credentials or set secrets (ssh/gpg/deploy keys, Actions secrets/variables,
+  webhooks, collaborators, `/user/*` writes, and GraphQL mutations such as
+  `addDeployKey`) are denied: the operator must do these. Off switch: `NANO_GH_BROKER=off`.
 - **`git push`** (issue #438, pass-through since issue #449): the `git` shim runs
   **every other subcommand through the real git unchanged** (resolved when the shim
   is written, so it can't recurse) and forwards only `push`. The broker exists to keep

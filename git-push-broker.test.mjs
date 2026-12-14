@@ -2,6 +2,7 @@
 // local bare remote with no credentials in the job env, and the single shared push path.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -290,7 +291,7 @@ test('broker without a gitPush handler refuses pushes with a reason', { skip: pr
 // ── one push implementation ────────────────────────────────────────────────
 
 test('finalizeGit and the broker share ONE push implementation (pushWithAuthRecovery)', async () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   // The only `git push` invocations in the plugin are inside the shared generator.
   // (#505: the generator's `verb` is 'push' by default; the brokered fetch reuses it with 'fetch'.)
   assert.equal([...src.matchAll(/credArgs\(\w*\), 'push'/g)].length, 0, 'no git push outside pushWithAuthRecovery');
@@ -492,7 +493,7 @@ test('brokeredAgentPush refuses a remote named exactly like the ssh push URL', {
 });
 
 test('finalization drains the push broker first (finalizeGit is the last writer)', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   const i = src.indexOf('gitResult = finalizeGit({');
   const pre = src.slice(i - 1200, i);
   assert.match(pre, /await ghBroker\.close\(\)/);

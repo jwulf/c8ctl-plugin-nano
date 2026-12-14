@@ -13,6 +13,7 @@
 import './test-support/hermetic-service.mjs'; // issue #325: no real LaunchAgents/units
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, rmSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -524,7 +525,7 @@ test('#282: the guard short-circuit does not depend on the producer (null produc
 });
 
 test('#282: preGuardDrainTimedOut is hoisted to settlement scope and settlement is wrapped (source guard)', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
 
   // (1) The declaration is hoisted OUT of the run try block: it must appear BEFORE
   // the `try {` that opens the run body, alongside the other settlement-scoped state

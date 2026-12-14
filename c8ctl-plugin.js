@@ -14639,7 +14639,7 @@ async function workAgent(req, flags, ctx) {
               }
             }
           }
-          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, logger, prefix: `[${jobType}] job ${job.jobKey}:` }).catch((e) => logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`)); // #507
+          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`)); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
           // force-stop may have won the race. Stop BEFORE the job marker and the
           // harness spawn (executors spawn before observing an already-aborted

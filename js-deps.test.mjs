@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps } from './js-deps.mjs';
+import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps } from './js-deps.mjs';
 import { resolveBuildEnvConfig, buildJobEnv } from './build-env.mjs';
 
 function ws(files) {
@@ -119,4 +119,20 @@ test('#515 adversarial: a repository .npmrc that can run code blocks the install
   await ensureJsDeps(w, { conf: { ...resolveJsDepsConfig({}, { env: {} }), scripts: true }, cacheRoot: null, spawnFn });
   assert.equal(spawned, true);
   rmSync(w, { recursive: true, force: true });
+});
+
+test('#515 round 2: job credential names/values are scrubbed; local deps and scripts bypass the cache', () => {
+  const env = jsInstallEnv({ MY_REPO_TOKEN: 'secret-value-123', ALIAS: 'x secret-value-123', RESOLVED: 'resolved-secret-9', OTHER: 'ok' }, { stripNames: ['MY_REPO_TOKEN'], secretValues: ['resolved-secret-9'] });
+  assert.deepEqual(env, { OTHER: 'ok' });
+  const d = mkdtempSync(join(tmpdir(), 'jsd-local-'));
+  try {
+    for (const spec of ['file:vendor/lib', 'link:../x', 'portal:./p', './lib', '/abs/lib']) {
+      writeFileSync(join(d, 'package.json'), JSON.stringify({ dependencies: { a: spec } }));
+      assert.equal(hasLocalJsDeps(d), true, spec);
+    }
+    writeFileSync(join(d, 'package.json'), JSON.stringify({ overrides: { a: { b: 'file:x' } } }));
+    assert.equal(hasLocalJsDeps(d), true);
+    writeFileSync(join(d, 'package.json'), JSON.stringify({ dependencies: { a: '^1.0.0', b: 'github:o/r' } }));
+    assert.equal(hasLocalJsDeps(d), false);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

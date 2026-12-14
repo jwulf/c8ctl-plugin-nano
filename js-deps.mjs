@@ -141,6 +141,20 @@ export function hasJsWorkspaces(dir) {
   try { return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))?.workspaces != null; } catch { return true; }
 }
 
+// Local-path dependency specs (file:/link:/portal: or a relative/absolute path):
+// their contents are not in the cache key, so such manifests are never cached.
+const LOCAL_DEP_RE = /^(file:|link:|portal:|\.{1,2}\/|\/|~\/)/;
+export function hasLocalJsDeps(dir) {
+  try {
+    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    for (const f of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides', 'resolutions']) {
+      const stack = [pkg?.[f]];
+      while (stack.length) { const o = stack.pop(); if (!o || typeof o !== 'object') continue; for (const v of Object.values(o)) { if (typeof v === 'string' ? LOCAL_DEP_RE.test(v.trim()) : (stack.push(v), false)) return true; } }
+    }
+    return false;
+  } catch { return true; }
+}
+
 export function jsInstallHash({ dir, manager, lockfile }, { scripts = false } = {}, { env = process.env, runtime = process } = {}) {
   const h = createHash('sha256');
   h.update(`${manager}\0${lockfile}\0${scripts ? 1 : 0}\0`);
@@ -155,10 +169,13 @@ export function jsInstallHash({ dir, manager, lockfile }, { scripts = false } = 
 
 // GitHub credentials never reach the installer: it runs outside the sandbox.
 export const JS_INSTALL_STRIP_ENV = Object.freeze(['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK']);
-export function jsInstallEnv(env = {}) {
+// `stripNames` adds the job's own credential names (e.g. a custom repository.authRef)
+// and `secretValues` its known credential values (repo token, resolved secrets).
+export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [] } = {}) {
   const out = { ...env };
-  const values = JS_INSTALL_STRIP_ENV.map((k) => out[k]).filter((v) => typeof v === 'string' && v.length >= 8 && !v.includes('/'));
-  for (const k of JS_INSTALL_STRIP_ENV) delete out[k];
+  const names = [...new Set([...JS_INSTALL_STRIP_ENV, ...(stripNames || []).filter((k) => typeof k === 'string' && k)])];
+  const values = [...names.map((k) => out[k]), ...(secretValues || [])].filter((v) => typeof v === 'string' && v.length >= 8 && !v.includes('/'));
+  for (const k of names) delete out[k];
   for (const [k, v] of Object.entries(out)) if (typeof v === 'string' && values.some((s) => v.includes(s))) delete out[k];
   return out;
 }
@@ -196,12 +213,12 @@ async function copyTree(from, to, signal) {
 
 // Install the dependencies of every configured dir of `workspaceDir` that needs it.
 // Returns one row per dir acted on: { dir, manager, source: 'cache'|'install', ok, ms, error? }.
-export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, now = Date.now } = {}) {
+export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, now = Date.now, stripNames = [], secretValues = [] } = {}) {
   const out = [];
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
   if (!conf?.enabled || !workspaceDir) return out;
-  const installEnv = jsInstallEnv(env || {});
+  const installEnv = jsInstallEnv(env || {}, { stripNames, secretValues });
   for (const rel of conf.dirs) {
     if (signal?.aborted) break;
     const real = resolveInsideWorkspace(workspaceDir, rel);
@@ -217,7 +234,9 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     }
     const t0 = now();
     let hash = null;
-    try { if (!hasJsWorkspaces(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
+    // Not cached: workspaces (nested node_modules), local-path deps (contents not
+    // keyed) and enabled lifecycle scripts (their outputs live outside node_modules).
+    try { if (!conf.scripts && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {

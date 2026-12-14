@@ -219,7 +219,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   install --frozen-lockfile`, always `--ignore-scripts` unless the HOST opts in (`jsDeps.scripts`,
   `NANO_JS_DEPS_SCRIPTS=on`; a repo can never opt in — the install runs outside the sandbox).
   Duration is logged; a hit in `<stateHome>/js-deps/<hash>` (lockfile+package.json+manager) is
-  copied instead. With scripts off, a repo `.npmrc` setting a code-running key (`git`, `script-shell`, `node-options`, …) skips the install (`repoNpmrcRisk`). Fail-open. `NANO_JS_DEPS=off` disables. Biome's `BIOME_HOME`/`BIOME_LOG_PATH` are
+  copied instead. With scripts off, a repo `.npmrc` setting a code-running key (`git`, `script-shell`, `node-options`, …) skips the install (`repoNpmrcRisk`). Fail-open; skipped on Windows (.cmd launchers need a shell). `NANO_JS_DEPS=off` disables. Biome's `BIOME_HOME`/`BIOME_LOG_PATH` are
   build-env per-run dirs (never `~/.biome`). Tests: `js-deps.test.mjs`.
 - **Host c8ctl state isolation (issue #431, `c8ctl-isolation.mjs`).** Every HOST job's
   harness gets a private, empty `C8CTL_DATA_DIR` (`<res-*>/c8ctl-data`, reaped with the

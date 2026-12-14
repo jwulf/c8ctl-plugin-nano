@@ -211,3 +211,12 @@ test('ensureJsDeps reports the installer PID through onSpawn', async () => {
   await ensureJsDeps(a, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => pids.push(p) });
   assert.deepEqual(pids, [4242]);
 });
+
+test('Windows: install is skipped without spawning (.cmd launchers need a shell)', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'jsdeps-win-'));
+  writeFileSync(join(ws, 'package.json'), '{}'); writeFileSync(join(ws, 'package-lock.json'), '{}');
+  let spawned = false;
+  const out = await ensureJsDeps(ws, { conf: resolveJsDepsConfig({}), env: { PATH: '/usr/bin' }, platform: 'win32', spawnFn: () => { spawned = true; throw new Error('no'); } });
+  assert.equal(spawned, false); assert.deepEqual(out, []);
+  rmSync(ws, { recursive: true, force: true });
+});

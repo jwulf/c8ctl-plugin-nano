@@ -250,11 +250,14 @@ async function copyTree(from, to, signal) {
 
 // Install the dependencies of every configured dir of `workspaceDir` that needs it.
 // Returns one row per dir acted on: { dir, manager, source: 'cache'|'install', ok, ms, error? }.
-export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, now = Date.now, stripNames = [], secretValues = [] } = {}) {
+export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, now = Date.now, stripNames = [], secretValues = [], platform = process.platform } = {}) {
   const out = [];
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
   if (!conf?.enabled || !workspaceDir) return out;
+  // Windows launchers are .cmd files that spawn() cannot run without a shell, and a
+  // shell would reintroduce command lookup from the checkout: skip, fail-open (#507).
+  if (platform === 'win32') { logger?.info?.(`${prefix} JS deps: not installed on Windows (package-manager .cmd launchers need a shell)`); return out; }
   const installEnv = jsInstallEnv(env || {}, { stripNames, secretValues, scripts: !!conf.scripts });
   if (!jsInstallPathUsable(installEnv)) {
     logger?.warn?.(`${prefix} JS deps: PATH has no absolute entries (a repository installer could run from the checkout); not installed`);

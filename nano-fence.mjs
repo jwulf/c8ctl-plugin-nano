@@ -349,3 +349,16 @@ export function runFenceCheck({ env = process.env, timeoutMs = 30_000 } = {}) {
     });
   });
 }
+
+/**
+ * Issue #530: the host fence file INSIDE the job workspace (beside the fence-check
+ * copy), so a sandboxed `node "$NANO_FENCE_CHECK"` can read `$NANO_FENCE` — a
+ * res-* path would read as `fence-invalid` (= lost) under read confinement. Null
+ * when the dir can't be created (caller falls back to the run-dir fence).
+ */
+export function workspaceFencePath(cwd) {
+  const dir = fenceCheckDirFor(cwd);
+  if (!dir) return null;
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return null; }
+  return join(dir, 'fence');
+}

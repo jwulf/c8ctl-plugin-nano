@@ -480,3 +480,24 @@ test("#530: e2e — fence-check readable from a real `nano-coder --sandbox works
   assert.match(`${r.stdout}${r.stderr}`, /nano-coder: sandbox workspace/);
   assert.match(String(r.stdout), /FENCE_EXIT=75/);
 });
+
+test("#530: workspaceFencePath registers the host fence inside the workspace, and the workspace copy runs against it", async () => {
+  const { workspaceFencePath, withWorkspaceFenceCheck } = await import("./nano-fence.mjs");
+  const { mkdirSync } = await import("node:fs");
+  const clone = mkdtempSync(join(tmpdir(), "nf-ws-"));
+  mkdirSync(join(clone, ".git"));
+  assert.equal(workspaceFencePath(clone), join(clone, ".git", "nano-fence", "fence"));
+  const plain = mkdtempSync(join(tmpdir(), "nf-ws-"));
+  assert.equal(workspaceFencePath(plain), join(plain, ".nano-fence", "fence"));
+  assert.equal(workspaceFencePath(null), null);
+  // The real registration env: fence + script both inside the workspace.
+  const reg = createFenceRegistry({ check: async () => ({ state: "held" }) });
+  const r = await reg.register({ jobKey: "1" }, workspaceFencePath(clone));
+  try {
+    const env = withWorkspaceFenceCheck(r.env, clone);
+    assert.ok(env.NANO_FENCE.startsWith(clone) && env.NANO_FENCE_CHECK.startsWith(clone));
+    const { spawn } = await import("node:child_process");
+    const code = await new Promise((res) => spawn(process.execPath, [env.NANO_FENCE_CHECK], { env: { ...process.env, ...env } }).on("exit", res));
+    assert.equal(code, 0);
+  } finally { reg.close(); }
+});

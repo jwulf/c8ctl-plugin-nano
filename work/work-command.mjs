@@ -58,7 +58,7 @@ import { reclaimOrphanNamespaces } from './orphan-namespaces.mjs';
 import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
-import { withWorkspaceFenceCheck } from '../nano-fence.mjs';
+import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
 import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionProfile } from '../lib/worker-names.mjs';
 
 /**
@@ -2153,7 +2153,7 @@ export async function workAgent(req, flags, ctx) {
           // container sandbox sees it through the same /nano-agent mount).
           if (resultDir) {
             try {
-              const reg = await fences.register(job, join(resultDir, 'fence'));
+              const reg = await fences.register(job, (!isContainer && cwd && workspaceFencePath(cwd)) || join(resultDir, 'fence')); // #530
               fenceToken = reg.token;
               fenceEnv = reg.env;
             } catch { fenceEnv = null; }

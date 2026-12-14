@@ -75,17 +75,31 @@ export function resolveInsideWorkspace(workspaceDir, rel) {
 }
 
 // Yarn 2+ (berry): a .yarnrc.yml or a `__metadata:` lockfile.
+// Repository files are read only when they are regular files of bounded size: a
+// committed symlink to /dev/zero or a FIFO must never reach a synchronous read.
+export const JS_REPO_FILE_MAX_BYTES = 64 * 1024 * 1024;
+export function readRepoFile(path, encoding) {
+  const st = statSync(path);
+  if (!st.isFile()) { const e = new Error(`not a regular file: ${path}`); e.code = 'ENOTREG'; throw e; }
+  if (st.size > JS_REPO_FILE_MAX_BYTES) { const e = new Error(`file too large: ${path}`); e.code = 'EFBIG'; throw e; }
+  return encoding ? readFileSync(path, encoding) : readFileSync(path);
+}
+export function isRegularRepoFile(path) {
+  try { const st = statSync(path); return st.isFile() && st.size <= JS_REPO_FILE_MAX_BYTES; } catch { return false; }
+}
+
 export function isModernYarn(dir) {
   if (existsSync(join(dir, '.yarnrc.yml'))) return true;
-  try { return /^__metadata:/m.test(readFileSync(join(dir, 'yarn.lock'), 'utf8').slice(0, 4096)); } catch { return false; }
+  try { return /^__metadata:/m.test(readRepoFile(join(dir, 'yarn.lock'), 'utf8').slice(0, 4096)); } catch { return false; }
 }
 
 // The install a dir needs, or null (no lockfile, or node_modules already present).
 export function detectJsInstall(dir) {
-  try { if (!statSync(join(dir, 'package.json')).isFile()) return null; } catch { return null; }
+  if (!isRegularRepoFile(join(dir, 'package.json'))) return null;
   if (existsSync(join(dir, 'node_modules'))) return null;
   for (const l of JS_LOCKFILES) {
     if (!existsSync(join(dir, l.file))) continue;
+    if (!isRegularRepoFile(join(dir, l.file))) return null; // nonregular/oversized lockfile: never read it
     const modernYarn = l.manager === 'yarn' && isModernYarn(dir);
     return { dir, manager: l.manager, lockfile: l.file, ...(modernYarn ? { modernYarn: true } : {}) };
   }
@@ -124,7 +138,7 @@ export function repoNpmrcRisk(dir, workspaceDir = dir) {
   if (workspaceDir && workspaceDir !== dir) dirs.push(workspaceDir);
   for (const d of dirs) {
     let text;
-    try { text = readFileSync(join(d, '.npmrc'), 'utf8'); } catch (e) { if (e?.code === 'ENOENT') continue; return `unreadable .npmrc (${e?.code || 'error'})`; }
+    try { text = readRepoFile(join(d, '.npmrc'), 'utf8'); } catch (e) { if (e?.code === 'ENOENT') continue; return `unreadable .npmrc (${e?.code || 'error'})`; }
     const bad = unsafeNpmrcKeys(text);
     if (bad.length) return `.npmrc sets ${bad.join(', ')}`;
   }
@@ -138,7 +152,7 @@ const INSTALL_ENV_RE = /^(NODE_ENV|npm_config_.*|NPM_CONFIG_.*|YARN_.*|PNPM_.*)$
 // Workspaces put node_modules under member packages too; only the root is cached.
 export function hasJsWorkspaces(dir) {
   if (existsSync(join(dir, 'pnpm-workspace.yaml'))) return true;
-  try { return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))?.workspaces != null; } catch { return true; }
+  try { return JSON.parse(readRepoFile(join(dir, 'package.json'), 'utf8'))?.workspaces != null; } catch { return true; }
 }
 
 // Local-path dependency specs (file:/link:/portal: or a relative/absolute path):
@@ -146,7 +160,7 @@ export function hasJsWorkspaces(dir) {
 const LOCAL_DEP_RE = /^(file:|link:|portal:|\.{1,2}\/|\/|~\/)/;
 export function hasLocalJsDeps(dir) {
   try {
-    const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    const pkg = JSON.parse(readRepoFile(join(dir, 'package.json'), 'utf8'));
     for (const f of ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies', 'overrides', 'resolutions']) {
       const stack = [pkg?.[f]];
       while (stack.length) { const o = stack.pop(); if (!o || typeof o !== 'object') continue; for (const v of Object.values(o)) { if (typeof v === 'string' ? LOCAL_DEP_RE.test(v.trim()) : (stack.push(v), false)) return true; } }
@@ -160,10 +174,10 @@ export function jsInstallHash({ dir, manager, lockfile }, { scripts = false } = 
   h.update(`${manager}\0${lockfile}\0${scripts ? 1 : 0}\0`);
   h.update(`${runtime.versions?.modules}\0${runtime.platform}\0${runtime.arch}\0`);
   for (const k of Object.keys(env || {}).filter((k) => INSTALL_ENV_RE.test(k)).sort()) h.update(`${k}=${env[k]}\0`);
-  h.update(readFileSync(join(dir, lockfile)));
+  h.update(readRepoFile(join(dir, lockfile)));
   h.update('\0');
-  h.update(readFileSync(join(dir, 'package.json')));
-  for (const f of JS_INSTALL_CONFIG_FILES) { h.update(`\0${f}\0`); try { h.update(readFileSync(join(dir, f))); } catch { h.update('-'); } }
+  h.update(readRepoFile(join(dir, 'package.json')));
+  for (const f of JS_INSTALL_CONFIG_FILES) { h.update(`\0${f}\0`); let buf; try { buf = readRepoFile(join(dir, f)); } catch (e) { if (e?.code !== 'ENOENT') throw e; } h.update(buf ?? '-'); }
   return h.digest('hex').slice(0, 32);
 }
 
@@ -202,10 +216,11 @@ export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [], scr
   return out;
 }
 
-function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn }) {
+function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, onSpawn = null }) {
   return new Promise((resolve) => {
     let child;
     try { child = spawnFn(cmd, args, { cwd, env, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { resolve({ ok: false, error: e?.message || String(e) }); return; }
+    if (onSpawn && child?.pid) { try { onSpawn(child.pid); } catch { /* best effort */ } }
     let stderr = '';
     let done = false;
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } } };
@@ -235,7 +250,7 @@ async function copyTree(from, to, signal) {
 
 // Install the dependencies of every configured dir of `workspaceDir` that needs it.
 // Returns one row per dir acted on: { dir, manager, source: 'cache'|'install', ok, ms, error? }.
-export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, now = Date.now, stripNames = [], secretValues = [] } = {}) {
+export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, now = Date.now, stripNames = [], secretValues = [] } = {}) {
   const out = [];
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
@@ -279,7 +294,7 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       }
     }
     const [cmd, args] = argv;
-    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn });
+    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn });
     const ms = now() - t0;
     if (r.ok) {
       // A lockfile with no dependencies installs nothing; keep the result cacheable.

@@ -5,7 +5,8 @@ import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps } from './js-deps.mjs';
+import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash } from './js-deps.mjs';
+import { symlinkSync } from 'node:fs';
 import { resolveBuildEnvConfig, buildJobEnv } from './build-env.mjs';
 
 function ws(files) {
@@ -182,4 +183,31 @@ test('jsInstallEnv: scripts off drops NODE_OPTIONS (checkout preload); scripts o
   assert.equal(off.node_options, undefined);
   const on = jsInstallEnv({ PATH: '/usr/bin', NODE_OPTIONS: '--max-old-space-size=4096' }, { scripts: true });
   assert.equal(on.NODE_OPTIONS, '--max-old-space-size=4096');
+});
+
+test('nonregular repository files are never read (symlink to /dev/zero)', { skip: process.platform === 'win32' }, () => {
+  for (const f of ['package-lock.json', 'yarn.lock', 'pnpm-lock.yaml']) {
+    const d = ws({ 'package.json': PKG }); symlinkSync('/dev/zero', join(d, f));
+    assert.equal(detectJsInstall(d), null, f);
+  }
+  const pj = ws({ 'package-lock.json': LOCK }); symlinkSync('/dev/zero', join(pj, 'package.json'));
+  assert.equal(detectJsInstall(pj), null);
+  assert.equal(hasJsWorkspaces(pj), true);
+  assert.equal(hasLocalJsDeps(pj), true);
+  const y = ws({ 'package.json': PKG }); symlinkSync('/dev/zero', join(y, 'yarn.lock'));
+  assert.equal(isModernYarn(y), false);
+  const n = ws({ 'package.json': PKG }); symlinkSync('/dev/zero', join(n, '.npmrc'));
+  assert.match(repoNpmrcRisk(n), /unreadable \.npmrc \(ENOTREG\)/);
+  for (const f of ['.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml']) {
+    const h = ws({ 'package.json': PKG, 'package-lock.json': LOCK }); symlinkSync('/dev/zero', join(h, f));
+    assert.throws(() => jsInstallHash({ dir: h, manager: 'npm', lockfile: 'package-lock.json' }, {}, { env: {} }), /not a regular file/, f);
+  }
+});
+
+test('ensureJsDeps reports the installer PID through onSpawn', async () => {
+  const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const pids = [];
+  const spawnFn = () => { const c = new EventEmitter(); c.pid = 4242; c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 1)); return c; };
+  await ensureJsDeps(a, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => pids.push(p) });
+  assert.deepEqual(pids, [4242]);
 });

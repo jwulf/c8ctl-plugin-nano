@@ -14639,7 +14639,10 @@ async function workAgent(req, flags, ctx) {
               }
             }
           }
-          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`)); // #507
+          // #205: in-flight marker BEFORE the JS deps installer (#507) and the harness; orphan
+          // reclamation probes the recorded PIDs (none yet ⇒ conservative retention).
+          writeJobMarker(workerNsDir, { jobKey: job.jobKey, workerPid: process.pid, incarnation: workerIncarnation });
+          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => recordHarnessPid(workerNsDir, job.jobKey, pid), logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`)); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
           // force-stop may have won the race. Stop BEFORE the job marker and the
           // harness spawn (executors spawn before observing an already-aborted
@@ -14650,13 +14653,6 @@ async function workAgent(req, flags, ctx) {
             await discardAgentInstanceProducer();
             return;
           }
-
-          // Record an in-flight job marker in this worker's namespace BEFORE the
-          // harness starts (#205). A later orphan reclamation of a dead owner uses
-          // it to detect a possibly-surviving harness: an empty `harnessPids`
-          // (registration race) forces conservative retention; once `onSpawn`
-          // records the harness PID, reclamation can probe whether it outlived us.
-          writeJobMarker(workerNsDir, { jobKey: job.jobKey, workerPid: process.pid, incarnation: workerIncarnation });
 
           const runOpts = {
             timeoutMs: effectiveHardCapMs,

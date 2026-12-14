@@ -323,8 +323,9 @@ export async function provisionPinnedToolchains(dir, { signal, providers = TOOLC
     if (!pin) continue;
     if (pin.error) { results.push({ provider: p.name, file: pin.file, label: p.name, status: 'invalid', error: pin.error }); continue; }
     const label = p.label(pin);
+    const pinInfo = typeof pin.channel === 'string' ? { channel: pin.channel } : {};
     try {
-      if (await p.installed(pin, runner)) { results.push({ provider: p.name, file: pin.file, label, status: 'present' }); continue; }
+      if (await p.installed(pin, runner)) { results.push({ provider: p.name, file: pin.file, label, ...pinInfo, status: 'present' }); continue; }
       const work = async () => {
         if (await p.installed(pin, runner)) return { status: 'present' };
         if (signal?.aborted) return { status: 'failed', error: 'aborted' };
@@ -333,7 +334,7 @@ export async function provisionPinnedToolchains(dir, { signal, providers = TOOLC
         return { status: 'installed' };
       };
       const r = lockDir ? await lock(join(lockDir, `${p.name}.lock`), work, { signal }) : await work();
-      results.push({ provider: p.name, file: pin.file, label, ...r });
+      results.push({ provider: p.name, file: pin.file, label, ...pinInfo, ...r });
     } catch (e) {
       results.push({ provider: p.name, file: pin.file, label, status: 'failed', error: e?.message || String(e) });
     }
@@ -421,8 +422,17 @@ export async function toolchainStoreLock(results, { profileEnv = {}, setupEnv = 
       extra.push({ provider: 'rust', file: rust.file, label: rust.label, status: 'store-mismatch', error: `${src} env RUSTUP_HOME=${v} differs from the provisioning store ${home}; overridden to ${home}` });
     }
   }
+  // Lock the validated channel too: an inherited/profile/setup RUSTUP_TOOLCHAIN would
+  // otherwise override the repository pin (rustup override precedence).
+  const channel = typeof rust.channel === 'string' && validRustChannel(rust.channel) ? rust.channel : null;
+  if (channel) {
+    for (const [src, e] of [['worker', env], ['profile', profileEnv], ['setup', setupEnv]]) {
+      const v = typeof e?.RUSTUP_TOOLCHAIN === 'string' ? e.RUSTUP_TOOLCHAIN.trim() : '';
+      if (v && v !== channel) extra.push({ provider: 'rust', file: rust.file, label: rust.label, status: 'toolchain-override', error: `${src} env RUSTUP_TOOLCHAIN=${v.slice(0, 60)} differs from the pinned channel ${channel}; overridden to ${channel}` });
+    }
+  }
   for (const r of extra) logger.warn?.(`[toolchain] ${r.label} (${r.file}): ${r.status} — ${r.error}`);
-  return { lockedEnv: { RUSTUP_HOME: home }, results: extra };
+  return { lockedEnv: channel ? { RUSTUP_HOME: home, RUSTUP_TOOLCHAIN: channel } : { RUSTUP_HOME: home }, results: extra };
 }
 
 function defaultCanRead(p) {

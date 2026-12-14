@@ -297,3 +297,25 @@ test('rustupNameMatches: exact or name-<triple> only, never another component/da
   for (const [i, n] of ok) assert.equal(rustupNameMatches(i, n), true, `${i} ~ ${n}`);
   for (const [i, n] of bad) assert.equal(rustupNameMatches(i, n), false, `${i} !~ ${n}`);
 });
+
+test('store lock: the validated channel is locked as RUSTUP_TOOLCHAIN; overrides from worker/profile/setup env are warned', async () => {
+  const pinned = [{ ...okRust[0], channel: '1.80.0' }];
+  const warns = [];
+  const r = await toolchainStoreLock(pinned, { env: { RUSTUP_TOOLCHAIN: 'stable' }, profileEnv: { RUSTUP_TOOLCHAIN: 'nightly' }, setupEnv: { RUSTUP_TOOLCHAIN: '1.80.0' }, run: showHome('/home/w/.rustup'), logger: { warn: (m) => warns.push(m), info() {} }, canRead: () => true });
+  assert.deepEqual(r.lockedEnv, { RUSTUP_HOME: '/home/w/.rustup', RUSTUP_TOOLCHAIN: '1.80.0' });
+  assert.deepEqual(r.results.map((x) => x.status), ['toolchain-override', 'toolchain-override']);
+  assert.equal(warns.length, 2);
+  assert.equal(tcEnv2(r.results).NANO_TOOLCHAIN_UNAVAILABLE, undefined);
+});
+
+test('provision: rust results carry the pinned channel', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join: j } = await import('node:path');
+  const d = mkdtempSync(j(tmpdir(), 'tcch-'));
+  writeFileSync(j(d, 'rust-toolchain'), '1.80.0\n');
+  const { provisionPinnedToolchains: prov } = await import('./toolchain-provision.mjs');
+  const run = async (cmd, args) => (args[0] === 'toolchain' && args[1] === 'list' ? { code: 0, stdout: '1.80.0-x86_64-unknown-linux-gnu\n', stderr: '' } : { code: 0, stdout: '', stderr: '' });
+  const res = await prov(d, { run, logger: quietStore });
+  assert.equal(res[0].channel, '1.80.0');
+});

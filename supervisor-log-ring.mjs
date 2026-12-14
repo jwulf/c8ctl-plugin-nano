@@ -66,6 +66,21 @@ export function resolveLogMaxBytes(raw, fallback = DEFAULT_LOG_MAX_BYTES) {
  * @property {() => number} rotations how many times the log has rotated
  */
 
+/** Split a buffer into [leading continuation bytes, complete UTF-8 middle, trailing partial sequence]. */
+export function splitUtf8Edges(buf) {
+  let start = 0;
+  while (start < buf.length && start < 3 && (buf[start] & 0xc0) === 0x80) start++;
+  let end = buf.length;
+  for (let i = buf.length - 1, n = 0; i >= start && n < 4; i--, n++) {
+    const b = buf[i];
+    if ((b & 0xc0) === 0x80) continue;
+    const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
+    if (buf.length - i < need) end = i;
+    break;
+  }
+  return [buf.subarray(0, start), buf.subarray(start, end), buf.subarray(end)];
+}
+
 /**
  * Create a bounded, rotating writer for one worker's log file.
  *
@@ -98,21 +113,6 @@ export function resolveLogMaxBytes(raw, fallback = DEFAULT_LOG_MAX_BYTES) {
  * @param {typeof fsRenameSync} [io.renameSync]
  * @returns {LogRing}
  */
-/** Split a buffer into [leading continuation bytes, complete UTF-8 middle, trailing partial sequence]. */
-export function splitUtf8Edges(buf) {
-  let start = 0;
-  while (start < buf.length && start < 3 && (buf[start] & 0xc0) === 0x80) start++;
-  let end = buf.length;
-  for (let i = buf.length - 1, n = 0; i >= start && n < 4; i--, n++) {
-    const b = buf[i];
-    if ((b & 0xc0) === 0x80) continue;
-    const need = b >= 0xf0 ? 4 : b >= 0xe0 ? 3 : b >= 0xc0 ? 2 : 1;
-    if (buf.length - i < need) end = i;
-    break;
-  }
-  return [buf.subarray(0, start), buf.subarray(start, end), buf.subarray(end)];
-}
-
 export function createLogRing(logFile, maxBytes, io = {}) {
   const openSync = io.openSync || fsOpenSync;
   const writeSync = io.writeSync || fsWriteSync;

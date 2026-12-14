@@ -108,7 +108,7 @@ function lastJsonObject(text) {
 
 // Mask BEFORE truncating: a cut through a credential leaves a fragment no
 // shape/known-value detector recognises (issue #509).
-const tail = (s, n = 1500, mask = (x) => maskSecrets(x)) => {
+const tail = (s, n = 1500, mask = (x) => createSecretMasker().mask(x)) => {
   const t = mask(String(s || '')).trim();
   return t.length > n ? `…${t.slice(-n)}` : t;
 };

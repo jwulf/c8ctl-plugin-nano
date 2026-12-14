@@ -341,3 +341,31 @@ test('#505 review r9: fetch refuses symlinked shared metadata (reflog, shallow) 
     assert.equal((await go()).status, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('#505 review r10: a regular .git/commondir redirecting the store is refused (fetch and push)', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const { writeFileSync, unlinkSync, readFileSync: rf } = await import('node:fs');
+  const root = mkdtempSync(join(process.env.TMPDIR || '/tmp', 'r10-'));
+  try {
+    const bare = join(root, 'b.git'); const ws = join(root, 'ws'); const victim = join(root, 'victim');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    execFileSync('git', ['init', '-q', victim]);
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', ['-C', ws, 'push', '-q', bare, 'HEAD:refs/heads/main']);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', `file://${bare}`]);
+    const before = rf(join(victim, '.git', 'config'), 'utf8');
+    const go = (verb, pushArgs) => brokeredAgentPush({ verb, pushArgs, trackingRemote: 'origin', workspaceDir: ws, _remoteUrl: `file://${bare}`, _hostCa: {}, gitEnv: process.env, token: null, credentialSource: null });
+    for (const name of ['commondir', 'gitdir']) {
+      writeFileSync(join(ws, '.git', name), `${join(victim, '.git')}\n`);
+      for (const [verb, args] of [['fetch', ['origin', 'main']], ['push', ['origin', 'HEAD:refs/heads/r10']]]) {
+        const r = await go(verb, args);
+        assert.notEqual(r.status, 0, `${verb} with ${name}`);
+        assert.match(r.stderr, /redirects the repository store/);
+      }
+      unlinkSync(join(ws, '.git', name));
+    }
+    assert.equal(rf(join(victim, '.git', 'config'), 'utf8'), before);
+    assert.equal((await go('fetch', ['origin', 'main'])).status, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

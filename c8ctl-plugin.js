@@ -127,7 +127,7 @@ export { compareStartTokens } from './lib/process-identity.mjs';
 import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updateSecretsFile, writeSecretsFile } from './lib/secrets-file.mjs';
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
-import { hostGitHttp } from './lib/host-git-http.mjs'; import { prepareIsolatedFetch, publishFetchResult, cleanupIsolatedFetch } from './lib/fetch-head-isolation.mjs';
+import { hostGitHttp } from './lib/host-git-http.mjs'; import { prepareIsolatedFetch, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from './lib/fetch-head-isolation.mjs';
 import { isSshRemoteUrl } from './lib/ssh-remote-url.mjs';
 import { brokerProtectedBranches } from './lib/broker-protected-branches.mjs';
 
@@ -8010,7 +8010,7 @@ async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, tracking
   const localEnv = brokerPushEnv(baseEnv);
   for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN']) delete localEnv[k];
   const localGit = (args) => runGit(args, { cwd: workspaceDir, env: localEnv, timeoutMs: 5000 });
-  const dest = remote ?? trackingRemote ?? 'origin';
+  const dest = remote ?? trackingRemote ?? 'origin'; { const why = workspaceGitStoreRefusal(workspaceDir); if (why) return refuse(why); } // #505 r10: before any config read
   let url = _remoteUrl;
   if (!url) {
     if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return refuse('no validated repository to push to');

@@ -284,3 +284,44 @@ test('#504: an EEXIST/ENOENT owner-token write is a hand-over (retry), never a c
   assert.equal(ownerWriteRetryable({ code: 'ENOENT' }), true);
   assert.equal(ownerWriteRetryable({ code: 'ENOSPC' }), false);
 });
+
+// #504 follow-up: pin the sandbox to the provisioning rustup store.
+import { toolchainStoreLock, resolveRustupHome, toolchainEnv as tcEnv2, toolchainFailureNote as tcNote2 } from './toolchain-provision.mjs';
+
+const showHome = (home, code = 0) => async (cmd, args) => (cmd === 'rustup' && args.join(' ') === 'show home' ? { code, stdout: `${home}\n`, stderr: '' } : { code: 1, stdout: '', stderr: 'unexpected' });
+const quietStore = { warn() {}, info() {} };
+const okRust = [{ provider: 'rust', file: 'rust-toolchain.toml', label: 'rust 1.80.0', status: 'present' }];
+
+test('store lock: RUSTUP_HOME equals the provisioning store', async () => {
+  const r = await toolchainStoreLock(okRust, { run: showHome('/home/w/.rustup'), logger: quietStore, canRead: () => true });
+  assert.deepEqual(r.lockedEnv, { RUSTUP_HOME: '/home/w/.rustup' });
+  assert.deepEqual(r.results, []);
+});
+
+test('store lock: a profile/setup RUSTUP_HOME that differs is warned and overridden', async () => {
+  const warns = [];
+  const r = await toolchainStoreLock(okRust, { profileEnv: { RUSTUP_HOME: '/other' }, setupEnv: { RUSTUP_HOME: '/home/w/.rustup' }, run: showHome('/home/w/.rustup'), logger: { warn: (m) => warns.push(m), info() {} }, canRead: () => true });
+  assert.equal(r.lockedEnv.RUSTUP_HOME, '/home/w/.rustup');
+  assert.equal(r.results.length, 1);
+  assert.equal(r.results[0].status, 'store-mismatch');
+  assert.match(warns.join('\n'), /RUSTUP_HOME=\/other/);
+  assert.match(tcEnv2(r.results).NANO_TOOLCHAIN_UNAVAILABLE, /\/other/);
+  assert.match(tcNote2(r.results), /differs from the provisioning store/);
+  // lockedEnv layers over profile/setup env in the harness, so the store wins.
+  assert.equal({ RUSTUP_HOME: '/other', ...r.lockedEnv }.RUSTUP_HOME, '/home/w/.rustup');
+});
+
+test('store lock: unreadable store is reported', async () => {
+  const r = await toolchainStoreLock(okRust, { run: showHome('/home/w/.rustup'), logger: quietStore, canRead: () => false });
+  assert.equal(r.results[0].status, 'store-unreadable');
+});
+
+test('store lock: no change without a pin, with a failed pin, or when rustup home cannot be resolved', async () => {
+  let called = false;
+  const run = async () => { called = true; return { code: 0, stdout: '/x\n', stderr: '' }; };
+  assert.deepEqual(await toolchainStoreLock([], { run, logger: quietStore }), { lockedEnv: {}, results: [] });
+  assert.deepEqual(await toolchainStoreLock([{ ...okRust[0], status: 'failed', error: 'x' }], { run, logger: quietStore }), { lockedEnv: {}, results: [] });
+  assert.equal(called, false);
+  assert.deepEqual(await toolchainStoreLock(okRust, { run: showHome('/x', 1), logger: quietStore }), { lockedEnv: {}, results: [] });
+  assert.equal(await resolveRustupHome({ run: showHome('relative/path') }), null);
+});

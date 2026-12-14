@@ -1063,4 +1063,12 @@ argv is validated first (`RUST_CHANNEL_RE`: `1.x[.y]`, `stable`, `beta`, `nightl
 A failed or invalid pin never blocks the job: the prompt gets a "Pinned toolchain
 unavailable" note (`withToolchainNote`), the harness gets `NANO_TOOLCHAIN_UNAVAILABLE`, and
 the worker log a warning. Add an ecosystem by adding a provider entry.
+After a Rust pin is present/installed, `toolchainStoreLock` resolves the store with
+`rustup show home` (worker env, never job/profile/setup env) and puts `RUSTUP_HOME` into the
+job's `lockedEnv` (the #431 pattern), so a profile/setup env cannot point the sandboxed agent
+at a different store than provisioning used; a diverging profile/setup `RUSTUP_HOME` is warned
+and reported (`store-mismatch`) in the note and `NANO_TOOLCHAIN_UNAVAILABLE`, as is a store the
+host cannot read (`store-unreadable`). `CARGO_HOME` is not locked (build-env redirects it);
+rustup's proxies resolve the toolchain through `RUSTUP_HOME`. The store must stay readable by
+the sandbox (nano-coder confines reads of credential dirs, not `~/.rustup`).
 `NANO_TOOLCHAIN_PROVISION=off` disables it. Tests: `toolchain-provision.test.mjs`.

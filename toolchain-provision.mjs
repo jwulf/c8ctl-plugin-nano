@@ -15,7 +15,8 @@
 
 import { lstatSync, openSync, readSync, fstatSync, closeSync, mkdirSync, rmdirSync, rmSync, renameSync, statSync, readFileSync, writeFileSync, constants as fsConstants } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { join } from 'node:path';
+import { join, isAbsolute, resolve as resolvePath } from 'node:path';
+import { accessSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 
 /** Accepts `1.x.y`, `1.x`, `stable`, `beta`, `nightly`, `nightly-YYYY-MM-DD` (and beta-date). */
@@ -356,9 +357,11 @@ export async function provisionPinnedToolchains(dir, { signal, providers = TOOLC
   return results;
 }
 
-/** Failed/invalid results → a human-readable note (null when all is fine). */
+const NOTE_STATUSES = new Set(['failed', 'invalid', 'store-mismatch', 'store-unreadable']);
+
+/** Failed/invalid/store-diverging results → a human-readable note (null when all is fine). */
 export function toolchainFailureNote(results) {
-  const bad = (results || []).filter((r) => r.status === 'failed' || r.status === 'invalid');
+  const bad = (results || []).filter((r) => NOTE_STATUSES.has(r.status));
   if (!bad.length) return null;
   return [
     '',
@@ -379,11 +382,61 @@ export function withToolchainNote(envelope, results) {
 
 /** Env exposed to the harness: NANO_TOOLCHAIN_UNAVAILABLE lists the failed labels. */
 export function toolchainEnv(results) {
-  const bad = (results || []).filter((r) => r.status === 'failed' || r.status === 'invalid');
+  const bad = (results || []).filter((r) => NOTE_STATUSES.has(r.status));
   return bad.length ? { NANO_TOOLCHAIN_UNAVAILABLE: bad.map((r) => `${r.label}: ${r.error}`).join('; ') } : {};
 }
 
 /** Off switch: NANO_TOOLCHAIN_PROVISION=off. */
 export function toolchainProvisionEnabled(env = process.env) {
   return String(env.NANO_TOOLCHAIN_PROVISION ?? '').toLowerCase() !== 'off';
+}
+
+/**
+ * Resolve the rustup store the worker provisioned into: `rustup show home`, run with the
+ * worker's own (host) env, never job/profile/setup env. Returns an absolute path or null.
+ */
+export async function resolveRustupHome({ run = runCommand, signal, env = process.env } = {}) {
+  try {
+    const r = await run('rustup', ['show', 'home'], { env, signal, timeoutMs: 30_000 });
+    if (r.code !== 0) return null;
+    const lines = String(r.stdout || '').split('\n').map((l) => l.trim()).filter(Boolean);
+    if (lines.length !== 1 || !isAbsolute(lines[0]) || /[\0\r]/.test(lines[0])) return null;
+    return lines[0];
+  } catch { return null; }
+}
+
+/**
+ * Pin the sandboxed harness to the store provisioning used (issue #504 follow-up).
+ * After a rust pin is present/installed, RUSTUP_HOME goes into the job's lockedEnv so a
+ * profile/setup env can't point the agent at a different store. A diverging
+ * profile/setup RUSTUP_HOME is reported (a 'store-mismatch' result → warning, prompt note,
+ * NANO_TOOLCHAIN_UNAVAILABLE); an unreadable store is reported as 'store-unreadable'.
+ * Returns { lockedEnv, results } — `results` are extra entries to merge for the note/env.
+ * No pin, a failed pin, or provisioning off → { lockedEnv: {}, results: [] }.
+ */
+export async function toolchainStoreLock(results, { profileEnv = {}, setupEnv = {}, run = runCommand, signal, env = process.env, logger = console, canRead = defaultCanRead } = {}) {
+  const rust = (results || []).find((r) => r.provider === 'rust' && (r.status === 'present' || r.status === 'installed'));
+  if (!rust) return { lockedEnv: {}, results: [] };
+  const home = await resolveRustupHome({ run, signal, env });
+  if (!home) {
+    logger.warn?.('[toolchain] could not resolve the rustup store (`rustup show home`); RUSTUP_HOME not pinned');
+    return { lockedEnv: {}, results: [] };
+  }
+  const extra = [];
+  if (!canRead(home)) {
+    extra.push({ provider: 'rust', file: rust.file, label: rust.label, status: 'store-unreadable', error: `rustup store ${home} is not readable` });
+  }
+  const norm = (v) => (typeof v === 'string' && v.trim() ? resolvePath(v.trim()) : null);
+  for (const [src, e] of [['profile', profileEnv], ['setup', setupEnv]]) {
+    const v = norm(e?.RUSTUP_HOME);
+    if (v && v !== resolvePath(home)) {
+      extra.push({ provider: 'rust', file: rust.file, label: rust.label, status: 'store-mismatch', error: `${src} env RUSTUP_HOME=${v} differs from the provisioning store ${home}; overridden to ${home}` });
+    }
+  }
+  for (const r of extra) logger.warn?.(`[toolchain] ${r.label} (${r.file}): ${r.status} — ${r.error}`);
+  return { lockedEnv: { RUSTUP_HOME: home }, results: extra };
+}
+
+function defaultCanRead(p) {
+  try { accessSync(p, fsConstants.R_OK | fsConstants.X_OK); return true; } catch { return false; }
 }

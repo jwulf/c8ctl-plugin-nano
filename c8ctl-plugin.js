@@ -101,7 +101,7 @@ import { resolveEffectiveEnvelope } from './agent-resume.mjs';
 import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript, brokerCredentialScope, brokerCredentialConfig, brokerCredentialHelperScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
-import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs'; import { provisionPinnedToolchains, withToolchainNote, toolchainEnv, toolchainProvisionEnabled } from './toolchain-provision.mjs';
+import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs'; import { provisionPinnedToolchains, withToolchainNote, toolchainEnv, toolchainProvisionEnabled, toolchainStoreLock } from './toolchain-provision.mjs';
 import { checkpointConfig, checkpointEligibility, checkpointRef, recoveredCheckpointRef, predecessorCheckpointRef, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, createGitRunner, fetchCheckpoint, restoreCheckpoint, createWorkspaceCheckpoint, createCheckpointer, deleteCheckpointRef, withCheckpointNote, sanitizeBranchSegment } from './agent-checkpoint.mjs';
 
 // Shared leaves moved out of this file (see AGENTS.md, "Module layout"). The entry keeps
@@ -14427,7 +14427,7 @@ async function workAgent(req, flags, ctx) {
         let jobTmpPath = null;
         let jobTmpAlias = null;
         let jobBuildDir = null; // #413: class-1 per-run build output
-        let jobBuildEnv = {}, jobToolchainEnv = {};
+        let jobBuildEnv = {}, jobToolchainEnv = {}, jobToolchainLockedEnv = {};
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
@@ -14610,7 +14610,7 @@ async function workAgent(req, flags, ctx) {
               }
             }
             // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
-            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
+            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
             if (buildEnvConf.enabled) {
               const bdir = jobBuildDirFor({ cwd, resultDir });
               if (bdir) {
@@ -14688,7 +14688,7 @@ async function workAgent(req, flags, ctx) {
             fenceEnv,
             tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
-            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv, ...ghBrokerEnv },
+            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is
             // on (not only when this job's broker started), and values are matched too.
             ...(() => {

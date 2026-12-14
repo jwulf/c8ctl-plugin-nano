@@ -7952,6 +7952,10 @@ function reapAgentRunDirs({ maxAgeMs = 0, liveRunDirs = new Set() } = {}) {
 const WORKER_NS_PREFIX = 'worker-';
 const OWNER_RECORD = 'owner.json';
 const RECLAIM_LOCK = '.reclaiming';
+// #482: durable recovery deadline. Written (mtime = now) when a run dir is preserved
+// for stranded-commit recovery; the orphan reclaimer retains the namespace until
+// this marker is older than minAgeMs, independent of the stable name-encoded age.
+export const RECOVERY_HOLD = '.recovery-hold';
 const LIVE_MARKER_DIR = 'live';
 
 // A fresh, unique-per-process incarnation id. NOT the reusable configured worker
@@ -8164,13 +8168,13 @@ export function ownerlessNamespaceLiveness(parsed, { isAlive = isPidAlive, start
 // Issue #482: remove a reclaimed namespace children-first, then owner.json, then
 // the dir itself, so a partial failure leaves a namespace that still carries its
 // owner record (and is therefore reclaimable on the next sweep).
-function removeNamespaceOwnerLast(nsDir, { root } = {}) {
+function removeNamespaceOwnerLast(nsDir, { root, removeTree = forceRemoveTree } = {}) {
   let names = [];
   try { names = readdirSync(nsDir); } catch (err) { if (err?.code !== 'ENOENT') throw err; return; }
   let firstErr = null;
   for (const n of names) {
     if (n === OWNER_RECORD || n === RECLAIM_LOCK) continue;
-    try { forceRemoveTree(join(nsDir, n), { root }); } catch (err) { firstErr = firstErr || err; }
+    try { removeTree(join(nsDir, n), { root }); } catch (err) { firstErr = firstErr || err; }
   }
   if (firstErr) throw firstErr;
   rmSync(join(nsDir, OWNER_RECORD), { force: true });
@@ -8306,6 +8310,7 @@ function reclaimOrphanNamespaces({
   harnessAlive = isPidAlive,
   harnessStartToken = pidStartToken,
   ownerlessLiveness = ownerlessNamespaceLiveness,
+  removeTree = forceRemoveTree,
   logger,
 } = {}) {
   const reclaimed = [];
@@ -8337,6 +8342,11 @@ function reclaimOrphanNamespaces({
     const parsedAge = parseNamespaceName(name);
     const bornMs = parsedAge ? Math.min(parsedAge.createdMs, st.mtimeMs) : st.mtimeMs;
     if (minAgeMs > 0 && now - bornMs < minAgeMs) { note(name, 'younger than min reclaim age', null); continue; }
+    if (minAgeMs > 0) {
+      let hold = null;
+      try { hold = lstatSync(join(nsDir, RECOVERY_HOLD)); } catch { /* no hold */ }
+      if (hold && now - hold.mtimeMs < minAgeMs) { note(name, 'stranded-commit recovery hold still active', null); continue; }
+    }
     // Containment: the resolved namespace must sit directly under the resolved root.
     let nsReal;
     try { nsReal = realpathSync(nsDir); } catch (err) { note(name, `could not resolve real path (${err.code || err.message}) — retained`, null); continue; }
@@ -8360,7 +8370,7 @@ function reclaimOrphanNamespaces({
         let r2;
         try { r2 = realpathSync(nsDir); } catch (err) { note(name, `could not resolve real path under lock (${err.code || err.message}) — retained`, pseudo); continue; }
         if (dirname(r2) !== rootReal) { note(name, 'path escaped runs root under lock', pseudo); continue; }
-        try { removeNamespaceOwnerLast(nsDir, { root: nsDir }); } catch (err) {
+        try { removeNamespaceOwnerLast(nsDir, { root: nsDir, removeTree }); } catch (err) {
           note(name, `removal failed (${err?.code || err?.message || err}) — will retry next sweep`, pseudo);
           if (logger) logger.warn?.(`[reclaim] could not fully remove ${nsDir}: ${err?.code || ''} ${err?.message || err}`);
           continue;
@@ -8388,7 +8398,7 @@ function reclaimOrphanNamespaces({
       let real2;
       try { real2 = realpathSync(nsDir); } catch (err) { note(name, `could not resolve real path under lock (${err.code || err.message}) — retained`, owner2); continue; }
       if (dirname(real2) !== rootReal) { note(name, 'path escaped runs root under lock', owner2); continue; }
-      try { removeNamespaceOwnerLast(nsDir, { root: nsDir }); } catch (err) {
+      try { removeNamespaceOwnerLast(nsDir, { root: nsDir, removeTree }); } catch (err) {
         note(name, `removal failed (${err?.code || err?.message || err}) — will retry next sweep`, owner2);
         if (logger) logger.warn?.(`[reclaim] could not fully remove ${nsDir}: ${err?.code || ''} ${err?.message || err}`);
         continue;
@@ -14561,7 +14571,7 @@ async function workAgent(req, flags, ctx) {
             // already-aged namespace as old and delete it WHOLE — taking the just-preserved
             // recovery workspace with it (thread 9056). Best-effort — a failed touch
             // must never mask the recovery log below.
-            try { const t = new Date(); utimesSync(runDir, t, t); if (workerNsDir) utimesSync(workerNsDir, t, t); } catch { /* best effort */ }
+            try { const t = new Date(); utimesSync(runDir, t, t); if (workerNsDir) { utimesSync(workerNsDir, t, t); writeFileSync(join(workerNsDir, RECOVERY_HOLD), t.toISOString()); } } catch { /* best effort */ }
             // Label the stranded location accurately: an `offBranch` mismatch means
             // HEAD is BACK on the work branch but commits were left on ANOTHER local
             // branch, so "HEAD left the work branch" would be wrong for it; a moved

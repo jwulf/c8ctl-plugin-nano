@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   forceRemoveTree, assertNoSymlinkAncestors, parsePsEtime, goModCacheRwEnv, parseNamespaceName, ownerlessNamespaceLiveness,
-  reclaimOrphanNamespaces, reapOwnedNamespace, allocateWorkerNamespace, writeJobMarker, namespaceHasLiveHarness,
+  reclaimOrphanNamespaces, reapOwnedNamespace, allocateWorkerNamespace, writeJobMarker, RECOVERY_HOLD, namespaceHasLiveHarness,
 } from './c8ctl-plugin.js';
 
 const HOUR = 3_600_000;
@@ -82,25 +82,42 @@ test('orphan reclamation removes a dead namespace with a read-only tree, owner.j
   } finally { cleanup(); }
 });
 
-test('a namespace whose reclamation fails part-way keeps owner.json and is reclaimed next sweep', { skip: isRoot && 'root bypasses permissions' }, () => {
+test('a namespace whose reclamation fails part-way keeps owner.json and is reclaimed next sweep', () => {
   const { root, cleanup } = freshRoot();
   try {
     const { nsDir } = allocateWorkerNamespace({ incarnation: '999-a-c', pid: 999999, root });
-    const run = join(nsDir, 'run-a');
-    mkdirSync(join(run, 'sub'), { recursive: true });
-    writeFileSync(join(run, 'sub', 'f'), 'x');
+    for (const c of ['run-a', 'run-b', 'res-c']) { mkdirSync(join(nsDir, c, 'sub'), { recursive: true }); writeFileSync(join(nsDir, c, 'sub', 'f'), 'x'); }
     age(nsDir, 2 * HOUR);
-    // First sweep: the namespace dir itself is read-only so children can't be unlinked
-    // and chmod of the namespace is outside the per-child root.
-    chmodSync(nsDir, 0o555);
-    const r1 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, now: Date.now(), liveness: () => 'dead', harnessAlive: () => false });
+    // Inject a fault on the SECOND child removal so at least one child is really deleted first.
+    let calls = 0;
+    const faulty = (p, o) => { calls++; if (calls === 2) { const e = new Error('injected'); e.code = 'EACCES'; throw e; } return forceRemoveTree(p, o); };
+    const r1 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false, removeTree: faulty });
     assert.equal(r1.reclaimed.length, 0);
+    const left = ['run-a', 'run-b', 'res-c'].filter((c) => existsSync(join(nsDir, c)));
+    assert.ok(left.length >= 1 && left.length < 3, 'partial removal happened');
     assert.equal(existsSync(join(nsDir, 'owner.json')), true, 'owner.json must survive a partial failure');
-    chmodSync(nsDir, 0o755); age(nsDir, 2 * HOUR);
-    const r2 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, now: Date.now(), liveness: () => 'dead', harnessAlive: () => false });
+    const r2 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false });
     assert.equal(r2.reclaimed.length, 1);
     assert.equal(existsSync(nsDir), false);
-  } finally { try { chmodSync(join(root), 0o755); } catch { /* */ } cleanup(); }
+  } finally { cleanup(); }
+});
+
+test('a fresh stranded-commit recovery hold retains an old production-named namespace; an expired one does not', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const created = Date.now() - 5 * HOUR;
+    const name = `worker-999999-${created.toString(36)}-abcdef012345`;
+    const nsDir = join(root, name);
+    mkdirSync(join(nsDir, 'run-x'), { recursive: true });
+    writeFileSync(join(nsDir, 'owner.json'), JSON.stringify({ incarnation: name.slice(7), pid: 999999 }));
+    writeFileSync(join(nsDir, RECOVERY_HOLD), 'x');
+    const opts = { root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false };
+    assert.equal(reclaimOrphanNamespaces(opts).reclaimed.length, 0);
+    assert.equal(existsSync(join(nsDir, 'run-x')), true);
+    age(join(nsDir, RECOVERY_HOLD), 2 * HOUR);
+    assert.equal(reclaimOrphanNamespaces(opts).reclaimed.length, 1);
+    assert.equal(existsSync(nsDir), false);
+  } finally { cleanup(); }
 });
 
 test('an ownerless namespace of a dead pid is reclaimed (with its read-only tree)', () => {

@@ -102,9 +102,9 @@ const DENY = [
   [['api', 'repos/acme/app/issues/1/comments', '-F', 'body=@/etc/passwd'], /@file/],
   [['api', 'repos/acme/app/issues/1/comments', '-iFbody=@/etc/passwd'], /@file/],
   [['api', 'repos/acme/app/issues/1/comments', '--input', '/etc/passwd'], /host path/],
-  [['secret', 'set', '-f', '/etc/passwd'], /host path/],
+  [['secret', 'set', '-f', '/etc/passwd'], /operator must do this/],
   [['gist', 'create', '/etc/passwd'], /stdin/],
-  [['ssh-key', 'add', '/home/x/.ssh/id.pub'], /stdin/],
+  [['ssh-key', 'add', '/home/x/.ssh/id.pub'], /operator must do this/],
   [['issue', 'create', '--attach', 'x.png'], /attachments/],
   [['issue', 'view', '1', '--web'], /browser/],
   [['pr', 'create', '-e'], /editor/],
@@ -208,6 +208,13 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     assert.ok(outBytes.includes(Buffer.from(`argv:issue comment 1 --body ${uni}`, 'utf8')), outBytes.toString('utf8'));
     assert.ok(outBytes.includes(Buffer.from(uni, 'utf8')));
     assert.ok(!outBytes.toString('utf8').includes('\uFFFD'));
+
+    // PR 519: a denied GraphQL mutation piped on stdin is refused through the real (base64) transport.
+    const gq = await run(['api', 'graphql', '--input', '-'], '{"query":"mutation { addDeployKey(input:{}) { x } }"}');
+    assert.notEqual(gq.status, 0);
+    assert.match(gq.stderr, /addDeployKey/);
+    const gq2 = await run(['api', 'graphql', '-F', 'query=@-'], 'mutation { addDeployKey(input:{}) { x } }');
+    assert.notEqual(gq2.status, 0);
 
     const fail = await run(['issue', 'view', 'boom']);
     assert.equal(fail.status, 3);
@@ -522,7 +529,7 @@ test('round-4 review: nested groups through their leaf, deploy-key host files, s
   assert.equal(evaluateGhPolicy(['issue', 'create', '-t', 'Docs', '-b', '--help=false'], null, {}).allow, true);
   assert.deepEqual(evaluateGhPolicy(['repo', 'autolink', 'ls', '--help'], null, {}).argv, ['repo', 'autolink', 'list', '--help']);
   assert.equal(evaluateGhPolicy(['repo', 'autolink', 'list', '-R', 'acme/app'], null, {}).allow, true);
-  assert.equal(evaluateGhPolicy(['repo', 'deploy-key', 'add', '-', '-t', 'k'], null, {}).allow, true);
+  assert.equal(evaluateGhPolicy(['repo', 'deploy-key', 'add', '-', '-t', 'k'], null, {}).allow, false); // #510
   assert.equal(evaluateGhPolicy(['repo', 'view', 'acme/app'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['repo', 'view', 'github.com/acme/app'], null, {}).allow, true);
   assert.equal(evaluateGhPolicy(['pr', 'view', 'feat/a/b'], null, {}).allow, true);
@@ -767,7 +774,7 @@ test('#451 r4: value flags, gist hosts, sandbox file flags, auth status, -R befo
   const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app' });
   const ok = (a) => { const d = evaluateGhPolicy(a, scope, {}); assert.equal(d.allow, true, `${a.join(' ')}: ${d.reason}`); };
   ok(['repo', 'edit', 'acme/app', '--default-branch', 'feature/a/b']);
-  for (const a of [['secret', 'list', '-e', 'production'], ['secret', 'delete', 'X', '-e', 'prod'], ['variable', 'list', '-e', 'prod'], ['variable', 'get', 'X', '-e', 'prod'], ['variable', 'delete', 'X', '--env', 'prod']]) ok(a);
+  for (const a of [['secret', 'list', '-e', 'production'], ['variable', 'list', '-e', 'prod'], ['variable', 'get', 'X', '-e', 'prod']]) ok(a);
   assert.equal(evaluateGhPolicy(['secret', 'list', '-e'], scope, {}).allow, false);
   ok(['gist', 'view', 'https://gist.github.com/octo/abc123']);
   assert.equal(evaluateGhPolicy(['gist', 'view', 'https://gist.ghe.corp/octo/abc'], scope, {}).allow, false);
@@ -776,7 +783,7 @@ test('#451 r4: value flags, gist hosts, sandbox file flags, auth status, -R befo
   assert.deepEqual(shimPrepare(['release', 'create', 'v1', '-F', 'notes.md'], io), { argv: ['release', 'create', 'v1', '-F', '-'], file: 'notes.md', stdin: false, filter: null });
   assert.equal(shimPrepare(['secret', 'set', '-f', 'vars.env'], io).file, 'vars.env');
   assert.deepEqual(shimPrepare(['variable', 'set', '--env-file', 'vars.env'], io).argv, ['variable', 'set', '--env-file', '-']);
-  ok(['variable', 'set', '--env-file', '-']);
+  assert.equal(evaluateGhPolicy(['variable', 'set', '--env-file', '-'], null, {}).allow, false); // #510
   assert.equal(shimPrepare(['auth', 'status'], io).local, undefined);
   assert.equal(shimPrepare(['auth', 'login'], io).local.code, 1);
   const c = shimPrepare(['pr', '-R', 'acme/app', 'comment', '1', '--body-file', '-'], io);
@@ -828,4 +835,83 @@ test('#477 isPrCreateDecision matches only the resolved pr create path', () => {
   assert.equal(_isPrCreate(d(['pr', 'create', '-t', 'T', '-b', 'B', '--', '--dry-run'])), true);
   // The executed argv carries the broker-inferred head (recorded for recovery).
   assert.deepEqual(d(['pr', 'create', '-t', 'T', '-b', 'B']).argv.slice(-2), ['--head', 'b']);
+});
+
+// ── issue #510: lasting credentials / secrets ──
+import { evaluateGhPolicy as _ev510, normalizeApiPath } from './gh-broker.mjs';
+test('#510: gh commands that create lasting credentials or set secrets are denied', () => {
+  const denied = [
+    ['ssh-key', 'add', '-'], ['gpg-key', 'add', '-'], ['repo', 'deploy-key', 'add', '-'], ['ssh-key', 'delete', '1'],
+    ['secret', 'set', 'X', '-b', 'v'], ['secret', 'delete', 'X'], ['variable', 'set', 'X', '-b', 'v'], ['variable', 'delete', 'X'],
+    ['auth', 'refresh'], ['auth', 'login'], ['auth', 'setup-git'], ['codespace', 'list'],
+    ['api', '-X', 'POST', 'user/keys', '-f', 'key=k'], ['api', 'user/keys', '-f', 'key=k'],
+    ['api', '/user/gpg_keys', '--input', '-'], ['api', '-XPOST', 'repos/a/b/keys/'], ['api', '--method', 'post', '/repos/a/b/keys'],
+    ['api', '--method=Put', 'repos/a/b/actions/secrets/X'], ['api', '-X', 'PUT', 'orgs/o/actions/secrets/X'],
+    ['api', '-X', 'POST', 'repos/a/b/actions/variables'], ['api', '-X', 'POST', 'repos/a/b/hooks'], ['api', '-X', 'PATCH', 'orgs/o/hooks/1'],
+    ['api', '-X', 'PUT', 'user/starred/a/b'], ['api', '-X', 'POST', 'authorizations'], ['api', '-X', 'DELETE', 'applications/1/grant'],
+    ['api', '-X', 'PUT', 'repos/a/b/collaborators/evil'], ['api', '-X', 'POST', 'REPOS/A/B/KEYS'],
+    ['api', '-X', 'POST', 'repos%2Fa%2Fb%2Fkeys'], ['api', '-X', 'POST', 'repos/a/b/keys?per_page=1'], ['api', '-X', 'POST', '//repos//a/b/./keys'],
+    ['api', '-X', 'POST', 'https://api.github.com/repos/a/b/keys'], ['api', '-X', 'POST', 'repos/{owner}/{repo}/keys'],
+    ['api', '-X', 'POST', 'repos/a/b/issues/../keys'], ['api', '-X', 'PUT', 'repos/a/b/environments/prod/secrets/X'],
+    ['api', 'graphql', '-f', 'query=mutation { addDeployKey(input:{}) { clientMutationId } }'],
+    ['api', 'graphql', '-f', 'query=mutation{createIpAllowListEntry(input:{}){clientMutationId}}'],
+    ['api', 'graphql', '-F', 'query=mutation { ADDDEPLOYKEY(input:{}) { x } }'],
+  ];
+  for (const argv of denied) {
+    const d = _ev510(argv, {}, {});
+    assert.equal(d.allow, false, `expected deny: gh ${argv.join(' ')}`);
+  }
+  assert.match(_ev510(['ssh-key', 'add', '-'], {}, {}).reason, /operator must do this/);
+  assert.match(_ev510(['api', '-X', 'POST', 'user/keys'], {}, {}).reason, /operator must do this/);
+  // GraphQL body on stdin (`--input -`).
+  assert.equal(_ev510(['api', 'graphql', '--input', '-'], {}, { stdin: '{"query":"mutation { addDeployKey(input:{}) { x } }"}' }).allow, false);
+});
+
+test('#510: reads and normal job writes still pass', () => {
+  const allowed = [
+    ['ssh-key', 'list'], ['gpg-key', 'list'], ['repo', 'deploy-key', 'list'], ['secret', 'list'], ['variable', 'list'], ['variable', 'get', 'X'],
+    ['api', 'repos/a/b/collaborators'], ['api', 'repos/a/b/collaborators/u/permission'], ['api', '-X', 'GET', 'repos/a/b/keys'],
+    ['api', 'user'], ['api', 'user/keys'], ['api', 'repos/a/b/hooks'], ['api', '--method', 'get', 'repos/a/b/actions/secrets'],
+    ['api', '-X', 'POST', 'repos/a/b/issues/1/comments', '-f', 'body=x'], ['api', '-X', 'POST', 'repos/a/b/pulls/1/reviews', '-f', 'event=COMMENT'],
+    ['api', 'graphql', '-f', 'query=mutation { addPullRequestReviewThreadReply(input:{}) { clientMutationId } }'],
+    ['api', 'graphql', '-f', 'query={ viewer { login } }'],
+    ['pr', 'create', '--title', 't', '--body', 'b'], ['issue', 'comment', '1', '-b', 'x'],
+  ];
+  for (const argv of allowed) assert.equal(_ev510(argv, {}, {}).allow, true, `expected allow: gh ${argv.join(' ')}`);
+});
+
+test('#510: normalizeApiPath', () => {
+  assert.equal(normalizeApiPath('/repos/A/b/keys/?per_page=5'), 'repos/a/b/keys');
+  assert.equal(normalizeApiPath('repos%252Fa%2Fb%2Fkeys'), 'repos/a/b/keys');
+  assert.equal(normalizeApiPath('https://api.github.com/user/keys#x'), 'user/keys');
+});
+
+// ── PR 519 review: decoded stdin, escaped JSON, {branch} substitution, literal-only mentions ──
+import { decodeStdin as _decodeStdin } from './gh-broker.mjs';
+test('#510: GraphQL policy inspects the executed document, not encodings or literals', () => {
+  const ev = (argv, stdin, extra = {}) => _ev510(argv, {}, { stdin, ...extra });
+  // JSON \u escapes decode to the forbidden name.
+  assert.equal(ev(['api', 'graphql', '--input', '-'], '{"query":"mutation { \\u0061ddDeployKey(input:{}) { x } }"}').allow, false);
+  // Raw document on stdin via -F query=@-.
+  assert.equal(ev(['api', 'graphql', '-F', 'query=@-'], 'mutation { addDeployKey(input:{}) { x } }').allow, false);
+  // Unparseable --input falls back to the raw text (fail closed).
+  assert.equal(ev(['api', 'graphql', '--input', '-'], 'mutation { addDeployKey }').allow, false);
+  // Aliased mutation field.
+  assert.equal(ev(['api', 'graphql', '-f', 'query=mutation { k: addDeployKey(input:{}) { x } }']).allow, false);
+  // Mentions only in variables, string literals, or comments are allowed.
+  assert.equal(ev(['api', 'graphql', '-f', 'query=mutation($b:String!){ addComment(input:{subjectId:"x",body:$b}){clientMutationId} }', '-f', 'body=Please block addDeployKey']).allow, true);
+  assert.equal(ev(['api', 'graphql', '-f', 'query=mutation { addComment(input:{subjectId:"x",body:"no addDeployKey here"}){clientMutationId} }']).allow, true);
+  assert.equal(ev(['api', 'graphql', '-f', 'query={ viewer { login } } # addDeployKey']).allow, true);
+  assert.equal(ev(['api', 'graphql', '-f', 'query={ search(query:"addDeployKey", type:ISSUE, first:1){ issueCount } }']).allow, true);
+  assert.equal(ev(['api', 'graphql', '--input', '-'], '{"query":"mutation($b:String!){ addComment(input:{subjectId:\\"x\\",body:$b}){clientMutationId} }","variables":{"b":"addDeployKey"}}').allow, true);
+});
+
+test('#510: endpoint policy checks the {branch}-substituted path that executes', () => {
+  assert.equal(_ev510(['api', 'repos/a/b/{branch}', '-X', 'POST', '-f', 'key=k'], {}, { cwdBranch: 'keys' }).allow, false);
+  assert.equal(_ev510(['api', 'repos/a/b/branches/{branch}'], {}, { cwdBranch: 'keys' }).allow, true);
+});
+
+test('#510: broker decodes base64 stdin before policy', () => {
+  assert.equal(_decodeStdin(Buffer.from('mutation { addDeployKey }').toString('base64')), 'mutation { addDeployKey }');
+  assert.equal(_decodeStdin(undefined), undefined);
 });

@@ -4,6 +4,7 @@
 // shim stands in for the CLI: for `nano supervisor __daemon` it runs the real
 // exported daemon; for `nano work <profile>` it is an idle worker stand-in
 // (so no createClient/broker is needed).
+import { supervisorSource } from './test-support/supervisor-source.mjs';
 import './test-support/hermetic-service.mjs'; // issue #325: no real LaunchAgents/units
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -1899,7 +1900,7 @@ test('#309 review: stateFromStatus carries the upgrade block so a stop client se
 
 test('#322 review: every daemon drain SIGUSR2 delivery goes through the per-pid dedup helper', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   const start = src.indexOf('async function runSupervisorDaemon(');
   assert.ok(start > 0);
   const body = src.slice(start);
@@ -2009,7 +2010,7 @@ test('supervisor upgrade: a successor that times out quiescing leaves the predec
 
 test('#338 review: socket reclaim only on definitive death and revalidates after the close wait', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   const body = src.slice(src.indexOf('async function runSupervisorDaemon('));
   const probe = body.slice(body.indexOf('const probeSocketAlive'), body.indexOf('const checkSocketOwnership'));
   // Only ENOENT/ECONNREFUSED map to 'dead'; other errors and timeouts are 'unknown'.
@@ -2026,7 +2027,7 @@ test('#338 review: socket reclaim only on definitive death and revalidates after
 
 test('#338 review: orphaned handle is never closed under a replacement listener bound during the probe', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   const body = src.slice(src.indexOf('async function runSupervisorDaemon('));
   const relisten = body.slice(body.indexOf('const relistenControlSocket'), body.indexOf('const probeSocketAlive'));
   const guard = relisten.indexOf('!closeIsSafe(expected)');
@@ -2037,7 +2038,7 @@ test('#338 review: orphaned handle is never closed under a replacement listener 
   assert.doesNotMatch(safe, /await/, 'guard is synchronous (same tick as close)');
   assert.match(body, /relistenControlSocket\('socket ownership check', st\)/);
   // The daemon doc block stays attached to runSupervisorDaemon.
-  assert.match(src, /untouched\.\n \*\/\nasync function runSupervisorDaemon\(/);
+  assert.match(src, /untouched\.\n \*\/\n(?:export )?async function runSupervisorDaemon\(/);
 });
 
 test('#338 review: a live listener bound while the dead-probe is pending is never unlinked', async (t) => {
@@ -2266,7 +2267,7 @@ test('#367: handoverExitCode is the dedicated status only under the service anch
 });
 
 test('#367: a successor stopped mid-handoff releases its predecessor instead of letting it roll back and respawn', async () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = supervisorSource();
   const body = src.slice(src.indexOf('async function runSupervisorDaemon('));
   const shutdown = body.slice(body.indexOf('const shutdown = async'), body.indexOf('const quiesceForUpgrade'));
   // After stopping the fleet and cleaning up, the successor SIGUSR1s a live predecessor.

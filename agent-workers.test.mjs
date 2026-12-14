@@ -5,6 +5,7 @@ import './test-support/hermetic-service.mjs'; // issue #325: no real LaunchAgent
 import './test-support/hermetic-state-home.mjs'; // issue #499: no real config.json
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { workSource } from './test-support/work-source.mjs';
 import { spawn, spawnSync } from 'node:child_process';
 
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, utimesSync, readdirSync, readFileSync } from 'node:fs';
@@ -2337,7 +2338,7 @@ test('provisionRepo bounds ALL provisioning git calls by ONE cumulative deadline
 // injection-safety on ls-remote. Guard: NO `ls-remote` invocation in the source may
 // carry `--end-of-options` (while `fetch`/`rev-list` still may).
 test('no git ls-remote invocation carries --end-of-options (Copilot advisory: ls-remote rejects --end-of-options on git <2.24)', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   // Match a `ls-remote` call and everything up to the closing `]` of its arg array.
   const re = /'ls-remote'[\s\S]*?\]/g;
   let m;

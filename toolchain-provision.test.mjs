@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   parseRustToolchain, validRustChannel, provisionPinnedToolchains, withHostLock,
-  toolchainFailureNote, withToolchainNote, toolchainEnv, toolchainProvisionEnabled,
+  toolchainFailureNote, withToolchainNote, toolchainEnv, toolchainProvisionEnabled, TOOLCHAIN_PROVIDERS, readPinFile, runCommand,
 } from './toolchain-provision.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'tcp-'));
@@ -97,4 +97,44 @@ test('host lock serialises concurrent holders and is released', async () => {
 test('NANO_TOOLCHAIN_PROVISION=off disables it', () => {
   assert.equal(toolchainProvisionEnabled({ NANO_TOOLCHAIN_PROVISION: 'off' }), false);
   assert.equal(toolchainProvisionEnabled({}), true);
+});
+
+// Review round 1 (PR 514): legacy trailing args, rustup precedence, safe reads, cancellation.
+test('legacy pin with trailing arguments is invalid', () => {
+  assert.match(parseRustToolchain('1.100.1 --force\n', { legacy: true }).error, /invalid toolchain channel/);
+  assert.equal(parseRustToolchain('1.100.1\n', { legacy: true }).channel, '1.100.1');
+});
+
+test('legacy rust-toolchain wins over rust-toolchain.toml (rustup precedence)', () => {
+  const d = mkdtempSync(join(tmpdir(), 'tc-prec-'));
+  writeFileSync(join(d, 'rust-toolchain'), '1.80.0\n');
+  writeFileSync(join(d, 'rust-toolchain.toml'), '[toolchain]\nchannel = "1.90.0"\n');
+  const r = TOOLCHAIN_PROVIDERS[0].detect(d);
+  assert.equal(r.file, 'rust-toolchain'); assert.equal(r.channel, '1.80.0');
+});
+
+test('pin symlinks, non-regular and oversized files are refused', () => {
+  const d = mkdtempSync(join(tmpdir(), 'tc-safe-'));
+  writeFileSync(join(d, 'secret'), 'ghp_SECRETVALUE\n');
+  symlinkSync(join(d, 'secret'), join(d, 'rust-toolchain'));
+  const r = TOOLCHAIN_PROVIDERS[0].detect(d);
+  assert.match(r.error, /symlink/); assert.ok(!JSON.stringify(r).includes('SECRET'));
+  assert.match(readPinFile(d).error, /not a regular file/);
+  const big = join(d, 'big'); writeFileSync(big, 'x'.repeat(70 * 1024));
+  assert.match(readPinFile(big).error, /larger than/);
+  assert.equal(readPinFile(join(d, 'nope')), null);
+});
+
+test('an aborted signal stops lock waits, installs and kills a running command', async () => {
+  const ac = new AbortController(); ac.abort();
+  await assert.rejects(withHostLock(join(tmpdir(), `tc-ab-${process.pid}`), async () => 1, { signal: ac.signal }), /aborted/);
+  const d = mkdtempSync(join(tmpdir(), 'tc-ab-'));
+  writeFileSync(join(d, 'rust-toolchain'), '1.80.0\n');
+  let installs = 0;
+  const res = await provisionPinnedToolchains(d, { signal: ac.signal, providers: [{ ...TOOLCHAIN_PROVIDERS[0], installed: async () => false, install: async () => { installs++; return { code: 0 }; } }], logger: {} });
+  assert.equal(installs, 0); assert.equal(res.length, 0);
+  const ac2 = new AbortController();
+  const p = runCommand(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { signal: ac2.signal });
+  setTimeout(() => ac2.abort(), 50);
+  const r = await p; assert.equal(r.aborted, true);
 });

@@ -13,7 +13,7 @@
 // become a prompt note + env var so the agent tells the operator instead of
 // quietly building with `+stable`.
 
-import { existsSync, readFileSync, mkdirSync, rmdirSync, statSync } from 'node:fs';
+import { lstatSync, openSync, readSync, fstatSync, closeSync, mkdirSync, rmdirSync, statSync, constants as fsConstants } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -58,7 +58,8 @@ export function parseRustToolchain(text, { legacy = false } = {}) {
   let channel; let components = []; let targets = [];
   const trimmed = text.trim();
   if (legacy && !/^\s*\[/m.test(trimmed)) {
-    channel = trimmed.split(/\s+/)[0];
+    // Validate the WHOLE legacy value: `1.100.1 --force` is invalid, not `1.100.1`.
+    channel = trimmed;
   } else {
     const t = parseToolchainToml(text);
     if (t.path) return { error: 'toolchain.path pins a local toolchain; nothing to install' };
@@ -76,25 +77,50 @@ export function parseRustToolchain(text, { legacy = false } = {}) {
   return { channel, components: comps, targets: [...new Set(targets)] };
 }
 
-/** Run a command; resolves { code, stdout, stderr } (code -1 on spawn error). */
+/** Run a command; resolves { code, stdout, stderr } (code -1 on spawn error). An abort kills the child and resolves only once it has exited. */
 export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, signal } = {}) {
   return new Promise((resolve) => {
     let stdout = ''; let stderr = ''; let done = false;
+    if (signal?.aborted) { resolve({ code: -1, stdout, stderr: 'aborted', aborted: true }); return; }
     let child;
-    try { child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'], signal }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
-    const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
+    try { child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
+    const kill = () => { try { child.kill('SIGKILL'); } catch { /* gone */ } };
+    const timer = setTimeout(kill, timeoutMs);
+    const onAbort = () => kill();
+    signal?.addEventListener?.('abort', onAbort, { once: true });
     child.stdout.on('data', (d) => { if (stdout.length < 65536) stdout += d; });
     child.stderr.on('data', (d) => { if (stderr.length < 65536) stderr += d; });
-    const finish = (r) => { if (done) return; done = true; clearTimeout(timer); resolve(r); };
-    child.on('error', (e) => finish({ code: -1, stdout, stderr: stderr || e?.message || String(e) }));
+    const finish = (r) => { if (done) return; done = true; clearTimeout(timer); signal?.removeEventListener?.('abort', onAbort); resolve(signal?.aborted ? { ...r, aborted: true } : r); };
+    // A spawn failure (no pid) never emits 'close'; a running child is drained via 'close'.
+    child.on('error', (e) => { if (child.pid === undefined) finish({ code: -1, stdout, stderr: stderr || e?.message || String(e) }); });
     child.on('close', (code) => finish({ code: code ?? -1, stdout, stderr }));
   });
 }
 
+const PIN_MAX_BYTES = 64 * 1024;
+
+/** Read a pin file safely: no symlinks, regular files only, bounded. Returns text, null (absent) or { error }. */
+export function readPinFile(p) {
+  let st;
+  try { st = lstatSync(p); } catch (e) { return e?.code === 'ENOENT' ? null : { error: 'unreadable pin file' }; }
+  if (st.isSymbolicLink()) return { error: 'pin file is a symlink; refusing to follow it' };
+  if (!st.isFile()) return { error: 'pin file is not a regular file' };
+  let fd;
+  try {
+    fd = openSync(p, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0));
+    if (!fstatSync(fd).isFile()) return { error: 'pin file is not a regular file' };
+    const buf = Buffer.alloc(PIN_MAX_BYTES + 1);
+    let n = 0;
+    for (;;) { const r = readSync(fd, buf, n, buf.length - n, null); if (r <= 0) break; n += r; if (n > PIN_MAX_BYTES) return { error: `pin file larger than ${PIN_MAX_BYTES} bytes` }; }
+    return buf.subarray(0, n).toString('utf8');
+  } catch { return { error: 'unreadable pin file' }; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* closed */ } }
+}
+
 /** Host-wide lock (mkdir is atomic); stale locks (older than staleMs) are broken. */
-export async function withHostLock(lockDir, fn, { timeoutMs = 15 * 60_000, staleMs = 30 * 60_000, pollMs = 250, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_000, staleMs = 30 * 60_000, pollMs = 250, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const start = now();
   for (;;) {
+    if (signal?.aborted) throw new Error('toolchain provisioning aborted');
     try { mkdirSync(lockDir, { recursive: false }); break; } catch (e) {
       if (e?.code === 'ENOENT') { mkdirSync(join(lockDir, '..'), { recursive: true }); continue; }
       if (e?.code !== 'EEXIST') throw e;
@@ -139,10 +165,11 @@ export const TOOLCHAIN_PROVIDERS = Object.freeze([
     name: 'rust',
     tool: 'rustup',
     detect(dir) {
-      for (const [file, legacy] of [['rust-toolchain.toml', false], ['rust-toolchain', true]]) {
-        const p = join(dir, file);
-        if (!existsSync(p)) continue;
-        let text; try { text = readFileSync(p, 'utf8'); } catch { return { file, error: 'unreadable pin file' }; }
+      // rustup precedence: the legacy `rust-toolchain` wins when both exist.
+      for (const [file, legacy] of [['rust-toolchain', true], ['rust-toolchain.toml', false]]) {
+        const text = readPinFile(join(dir, file));
+        if (text === null) continue;
+        if (typeof text !== 'string') return { file, ...text };
         return { file, ...parseRustToolchain(text, { legacy }) };
       }
       return null;
@@ -157,24 +184,27 @@ export const TOOLCHAIN_PROVIDERS = Object.freeze([
  * Detect and provision every pinned toolchain in `dir`. Never throws.
  * Returns [{ provider, file, label, status: 'present'|'installed'|'failed'|'invalid', error? }].
  */
-export async function provisionPinnedToolchains(dir, { providers = TOOLCHAIN_PROVIDERS, run = runCommand, lockDir, lock = withHostLock, logger = console } = {}) {
+export async function provisionPinnedToolchains(dir, { signal, providers = TOOLCHAIN_PROVIDERS, run = runCommand, lockDir, lock = withHostLock, logger = console } = {}) {
   const results = [];
   if (!dir) return results;
+  const runner = (cmd, args, opts = {}) => run(cmd, args, { ...opts, signal });
   for (const p of providers) {
+    if (signal?.aborted) break;
     let pin;
     try { pin = p.detect(dir); } catch (e) { pin = { error: e?.message || String(e) }; }
     if (!pin) continue;
     if (pin.error) { results.push({ provider: p.name, file: pin.file, label: p.name, status: 'invalid', error: pin.error }); continue; }
     const label = p.label(pin);
     try {
-      if (await p.installed(pin, run)) { results.push({ provider: p.name, file: pin.file, label, status: 'present' }); continue; }
+      if (await p.installed(pin, runner)) { results.push({ provider: p.name, file: pin.file, label, status: 'present' }); continue; }
       const work = async () => {
-        if (await p.installed(pin, run)) return { status: 'present' };
-        const r = await p.install(pin, run);
+        if (await p.installed(pin, runner)) return { status: 'present' };
+        if (signal?.aborted) return { status: 'failed', error: 'aborted' };
+        const r = await p.install(pin, runner);
         if (r.code !== 0) return { status: 'failed', error: (r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n').slice(-3).join(' ').slice(0, 300) };
         return { status: 'installed' };
       };
-      const r = lockDir ? await lock(join(lockDir, `${p.name}.lock`), work) : await work();
+      const r = lockDir ? await lock(join(lockDir, `${p.name}.lock`), work, { signal }) : await work();
       results.push({ provider: p.name, file: pin.file, label, ...r });
     } catch (e) {
       results.push({ provider: p.name, file: pin.file, label, status: 'failed', error: e?.message || String(e) });

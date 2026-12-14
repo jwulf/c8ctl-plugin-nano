@@ -14610,7 +14610,7 @@ async function workAgent(req, flags, ctx) {
               }
             }
             // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
-            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { lockDir: join(getStateHome(), 'toolchains'), logger }); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
+            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
             if (buildEnvConf.enabled) {
               const bdir = jobBuildDirFor({ cwd, resultDir });
               if (bdir) {

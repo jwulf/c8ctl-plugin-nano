@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -137,4 +137,48 @@ test('an aborted signal stops lock waits, installs and kills a running command',
   const p = runCommand(process.execPath, ['-e', 'setTimeout(()=>{},60000)'], { signal: ac2.signal });
   setTimeout(() => ac2.abort(), 50);
   const r = await p; assert.equal(r.aborted, true);
+});
+
+// Review round 2 (PR 514): strict arrays, quoted keys, owned stale-lock reclamation.
+test('non-string or malformed components/targets entries are rejected', () => {
+  for (const v of ['[123, "rust-src"]', '["rust-src", foo]', '["a" "b"]', '"rust-src"', '[true]']) {
+    assert.match(parseRustToolchain(`[toolchain]\nchannel = "stable"\ncomponents = ${v}\n`).error || '', /malformed|must be an array/, v);
+    assert.match(parseRustToolchain(`[toolchain]\nchannel = "stable"\ntargets = ${v}\n`).error || '', /malformed|must be an array/, v);
+  }
+  assert.deepEqual(parseRustToolchain('[toolchain]\nchannel = "stable"\ncomponents = ["rust-src",]\n').components, ['rust-src', 'clippy', 'rustfmt']);
+  assert.deepEqual(parseRustToolchain('[toolchain]\nchannel = "stable"\ncomponents = []\n').components, ['clippy', 'rustfmt']);
+});
+
+test('quoted TOML keys are recognised', () => {
+  const r = parseRustToolchain('[toolchain]\n"channel" = "1.80.0"\n"components" = ["rust-src"]\n\'targets\' = ["wasm32-unknown-unknown"]\n');
+  assert.equal(r.channel, '1.80.0');
+  assert.ok(r.components.includes('rust-src'));
+  assert.deepEqual(r.targets, ['wasm32-unknown-unknown']);
+});
+
+test('stale-lock reclaim never deletes a fresh lock acquired by another worker', async () => {
+  const lock = join(tmp(), 'rust.lock');
+  // Worker A holds a fresh lock; B sees an mtime that looks stale only in its stale-check, then re-checks under the mutex.
+  let inA = false; let releaseA;
+  const a = withHostLock(lock, async () => { inA = true; await new Promise((r) => { releaseA = r; }); });
+  while (!inA) await new Promise((r) => setTimeout(r, 2));
+  let calls = 0;
+  const fakeNow = () => (++calls === 2 ? Date.now() + 60 * 60_000 : Date.now()); // the first stale check looks stale, re-check does not
+  let bRan = false;
+  const b = withHostLock(lock, async () => { bRan = true; }, { now: fakeNow, pollMs: 5, timeoutMs: 60 * 60_000 });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(bRan, false, 'B must not take over a fresh lock');
+  assert.ok(existsSync(lock));
+  releaseA(); await a; await b;
+  assert.equal(bRan, true);
+  assert.ok(!existsSync(lock));
+});
+
+test('release does not remove a lock now owned by someone else', async () => {
+  const lock = join(tmp(), 'rust.lock');
+  await withHostLock(lock, async () => {
+    rmSync(lock, { recursive: true, force: true });
+    mkdirSync(lock); writeFileSync(join(lock, 'owner'), 'other');
+  });
+  assert.ok(existsSync(lock));
 });

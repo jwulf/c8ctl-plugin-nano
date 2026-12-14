@@ -13,7 +13,8 @@
 // become a prompt note + env var so the agent tells the operator instead of
 // quietly building with `+stable`.
 
-import { lstatSync, openSync, readSync, fstatSync, closeSync, mkdirSync, rmdirSync, statSync, constants as fsConstants } from 'node:fs';
+import { lstatSync, openSync, readSync, fstatSync, closeSync, mkdirSync, rmdirSync, rmSync, renameSync, statSync, readFileSync, writeFileSync, constants as fsConstants } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -24,26 +25,66 @@ const RUST_TARGET_RE = /^[a-z0-9][a-z0-9_.-]{0,99}$/;
 
 export function validRustChannel(ch) { return typeof ch === 'string' && RUST_CHANNEL_RE.test(ch); }
 
-/** Minimal TOML reader for the `[toolchain]` table: strings and string arrays only. */
+/** Parse a TOML string-array body strictly: only quoted strings, commas, whitespace. null = malformed. */
+function parseStringArray(val) {
+  const m = /^\[(.*)\]$/s.exec(val.trim());
+  if (!m) return null;
+  const out = [];
+  const re = /\s*(?:"([^"\\]*)"|'([^']*)')\s*(,|$)/y;
+  let body = m[1].trim();
+  if (!body) return out;
+  let pos = 0;
+  while (pos < body.length) {
+    re.lastIndex = pos;
+    const t = re.exec(body);
+    if (!t) return null;
+    out.push(t[1] ?? t[2]);
+    pos = re.lastIndex;
+    if (!t[3]) break;
+    if (/^\s*$/.test(body.slice(pos))) break; // trailing comma
+  }
+  return pos >= body.length || /^\s*$/.test(body.slice(pos)) ? out : null;
+}
+
+/** Strip a `#` comment that is not inside a quoted string. */
+function stripComment(line) {
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === q) q = null; } else if (c === '"' || c === "'") q = c; else if (c === '#') return line.slice(0, i);
+  }
+  return line;
+}
+
+/**
+ * Minimal TOML reader for the `[toolchain]` table: strings and string arrays only.
+ * Bare and quoted keys are recognised; a value of the wrong shape for a known key is an error
+ * (never silently dropped), so provisioning cannot report success for a pin rustup rejects.
+ */
 function parseToolchainToml(text) {
   const out = {};
   let section = '';
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
-    let line = lines[i].replace(/#.*$/, '').trim();
+    const line = stripComment(lines[i]).trim();
     if (!line) continue;
-    const sec = /^\[([^\]]+)\]$/.exec(line);
-    if (sec) { section = sec[1].trim(); continue; }
+    const sec = /^\[\s*(?:"([^"]+)"|'([^']+)'|([^\]\s]+))\s*\]$/.exec(line);
+    if (sec) { section = sec[1] ?? sec[2] ?? sec[3]; continue; }
     if (section !== 'toolchain') continue;
-    const kv = /^([A-Za-z_-]+)\s*=\s*(.*)$/.exec(line);
+    const kv = /^(?:"([^"]*)"|'([^']*)'|([A-Za-z0-9_-]+))\s*=\s*(.*)$/.exec(line);
     if (!kv) continue;
-    let val = kv[2];
+    const key = kv[1] ?? kv[2] ?? kv[3];
+    let val = kv[4];
+    const isList = key === 'components' || key === 'targets';
     if (val.startsWith('[')) {
-      while (!val.includes(']') && i + 1 < lines.length) val += ' ' + lines[++i].replace(/#.*$/, '').trim();
-      out[kv[1]] = [...val.matchAll(/["']([^"']*)["']/g)].map((m) => m[1]);
+      while (!val.includes(']') && i + 1 < lines.length) val += ' ' + stripComment(lines[++i]).trim();
+      const arr = parseStringArray(val);
+      if (isList && arr === null) return { error: `malformed ${key} array in pin file` };
+      if (arr !== null) out[key] = arr;
     } else {
-      const s = /^["']([^"']*)["']$/.exec(val);
-      if (s) out[kv[1]] = s[1];
+      const s = /^(?:"([^"\\]*)"|'([^']*)')$/.exec(val);
+      if (s) out[key] = s[1] ?? s[2];
+      else if (isList || key === 'channel' || key === 'path' || key === 'profile') return { error: `malformed ${key} value in pin file` };
     }
   }
   return out;
@@ -62,10 +103,13 @@ export function parseRustToolchain(text, { legacy = false } = {}) {
     channel = trimmed;
   } else {
     const t = parseToolchainToml(text);
+    if (t.error) return { error: t.error };
     if (t.path) return { error: 'toolchain.path pins a local toolchain; nothing to install' };
     channel = t.channel;
-    components = Array.isArray(t.components) ? t.components : [];
-    targets = Array.isArray(t.targets) ? t.targets : [];
+    if (t.components !== undefined && !Array.isArray(t.components)) return { error: 'components must be an array of strings' };
+    if (t.targets !== undefined && !Array.isArray(t.targets)) return { error: 'targets must be an array of strings' };
+    components = t.components || [];
+    targets = t.targets || [];
   }
   if (!channel) return { error: 'no toolchain channel in pin file' };
   if (!validRustChannel(channel)) return { error: `invalid toolchain channel ${JSON.stringify(String(channel).slice(0, 60))}` };
@@ -116,20 +160,55 @@ export function readPinFile(p) {
   } catch { return { error: 'unreadable pin file' }; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* closed */ } }
 }
 
-/** Host-wide lock (mkdir is atomic); stale locks (older than staleMs) are broken. */
+const LOCK_OWNER = 'owner';
+
+/** Reclaim a stale lock dir: rename it away atomically (only one reclaimer wins), then delete the tombstone. */
+function reclaimStale(lockDir, staleMs, now) {
+  // Serialise reclamation: re-check staleness under a short-lived reclaim mutex so a reclaimer
+  // that observed the OLD stale lock can never remove a FRESH lock another worker just acquired.
+  const mutex = `${lockDir}.reclaim`;
+  try { mkdirSync(mutex); } catch (e) {
+    if (e?.code !== 'EEXIST') return;
+    // A crashed reclaimer: the mutex is held for microseconds, so an old one is abandoned.
+    try { if (now() - statSync(mutex).mtimeMs > 10_000) rmSync(mutex, { recursive: true, force: true }); } catch { /* raced */ }
+    return;
+  }
+  try {
+    if (now() - statSync(lockDir).mtimeMs <= staleMs) return; // re-checked: no longer stale
+    const tomb = `${lockDir}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
+    renameSync(lockDir, tomb);
+    rmSync(tomb, { recursive: true, force: true });
+  } catch { /* raced: gone or replaced */ } finally { try { rmdirSync(mutex); } catch { /* best effort */ } }
+}
+
+/**
+ * Host-wide lock (mkdir is atomic) with an owner token; stale locks (older than staleMs) are
+ * reclaimed under a reclaim mutex, and release removes the lock only while we still own it.
+ */
 export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_000, staleMs = 30 * 60_000, pollMs = 250, now = Date.now, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   const start = now();
+  const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
   for (;;) {
     if (signal?.aborted) throw new Error('toolchain provisioning aborted');
-    try { mkdirSync(lockDir, { recursive: false }); break; } catch (e) {
+    try { mkdirSync(lockDir, { recursive: false }); } catch (e) {
       if (e?.code === 'ENOENT') { mkdirSync(join(lockDir, '..'), { recursive: true }); continue; }
       if (e?.code !== 'EEXIST') throw e;
-      try { if (now() - statSync(lockDir).mtimeMs > staleMs) { rmdirSync(lockDir); continue; } } catch { /* raced */ }
+      try { if (now() - statSync(lockDir).mtimeMs > staleMs) { reclaimStale(lockDir, staleMs, now); continue; } } catch { /* raced */ }
       if (now() - start > timeoutMs) throw new Error(`timed out waiting for toolchain lock ${lockDir}`);
       await sleep(pollMs);
+      continue;
     }
+    try { writeFileSync(join(lockDir, LOCK_OWNER), token, { flag: 'wx' }); break; } catch { /* reclaimed under us; retry */ }
   }
-  try { return await fn(); } finally { try { rmdirSync(lockDir); } catch { /* best effort */ } }
+  try { return await fn(); } finally {
+    try {
+      if (readFileSync(join(lockDir, LOCK_OWNER), 'utf8') === token) {
+        const tomb = `${lockDir}.done-${process.pid}-${randomBytes(4).toString('hex')}`;
+        renameSync(lockDir, tomb);
+        rmSync(tomb, { recursive: true, force: true });
+      }
+    } catch { /* not ours any more, or already gone */ }
+  }
 }
 
 /** Is `channel` installed (with every component/target)? Uses `rustup toolchain list`/`component list --installed`. */

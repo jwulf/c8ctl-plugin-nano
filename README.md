@@ -2583,7 +2583,7 @@ time). npm installs only those matching the host, so each user downloads a singl
 binary — **except on 32-bit ARM**, where npm's `cpu` field is just `arm` for both
 armv6 and armv7, so both install and `platformForHost` picks the right one at
 runtime via the host's `arm_version` (falling back to the armv6 build, which also
-runs on armv7). The mapping lives in `platforms.mjs` — the single source of truth
+runs on armv7). The mapping lives in `lib/platforms.mjs` — the single source of truth
 shared by the build/publish scripts and the plugin's runtime resolution.
 
 ### Binary delivery contract (upstream CI)
@@ -2600,7 +2600,7 @@ Markers written before nanobpm/nano-bpm#2288 have no `release` and fall back to
 the legacy rolling
 GitHub Release named **`binaries`** (unverified).
 
-Each asset must be named exactly (see `PLATFORMS[].asset` in `platforms.mjs`):
+Each asset must be named exactly (see `PLATFORMS[].asset` in `lib/platforms.mjs`):
 
 ```
 nanobpm-gateway-rest-server-darwin-arm64

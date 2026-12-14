@@ -998,7 +998,7 @@ Requires a built nanobpmn binary (see README "Locating the binary").
 ## Platform binary packages
 
 The server binary ships per platform as `@nanobpm/c8ctl-plugin-nano-<os>-<arch>`
-(optionalDependencies of the root meta-package). `platforms.mjs` is the single
+(optionalDependencies of the root meta-package). `lib/platforms.mjs` is the single
 source of truth; `scripts/{build,stamp-optional-deps,publish}-platform-packages.mjs`
 and runtime resolution (`platformForHost`) all read it, so adding a target is a
 one-row edit there plus a matching cross-compile leg in the Nano BPM CI that

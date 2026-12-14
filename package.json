@@ -30,7 +30,6 @@
     "agent-resume.mjs",
     "agent-checkpoint.mjs",
     "acp-transcript-producer.mjs",
-    "platforms.mjs",
     "agentic.mjs",
     "agentic-loader-hook.mjs",
     "agentic-endpoint.mjs",
@@ -48,7 +47,8 @@
     "recovered-pr.mjs",
     "supervisor.dist.js",
     "nanobpmn-binary.json",
-    "README.md"
+    "README.md",
+    "lib/"
   ],
   "scripts": {
     "lint": "node --check c8ctl-plugin.js",

@@ -22,7 +22,7 @@ const ENTRY = pkg.main.replace(/^\.\//, '');
 // The entry file's line budget. It only goes down: a move PR lowers it to the entry's new length.
 // If this fails because you ADDED code to the entry, put that code in a module instead (see
 // AGENTS.md, "Module layout") — do not raise the budget.
-const ENTRY_MAX_LINES = 28833;
+const ENTRY_MAX_LINES = 26802;
 
 // The bundled TypeScript supervisor is a build artifact (minified); its imports are not ours to police.
 const OPAQUE = new Set(['supervisor.dist.js']);

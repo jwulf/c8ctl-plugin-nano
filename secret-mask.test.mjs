@@ -217,3 +217,29 @@ test('JSON-escaped Authorization is masked; unquoted header stops at an unbalanc
   assert.equal(maskSecrets('curl -H "Authorization: Negotiate YIIabcdefgh123" https://x'), 'curl -H "Authorization: Negotiate [redacted:authorization]" https://x');
   assert.equal(maskSecrets('Authorization: Digest username="bob", response="abcdef123456"'), 'Authorization: Digest [redacted:authorization]');
 });
+
+test('placeholder detection only skips COMPLETE references (dollar/percent-prefixed literals are masked)', () => {
+  const m = createSecretMasker();
+  assert.ok(!m.mask('{"password":"$Abc12345!"}').includes('$Abc12345!'));
+  assert.ok(!m.mask('https://user:%21Secret123@example.com/repo').includes('%21Secret123'));
+  assert.ok(!m.mask('{"token":"<Zz9secretvalue"}').includes('Zz9secretvalue'));
+  for (const ref of ['${DB_PASSWORD}', '$DB_PASSWORD', '%DB_PASSWORD%', '<your-password>', '{{ secrets.PW }}', '$(cat pw.txt)']) {
+    const s = JSON.stringify({ password: ref });
+    assert.equal(m.mask(s), s, ref);
+    assert.deepEqual(m.maskDeep({ password: ref }), { password: ref }, ref);
+  }
+  assert.equal(m.maskDeep({ password: '$Abc12345!' }).password, '[redacted:keyed]');
+});
+
+test('maskDeep masks known secrets and token shapes used as property names (transcript + settle sinks)', async () => {
+  const m = createSecretMasker({ values: ['myResolvedSecretXYZ'] });
+  const out = m.maskDeep({ myResolvedSecretXYZ: 'enabled', nested: { ['ghp_' + 'a'.repeat(36)]: 1 } });
+  assert.ok(!JSON.stringify(out).includes('myResolvedSecretXYZ'));
+  assert.ok(!JSON.stringify(out).includes('ghp_'));
+  const chunk = maskTranscriptChunk(m, JSON.stringify({ myResolvedSecretXYZ: 'enabled' }));
+  assert.ok(!String(chunk).includes('myResolvedSecretXYZ'));
+  let seen;
+  const settle = maskSettleJob({ complete: async (v) => { seen = v; } }, m);
+  await settle.complete({ myResolvedSecretXYZ: 'enabled' });
+  assert.ok(!JSON.stringify(seen).includes('myResolvedSecretXYZ'));
+});

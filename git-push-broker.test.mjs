@@ -2,6 +2,7 @@
 // local bare remote with no credentials in the job env, and the single shared push path.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -290,7 +291,7 @@ test('broker without a gitPush handler refuses pushes with a reason', { skip: pr
 // ── one push implementation ────────────────────────────────────────────────
 
 test('finalizeGit and the broker share ONE push implementation (pushWithAuthRecovery)', async () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   // The only `git push` invocations in the plugin are inside the shared generator.
   const pushSites = [...src.matchAll(/credArgs\(\w*\), 'push'/g)].length;
   assert.equal(pushSites, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');

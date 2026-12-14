@@ -166,3 +166,22 @@ test('collectAgentResultFile refuses a result dir replaced by a directory symlin
     assert.equal(readFileSync(join(outside, 'result.json'), 'utf8'), 'host');
   } finally { rmSync(ws, { recursive: true, force: true }); }
 });
+
+test('a symlinked result root (swapped workspace) is refused (review #335)', async (t) => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { isResultPathConfined } = await import('./agent-result-path.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'arp-root-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const sibling = path.join(base, 'sibling'); const ws = path.join(base, 'ws'); const res = path.join(base, 'res');
+  fs.mkdirSync(path.join(sibling, '.git', 'nano-result'), { recursive: true });
+  fs.mkdirSync(res);
+  fs.writeFileSync(path.join(sibling, '.git', 'nano-result', 'result.json'), '{"status":"other-job"}');
+  fs.symlinkSync(sibling, ws);
+  const f = path.join(ws, '.git', 'nano-result', 'result.json');
+  assert.equal(isResultPathConfined(f, ws), false);
+  assert.equal(collectAgentResultFile(f, res, { root: ws }), null);
+  assert.equal(fs.existsSync(path.join(res, 'result.json')), false);
+  // a missing root is refused too
+  assert.equal(isResultPathConfined(path.join(base, 'gone', 'x', 'result.json'), path.join(base, 'gone')), false);
+});

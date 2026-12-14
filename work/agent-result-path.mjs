@@ -70,6 +70,13 @@ export function isResultPathConfined(file, root) {
   if (typeof file !== 'string' || typeof root !== 'string' || !file || !root) return false;
   const rel = relative(root, dirname(file));
   if (isAbsolute(rel) || rel === '..' || rel.startsWith(`..${sep}`)) return false;
+  // The root itself must be a real directory, not a symlink to (say) a sibling
+  // workspace: an agent that can replace its own cwd would otherwise redirect
+  // every path beneath it.
+  try {
+    const st = lstatSync(root);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+  } catch { return false; }
   let cur = root;
   for (const part of rel ? rel.split(sep) : []) {
     cur = join(cur, part);

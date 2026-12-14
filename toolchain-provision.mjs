@@ -162,17 +162,22 @@ export function readPinFile(p) {
 
 const LOCK_OWNER = 'owner';
 
+/** Try to take the reclaim mutex (also held by release); clears an abandoned one. Returns whether taken. */
+function tryReclaimMutex(mutex, now) {
+  try { mkdirSync(mutex); return true; } catch (e) {
+    if (e?.code !== 'EEXIST') return false;
+    // A crashed holder: the mutex is held for microseconds, so an old one is abandoned.
+    try { if (now() - statSync(mutex).mtimeMs > 10_000) rmSync(mutex, { recursive: true, force: true }); } catch { /* raced */ }
+    return false;
+  }
+}
+
 /** Reclaim a stale lock dir: rename it away atomically (only one reclaimer wins), then delete the tombstone. Returns whether it reclaimed. */
 function reclaimStale(lockDir, staleMs, now) {
   // Serialise reclamation: re-check staleness under a short-lived reclaim mutex so a reclaimer
   // that observed the OLD stale lock can never remove a FRESH lock another worker just acquired.
   const mutex = `${lockDir}.reclaim`;
-  try { mkdirSync(mutex); } catch (e) {
-    if (e?.code !== 'EEXIST') return false;
-    // A crashed reclaimer: the mutex is held for microseconds, so an old one is abandoned.
-    try { if (now() - statSync(mutex).mtimeMs > 10_000) rmSync(mutex, { recursive: true, force: true }); } catch { /* raced */ }
-    return false;
-  }
+  if (!tryReclaimMutex(mutex, now)) return false;
   try {
     if (now() - statSync(lockDir).mtimeMs <= staleMs) return false; // re-checked: no longer stale
     const tomb = `${lockDir}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -207,13 +212,22 @@ export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_00
     }
   }
   try { return await fn(); } finally {
-    try {
-      if (readFileSync(join(lockDir, LOCK_OWNER), 'utf8') === token) {
-        const tomb = `${lockDir}.done-${process.pid}-${randomBytes(4).toString('hex')}`;
-        renameSync(lockDir, tomb);
-        rmSync(tomb, { recursive: true, force: true });
-      }
-    } catch { /* not ours any more, or already gone */ }
+    // Release under the SAME mutex as stale reclamation, so the owner check and the rename are
+    // atomic with respect to reclaim: our lock cannot be reclaimed and re-acquired by another
+    // job between reading our token and renaming the dir. If the mutex can't be had (bounded
+    // wait), leave the lock; it is reclaimed once stale rather than risk deleting a foreign one.
+    const mutex = `${lockDir}.reclaim`;
+    let held = false;
+    for (let i = 0; i < 400 && !(held = tryReclaimMutex(mutex, now)); i++) await sleep(Math.min(pollMs, 50));
+    if (held) {
+      try {
+        if (readFileSync(join(lockDir, LOCK_OWNER), 'utf8') === token) {
+          const tomb = `${lockDir}.done-${process.pid}-${randomBytes(4).toString('hex')}`;
+          renameSync(lockDir, tomb);
+          rmSync(tomb, { recursive: true, force: true });
+        }
+      } catch { /* not ours any more, or already gone */ } finally { try { rmdirSync(mutex); } catch { /* best effort */ } }
+    }
   }
 }
 

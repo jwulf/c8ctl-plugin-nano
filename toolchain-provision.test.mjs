@@ -195,3 +195,20 @@ test('a stale lock whose reclaim mutex is held sleeps and honours the timeout (n
   await assert.rejects(withHostLock(lock, async () => 1, { now, sleep, pollMs: 1, timeoutMs: 3500, staleMs: 1000 }), /timed out/);
   assert.ok(sleeps >= 1 && sleeps < 10, `slept ${sleeps}`);
 });
+
+test('release is serialised with stale reclamation: it waits for the reclaim mutex before checking ownership', async () => {
+  const lock = join(tmp(), 'rust.lock');
+  const mutex = `${lock}.reclaim`;
+  let fnDone = false;
+  const p = withHostLock(lock, async () => { mkdirSync(mutex); fnDone = true; }, { pollMs: 5 });
+  while (!fnDone) await new Promise((r) => setTimeout(r, 2));
+  await new Promise((r) => setTimeout(r, 30));
+  // A reclaimer holds the mutex: release must not have checked/renamed the lock yet.
+  assert.ok(existsSync(lock), 'release ran while the reclaim mutex was held');
+  // Simulate the reclaim + re-acquire by another job while we wait (after our token would have been read).
+  rmSync(lock, { recursive: true, force: true }); mkdirSync(lock); writeFileSync(join(lock, 'owner'), 'other-job');
+  rmSync(mutex, { recursive: true, force: true });
+  await p;
+  assert.ok(existsSync(join(lock, 'owner')), "release deleted another job's lock");
+  assert.ok(!existsSync(mutex), 'release left the mutex behind');
+});

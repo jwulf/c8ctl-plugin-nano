@@ -798,7 +798,7 @@ test('#523: empty-source deletions and abbreviated force options cannot touch pr
   for (const argv of [
     ['push', 'origin', ':main'], ['push', 'origin', '+:main'], ['push', 'origin', ':refs/heads/master'],
     ['push', '--forc', 'origin', 'main'], ['push', '--force-with=main', 'origin', 'HEAD:main'],
-    ['push', '--force-with-l', 'origin', 'HEAD:main'], ['push', '--forc', '--al', 'origin'], ['push', '--mirr', 'origin'],
+    ['push', '--force-with-l', 'origin', 'HEAD:main'], ['push', '--forc', '--al', 'origin'], ['push', '--mirr', 'origin'], ['push', '--m', 'origin'], ['push', '--mi', 'origin'], ['push', '--a', '--force', 'origin'], ['push', '--fo', 'origin', 'HEAD:main'],
   ]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, false, argv.join(' '));
   assert.equal(evaluatePushPolicy(['push', 'origin', ':feat/x'], scope, c).allow, true);
   assert.equal(evaluatePushPolicy(['push', '--forc', 'origin', 'feat/x'], scope, c).allow, true);

@@ -1517,7 +1517,7 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     // git accepts unambiguous abbreviations of long options (`--forc`, `--force-with=`, `--mir`), so
     // match any prefix of the full name; an ambiguous prefix is rejected by git anyway (fail closed).
     const longName = (f) => (f.includes('=') ? f.slice(0, f.indexOf('=')) : f);
-    const abbrevOf = (f, full) => { const n = longName(f); return n.length > 3 && full.startsWith(n); };
+    const abbrevOf = (f, full) => { const n = longName(f); return n.length > 2 && full.startsWith(n); };
     // Force applies per ref: --force/-f/--mirror and a bare --force-with-lease force every pushed
     // ref, but `--force-with-lease=<ref>[:<expect>]` forces only <ref> (other refs still need a
     // fast-forward, which the pre-push guard checks exactly).

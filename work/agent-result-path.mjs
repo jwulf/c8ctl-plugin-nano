@@ -81,6 +81,15 @@ export function isResultPathConfined(file, root) {
   return true;
 }
 
+// The confinement root for reading a result file before collection: the job
+// workspace `cwd` when the file lies (lexically) inside it, else null (a
+// worker-owned res-* path needs no confinement).
+export function resultRootFor(file, cwd) {
+  if (typeof file !== 'string' || typeof cwd !== 'string' || !file || !cwd) return null;
+  const rel = relative(cwd, file);
+  return rel && !isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${sep}`) ? cwd : null;
+}
+
 export const MAX_AGENT_RESULT_BYTES = 1_048_576;
 
 // Copies a result file held outside `resultDir` (in the workspace) into it, so it

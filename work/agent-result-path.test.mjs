@@ -130,3 +130,13 @@ test('symlinked ancestor of the result file is refused (review #335)', async (t)
   assert.equal(isResultPathConfined(f, ws), true);
   assert.equal(readFileSync(collectAgentResultFile(f, res, { root: ws }), 'utf8'), '{"status":"ok"}');
 });
+
+test('resultRootFor confines only workspace-held result paths (ACP floor, review #335)', async () => {
+  const { resultRootFor } = await import('./agent-result-path.mjs');
+  assert.equal(resultRootFor('/w/.git/nano-result/result.json', '/w'), '/w');
+  assert.equal(resultRootFor('/tmp/res-1/result.json', '/w'), null);
+  assert.equal(resultRootFor('/w', '/w'), null);
+  assert.equal(resultRootFor('/w2/r.json', '/w'), null);
+  assert.equal(resultRootFor(null, '/w'), null);
+  assert.equal(resultRootFor('/w/r.json', null), null);
+});

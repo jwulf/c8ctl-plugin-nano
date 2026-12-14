@@ -127,7 +127,7 @@ import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updat
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from './lib/provider-timeout.mjs';
 export { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning };
-import { collectAgentResultFile, createSandboxLineScanner, isResultPathConfined, parseHarnessSandboxMode, prepareAgentResultFile } from './work/agent-result-path.mjs';
+import { collectAgentResultFile, createSandboxLineScanner, isResultPathConfined, parseHarnessSandboxMode, prepareAgentResultFile, resultRootFor } from './work/agent-result-path.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 import { startCluster, stopCluster } from './commands/cluster.mjs';
 import { statusCluster } from './commands/status.mjs';
@@ -9129,7 +9129,7 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
     // status, pr), then its stderr diagnostics, then a fixed explanatory note.
     const buildFloorText = () => {
       const resultPath = env && typeof env === 'object' ? env[AGENT_RESULT_FILE_ENV] : null;
-      const res = readAgentResultFile(resultPath);
+      const res = readAgentResultFile(resultPath, resultRootFor(resultPath, cwd)); // #335: confine to workspace
       if (res && typeof res === 'object') {
         const parts = [];
         if (typeof res.summary === 'string' && res.summary.trim()) parts.push(res.summary.trim());

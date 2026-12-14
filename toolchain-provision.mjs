@@ -266,24 +266,51 @@ export function rustupComponentAliases(name) {
   return [...new Set([name, base, `${base}-preview`])];
 }
 
-/** Is `channel` installed (with every component/target)? Uses `rustup toolchain list`/`component list --installed`. */
-async function rustInstalled(pin, run) {
+/** rustup's configured default host triple (`Default host:` of `rustup show`), or null when unknown. */
+export async function rustDefaultHost(run) {
+  try {
+    const r = await run('rustup', ['show'], { env: { ...process.env, RUSTUP_AUTO_INSTALL: '0' } });
+    if (r.code !== 0) return null;
+    const m = /^Default host:\s*(\S+)\s*$/m.exec(String(r.stdout || ''));
+    return m && TRIPLE_RE.test(m[1]) ? m[1] : null;
+  } catch { return null; }
+}
+
+/**
+ * Inspect `channel`: { present, missingComponents, missingTargets }, or null when rustup can't be
+ * queried. Uses `rustup toolchain list` / `component|target list --installed`.
+ */
+async function rustState(pin, run) {
   const list = await run('rustup', ['toolchain', 'list']);
-  if (list.code !== 0) return false;
+  if (list.code !== 0) return null;
   const names = list.stdout.split('\n').map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
-  if (!names.some((n) => rustupNameMatches(n, pin.channel))) return false;
+  // rustup resolves `--toolchain <channel>` against its DEFAULT HOST, so a foreign-host build
+  // (`<channel>-<other triple>`) is not the requested toolchain: require the exact host identity
+  // when it is known, and treat a foreign-only channel as missing (installed, never updated).
+  const host = await rustDefaultHost(run);
+  const present = host
+    ? names.some((n) => n === pin.channel || n === `${pin.channel}-${host}`)
+    : names.some((n) => rustupNameMatches(n, pin.channel));
+  if (!present) return { present: false, missingComponents: [...pin.components], missingTargets: [...pin.targets] };
   const comps = await run('rustup', ['component', 'list', '--installed', '--toolchain', pin.channel]);
-  if (comps.code !== 0) return false;
+  if (comps.code !== 0) return null;
   const have = comps.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
   const has = (name) => rustupComponentAliases(name).some((n) => have.some((h) => rustupNameMatches(h, n)));
-  if (!pin.components.every(has)) return false;
+  const missingComponents = pin.components.filter((c) => !has(c));
+  let missingTargets = [];
   if (pin.targets.length) {
     const tg = await run('rustup', ['target', 'list', '--installed', '--toolchain', pin.channel]);
-    if (tg.code !== 0) return false;
+    if (tg.code !== 0) return null;
     const ht = new Set(tg.stdout.split('\n').map((l) => l.trim()));
-    if (!pin.targets.every((t) => ht.has(t))) return false;
+    missingTargets = pin.targets.filter((t) => !ht.has(t));
   }
-  return true;
+  return { present: true, missingComponents, missingTargets };
+}
+
+/** Is `channel` installed (with every component/target)? */
+async function rustInstalled(pin, run) {
+  const st = await rustState(pin, run);
+  return !!st && st.present && !st.missingComponents.length && !st.missingTargets.length;
 }
 
 function rustInstallArgs(pin) {
@@ -291,6 +318,26 @@ function rustInstallArgs(pin) {
   for (const c of pin.components) args.push('--component', c);
   for (const t of pin.targets) args.push('--target', t);
   return args;
+}
+
+/**
+ * Install a missing toolchain, or (issue #506) add only the missing components/targets to an
+ * already-installed one. A present toolchain is SHARED by every job on the host, so it is never
+ * updated or reinstalled (`rustup toolchain install` on a present `stable` would update it).
+ */
+export async function rustInstall(pin, run) {
+  const st = await rustState(pin, run);
+  if (!st) return { code: 1, stdout: '', stderr: 'could not inspect installed rust toolchains (rustup list failed)' };
+  if (!st.present) return run('rustup', rustInstallArgs(pin));
+  if (st.missingComponents.length) {
+    const r = await run('rustup', ['component', 'add', '--toolchain', pin.channel, ...st.missingComponents]);
+    if (r.code !== 0) return { ...r, stderr: `adding components ${st.missingComponents.join(', ')} to installed toolchain ${pin.channel} failed (the toolchain is shared and is not updated): ${(r.stderr || r.stdout || `exit ${r.code}`).trim()}` };
+  }
+  if (st.missingTargets.length) {
+    const r = await run('rustup', ['target', 'add', '--toolchain', pin.channel, ...st.missingTargets]);
+    if (r.code !== 0) return { ...r, stderr: `adding targets ${st.missingTargets.join(', ')} to installed toolchain ${pin.channel} failed (the toolchain is shared and is not updated): ${(r.stderr || r.stdout || `exit ${r.code}`).trim()}` };
+  }
+  return { code: 0, stdout: '', stderr: '' };
 }
 
 /** Provider table: one entry per ecosystem. `detect(dir)` → pin|{error}|null. */
@@ -310,7 +357,7 @@ export const TOOLCHAIN_PROVIDERS = Object.freeze([
     },
     label: (pin) => `rust ${pin.channel}`,
     installed: rustInstalled,
-    install: (pin, run) => run('rustup', rustInstallArgs(pin)),
+    install: rustInstall,
   },
 ]);
 

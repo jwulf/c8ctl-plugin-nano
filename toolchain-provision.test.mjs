@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
+import { tryReclaimMutex,
   parseRustToolchain, validRustChannel, provisionPinnedToolchains, withHostLock,
   toolchainFailureNote, withToolchainNote, toolchainEnv, toolchainProvisionEnabled, TOOLCHAIN_PROVIDERS, readPinFile, runCommand,
 } from './toolchain-provision.mjs';
@@ -211,4 +211,28 @@ test('release is serialised with stale reclamation: it waits for the reclaim mut
   await p;
   assert.ok(existsSync(join(lock, 'owner')), "release deleted another job's lock");
   assert.ok(!existsSync(mutex), 'release left the mutex behind');
+});
+
+test('#504: breaking an abandoned reclaim mutex never deletes a fresh replacement', () => {
+  const d = mkdtempSync(join(tmpdir(), 'tp-mutex-'));
+  try {
+    const mutex = join(d, 'l.reclaim');
+    mkdirSync(mutex);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(mutex, old, old);
+    // After the first (stale) observation, another worker breaks it and takes a FRESH mutex.
+    let calls = 0;
+    const now = () => {
+      if (++calls === 2) { rmSync(mutex, { recursive: true }); mkdirSync(mutex); }
+      return Date.now();
+    };
+    assert.equal(tryReclaimMutex(mutex, now), false);
+    assert.ok(existsSync(mutex), 'fresh replacement mutex must survive');
+    assert.ok(!existsSync(`${mutex}.break`), 'breaker released');
+    // Genuinely abandoned: broken, then takeable.
+    utimesSync(mutex, old, old);
+    assert.equal(tryReclaimMutex(mutex, Date.now), false);
+    assert.ok(!existsSync(mutex));
+    assert.equal(tryReclaimMutex(mutex, Date.now), true);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

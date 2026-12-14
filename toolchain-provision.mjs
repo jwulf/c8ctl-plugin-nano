@@ -162,12 +162,27 @@ export function readPinFile(p) {
 
 const LOCK_OWNER = 'owner';
 
+const MUTEX_STALE_MS = 10_000;
+
 /** Try to take the reclaim mutex (also held by release); clears an abandoned one. Returns whether taken. */
-function tryReclaimMutex(mutex, now) {
+export function tryReclaimMutex(mutex, now) {
   try { mkdirSync(mutex); return true; } catch (e) {
     if (e?.code !== 'EEXIST') return false;
-    // A crashed holder: the mutex is held for microseconds, so an old one is abandoned.
-    try { if (now() - statSync(mutex).mtimeMs > 10_000) rmSync(mutex, { recursive: true, force: true }); } catch { /* raced */ }
+    // A crashed holder: the mutex is held for microseconds, so an old one is abandoned. Break it
+    // only under a second "breaker" mutex and RE-CHECK staleness there, so a delayed breaker that
+    // observed the old abandoned mutex can never delete a fresh replacement another worker took.
+    try {
+      if (now() - statSync(mutex).mtimeMs <= MUTEX_STALE_MS) return false;
+      const breaker = `${mutex}.break`;
+      try { mkdirSync(breaker); } catch (be) {
+        // An abandoned breaker (its holder crashed mid-break) is cleared once it is itself old.
+        if (be?.code === 'EEXIST' && now() - statSync(breaker).mtimeMs > MUTEX_STALE_MS) rmdirSync(breaker);
+        return false;
+      }
+      try {
+        if (now() - statSync(mutex).mtimeMs > MUTEX_STALE_MS) rmSync(mutex, { recursive: true, force: true });
+      } finally { try { rmdirSync(breaker); } catch { /* best effort */ } }
+    } catch { /* raced */ }
     return false;
   }
 }

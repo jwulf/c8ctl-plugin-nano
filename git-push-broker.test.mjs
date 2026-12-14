@@ -787,3 +787,14 @@ test('#523: an amended commit force-pushed with --force-with-lease from a single
     assert.match(r.stderr, /stale info/);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('#523: empty-source deletions and abbreviated force options cannot touch protected branches', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  for (const argv of [
+    ['push', 'origin', ':main'], ['push', 'origin', '+:main'], ['push', 'origin', ':refs/heads/master'],
+    ['push', '--forc', 'origin', 'main'], ['push', '--force-with=main', 'origin', 'HEAD:main'],
+    ['push', '--force-with-l', 'origin', 'HEAD:main'], ['push', '--forc', '--al', 'origin'], ['push', '--mirr', 'origin'],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, false, argv.join(' '));
+  assert.equal(evaluatePushPolicy(['push', 'origin', ':feat/x'], scope, c).allow, true);
+  assert.equal(evaluatePushPolicy(['push', '--forc', 'origin', 'feat/x'], scope, c).allow, true);
+});

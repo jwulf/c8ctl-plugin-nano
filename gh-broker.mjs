@@ -1510,10 +1510,18 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   // work branch may be force-pushed, e.g. `--force-with-lease` after an amend).
   const protectedSet = new Set(Array.isArray(scope.protectedBranches) ? scope.protectedBranches : []);
   if (protectedSet.size) {
-    const allForced = del || flags.some((f) => /^--(force|force-with-lease|mirror)(=|$)/.test(f) || /^-[^-]*f/.test(f));
+    // git accepts unambiguous abbreviations of long options (`--forc`, `--force-with=`, `--mir`), so
+    // match any prefix of the full name; an ambiguous prefix is rejected by git anyway (fail closed).
+    const longName = (f) => (f.includes('=') ? f.slice(0, f.indexOf('=')) : f);
+    const abbrevOf = (f, full) => { const n = longName(f); return n.length > 3 && full.startsWith(n); };
+    const allForced = del || flags.some((f) => (f.startsWith('--') ? ['--force', '--force-with-lease', '--mirror'].some((o) => abbrevOf(f, o)) : /^-[^-]*f/.test(f)));
+    const wholesale = flags.some((f) => f.startsWith('--') && ['--mirror', '--all', '--branches'].some((o) => abbrevOf(f, o)));
+    // An empty-source refspec (`:dst`, `+:dst`) deletes its destination.
+    const emptySrcDest = (raw) => { const sp = raw.replace(/^\+/, ''); if (!sp.startsWith(':') || sp === ':') return null; let d = sp.slice(1); if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch; return d.replace(/^refs\/heads\//, ''); };
+    const deletedHeads = pos.map(emptySrcDest).filter(Boolean);
     const plusDest = (raw) => { const sp = raw.slice(1); let d = sp.includes(':') ? sp.slice(sp.indexOf(':') + 1) : sp; if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch; return d.replace(/^refs\/heads\//, ''); };
-    const forcedHeads = allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest);
-    const hit = (allForced && flags.some((f) => /^--(mirror|all|branches)$/.test(f))) ? [...protectedSet] : forcedHeads.filter((h) => protectedSet.has(h));
+    const forcedHeads = [...(allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest)), ...deletedHeads];
+    const hit = (allForced && wholesale) ? [...protectedSet] : forcedHeads.filter((h) => protectedSet.has(h));
     if (hit.length) return deny(`forced update or deletion of protected branch '${hit[0]}' is not allowed; force-push only the job's own work branch`);
   }
   // The agent's own argv after `push` (harmless `-c` overrides dropped; the host pins its config).

@@ -43,6 +43,9 @@ test('fetch policy: the deny-list', () => {
     [['fetch', '-u', 'x', 'origin'], /runs a program/],
     [['fetch', '-qu', 'x', 'origin'], /runs a program/],
     [['fetch', '--all'], /--all/],
+    [['fetch', '--server-opt', 'origin', 'fork'], /abbreviated/],
+    [['fetch', '--dep', '1', 'origin'], /abbreviated/],
+    [['fetch', '--made-up', 'origin'], /abbreviated/],
     [['fetch', '--multiple', 'origin', 'fork'], /--multiple/],
     [['fetch', '--stdin', 'origin'], /--stdin/],
     [['fetch', '--recurse-submodules', 'origin'], /submodules/],
@@ -173,4 +176,31 @@ test('#505 review: a bare git fetch validates the branch remote, not always orig
   assert.equal(await gitFetchRemoteOf('/w', 'feat', async (_c, a) => (a[2] === 'branch.feat.remote' ? 'fork\n' : '')), 'fork');
   assert.equal(await gitFetchRemoteOf('/w', 'feat', async () => '.\n'), 'origin');
   assert.equal(await gitFetchRemoteOf('/w', null, async () => assert.fail('no lookup')), 'origin');
+});
+
+test('#505 review r4: host fetch refuses remote groups and fsck skip lists, pins fetch.all=false', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const root = mkdtempSync(join(process.env.TMPDIR || '/tmp', 'r4-'));
+  try {
+    const bare = join(root, 'b.git'); const ws = join(root, 'ws');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', `file://${bare}`]);
+    const calls = [];
+    const go = (trackingRemote = 'origin') => brokeredAgentPush({ verb: 'fetch', pushArgs: [trackingRemote], trackingRemote, workspaceDir: ws, _remoteUrl: `file://${bare}`, _hostCa: {}, gitEnv: process.env, token: null, credentialSource: null,
+      _runner: async (args, o) => { calls.push(o.env); return { status: 0, stdout: '', stderr: '' }; } });
+    const ok = await go();
+    assert.equal(ok.status, 0, ok.stderr);
+    const env = calls[0]; const keys = Object.keys(env).filter((k) => /^GIT_CONFIG_KEY_/.test(k));
+    assert.ok(keys.some((k) => env[k] === 'fetch.all' && env[k.replace('KEY', 'VALUE')] === 'false'));
+    execFileSync('git', ['-C', ws, 'config', 'remotes.origin', 'origin other']);
+    assert.match((await go()).stderr, /remote group/);
+    execFileSync('git', ['-C', ws, 'config', '--unset', 'remotes.origin']);
+    for (const k of ['fetch.fsck.skipList', 'transfer.fsck.skipList', 'fsck.skipList']) {
+      execFileSync('git', ['-C', ws, 'config', k, join(root, 'secret')]);
+      assert.match((await go()).stderr, /fsck skip list/, k);
+      execFileSync('git', ['-C', ws, 'config', '--unset', k]);
+    }
+    assert.equal(calls.length, 1);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

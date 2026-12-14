@@ -99,7 +99,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
 import { hydratePartialClone, runHydrateSync, describeHydrate, brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from './lib/partial-clone.mjs';
-import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript, brokerCredentialScope, brokerCredentialConfig, brokerCredentialHelperScript } from './gh-broker.mjs';
+import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript, brokerCredentialScope, brokerCredentialConfig, brokerCredentialHelperScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
 import { resolveBuildEnvConfig, jobBuildDirFor, buildJobEnv, sccacheLifecycleEnv, sccacheBinary, sccacheCleanupSupported, checkSharedDirs, stopJobSccache, sccacheStopTimeoutMs, killSccacheServersFor, waitSccacheServersExit, sweepSharedCaches, liveJobsSince, recordLiveHarnessPid, effectiveCacheDirs, recordEffectiveCaches, readRecordedCaches, sweepTargets } from './build-env.mjs';
@@ -8030,7 +8030,7 @@ async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, tracking
   // A remote helper (`remote.<n>.vcs`) would run a host program with the credential.
   // A receive-pack override is multi-valued (git uses the FIRST, i.e. the repo's), so refuse it.
   if (trackingRemote && localGit(['config', '--get', `remote.${trackingRemote}.vcs`]).status === 0) return refuse(`remote '${trackingRemote}' sets a remote helper (vcs); not available through the broker`);
-  for (const k of verb === 'fetch' ? ['uploadpack', 'receivepack'] : ['receivepack']) if (trackingRemote && localGit(['config', '--get-all', `remote.${trackingRemote}.${k}`]).status === 0) return refuse(`remote '${trackingRemote}' sets ${k}; not available through the broker`);
+  { const why = brokerRemoteConfigRefusal(localGit, { verb, trackingRemote, dest }); if (why) return refuse(why); }
   // Refuse when agent-writable config carries a rewrite EQUAL to a URL we pin (equal-length
   // rewrites keep the first one read, i.e. the repo's, over our pin).
   {
@@ -8057,7 +8057,7 @@ async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, tracking
     if (clash) return refuse('a configured remote is named like the push URL; remove it');
   }
   const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
-  const pins = [...brokerPushUrlConfig(url, ca)];
+  const pins = [...brokerPushUrlConfig(url, ca), ...(verb === 'fetch' ? [['fetch.all', 'false']] : [])]; // #505 r4: no fan-out to other remotes
   for (const raw of raws) if (raw !== url) pins.push([`url.${url}.insteadOf`, raw], [`url.${url}.pushInsteadOf`, raw]);
   if (trackingRemote) pins.push([`remote.${trackingRemote}.proxy`, ca.hostProxy || '']);
   // Issue #472: hand the token out through a credential helper scoped to the validated repo path

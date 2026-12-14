@@ -1449,6 +1449,10 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
       continue;
     }
     const name = canonicalFetchOption(a.includes('=') ? a.slice(0, a.indexOf('=')) : a);
+    // An abbreviation of a value option (e.g. `--server-opt`) would consume the next argument in
+    // git but not here, desynchronising the remote we audit from the one git fetches: only full
+    // option names are accepted (#505 review r4).
+    if (!FETCH_KNOWN_LONG.has(name) && !FETCH_RESTRICTED_LONG.includes(name) && !/^--no-/.test(name)) return deny(`unknown or abbreviated option ${name}; spell the option out in full`);
     if (FETCH_DENY[name]) return deny(FETCH_DENY[name]);
     if ((name === '--recurse-submodules' || name === '--recurse-submodules-default') && !/=no$/.test(a)) return deny('fetching submodules is not available through the broker (it would fetch other repositories); use --recurse-submodules=no');
     if (FETCH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); i++; }
@@ -1640,6 +1644,29 @@ export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null,
   if (hostCaPath) httpPins.push(['sslCAPath', hostCaPath]);
   for (const [k, v] of httpPins) { out.push([`http.${k}`, v]); out.push([`http.${url}.${k}`, v]); }
   return out;
+}
+
+/**
+ * Remote-config audit for a brokered push/fetch (null = ok, else the refusal reason). A
+ * receive-/upload-pack override runs a program (multi-valued: git uses the repo's FIRST one).
+ * For a fetch (#505 review r4): a remote GROUP (`remotes.<name>`) would fan the credentialed fetch
+ * out to unaudited remotes, and an fsck skipList makes git read a host file and print malformed
+ * lines into the stderr returned to the agent. Fails closed when an audit cannot run.
+ * `localGit(args)` → { status, stdout } (credential-free).
+ */
+export function brokerRemoteConfigRefusal(localGit, { verb = 'push', trackingRemote = null, dest = null } = {}) {
+  for (const k of verb === 'fetch' ? ['uploadpack', 'receivepack'] : ['receivepack']) if (trackingRemote && localGit(['config', '--get-all', `remote.${trackingRemote}.${k}`]).status === 0) return `remote '${trackingRemote}' sets ${k}; not available through the broker`;
+  if (verb !== 'fetch') return null;
+  if (dest) {
+    const gr = localGit(['config', '--get-all', `remotes.${dest}`]);
+    if (gr.status === 0) return `'${dest}' is a remote group; fetch one remote at a time`;
+    if (gr.status !== 1) return 'could not audit remote groups';
+  }
+  const sr = localGit(['config', '--name-only', '--get-regexp', '^((fetch|transfer|receive)\\.)?fsck\\.skiplist$']);
+  const out = String(sr.stdout || '').trim();
+  if (sr.status !== 0 && !(sr.status === 1 && !out)) return 'could not audit fsck skip-list settings';
+  if (out) return `repository config sets an fsck skip list (${out.split('\n').join(', ')}); remove it`;
+  return null;
 }
 
 /** The credentialed host env for a brokered push: GIT_* redirections removed, safe config pinned. */

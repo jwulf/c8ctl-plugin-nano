@@ -120,7 +120,7 @@ test('a failed takeover removes its marker so a later sweep can retry', () => {
   const failing = opts({ startToken: () => { if (++calls === 2) throw new Error('ENOSPC'); return 'lx:T'; } });
   assert.equal(acquireReclaimLock(s.ns, failing), false);
   assert.deepEqual(readdirSync(s.lock).filter((e) => e.startsWith('takeover-')), []);
-  const lt = (Date.now() - 2 * HOUR) / 1000; utimesSync(s.lock, lt, lt);
+  // the failed attempt must not refresh the lock's age (no manual reset here).
   assert.equal(acquireReclaimLock(s.ns, opts()), true);
   s.done();
 });

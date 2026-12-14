@@ -233,6 +233,19 @@ test('initialCpus: a worker about to spawn gets its share of the split including
   assert.equal(ov.initialCpus('b'), '2');
 });
 
+test('initialCpus: a restarted worker keeps its registered position (matches rebalance)', async () => {
+  const ws = [{ id: 'a', pid: null, retiring: [{ pid: 300 }] }, { id: 'b', pid: 200 }];
+  const set = new Map();
+  const b = mkBal2({ workers: () => ws, enabled: true, intervalMs: 0, cpuIds: () => [0, 1, 2, 3, 4, 5, 6, 7, 8], settings: () => ({ reserve: 0, overrides: {} }), setAffinity: async (pid, l) => { set.set(pid, l); return true; } });
+  const first = b.initialCpus('a');
+  ws[0].pid = 100;
+  await b.rebalance();
+  assert.equal(first, set.get(100));
+  const ws2 = [{ id: 'a', pid: null }, { id: 'b', pid: 200 }];
+  const b2 = mkBal2({ workers: () => ws2, enabled: true, intervalMs: 0, cpuIds: () => [0, 1, 2, 3, 4, 5, 6, 7], settings: () => ({ reserve: 0, overrides: {} }), setAffinity: async () => true });
+  assert.equal(b2.initialCpus('a'), '0-3');
+});
+
 test('pinnedSpawnCommand: wraps in taskset -c only with a valid list and taskset', () => {
   assert.deepEqual(pinnedSpawnCommand('/n', ['e', 'x'], '4-7', { taskset: '/usr/bin/taskset' }), { command: '/usr/bin/taskset', args: ['-c', '4-7', '/n', 'e', 'x'] });
   assert.deepEqual(pinnedSpawnCommand('/n', ['e'], null, { taskset: '/usr/bin/taskset' }), { command: '/n', args: ['e'] });

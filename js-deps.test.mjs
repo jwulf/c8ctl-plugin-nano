@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash } from './js-deps.mjs';
+import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash, usesYarnPnp, hasPnpArtifacts } from './js-deps.mjs';
 import { symlinkSync } from 'node:fs';
 import { resolveBuildEnvConfig, buildJobEnv } from './build-env.mjs';
 
@@ -263,4 +263,21 @@ test('reclaimStaging removes abandoned .tmp-/.evict- dirs of dead or stale owner
   await reclaimStaging(root, { alive: (pid) => pid === 999993 || pid === 999994 });
   assert.ok(!ex(deadTmp)); assert.ok(!ex(deadEvict)); assert.ok(!ex(staleLive));
   assert.ok(ex(liveTmp)); assert.ok(ex(ownTmp)); assert.ok(ex(entry));
+});
+
+test('#515: Yarn Classic PnP projects bypass the node_modules cache', () => {
+  const d = mkdtempSync(join(tmpdir(), 'jsd-pnp-'));
+  try {
+    writeFileSync(join(d, 'package.json'), JSON.stringify({ dependencies: { a: '^1.0.0' } }));
+    assert.equal(usesYarnPnp(d), false);
+    writeFileSync(join(d, 'package.json'), JSON.stringify({ installConfig: { pnp: true } }));
+    assert.equal(usesYarnPnp(d), true);
+    writeFileSync(join(d, 'package.json'), '{not json');
+    assert.equal(usesYarnPnp(d), true);
+    writeFileSync(join(d, 'package.json'), '{}');
+    for (const rc of ['--install.pnp true\n', '--pnp true\n']) { writeFileSync(join(d, '.yarnrc'), rc); assert.equal(usesYarnPnp(d), true, rc); }
+    rmSync(join(d, '.yarnrc'));
+    assert.equal(hasPnpArtifacts(d), false);
+    for (const f of ['.pnp.js', '.pnp.cjs']) { writeFileSync(join(d, f), ''); assert.equal(hasPnpArtifacts(d), true, f); rmSync(join(d, f)); }
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

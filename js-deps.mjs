@@ -169,6 +169,16 @@ export function hasLocalJsDeps(dir) {
   } catch { return true; }
 }
 
+// Yarn Classic Plug'n'Play writes .pnp.js beside node_modules (installConfig.pnp, or a
+// .yarnrc/--pnp setting); a node_modules-only cache entry would restore a broken tree.
+export function usesYarnPnp(dir) {
+  try { if (/(^|\s)(--install\.)?-?-?pnp\b/m.test(readRepoFile(join(dir, '.yarnrc'), 'utf8'))) return true; } catch { /* none */ }
+  try { const pkg = JSON.parse(readRepoFile(join(dir, 'package.json'), 'utf8')); return !!(pkg?.installConfig && pkg.installConfig.pnp); } catch { return true; }
+}
+
+const PNP_ARTIFACTS = ['.pnp.js', '.pnp.cjs', '.pnp.loader.mjs', '.pnp.data.json'];
+export function hasPnpArtifacts(dir) { return PNP_ARTIFACTS.some((f) => existsSync(join(dir, f))); }
+
 export function jsInstallHash({ dir, manager, lockfile }, { scripts = false } = {}, { env = process.env, runtime = process } = {}) {
   const h = createHash('sha256');
   h.update(`${manager}\0${lockfile}\0${scripts ? 1 : 0}\0`);
@@ -318,8 +328,8 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     const t0 = now();
     let hash = null;
     // Not cached: workspaces (nested node_modules), local-path deps (contents not
-    // keyed) and enabled lifecycle scripts (their outputs live outside node_modules).
-    try { if (!conf.scripts && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
+    // keyed), Yarn PnP (.pnp.js lives outside node_modules) and enabled lifecycle scripts (their outputs live outside node_modules).
+    try { if (!conf.scripts && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {
@@ -348,7 +358,7 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       // A lockfile with no dependencies installs nothing; keep the result cacheable.
       try { mkdirSync(join(need.dir, 'node_modules'), { recursive: true }); } catch { /* best effort */ }
       logger?.info?.(`${prefix} JS deps (${rel}): ${cmd} ${args.join(' ')} took ${ms}ms`);
-      if (cached) {
+      if (cached && !hasPnpArtifacts(need.dir)) {
         const tmp = join(cacheRoot, `.tmp-${hash}-${process.pid}-${t0}`);
         try {
           mkdirSync(tmp, { recursive: true });

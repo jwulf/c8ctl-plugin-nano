@@ -171,7 +171,7 @@ t3('containerCpusetArgs mirrors a narrowed worker affinity only', () => {
 });
 
 t3('containerCpusetArgs skips rootless runtimes without a delegated cpuset controller', () => {
-  const rf = (l, ctrl) => (path) => path.includes('cgroup.controllers') ? (ctrl ?? (() => { throw new Error('ENOENT'); })()) : `Cpus_allowed_list:\t${l}\n`;
+  const rf = (l, ctrl) => (path) => path.includes('containers') ? (() => { const e = new Error('x'); e.code = 'ENOENT'; throw e; })() : path.includes('cgroup.controllers') ? (ctrl ?? (() => { throw new Error('ENOENT'); })()) : `Cpus_allowed_list:\t${l}\n`;
   const base = { enabled: true, hostCpuIds: () => 8, env: { DOCKER_CONTEXT: 'default' } };
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'podman', uid: 1000 }), []);
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3', 'cpu memory pids'), engine: 'podman', uid: 1000 }), []);
@@ -296,6 +296,14 @@ t3('containerCpusetArgs fails closed on remote daemons and non-default contexts 
   assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H, DOCKER_CONTEXT: 'remote' }, readFile: rf(null) }), []);
   assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf('not json') }), []);
   assert3.deepEqual(containerCpusetArgs({ ...base, engine: 'podman', uid: 0, env: { ...H, CONTAINER_HOST: 'ssh://core@vm/run/podman/podman.sock' }, readFile: rf(null) }), []);
+  // podman default system connection / active_service is remote-capable (fail closed)
+  const prf = (files) => (p) => { p = String(p); for (const [k, v] of Object.entries(files)) if (p.endsWith(k)) return v; if (p.includes('containers') || p.endsWith('config.json')) enoent(); return rf(null)(p); };
+  const P = { ...base, engine: 'podman', uid: 0, env: { ...H } };
+  assert3.deepEqual(containerCpusetArgs({ ...P, readFile: prf({ 'podman-connections.json': '{"Connection":{"Default":"vm"}}' }) }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...P, readFile: prf({ 'podman-connections.json': 'nope' }) }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...P, readFile: prf({ 'containers.conf': '[engine]\nactive_service = "vm"\n' }) }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...P, readFile: prf({}) }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ ...P, readFile: prf({ 'podman-connections.json': '{"Connection":{}}', 'containers.conf': '[engine]\n# active_service = "x"\n' }) }), ['--cpuset-cpus', '0-3']);
   // confirmed local stays on
   assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf(null) }), ['--cpuset-cpus', '0-3']);
   assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf('{"currentContext":"default"}') }), ['--cpuset-cpus', '0-3']);

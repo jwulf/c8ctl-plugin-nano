@@ -35,7 +35,7 @@ function fakeRustup({ installed = false, installCode = 0 } = {}) {
   const run = async (cmd, args) => {
     calls.push([cmd, ...args]);
     if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: have ? '1.100.1-x86_64-unknown-linux-gnu\n' : 'stable-x86_64-unknown-linux-gnu (default)\n', stderr: '' };
-    if (args[0] === 'component') return { code: 0, stdout: 'clippy-x86_64\nrustfmt-x86_64\nrustc-x86_64\n', stderr: '' };
+    if (args[0] === 'component') return { code: 0, stdout: 'clippy-x86_64-unknown-linux-gnu\nrustfmt-x86_64-unknown-linux-gnu\nrustc-x86_64-unknown-linux-gnu\n', stderr: '' };
     if (args[0] === 'toolchain' && args[1] === 'install') { if (installCode === 0) have = true; return { code: installCode, stdout: '', stderr: installCode ? 'error: could not download\n' : '' }; }
     return { code: 1, stdout: '', stderr: '' };
   };
@@ -288,4 +288,12 @@ test('store lock: no change without a pin, with a failed pin, or when rustup hom
   assert.equal(called, false);
   assert.deepEqual(await toolchainStoreLock(okRust, { run: showHome('/x', 1), logger: quietStore }), { lockedEnv: {}, results: [] });
   assert.equal(await resolveRustupHome({ run: showHome('relative/path') }), null);
+});
+
+test('rustupNameMatches: exact or name-<triple> only, never another component/dated channel', async () => {
+  const { rustupNameMatches } = await import('./toolchain-provision.mjs');
+  const ok = [['rust-docs', 'rust-docs'], ['rust-docs-x86_64-unknown-linux-gnu', 'rust-docs'], ['rust-std-wasm32-unknown-unknown', 'rust-std'], ['stable-aarch64-apple-darwin', 'stable'], ['clippy-x86_64-pc-windows-msvc', 'clippy']];
+  const bad = [['rust-docs-json-x86_64-unknown-linux-gnu', 'rust-docs'], ['nightly-2024-01-01-x86_64-unknown-linux-gnu', 'nightly'], ['rust-src-extra', 'rust-src'], ['rustfmt', 'rust']];
+  for (const [i, n] of ok) assert.equal(rustupNameMatches(i, n), true, `${i} ~ ${n}`);
+  for (const [i, n] of bad) assert.equal(rustupNameMatches(i, n), false, `${i} !~ ${n}`);
 });

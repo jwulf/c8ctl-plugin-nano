@@ -253,16 +253,23 @@ export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_00
   }
 }
 
+/** A rustup target triple (`<arch>-<vendor>-<os>[-<env>]`); a known arch first segment so `json-x86_64-…` is not one. */
+const TRIPLE_RE = /^(?:x86_64|i[3-6]86|aarch64|arm64ec|arm[a-z0-9_]*|thumb[a-z0-9_]*|riscv[a-z0-9_]*|powerpc[a-z0-9_]*|mips[a-z0-9_]*|s390x|wasm32|wasm64|loongarch64|sparc[a-z0-9_]*|nvptx64|avr|bpfe[lb]|csky|hexagon|m68k|msp430|xtensa)-[a-z0-9_.]+(?:-[a-z0-9_.]+){0,2}$/;
+/** `installed` is exactly `name` or `name-<triple>` (never `name-<other component>-<triple>`). */
+export function rustupNameMatches(installed, name) {
+  return installed === name || (installed.startsWith(`${name}-`) && TRIPLE_RE.test(installed.slice(name.length + 1)));
+}
+
 /** Is `channel` installed (with every component/target)? Uses `rustup toolchain list`/`component list --installed`. */
 async function rustInstalled(pin, run) {
   const list = await run('rustup', ['toolchain', 'list']);
   if (list.code !== 0) return false;
   const names = list.stdout.split('\n').map((l) => l.trim().split(/\s+/)[0]).filter(Boolean);
-  if (!names.some((n) => n === pin.channel || n.startsWith(`${pin.channel}-`))) return false;
+  if (!names.some((n) => rustupNameMatches(n, pin.channel))) return false;
   const comps = await run('rustup', ['component', 'list', '--installed', '--toolchain', pin.channel]);
   if (comps.code !== 0) return false;
   const have = comps.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-  const has = (name) => have.some((h) => h === name || h.startsWith(`${name}-`));
+  const has = (name) => have.some((h) => rustupNameMatches(h, name));
   if (!pin.components.every(has)) return false;
   if (pin.targets.length) {
     const tg = await run('rustup', ['target', 'list', '--installed', '--toolchain', pin.channel]);

@@ -1199,7 +1199,10 @@ one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
   `gh` with the host credentials only when `evaluateGhPolicy` allows it (repo
   scope = `repository.url` + `variables.repo` + `task.repos`; read/comment verbs,
   `pr create/edit` for the job's own branch; `auth`, `secret`, `repo`, `release`,
-  `pr merge`, … are refused). Off switch: `NANO_GH_BROKER=off`.
+  `pr merge`, … are refused). Since issue #510 commands that create lasting
+  credentials or set secrets (ssh/gpg/deploy keys, Actions secrets/variables,
+  webhooks, collaborators, `/user/*` writes, and GraphQL mutations such as
+  `addDeployKey`) are denied: the operator must do these. Off switch: `NANO_GH_BROKER=off`.
 - **`git push`** (issue #438, pass-through since issue #449): the `git` shim runs
   **every other subcommand through the real git unchanged** (resolved when the shim
   is written, so it can't recurse) and forwards only `push`. The broker exists to keep
@@ -1232,6 +1235,7 @@ one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
 - a configured remote named like the destination URL
 - a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set
 - repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)
+- a forced update (`--force`, `--force-with-lease`, `+refspec`, `--mirror`) or deletion of a protected/base branch (the job's base, `branch.base`, `repository.baseRef`, `main`, `master`); force-pushing the job's own work branch is allowed; `--no-verify` and a `remote.<name>.mirror` destination are refused because they would bypass the host pre-push guard that checks git's resolved ref updates
 <!-- push-deny-list:end -->
 
   `finalizeGit` still pushes whatever is left as the safety net and still reports
@@ -1937,6 +1941,21 @@ and the history cap.
 
 > ⚠️ With `--in-memory`, restart recovers nothing, and Raft/replicated logs are
 > not persisted. Use it for stress/throughput testing, not durability testing.
+
+### JS dependencies before the agent starts
+
+When a host job's workspace (its root, or a directory listed in `config.json`
+`jsDeps.dirs` / `NANO_JS_DEPS_DIRS=a,b`) has `package.json` and a lockfile
+(`package-lock.json`, `pnpm-lock.yaml`, `yarn.lock`) but no `node_modules`, the job gets
+its locked dependencies first. **By default the install runs inside the agent sandbox:**
+the worker restores a cached tree if it has one, otherwise it appends the exact install
+command to the prompt (`npm ci` / `pnpm|yarn install --frozen-lockfile`, always
+`--ignore-scripts`, credential variables unset). Installing on the host instead is an
+explicit opt-in (`jsDeps.host: true` or `NANO_JS_DEPS_HOST=on`); only then can the host
+enable install scripts (`jsDeps.scripts: true`). `NANO_JS_DEPS=off` disables it. See
+[docs/js-deps.md](docs/js-deps.md).
+Biome's home and logs (`BIOME_HOME`, `BIOME_LOG_PATH`) point into the per-run build dir,
+so Biome never writes `~/.biome`.
 
 ### Per-job build environment (build output, shared caches, build daemons)
 

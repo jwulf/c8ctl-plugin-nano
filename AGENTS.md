@@ -35,8 +35,8 @@ above is unchanged). The target layout:
 c8ctl-plugin.js   entry only: metadata, the command table, re-exports
 lib/              shared leaves: config, paths, argument parsing, process helpers
 commands/         one module per engine command (start, stop, status, update, processos, workforce, …)
-work/             the `nano hire` / `nano work` harness, split by concern
-supervisor/       the supervisor daemon, client and service (next to the TypeScript core in supervisor/src)
+work/             the `nano hire` / `nano work` harness, split by concern (spawn + capture helpers in work/capture/)
+supervisor/js/    the supervisor daemon, client and service (raw JS; the TypeScript core stays in supervisor/src)
 ```
 
 Rules (guarded by `module-structure.test.mjs`):
@@ -199,6 +199,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   under `<os.tmpdir()>`, falling back to `/tmp` (non-Windows) when that base is itself too
   long; if no candidate alias fits in bytes it fails open and keeps the long path. The
   alias is removed in the job finally.
+- **Result file inside the sandbox (issue #335, `work/agent-result-path.mjs`).** nano-coder >= 1.30
+  confines writes to the job workspace, so a host job's `$AGENT_RESULT_FILE` is
+  `<clone>/.git/nano-result/result.json` (outside the worktree; `<cwd>/.nano-result/` for a
+  repo-less run dir; the `res-*` dir only without a cwd). It is copied into the `res-*` dir
+  (`collectAgentResultFile`) before finalization reaps the workspace. The ACP path logs the
+  `nano-coder: sandbox <mode>` line from the harness stderr as `[acp] harness sandbox: …`.
 - **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the
   data table `BUILD_ENV_TOOLCHAINS` (`resolveBuildEnvConfig` merges config.json `buildEnv` +
   `NANO_BUILD_*`): class-1 per-run output under `jobBuildDirFor` (beside the TMPDIR), class-2
@@ -207,6 +213,17 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   evicted), class-3 daemons disabled by env or per-run (sccache on `<job TMPDIR>/sccache.sock`, only on hosts with `/proc` — disabled on macOS/Windows,
   stopped by `releaseJobBuildEnv` BEFORE the TMPDIR is removed, on every exit path). Layered
   under profile/setup env. Tests: `build-env.test.mjs`.
+- **JS dependencies before the first turn (issue #507, `js-deps.mjs`, `docs/js-deps.md`).** By DEFAULT
+  nothing runs on the host: `ensureJsDeps` returns `source: 'sandbox'` rows whose `command`
+  (`sandboxInstallCommand`: `env -u <credentials> … --ignore-scripts`) `withJsDepsNote` appends to the
+  prompt, so the agent installs inside its sandbox. Only with the host opt-in (`jsDeps.host`,
+  `NANO_JS_DEPS_HOST=on`) does the worker, for a HOST job with a provisioned workspace, install locked deps in the root (and `jsDeps.dirs` /
+  `NANO_JS_DEPS_DIRS`) when a lockfile exists and `node_modules` does not: `npm ci` / `pnpm|yarn
+  install --frozen-lockfile`, always `--ignore-scripts` unless the HOST opts in (`jsDeps.scripts`,
+  `NANO_JS_DEPS_SCRIPTS=on`; a repo can never opt in — the install runs outside the sandbox).
+  Duration is logged; a hit in `<stateHome>/js-deps/<hash>` (lockfile+package.json+manager) is
+  copied instead. With scripts off, a repo `.npmrc` setting a code-running key (`git`, `script-shell`, `node-options`, …) skips the install (`repoNpmrcRisk`). Fail-open; skipped on Windows (.cmd launchers need a shell). `NANO_JS_DEPS=off` disables. Biome's `BIOME_HOME`/`BIOME_LOG_PATH` are
+  build-env per-run dirs (never `~/.biome`). Tests: `js-deps.test.mjs`.
 - **Host c8ctl state isolation (issue #431, `c8ctl-isolation.mjs`).** Every HOST job's
   harness gets a private, empty `C8CTL_DATA_DIR` (`<res-*>/c8ctl-data`, reaped with the
   result dir) via `lockedEnv`, so profile/setup env cannot point it back at the host; the
@@ -234,6 +251,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   file positionals — the shim inlines sandbox files as stdin), caller `-q/--jq` and `-t/--template`
   (gh's evaluators can read the credentialed env), and foreign hosts (`--hostname`, `GH_HOST`, a
   host-qualified `-R`, `gh api` URLs) — every deny names the reason and says "credential isolation".
+  Since issue #510 it also denies commands that create **lasting credentials or reach secrets**
+  (`ssh-key`/`gpg-key`/`repo deploy-key` add|delete, `secret`/`variable` set|delete, and `gh api`
+  writes — any method but GET/HEAD, after `normalizeApiPath` — to `/user/*`, `/authorizations`,
+  `/applications/*`, `repos/*/keys`, Actions/Dependabot/Codespaces/environment secrets+variables,
+  repo/org hooks, collaborators/invitations, org members; GraphQL mutations by name,
+  `DENIED_GRAPHQL_MUTATIONS`, incl. a `--input -` body) with "the operator must do this".
   The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`) with `brokerExecEnv` (`GH_HOST` pinned
   to github.com, prompts off, git config neutralized); the agent's repo reaches it as `GH_REPO`
   (the shim's `GH_REPO`, else the cwd's github.com `origin`), and a selector-less `gh pr <x>` /
@@ -273,6 +296,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
 - a configured remote named like the destination URL
 - a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set
 - repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)
+- a forced update (`--force`, `--force-with-lease`, `+refspec`, `--mirror`) or deletion of a protected/base branch (the job's base, `branch.base`, `repository.baseRef`, `main`, `master`); force-pushing the job's own work branch is allowed; `--no-verify` and a `remote.<name>.mirror` destination are refused because they would bypass the host pre-push guard that checks git's resolved ref updates
 <!-- push-deny-list:end -->
 
   The allowed push runs on the host via `brokeredAgentPush` → `runPushAsync(pushWithAuthRecovery)`
@@ -288,6 +312,33 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
   `NANO_GH_BROKER=off` disables it; not on Windows or containers.  **Shim-side conveniences (issue #443):** `shimPrepare` (pure) runs in the sandbox before the request is sent: `-q/--jq` and `-t/--template` (not the `-t` title of `pr|issue create|edit`) are stripped and applied LOCALLY to the brokered stdout (`applyShimFilter`: sandbox `jq -r`, or the `renderGoTemplate` subset), `api -F k=@path` is read in the sandbox and sent as `-f k=<contents>`, a missing `-R` on `issue`/`pr`/`run` is inferred from the cwd's git remote (`cwdGitRepo`, still scope-checked), and `gh auth …` (except `auth status`, which reaches the broker) is answered locally; the command path is resolved (`-R` hoisted) before any shim rewrite, and `release create -F`, `secret|variable set -f/--env-file` files are inlined like `--body-file`. The broker policy is unchanged and still denies the raw forms. `withGhBrokerNote` appends a "gh through the broker" note to the job prompt when the broker is active. Tests: `gh-broker.test.mjs`.
+- **Secret masking (issue #509, `lib/secret-mask.mjs`).** Every sink that leaves the worker or
+  outlives the job is masked with one function (`createSecretMasker`): the transcript relay
+  (`relayTap` chunks via `maskChunk`), the durable AgentInstance transcript (`maskDeep` of each ACP
+  update), captured harness stdout/stderr (`maskAgentResult`), the job outcome/fail envelope
+  (`maskSettleJob`, which adds `secretRedactions: { kind: n }` when anything was masked), the
+  supervisor/worker log ring (`createLogRing`, process masker) and WIP checkpoints (skip on the
+  masker's known values incl. encoded forms). Detectors: known values (resolved secretRefs, repo/gh
+  token, secret-named worker env: engine password, agentic secret, LLM keys) with base64/base64url/
+  URL-encoded forms; token shapes (GitHub, AWS, Slack, Stripe, `sk-`, JWT, PEM); secret-named keys
+  (`token`, `password`, `Authorization`, `user:pass@`, `*_KEY`; only literal values with >= 2
+  character classes, never `${…}` refs or code). Output is `[redacted:<kind>]`. Tests:
+  `secret-mask.test.mjs` (per sink + false positives).
+- **Partial clones + `git fetch` broker (issue #505, `lib/partial-clone.mjs`).** A blob-filtered
+  (`repository.filter`) workspace is hydrated on the host before the harness starts: `origin/<base>`
+  is fetched when the single-branch clone lacks it, and every missing blob of HEAD, `origin/<base>`
+  and their merge base is downloaded in batched `git fetch origin <oid>…` calls
+  (`hydratePartialClone`, a generator driven sync by provisioning and async by the broker), so the
+  sandboxed agent's rebase/merge/`git diff origin/<base>...HEAD` never lazy-fetch. The git shim also
+  brokers `git fetch` (`kind: 'git-fetch'`, `evaluateFetchPolicy`, pure): pass-through like push, denying
+  only `--upload-pack`/`-u`, `--all`/`--multiple`, `--stdin`, submodule recursion, URL destinations and
+  remotes whose URLs are not one github.com repo. The host fetch refuses repository `fetch.bundleURI` and writes `FETCH_HEAD` into a private
+  git dir (`lib/fetch-head-isolation.mjs`, `commondir` → the workspace store), published by exclusive
+  create + rename so an agent-planted `.git/FETCH_HEAD` symlink is replaced, never written through. It runs through the SAME credential/URL-pinning path
+  as the brokered push (`brokeredAgentPush` with `verb: 'fetch'`; `remote.<n>.uploadpack` is refused)
+  and re-hydrates afterwards (`brokeredFetchAndHydrate`). `git pull` is not brokered (git runs its
+  internal fetch from the exec path, bypassing the shim). Tests: `partial-clone.test.mjs`,
+  `git-fetch-broker.test.mjs`.
 - **Secret preflight (issue #467, `secret-preflight.mjs`).** A host, non-decide worker
   checks GITHUB_TOKEN (resolver, then a forced async `gh auth token`) BEFORE its activation
   loop starts; while it (or a secret a job reported missing) is unresolvable the registry is
@@ -319,6 +370,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `supervisor.cpuReserve` keeps the first n CPUs free; config `supervisor.workerCpus: {id: "0-3"}`
   pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. A new worker is spawned already pinned (`taskset -c <its planned share>`, `initialCpus`/`pinnedSpawnCommand`), and `supervisor install` writes the CPU env controls (`CPU_CONTROL_ENV_KEYS`) into the unit/plist. Container jobs get `--cpuset-cpus` (skipped for rootless podman/docker unless the cpuset controller is delegated; `NANO_CONTAINER_CPUSET=off` opts out). `supervisor status` shows a
   CPUS column. Tests: `cpu-affinity.test.mjs`.
+- **Read-only trees in agent-runs (issue #482).** Every agent-runs removal (job cleanup,
+  `reapChildRunDirs`, orphan reclamation, worker namespace) goes through `forceRemoveTree`
+  (on EACCES/EPERM it `chmod u+w`s the dirs under the tree, never following symlinks, and
+  retries) and logs failures at warn. `reclaimOrphanNamespaces` deletes `owner.json` LAST, and
+  reclaims an OWNERLESS namespace whose name-encoded pid is dead/reused
+  (`parseNamespaceName`/`ownerlessNamespaceLiveness`, only when `minAgeMs` > 0). A live marker with
+  no harness pid older than `minAgeMs` no longer pins a namespace unless a process's cwd is inside it
+  (`processCwdInsideDir`; an unreadable same-uid cwd counts as unknown, so it stays pinned); harness pids record a start token
+  (`harnessStarts`) to detect reuse. Host jobs get `GOFLAGS=… -modcacherw` (`goModCacheRwEnv`,
+  layered under profile env). Tests: `reclaim-readonly.test.mjs`.
 - **Adopted-worker stdio (issue #459, `worker-stdio.mjs`).** On the ringed log path a
   worker's stdout/stderr are pipes into the daemon that SPAWNED it; an upgrade successor
   only adopts it and cannot inherit those pipe ends. The daemon passes the log path as
@@ -1059,3 +1120,28 @@ uploads an asset named exactly `PLATFORMS[].asset`.
 - The plugin loads and `c8ctl nano` prints usage.
 - A multi-node `start` → `status` → `stop` cycle leaves no orphan processes and
   no stale state file.
+
+## Pinned toolchains (issue #504, `toolchain-provision.mjs`)
+
+After checkout and before the sandboxed harness starts, a HOST job reads the repo's
+toolchain pin files (`TOOLCHAIN_PROVIDERS`; Rust: `rust-toolchain.toml` / legacy
+`rust-toolchain` — `channel`, `components`, `targets`) and installs the pin in the
+worker, unsandboxed: `rustup toolchain install <channel> --profile minimal` with the
+declared components/targets plus `clippy` and `rustfmt`. A present toolchain is skipped; an installed toolchain missing
+some components/targets is SHARED, so it is never updated or reinstalled — only the missing
+parts are added (`rustup component|target add --toolchain`, `rustInstall`, issue #506).
+(`rustup toolchain list` / `component list --installed`); installs are serialised by a
+host-wide mkdir lock under `<stateHome>/toolchains/<provider>.lock`. Every value reaching
+argv is validated first (`RUST_CHANNEL_RE`: `1.x[.y]`, `stable`, `beta`, `nightly[-YYYY-MM-DD]`).
+A failed or invalid pin never blocks the job: the prompt gets a "Pinned toolchain
+unavailable" note (`withToolchainNote`), the harness gets `NANO_TOOLCHAIN_UNAVAILABLE`, and
+the worker log a warning. Add an ecosystem by adding a provider entry.
+After a Rust pin is present/installed, `toolchainStoreLock` resolves the store with
+`rustup show home` (worker env, never job/profile/setup env) and puts `RUSTUP_HOME` into the
+job's `lockedEnv` (the #431 pattern), so a profile/setup env cannot point the sandboxed agent
+at a different store than provisioning used; a diverging profile/setup `RUSTUP_HOME` is warned
+and reported (`store-mismatch`) in the note and `NANO_TOOLCHAIN_UNAVAILABLE`, as is a store the
+host cannot read (`store-unreadable`). `CARGO_HOME` is not locked (build-env redirects it);
+rustup's proxies resolve the toolchain through `RUSTUP_HOME`. The store must stay readable by
+the sandbox (nano-coder confines reads of credential dirs, not `~/.rustup`).
+`NANO_TOOLCHAIN_PROVISION=off` disables it. Tests: `toolchain-provision.test.mjs`.

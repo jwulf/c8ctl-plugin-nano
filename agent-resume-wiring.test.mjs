@@ -283,7 +283,7 @@ test('resume wiring: a read that yields no prior work cold-runs even for an elig
 // the exact regression class the integration tests are blind to (the repo has no ESLint,
 // so a source guard is the established pattern; cf. supervisor-engine-sdk-preference.test.mjs).
 test('workAgent resume wiring is pinned at the source (producer←original, harness←effective)', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
 
   // The AgentInstance producer is minted from the ORIGINAL envelope — its options object
   // names `envelope`, never the seeded `effectiveEnvelope`.
@@ -296,12 +296,12 @@ test('workAgent resume wiring is pinned at the source (producer←original, harn
   // satisfy both yet still mint the producer from the continuation.
   assert.match(
     producerCall[0],
-    /[{,]\s*envelope\s*[,}]|\benvelope\s*:\s*envelope\b/,
+    /[{,]\s*envelope\s*[,}]|\benvelope\s*:\s*(?:jobMasker\.maskDeep\()?envelope\b/, // #509: a masked copy of the original
     'the producer must be minted from the original `envelope` (shorthand or `envelope: envelope`), not a seeded value',
   );
   assert.doesNotMatch(
     producerCall[0],
-    /envelope\s*:\s*(?!envelope\b)\S/,
+    /envelope\s*:\s*(?!envelope\b|jobMasker\.maskDeep\(envelope\))\S/,
     'the producer must NOT be seeded from any envelope other than the original (e.g. `effectiveEnvelope`/`resumed.envelope`)',
   );
 

@@ -564,3 +564,20 @@ test('#302 buildResultEnvelope records the nudge stopReason', async () => {
   assert.equal(env.stopReason, 'max_turn_requests');
   assert.equal(env.nudgeStopReason, 'max_turn_requests', 'the nudge turn reason reaches the audit envelope');
 });
+
+test('a result behind a symlinked ancestor of the workspace is not read (review #335)', async (t) => {
+  const fs = await import('node:fs');
+  const base = mkdtempSync(join(tmpdir(), 'nudge-anc-'));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  const ws = join(base, 'ws'); const outside = join(base, 'outside');
+  fs.mkdirSync(join(ws, '.git'), { recursive: true }); fs.mkdirSync(outside);
+  writeFileSync(join(outside, 'result.json'), JSON.stringify({ status: 'converged' }));
+  fs.symlinkSync(outside, join(ws, '.git', 'nano-result'));
+  const file = join(ws, '.git', 'nano-result', 'result.json');
+  const { readAgentResultFile } = await import('./c8ctl-plugin.js');
+  assert.equal(readAgentResultFile(file, ws), null);
+  let reruns = 0;
+  const { nudged } = await resolveAgentResultWithNudge({ result: { ok: true, stdout: 'prose' }, resultFile: file, resultRoot: ws, rerun: async () => { reruns++; return { ok: true, stdout: '' }; } });
+  assert.equal(nudged, true);
+  assert.equal(reruns, 1);
+});

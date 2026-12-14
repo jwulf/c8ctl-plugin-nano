@@ -16,10 +16,10 @@
 // 75 (EX_TEMPFAIL) = unknown — transient engine/network error or the worker is
 // unreachable; retry briefly, then decide.
 import { createServer, connect } from 'node:net';
-import { openSync, readSync, fstatSync, closeSync, writeFileSync, rmSync, constants as fsc } from 'node:fs';
+import { openSync, readSync, fstatSync, closeSync, writeFileSync, readFileSync, rmSync, mkdirSync, statSync, constants as fsc } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const FENCE_EXIT_HELD = 0;
@@ -33,6 +33,62 @@ export const FENCE_TOKEN_ENV = 'NANO_FENCE_TOKEN';
 
 /** Absolute path of the standalone fence-check script shipped with the plugin. */
 export const FENCE_CHECK_SCRIPT = fileURLToPath(new URL('./fence-check.mjs', import.meta.url));
+
+// Issue #530: the script source, read ONCE when the worker loads this module, so
+// a later on-disk plugin upgrade (file moved/replaced) can't break a job.
+let fenceCheckSource = null;
+try { fenceCheckSource = readFileSync(FENCE_CHECK_SCRIPT, 'utf8'); } catch { /* fall back to the installed path */ }
+
+/** Basename of the per-job fence-check copy (beside the fence file). */
+export const FENCE_CHECK_COPY_NAME = 'fence-check.mjs';
+
+/**
+ * Issue #530: write the self-contained fence-check script into `dir` (the job's
+ * run dir, which the sandbox may read; the plugin dir is not). Returns the copy's
+ * path, or the installed script's path when the copy can't be written.
+ */
+export function installFenceCheckCopy(dir, source = fenceCheckSource) {
+  if (!dir || typeof source !== 'string') return FENCE_CHECK_SCRIPT;
+  const dest = join(dir, FENCE_CHECK_COPY_NAME);
+  try {
+    writeFileSync(dest, source, { mode: 0o644, flag: 'wx' });
+    return dest;
+  } catch (err) {
+    if (err && err.code === 'EEXIST') {
+      try { if (readFileSync(dest, 'utf8') === source) return dest; } catch { /* ignore */ }
+    }
+    return FENCE_CHECK_SCRIPT;
+  }
+}
+
+/**
+ * Issue #530: the directory for the fence-check copy INSIDE the job workspace, the
+ * tree nano-coder's `--sandbox workspace` read policy always allows (it denies `/`
+ * and allow-lists roots; a sibling `res-*` run dir is not guaranteed to be one).
+ * A clone gets `<cwd>/.git/nano-fence` (inside the workspace, never in the
+ * worktree, like the #335 result file), a repo-less run dir `<cwd>/.nano-fence`.
+ */
+export function fenceCheckDirFor(cwd) {
+  if (!cwd) return null;
+  try {
+    if (statSync(join(cwd, '.git')).isDirectory()) return join(cwd, '.git', 'nano-fence');
+  } catch { /* not a clone */ }
+  return join(cwd, '.nano-fence');
+}
+
+/**
+ * Issue #530: point `NANO_FENCE_CHECK` at a copy inside the job workspace. Returns
+ * a new env (input not mutated); unchanged when the copy can't be written there
+ * (the run-dir copy / installed script stays the fallback).
+ */
+export function withWorkspaceFenceCheck(env, cwd, source = fenceCheckSource) {
+  if (!env || !env[FENCE_CHECK_ENV]) return env;
+  const dir = fenceCheckDirFor(cwd);
+  if (!dir || typeof source !== 'string') return env;
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return env; }
+  const dest = installFenceCheckCopy(dir, source);
+  return dest === join(dir, FENCE_CHECK_COPY_NAME) ? { ...env, [FENCE_CHECK_ENV]: dest } : env;
+}
 
 /** Write the fence file (best effort, never throws). First reason wins. */
 export function writeFence(path, reason) {
@@ -226,7 +282,7 @@ export function createFenceRegistry({ check, socketPath = defaultSocketPath(), l
       const token = randomBytes(16).toString('hex');
       byToken.set(token, { job, fencePath, lostReason: null });
       const ok = await ensureServer();
-      const env = { [FENCE_ENV]: fencePath, [FENCE_CHECK_ENV]: FENCE_CHECK_SCRIPT };
+      const env = { [FENCE_ENV]: fencePath, [FENCE_CHECK_ENV]: installFenceCheckCopy(fencePath ? dirname(fencePath) : null) };
       if (ok) { env[FENCE_SOCKET_ENV] = socketPath; env[FENCE_TOKEN_ENV] = token; }
       return { token, env };
     },
@@ -292,4 +348,17 @@ export function runFenceCheck({ env = process.env, timeoutMs = 30_000 } = {}) {
       return finish({ code: FENCE_EXIT_UNKNOWN, message: res?.error || 'no answer from worker' });
     });
   });
+}
+
+/**
+ * Issue #530: the host fence file INSIDE the job workspace (beside the fence-check
+ * copy), so a sandboxed `node "$NANO_FENCE_CHECK"` can read `$NANO_FENCE` — a
+ * res-* path would read as `fence-invalid` (= lost) under read confinement. Null
+ * when the dir can't be created (caller falls back to the run-dir fence).
+ */
+export function workspaceFencePath(cwd) {
+  const dir = fenceCheckDirFor(cwd);
+  if (!dir) return null;
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return null; }
+  return join(dir, 'fence');
 }

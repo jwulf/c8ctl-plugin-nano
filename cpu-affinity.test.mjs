@@ -199,7 +199,7 @@ t3('resume() resets the real setter cache so rollback re-applies the original ma
 
 t3('container jobs check the effective container env for rootless docker (#511)', async () => {
   const { readFileSync: rfs } = await import('node:fs');
-  assert3.match(rfs(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8'), /containerCpusetArgs\(\{ engine, env: containerEnv \}\)/);
+  assert3.match(rfs(new URL('./work/run-agent-job.mjs', import.meta.url), 'utf8'), /containerCpusetArgs\(\{ engine, env: containerEnv \}\)/);
 });
 
 test('setter does not reuse a cached mask for a reused pid (new start time) (#511)', async () => {

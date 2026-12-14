@@ -22,6 +22,8 @@
   "files": [
     "c8ctl-plugin.js",
     "commands",
+    "supervisor/js",
+    "work",
     "agent-instance.mjs",
     "c8ctl-isolation.mjs",
     "secret-preflight.mjs",
@@ -44,6 +46,8 @@
     "fence-check.mjs",
     "decide.mjs",
     "build-env.mjs",
+    "js-deps.mjs",
+    "toolchain-provision.mjs",
     "xml-cache.mjs",
     "recovered-pr.mjs",
     "supervisor.dist.js",

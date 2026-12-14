@@ -1,5 +1,6 @@
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1961,9 +1962,9 @@ test('createGitRunner suppresses configured credential helpers so the token is n
 });
 
 test('job handler wires checkpoints: notify on ACP updates, flush on abort/failure, stop before finalize, discard after the complete ack', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   const i = (s) => { const at = src.indexOf(s); assert.ok(at >= 0, `missing: ${s}`); return at; };
-  const setup = i('await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: Object.values(resolved');
+  const setup = i('await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: [...Object.values(resolved');
   // #264 (review thread 4100... previously-missed): setup does cancellable git work
   // and may start GC + a checkpointer, so it takes the runner's abortSignal and is
   // followed by an abort gate before the relay/harness opens.
@@ -2087,11 +2088,11 @@ test('job handler wires checkpoints: notify on ACP updates, flush on abort/failu
   assert.ok(awaitRecover > race, 'recover is AWAITED after the race so it is settled/cancelled before the job yields');
   assert.ok(src.lastIndexOf('try { recoverySdkAbort.abort(); } catch { /* best effort */ }') > race, 'the SDK signal is aborted after the race (budget-win path) before awaiting recover');
   assert.ok(lastChance > decide && lastChance < close, 'the exception path flushes a failed checkpoint before close()');
-  assert.ok(close > decide && close < src.indexOf('rmSync(runDir', close), 'in-flight git work drains before the run dir is reaped');
+  assert.ok(close > decide && close < src.indexOf('removeRunTree(runDir', close), 'in-flight git work drains before the run dir is reaped');
 });
 
 test('#296 (r4245472572) the recovery-pointer write is occurrence-fenced and natively abort-cancellable', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   // The Git-ref ownership check (verifyRecoveryOwnership) CANNOT fence the process-scoped
   // resumeFromCheckpoint write across an SLA resume: a re-activated run is a NEW element
   // instance owning a DIFFERENT refs/nano/recovered/<eik>, so the superseded run still
@@ -2131,7 +2132,7 @@ test('#296 (r4245472572) the recovery-pointer write is occurrence-fenced and nat
 });
 
 test('#296 (r4245146247) the setup-path predecessor-pointer advance write is abort-guarded and abort-cancellable', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   // The SAME stale-write hazard the recovery-pointer write guards against (a last-writer
   // process-scoped `resumeFromCheckpoint` write landing after a replacement activation
   // published a newer pointer) applies to the SETUP-path `advanceResumePointer` write
@@ -2159,7 +2160,7 @@ test('#296 (r4245146247) the setup-path predecessor-pointer advance write is abo
 });
 
 test('#296 (r4245278256) the non-abort checkpointer setVar write is bound to the job abort signal', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   // Same bug class as r4245146247, now for the checkpointer's SHARED process-scoped
   // write: a periodic/`failed` checkpoint can be AWAITING setVar's `resumeFromCheckpoint`
   // mutation when heartbeat lease loss interrupts the raw runner and releases the slot.
@@ -2923,7 +2924,7 @@ test('#296 setupWorkspaceCheckpoints: the lost-race adoption branch ALSO advance
 });
 
 test('#295 job handler wires preserveRecovery on abort/failed and surfaces recoveryRef in the outcome', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   const i = (s) => { const at = src.indexOf(s); assert.ok(at >= 0, `missing: ${s}`); return at; };
   const abortFlush = i("await checkpointer.flush('abort'");
   const abortPreserve = i("recoveryRefInfo = await checkpointing.preserveRecovery('force-stop')");

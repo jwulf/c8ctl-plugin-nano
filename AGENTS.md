@@ -199,6 +199,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   under `<os.tmpdir()>`, falling back to `/tmp` (non-Windows) when that base is itself too
   long; if no candidate alias fits in bytes it fails open and keeps the long path. The
   alias is removed in the job finally.
+- **Result file inside the sandbox (issue #335, `work/agent-result-path.mjs`).** nano-coder >= 1.30
+  confines writes to the job workspace, so a host job's `$AGENT_RESULT_FILE` is
+  `<clone>/.git/nano-result/result.json` (outside the worktree; `<cwd>/.nano-result/` for a
+  repo-less run dir; the `res-*` dir only without a cwd). It is copied into the `res-*` dir
+  (`collectAgentResultFile`) before finalization reaps the workspace. The ACP path logs the
+  `nano-coder: sandbox <mode>` line from the harness stderr as `[acp] harness sandbox: …`.
 - **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the
   data table `BUILD_ENV_TOOLCHAINS` (`resolveBuildEnvConfig` merges config.json `buildEnv` +
   `NANO_BUILD_*`): class-1 per-run output under `jobBuildDirFor` (beside the TMPDIR), class-2

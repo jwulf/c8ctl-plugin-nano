@@ -216,3 +216,16 @@ test('runDecideJob: an overridden work-env credential aliased elsewhere is still
     for (const k of keys) { if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k]; }
   }
 }));
+
+test('interpretDecideRun masks diagnostics before truncating them (#509)', () => {
+  const tok = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';
+  // The token straddles the 1500-char tail cut: masking after the cut would leak a fragment.
+  const stderr = `x token ${tok}` + ' '.repeat(1500 - 20);
+  const r = interpretDecideRun({ exitCode: 1, stdout: '', stderr });
+  assert.ok(!r.message.includes(tok.slice(10)), r.message);
+  const known = 'Zq9-known-secret-value-77';
+  const r2 = interpretDecideRun({ exitCode: 2, stdout: `{"error":"bad ${known}"}`, stderr: '' }, 'd', { secretValues: [known] });
+  assert.ok(!r2.message.includes(known), r2.message);
+  const r3 = interpretDecideRun({ exitCode: 0, stdout: `no answers ${tok}` });
+  assert.ok(!r3.message.includes(tok), r3.message);
+});

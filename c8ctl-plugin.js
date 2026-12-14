@@ -89,7 +89,7 @@ import { sessionAcp as agenticSessionAcp } from './agentic.mjs';
 // deltas into coherent blocks and keeps distinct same-speaker messages apart —
 // falling back to byte-identical bridge output when the provider omits identity.
 import { acpUpdateToDisplayChunk } from './acp-transcript-producer.mjs';
-import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskChunk, maskTranscriptChunk, maskLogger } from './lib/secret-mask.mjs';
+import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskChunk, maskTranscriptChunk, maskLogger, secretValuesFromEnv } from './lib/secret-mask.mjs';
 // Engine-native AgentInstance / AgentHistory durable-transcript producer (issue
 // #194): mints an AgentInstance for an `external` agent job and appends each ACP
 // turn to the engine's append-only AgentHistory via the host SDK client.
@@ -10772,7 +10772,7 @@ export async function runDecideJob(profile, job, opts = {}) {
     logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
     return { kind: 'aborted' };
   }
-  const outcome = interpretDecideRun(run, req.resultVariable);
+  const outcome = interpretDecideRun(run, req.resultVariable, { secretValues: secretValuesFromEnv(decideEnv) });
   const ms = Date.now() - started;
   if (outcome.kind === 'complete') {
     logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(outcome.variables[req.resultVariable]).slice(0, 500)}`);

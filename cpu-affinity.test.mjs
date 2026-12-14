@@ -1,7 +1,7 @@
 // Tests for lib/cpu-affinity.mjs (issue #511).
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseCpuList, formatCpuList, planCpuAffinity, createCpuAffinityBalancer, cpuAffinityEnabled } from './lib/cpu-affinity.mjs';
+import { parseCpuList, formatCpuList, planCpuAffinity, createCpuAffinityBalancer, cpuAffinityEnabled, makeSetAffinity, allowedCpuIds, affinityUnits } from './lib/cpu-affinity.mjs';
 
 const eight = [0, 1, 2, 3, 4, 5, 6, 7];
 
@@ -31,7 +31,7 @@ test('reserve, uneven split, overrides and oversubscription', () => {
   assert.deepEqual(planCpuAffinity({ ids: ['a'], cpuIds: [0, 1], reserve: 5 }).get('a'), [1]);
 });
 
-test('balancer re-splits as workers come and go and records w.cpus', () => {
+test('balancer re-splits as workers come and go and records w.cpus', async () => {
   const calls = [];
   const ws = [{ id: 'a', pid: 10 }];
   const b = createCpuAffinityBalancer({
@@ -39,14 +39,14 @@ test('balancer re-splits as workers come and go and records w.cpus', () => {
     settings: () => ({ reserve: 0, overrides: {} }),
     setAffinity: (pid, list) => { calls.push([pid, list]); return true; },
   });
-  b.rebalance();
+  await b.rebalance();
   assert.equal(ws[0].cpus, '0-7');
   ws.push({ id: 'b', pid: 11 });
-  b.rebalance();
+  await b.rebalance();
   assert.equal(ws[0].cpus, '0-3');
   assert.equal(ws[1].cpus, '4-7');
   ws[1].pid = null;
-  b.rebalance();
+  await b.rebalance();
   assert.equal(ws[1].cpus, null);
   assert.deepEqual(calls.at(-1), [10, '0-7']);
 });
@@ -55,4 +55,75 @@ test('enabled only on linux and not when switched off', () => {
   assert.equal(cpuAffinityEnabled({ platform: 'darwin', env: {} }), false);
   assert.equal(cpuAffinityEnabled({ platform: 'linux', env: {} }), true);
   assert.equal(cpuAffinityEnabled({ platform: 'linux', env: { NANO_SUPERVISOR_CPU_AFFINITY: 'off' } }), false);
+});
+
+test('unsafe-integer CPU endpoints are rejected (no infinite loop)', () => {
+  assert.equal(parseCpuList('9007199254740992'), null);
+  assert.equal(parseCpuList('9007199254740991-9007199254740992'), null);
+  assert.equal(parseCpuList('99999999999999999999'), null);
+});
+
+test('allowed CPUs come from Cpus_allowed_list; unknown -> null', () => {
+  assert.deepEqual(allowedCpuIds({ readFile: () => 'Name:\tx\nCpus_allowed_list:\t4-7\n' }), [4, 5, 6, 7]);
+  assert.equal(allowedCpuIds({ readFile: () => 'Name:\tx\n' }), null);
+  assert.equal(allowedCpuIds({ readFile: () => { throw new Error('no /proc'); } }), null);
+});
+
+test('balancer skips when the allowed set is unknown, and plans over allowed ids', async () => {
+  const ws = [{ id: 'a', pid: 1 }, { id: 'b', pid: 2 }];
+  const calls = [];
+  const mk = (ids) => createCpuAffinityBalancer({ workers: () => ws, enabled: true, intervalMs: 0, cpuIds: () => ids,
+    settings: () => ({ reserve: 0, overrides: {} }), setAffinity: async (p, l) => { calls.push([p, l]); return true; } });
+  await mk(null).rebalance();
+  assert.equal(calls.length, 0);
+  await mk([4, 5, 6, 7]).rebalance();
+  assert.deepEqual(calls, [[1, '4-5'], [2, '6-7']]);
+});
+
+test('live retiring children are allocated too, keep the override, and drop out when exited', async () => {
+  const old = { pid: 20, exited: false };
+  const ws = [{ id: 'a', pid: 10, retiring: [old] }, { id: 'b', pid: 11 }];
+  assert.deepEqual(affinityUnits(ws).map((u) => u.pid), [10, 20, 11]);
+  const calls = new Map();
+  const b = createCpuAffinityBalancer({ workers: () => ws, enabled: true, intervalMs: 0, cpuIds: () => [0, 1, 2, 3, 4, 5],
+    settings: () => ({ reserve: 0, overrides: {} }), setAffinity: async (p, l) => { calls.set(p, l); return true; } });
+  await b.rebalance();
+  assert.deepEqual([...calls.entries()], [[10, '0-1'], [20, '2-3'], [11, '4-5']]);
+  assert.equal(old.cpus, '2-3');
+  old.exited = true;
+  await b.rebalance();
+  assert.equal(calls.get(10), '0-2');
+  const o = createCpuAffinityBalancer({ workers: () => [{ id: 'a', pid: 10, retiring: [{ pid: 20 }] }], enabled: true, intervalMs: 0,
+    cpuIds: () => [0, 1, 2, 3], settings: () => ({ reserve: 0, overrides: { a: '3' } }), setAffinity: async (p, l) => { calls.set(p, l); return true; } });
+  await o.rebalance();
+  assert.equal(calls.get(20), '3');
+});
+
+test('setter runs taskset only for new/changed pids, bounded, async', async () => {
+  let tree = [1, 2, 3];
+  const ran = [];
+  let inflight = 0; let peak = 0;
+  const set = makeSetAffinity({ tree: () => tree, concurrency: 2, run: async (p, l) => {
+    inflight += 1; peak = Math.max(peak, inflight); await new Promise((r) => setTimeout(r, 5)); inflight -= 1; ran.push([p, l]); return true; } });
+  assert.equal(await set(1, '0-3'), true);
+  assert.equal(ran.length, 3);
+  assert.ok(peak <= 2);
+  await set(1, '0-3');
+  assert.equal(ran.length, 3, 'unchanged tree spawns nothing');
+  tree = [1, 2, 4];
+  await set(1, '0-3');
+  assert.deepEqual(ran.slice(3), [[4, '0-3']]);
+  await set(1, '4-7');
+  assert.equal(ran.length, 7);
+});
+
+test('passes never overlap; a request during a pass schedules one follow-up', async () => {
+  let active = 0; let peak = 0; let count = 0;
+  const b = createCpuAffinityBalancer({ workers: () => [{ id: 'a', pid: 1 }], enabled: true, intervalMs: 0, cpuIds: () => [0, 1],
+    settings: () => ({ reserve: 0, overrides: {} }),
+    setAffinity: async () => { active += 1; peak = Math.max(peak, active); count += 1; await new Promise((r) => setTimeout(r, 5)); active -= 1; return true; } });
+  const p1 = b.rebalance(); b.rebalance(); b.rebalance();
+  await p1;
+  assert.equal(peak, 1);
+  assert.equal(count, 2);
 });

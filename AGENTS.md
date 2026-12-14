@@ -313,7 +313,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   splits the host CPUs among its live workers (`planCpuAffinity`: 8 CPUs, 2 workers → 0-3 / 4-7) and
   pins each worker's threads and descendants with `taskset -a -p -c` (jobs inherit it, so Node/cargo/
   nextest size themselves to the share). It re-splits on every worker start/death and re-applies on a
-  15s timer (adopted workers, jobs started mid-change). `NANO_SUPERVISOR_CPU_RESERVE` / config
+  15s timer (adopted workers, jobs started mid-change), and after an upgrade adopts the fleet. It splits only the
+  daemon's allowed CPUs (`Cpus_allowed_list`; unknown → skip), includes live retiring (surge) children, and applies
+  asynchronously (bounded `taskset`s, non-overlapping passes, only new/changed pids). `NANO_SUPERVISOR_CPU_RESERVE` / config
   `supervisor.cpuReserve` keeps the first n CPUs free; config `supervisor.workerCpus: {id: "0-3"}`
   pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. `supervisor status` shows a
   CPUS column. Tests: `cpu-affinity.test.mjs`.

@@ -18859,7 +18859,7 @@ async function runSupervisorDaemon() {
     if (old.activityFile && old.activityFile !== w.activityFile) {
       try { rmSync(old.activityFile, { force: true }); } catch { /* best effort */ }
     }
-    dlog(`worker '${w.id}' old-code child pid ${old.pid} exited (drained)`);
+    dlog(`worker '${w.id}' old-code child pid ${old.pid} exited (drained)`); try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
     finishDrainRemove(w);
     persist();
     if (!shuttingDown) { try { broadcast(statusFrame(false)); } catch { /* best effort */ } }
@@ -20002,7 +20002,7 @@ async function runSupervisorDaemon() {
       rw.spawnedBySuccessor = true; // its watchdog already guards this daemon
       adopted.push(rw.id);
     }
-    fleetRestoring = false;
+    fleetRestoring = false; try { cpuBalancer.rebalance(); } catch { /* #511: apply the split to the adopted fleet (starts the timer) */ }
     dlog(`upgrade: adopted ${adopted.length} worker(s) from predecessor pid ${predecessorPid}: ${adopted.join(', ') || '(none)'}`);
     broadcast({ type: 'event', event: 'daemon-adopted', predecessorPid, workers: adopted });
 

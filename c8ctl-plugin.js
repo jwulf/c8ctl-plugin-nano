@@ -98,7 +98,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
-import { hydratePartialClone, runHydrateSync, describeHydrate, brokeredFetchAndHydrate } from './lib/partial-clone.mjs';
+import { hydratePartialClone, runHydrateSync, describeHydrate, brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from './lib/partial-clone.mjs';
 import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript, brokerCredentialScope, brokerCredentialConfig, brokerCredentialHelperScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
@@ -5039,9 +5039,9 @@ function gitErrorDetail(results, token, limit = 500) {
   return [body, ctxStr].filter(Boolean).join(' ') || 'unknown error';
 }
 
-function runGit(args, { cwd, env, timeoutMs = 120_000 } = {}) {
+function runGit(args, { cwd, env, timeoutMs = 120_000, maxBuffer = undefined } = {}) {
   try {
-    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout: timeoutMs });
+    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout: timeoutMs, ...(maxBuffer ? { maxBuffer } : {}) });
     // spawnSync does not throw on timeout — it returns with `error.code` set to
     // 'ETIMEDOUT' and the child SIGTERM-killed (signal set, status null). Surface
     // that as `timedOut` so callers can report a timeout instead of an
@@ -6899,7 +6899,7 @@ function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, lo
   // (false for a read-only base checkout with push disabled, or a detached HEAD).
   const hasPrBranch = !!workingBranch && workingBranch !== effectiveBase;
   // #505: a partial clone gets origin/<base> plus every blob of HEAD/base/merge-base now, so the sandboxed agent's rebase/diff never lazy-fetches.
-  if (repo.filter) { const h = runHydrateSync(hydratePartialClone({ base: effectiveBase, fetchBase: true }), { local: (a) => runGitFn(a, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: provTimeoutMs() }), fetch: (a) => runGitFn([...credArgs(), 'fetch', ...a], { cwd: workspaceDir, env: gitEnv, timeoutMs: provTimeoutMs() }) }); if (!h.skipped) log.info?.(`partial clone hydrated${cs}: ${describeHydrate(h)}`); }
+  if (repo.filter) { const h = runHydrateSync(hydratePartialClone({ base: effectiveBase, fetchBase: true, refs: base ? [base] : [] }), { local: (a) => runGitFn(a, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: provTimeoutMs(), maxBuffer: HYDRATE_LIST_MAX_BUFFER }), fetch: (a) => runGitFn([...credArgs(), 'fetch', ...a], { cwd: workspaceDir, env: gitEnv, timeoutMs: provTimeoutMs() }) }); if (!h.skipped) log.info?.(`partial clone hydrated${cs}: ${describeHydrate(h)}`); }
   // Authentication is not synonymous with a token: an author-embedded HTTPS
   // userinfo URL or an SSH remote authenticates the push with no `token`. Stamp
   // the authoritative result so eligibility (auto checkpointing) doesn't
@@ -8108,7 +8108,7 @@ async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, tracking
       pushEnv[`GIT_CONFIG_VALUE_${n}`] = `${q(process.execPath)} ${q(gate)}`;
       pushEnv.GIT_CONFIG_COUNT = String(n + 1);
       pushEnv.GIT_SSH_VARIANT = 'ssh';
-      pushEnv.NANO_SSH_ONLY_REPO = sshRepo;
+      Object.assign(pushEnv, { NANO_SSH_ONLY_REPO: sshRepo, NANO_SSH_GATE_SERVICE: verb === 'fetch' ? 'git-upload-pack' : 'git-receive-pack' }); // #505: fetch needs upload-pack
     } catch (e) {
       if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
       if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -14549,7 +14549,7 @@ async function workAgent(req, flags, ctx) {
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
               }) : null;
               const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
-              const gitFetch = pushBrokered ? ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, base: provisioned.baseBranch, logger, label: fetchOpts.label, local: (args) => runGit(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000 }), fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
+              const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGit(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER }), fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
               try {
                 {
                   const socketPath = join(jobTmpPath, 'ghb.sock');
@@ -14568,7 +14568,7 @@ async function workAgent(req, flags, ctx) {
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
                   // Every runner gets the git shim (only `push` is brokered; the rest is the real git).
-                  if (gitPush && !installGitShim(join(resultDir, 'bin'), { socketPath, basePath })) {
+                  if ((gitPush || gitFetch) && !installGitShim(join(resultDir, 'bin'), { socketPath, basePath })) {
                     logger.warn?.(`[${jobType}] job ${job.jobKey}: git push broker unavailable (no real git on PATH); the supervisor still pushes after the job`);
                   }
                   // #443: tell the agent which gh actions the broker never performs.

@@ -97,3 +97,52 @@ test('hydratePartialClone skips a full clone and reports fetch failures', () => 
   const opt = runHydrateSync(hydratePartialClone({ base: '--upload-pack=x', fetchBase: true }), { local: (a) => (a[0] === 'config' ? { status: 0, stdout: 'true' } : { status: 1 }), fetch: () => assert.fail('no fetch') });
   assert.deepEqual(opt.tips, []);
 });
+
+test('#505 review: multi-commit rebase hydrates intermediate blob versions of the branch commits', { skip: process.platform === 'win32' }, () => {
+  const f = partialFixture();
+  try {
+    // Two feature commits on the same file: the first version lives in neither HEAD nor the base.
+    commit(f.up, 'x.txt', 'v0\n', 'x on main base'); // main has x.txt too (conflict-free: feat edits it later)
+    git(f.up, 'checkout', '-q', 'feat');
+    commit(f.up, 'multi.txt', 'v1\n', 'f1'); commit(f.up, 'multi.txt', 'v2\n', 'f2');
+    git(f.up, 'checkout', '-q', 'main');
+    rmSync(f.ws, { recursive: true, force: true });
+    git(f.root, 'clone', '-q', '--no-tags', '--filter=blob:none', '--single-branch', '--branch', 'feat', `file://${f.up}`, f.ws);
+    git(f.ws, 'config', 'user.email', 'a@b'); git(f.ws, 'config', 'user.name', 'a');
+    const r = runHydrateSync(hydratePartialClone({ base: 'main', fetchBase: true }), hostRunners(f.ws));
+    assert.deepEqual(r.errors, [], describeHydrate(r));
+    const v1 = git(f.ws, 'rev-parse', 'HEAD~1:multi.txt');
+    assert.equal(run(f.ws, ['cat-file', '-e', v1], { ...BASE_ENV, GIT_NO_LAZY_FETCH: '1' }).status, 0, 'intermediate blob hydrated');
+    const rebase = sandbox(f)(['rebase', 'origin/main']);
+    assert.equal(rebase.status, 0, rebase.stderr);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('#505 review: blobs are fetched from the given remote; the base only from origin; extra refs are hydrated', () => {
+  const sha = (c) => c.repeat(40);
+  const local = (a) => {
+    if (a[0] === 'config') return { status: 0, stdout: 'true' };
+    if (a[0] === 'rev-parse') return { status: 0, stdout: a[3].startsWith('HEAD') ? sha('a') : a[3].startsWith('refs/remotes') ? sha('e') : sha('f') };
+    if (a[0] === 'merge-base') return { status: 0, stdout: sha('a') };
+    if (a[0] === 'rev-list') return { status: 0, stdout: `?${sha('b')}\n` };
+    return { status: 1 };
+  };
+  const fetched = [];
+  const r = runHydrateSync(hydratePartialClone({ base: 'main', fetchBase: true, remote: 'fork', refs: [sha('f')] }), { local, fetch: (a) => { fetched.push(a); return { status: 0 }; } });
+  assert.ok(r.tips.includes(sha('f')));
+  assert.equal(fetched.length, 1);
+  assert.ok(fetched[0].includes('fork') && !fetched[0].includes('origin'));
+});
+
+test('#505 review: fetchRefspecDestinations / fetchedTips read refspec destinations and FETCH_HEAD', async () => {
+  const { fetchRefspecDestinations, fetchedTips } = await import('./lib/partial-clone.mjs');
+  assert.deepEqual(fetchRefspecDestinations(['--no-tags', 'origin', '+refs/pull/1/head:refs/remotes/origin/pr1', 'main']), ['refs/remotes/origin/pr1']);
+  const dir = mkdtempSync(join(tmpdir(), 'nfh-'));
+  try {
+    const fh = join(dir, 'FETCH_HEAD');
+    writeFileSync(fh, `${'1'.repeat(40)}\t\tbranch 'x' of github.com:a/b\n${'2'.repeat(40)}\tnot-for-merge\tref\n`);
+    const tips = await fetchedTips(['origin', 'refs/pull/1/head'], async () => ({ status: 0, stdout: fh }));
+    assert.deepEqual(tips, ['1'.repeat(40), '2'.repeat(40)]);
+    assert.deepEqual(await fetchedTips(['--no-write-fetch-head', 'origin'], async () => assert.fail('no read')), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

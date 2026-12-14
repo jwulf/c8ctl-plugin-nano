@@ -745,3 +745,12 @@ test('brokerPushUrlConfig pins http.emptyAuth=true so git 2.56 keeps the nonce u
   assert.deepEqual(pins.find(([k]) => k === 'http.emptyAuth'), ['http.emptyAuth', 'true']);
   assert.deepEqual(pins.find(([k]) => k === `http.${U}.emptyAuth`), [`http.${U}.emptyAuth`, 'true']);
 });
+
+test('#505 review: the ssh gate is operation-aware (fetch allows upload-pack, push keeps receive-pack only)', async () => {
+  const { sshPushGateAllows, sshPushGateScript } = await import('./gh-broker.mjs');
+  assert.equal(sshPushGateAllows(['git@github.com', "git-upload-pack 'acme/app.git'"], 'acme/app', 'git-upload-pack'), true);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app', 'git-upload-pack'), false);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-upload-pack 'evil/app.git'"], 'acme/app', 'git-upload-pack'), false);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app', 'bogus'), false);
+  assert.match(sshPushGateScript(), /NANO_SSH_GATE_SERVICE/);
+});

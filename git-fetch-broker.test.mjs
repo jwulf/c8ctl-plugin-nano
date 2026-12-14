@@ -163,3 +163,14 @@ test('e2e: a credential-less sandboxed partial clone runs git fetch origin, reba
     assert.equal(calls.length, 1);
   } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('#505 review: a bare git fetch validates the branch remote, not always origin', async () => {
+  const { evaluateFetchPolicy, gitFetchRemoteOf } = await import('./gh-broker.mjs');
+  const d = evaluateFetchPolicy(['fetch'], { primary: 'acme/app' }, { cwd: '/w', remoteRepos: { origin: 'acme/app', fork: 'me/app' }, fetchRemote: 'fork' });
+  assert.equal(d.allow, true, d.reason);
+  assert.equal(d.remote, 'fork');
+  assert.equal(d.repo, 'me/app');
+  assert.equal(await gitFetchRemoteOf('/w', 'feat', async (_c, a) => (a[2] === 'branch.feat.remote' ? 'fork\n' : '')), 'fork');
+  assert.equal(await gitFetchRemoteOf('/w', 'feat', async () => '.\n'), 'origin');
+  assert.equal(await gitFetchRemoteOf('/w', null, async () => assert.fail('no lookup')), 'origin');
+});

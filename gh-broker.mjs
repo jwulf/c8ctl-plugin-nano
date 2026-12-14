@@ -963,9 +963,10 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const pctx = await _cwdContext(req.cwd, pushRoots || roots);
       const ctxCwd = pctx.cwd ? await pushWorktreeOf(pctx.cwd, pushRoots || roots) : null;
       const remoteRepos = ctxCwd ? await remoteFetchRepos(ctxCwd) : {};
+      const fetchRemote = ctxCwd ? await gitFetchRemoteOf(ctxCwd, pctx.cwdBranch) : null;
       if (closing) return finish(1, 'git (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
-      const decision = evaluateFetchPolicy(argv, scope, { cwd: ctxCwd, remoteRepos });
+      const decision = evaluateFetchPolicy(argv, scope, { cwd: ctxCwd, remoteRepos, fetchRemote });
       if (!decision.allow) {
         const reason = redactText(decision.reason, secretVals);
         logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — ${reason}`);
@@ -1417,7 +1418,7 @@ export function canonicalFetchOption(name) {
  * Pure fetch policy (issue #505). Same shape and philosophy as evaluatePushPolicy: the agent's
  * argv runs unchanged on the host (the broker holds the credential and pins WHERE it connects);
  * refused are only options that run a program, reach other remotes/repositories, or read stdin,
- * and destinations that are not one github.com repository. A missing <repository> is `origin`.
+ * and destinations that are not one github.com repository. A missing <repository> is `ctx.fetchRemote` (the branch remote), else `origin`.
  */
 export function evaluateFetchPolicy(argv, scope, ctx = {}) {
   const deny = (reason) => ({ allow: false, kind: GIT_FETCH_REQUEST, reason });
@@ -1452,7 +1453,7 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
     if ((name === '--recurse-submodules' || name === '--recurse-submodules-default') && !/=no$/.test(a)) return deny('fetching submodules is not available through the broker (it would fetch other repositories); use --recurse-submodules=no');
     if (FETCH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); i++; }
   }
-  const remote = pos.length ? pos.shift() : 'origin';
+  const remote = pos.length ? pos.shift() : (ctx.fetchRemote || 'origin');
   if (isUrlRemote(remote) && !(ctx.remoteRepos && Object.prototype.hasOwnProperty.call(ctx.remoteRepos, remote))) {
     return deny(`'${remote}' is a URL; fetch a configured remote (e.g. \`git fetch origin\`)`);
   }
@@ -1462,6 +1463,15 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
   if (!repo) return deny(`remote '${remote}' does not point (every URL) at a single github.com repository`);
   if (pos.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${pos.length}); fetch at most ${MAX_PUSH_REFSPECS} refs at once`);
   return { allow: true, kind: GIT_FETCH_REQUEST, reason: 'pass-through', fetchArgs: argv.slice(i0 + 1), remote, repo, trackingRemote: remote };
+}
+
+/** The remote a bare `git fetch` uses: the branch's `branch.<b>.remote`, else origin (as git does). */
+export async function gitFetchRemoteOf(cwd, branch, _gitOut = gitOut) {
+  if (branch) {
+    const r = String(await _gitOut(cwd, ['config', '--get', `branch.${branch}.remote`])).trim();
+    if (r && r !== '.') return r;
+  }
+  return 'origin';
 }
 
 /** The remote `git push` with no <repository> would use, resolved by git (`%(push:remotename)`). */
@@ -1659,7 +1669,8 @@ export function gitPushBrokerEnabled(env = process.env, platform = process.platf
  * exactly the validated `repo`, then execs the real ssh. Pure and table-tested.
  * `argv` = the arguments git hands the ssh command.
  */
-export function sshPushGateAllows(argv, repo) {
+export function sshPushGateAllows(argv, repo, service = 'git-receive-pack') {
+  if (service !== 'git-receive-pack' && service !== 'git-upload-pack') return false;
   if (!Array.isArray(argv) || argv.length < 2 || typeof repo !== 'string' || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return false;
   const cmd = String(argv[argv.length - 1]);
   const host = String(argv[argv.length - 2]);
@@ -1671,8 +1682,9 @@ export function sshPushGateAllows(argv, repo) {
     return false;
   }
   if (host.toLowerCase() !== 'git@github.com') return false;
-  const m = /^git-receive-pack '\/?([^']+?)(?:\.git)?\/?'$/.exec(cmd);
-  return !!m && m[1].toLowerCase() === repo.toLowerCase();
+  const m = /^(git-receive-pack|git-upload-pack) '\/?([^']+?)(?:\.git)?\/?'$/.exec(cmd);
+  if (!m || m[1] !== service) return false;
+  return m[2].toLowerCase() === repo.toLowerCase();
 }
 
 /** Source of the gate script (`node <file> <ssh args…>`); env NANO_SSH_ONLY_REPO = validated repo. */
@@ -1680,7 +1692,7 @@ export function sshPushGateScript() {
   return `const { spawnSync } = require('node:child_process');\n`
     + `const allows = ${sshPushGateAllows.toString()};\n`
     + `const argv = process.argv.slice(2);\n`
-    + `if (!allows(argv, process.env.NANO_SSH_ONLY_REPO || '')) { process.stderr.write('git (nano broker): refused — the push destination changed after validation\\n'); process.exit(128); }\n`
+    + `if (!allows(argv, process.env.NANO_SSH_ONLY_REPO || '', process.env.NANO_SSH_GATE_SERVICE || 'git-receive-pack')) { process.stderr.write('git (nano broker): refused — the destination changed after validation\\n'); process.exit(128); }\n`
     + `const r = spawnSync('ssh', argv, { stdio: 'inherit' });\n`
     + `process.exit(r.status == null ? 128 : r.status);\n`;
 }

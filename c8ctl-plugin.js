@@ -119,6 +119,13 @@ export { CLUSTER_PORT_OFFSET, CLUSTER_SECRET_ENV, CLUSTER_TLS_CA_ENV, CLUSTER_TL
 import { buildNpmInvocation, compareSemver, filterReleasesSince, githubRepoSlug, renderReleaseBody, updatePlugin } from './commands/update.mjs';
 import { maybeNotifyUpdate } from './commands/update-notice.mjs';
 import { PROCESSOS_VALID_SUBCOMMANDS, READ_MODEL_BACKUP_RING, backupReadModelsBeforeUpgrade, downloadProcessosBinary, logsProcessos, maybeNotifyProcessosUpdate, parseProcessosRequest, parseSha256Sums, printProcessosClosedBeta, printProcessosUsage, processosEnabled, processosReleaseBase, pruneReadModelBackups, sanitizeVersionTag, setProcessosConfig, showProcessosConfig, startProcessos, statusProcessos, stopProcessos, verifyProcessosAttestation, verifyProcessosChecksum } from './commands/processos.mjs';
+import { formatDuration } from './lib/format.mjs';
+import { CONTAINER_SANDBOXES, ENV_NAME_RE, PERMISSION_MODES, PROTOCOLS, RANKS, SANDBOXES, TERMINAL_MODES, coerceBool, hasValuelessArg, isPlainObject, isValidProfileName, normalizeArgList, normalizeCapabilities, normalizeEnvMap, normalizeStoredProfile, readHires, readHiresStrict } from './lib/hires.mjs';
+import { compareStartTokens, installParentDeathWatchdog, pidStartToken } from './lib/process-identity.mjs';
+export { compareStartTokens } from './lib/process-identity.mjs';
+import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updateSecretsFile, writeSecretsFile } from './lib/secrets-file.mjs';
+import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
+import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 
 // ---------------------------------------------------------------------------
 // start
@@ -1061,38 +1068,6 @@ function showConfig() {
   console.log('  Clear with:  c8ctl nano unset bin | c8ctl nano unset model-dir');
 }
 
-// ---------------------------------------------------------------------------
-// hire / work — CLI agent harness workers.
-//
-// A "hire" is a persisted agent profile (name, rank, CLI command, model,
-// capabilities). "work <name>" turns that profile into a set of Nano job
-// workers: one per job-type in the rank×capability matrix. When a job is
-// activated, the profile's CLI command is spawned fresh (one-shot), fed the job
-// as JSON on stdin, and its stdout is returned as the job's `output` variable.
-// ---------------------------------------------------------------------------
-
-const RANKS = ['principal', 'senior', 'junior', 'decider'];
-
-// C3 (#42): a role's live-terminal mode — a full PTY (streamed + steerable) or a
-// plain pipe. Default is `pipe` (the safe non-interactive default); `pty` is
-// opt-in per role because a TTY changes the harness's I/O semantics.
-const TERMINAL_MODES = ['pipe', 'pty'];
-
-// #110: the harness protocol a role drives its agent over — a plain stdin/scrape
-// `pipe` (the default floor) or `acp` (Agent Client Protocol, JSON-RPC over
-// stdio). Default is `pipe`; `acp` is opt-in per role. The ACP executor lands in
-// a downstream task — this seam only carries the schema/plumbing.
-// `decide`: answer the job with one `nano-coder --decide -` run (decide.mjs),
-// not an agent loop. Host only (sandbox none).
-const PROTOCOLS = ['pipe', 'acp', 'decide'];
-
-// #110: the ACP permission policy for a role. Only `yolo` (auto-allow-all) is
-// enforced today; `escalate`/`filter` are RESERVED pending nano-workforce#559
-// (the permission-event + escalation bridge) and are not yet enforced — they are
-// accepted and persisted for forward-compatibility (never downgraded), but today
-// effectively behave like `yolo` (auto-allow). Default is `yolo`.
-const PERMISSION_MODES = ['yolo', 'escalate', 'filter'];
-
 // #110: resolve a role's agentic setting (protocol/permission) with a uniform
 // env-override → profile → default precedence, tolerating invalid values at
 // every layer. A one-off worker env var wins if it names an allowed value; else
@@ -1105,31 +1080,6 @@ function resolveAgenticSetting(envValue, profileValue, allowed, dflt) {
   const profile = String(profileValue || '').trim().toLowerCase();
   if (allowed.includes(profile)) return profile;
   return dflt;
-}
-
-/** Normalize a capability list: trim, drop empties, de-dupe, sort (canonical). */
-function normalizeCapabilities(input) {
-  const raw = Array.isArray(input)
-    ? input
-    : String(input || '').split(',');
-  return [...new Set(raw.map((c) => String(c).trim().toLowerCase()).filter(Boolean))].sort();
-}
-
-// A conventional (POSIX-ish) environment variable name.
-const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
-
-// Normalize a stored/model env map into a clean { NAME: "value" } object:
-// drops entries with an invalid name, coerces values to strings. Used for the
-// profile's static env and the per-job envelope's setup.env.
-function normalizeEnvMap(input) {
-  const out = {};
-  if (!isPlainObject(input)) return out;
-  for (const [k, v] of Object.entries(input)) {
-    if (!ENV_NAME_RE.test(k)) continue;
-    if (v == null) continue;
-    out[k] = String(v);
-  }
-  return out;
 }
 
 // Parse repeatable `--env NAME=VALUE` CLI input (string | string[]) into a map.
@@ -1148,37 +1098,6 @@ function parseEnvPairs(input) {
     env[name] = s.slice(eq + 1);
   }
   return { env, errors };
-}
-
-// Normalize a stored/CLI argument list (string | string[]) into a clean string[]:
-// each entry is one whole argv token (e.g. "--allow-all"), coerced to a string,
-// with null/undefined and empty tokens dropped. Interior whitespace is preserved
-// so a single arg may carry a value like "--foo=a b" intact.
-function normalizeArgList(input) {
-  const list = input == null ? [] : (Array.isArray(input) ? input : [input]);
-  const out = [];
-  for (const item of list) {
-    if (item == null) continue;
-    // A value-less string flag (e.g. a bare `--arg` with no following value) is
-    // coerced to boolean `true` by the flag layer. That is never a real arg, so
-    // drop it rather than persist the misleading literal token "true".
-    if (typeof item === 'boolean') continue;
-    const s = String(item);
-    if (s.length === 0) continue;
-    out.push(s);
-  }
-  return out;
-}
-
-// True when a repeatable `--arg` flag contains a value-less occurrence: a bare
-// `--arg` with no following value arrives as boolean `true` from the flag layer.
-// Such an invocation is malformed — normalizeArgList would silently drop it,
-// making it look like the intended arg was accepted — so callers reject it up
-// front rather than let it be a silent no-op.
-function hasValuelessArg(argFlag) {
-  if (argFlag === undefined) return false;
-  const items = Array.isArray(argFlag) ? argFlag : [argFlag];
-  return items.some((a) => a === true);
 }
 
 // POSIX single-quote a string so it survives `sh -c`/shell:true as one literal
@@ -1353,10 +1272,6 @@ export function agenticInstanceName(workerName, incarnation) {
   return inc ? `${workerName}~${inc}` : workerName;
 }
 
-function isValidProfileName(name) {
-  return typeof name === 'string' && /^[a-z0-9][a-z0-9._-]*$/i.test(name);
-}
-
 /**
  * The job-type matrix a worker subscribes to, from a profile's rank
  * and sorted capabilities [c1, c2, ...]:
@@ -1389,86 +1304,12 @@ function diffJobTypes(current, desired) {
   return { added, removed };
 }
 
-/** All persisted hire profiles, keyed by name. */
-function readHires() {
-  const cfg = readConfig();
-  // A JSON array is `typeof === 'object'` but drops string-keyed writes on
-  // JSON.stringify, so treat only plain objects as a valid hires map.
-  return cfg.hires && typeof cfg.hires === 'object' && !Array.isArray(cfg.hires) ? cfg.hires : {};
-}
-
-/**
- * Like readHires(), but propagates a malformed-config parse error instead of
- * swallowing it. Lets a caller distinguish "profile genuinely removed" from
- * "config temporarily unreadable/torn" so it can report an accurate reason.
- */
-function readHiresStrict() {
-  const cfg = readConfigStrict();
-  return cfg.hires && typeof cfg.hires === 'object' && !Array.isArray(cfg.hires) ? cfg.hires : {};
-}
-
 /** Persist a single hire profile into config.json under `hires`. */
 function writeHire(profile) {
   const cfg = readConfig();
   if (!cfg.hires || typeof cfg.hires !== 'object' || Array.isArray(cfg.hires)) cfg.hires = {};
   cfg.hires[profile.name] = profile;
   writeConfig(cfg);
-}
-
-/**
- * Validate and normalize a stored profile before use so a hand-edited or
- * version-skewed config.json can't produce undefined job types or an invalid
- * spawn. Returns the normalized profile, or a { error } describing the problem.
- */
-function normalizeStoredProfile(name, profile) {
-  if (!profile || typeof profile !== 'object' || Array.isArray(profile)) {
-    return { error: `profile "${name}" is not an object` };
-  }
-  const rank = String(profile.rank || '').trim().toLowerCase();
-  if (!RANKS.includes(rank)) {
-    return { error: `profile "${name}" has an invalid rank "${profile.rank}" (expected one of: ${RANKS.join(', ')})` };
-  }
-  const command = String(profile.command || '').trim();
-  if (!command) {
-    return { error: `profile "${name}" has no command to run` };
-  }
-  const sandbox = String(profile.sandbox || 'none').trim().toLowerCase();
-  if (!SANDBOXES.includes(sandbox)) {
-    return { error: `profile "${name}" has an invalid sandbox "${profile.sandbox}" (expected one of: ${SANDBOXES.join(', ')})` };
-  }
-  const image = typeof profile.image === 'string' ? profile.image.trim() : '';
-  if (CONTAINER_SANDBOXES.has(sandbox) && !image) {
-    return { error: `profile "${name}" uses sandbox "${sandbox}" but has no image` };
-  }
-  // C3 (#42): live-terminal mode. Tolerant — an unknown/legacy value falls back
-  // to the safe `pipe` default rather than failing the whole profile.
-  const terminalRaw = typeof profile.terminal === 'string' ? profile.terminal.trim().toLowerCase() : '';
-  const terminal = TERMINAL_MODES.includes(terminalRaw) ? terminalRaw : 'pipe';
-  // #110: harness protocol + ACP permission policy. Tolerant like `terminal` —
-  // an unknown/legacy/missing value falls back to the safe defaults ('pipe' /
-  // 'yolo') rather than failing the whole profile. A persisted escalate/filter
-  // is preserved verbatim (it is enforced by a downstream task pending
-  // nano-workforce#559), never downgraded.
-  const protocolRaw = typeof profile.protocol === 'string' ? profile.protocol.trim().toLowerCase() : '';
-  const protocol = PROTOCOLS.includes(protocolRaw) ? protocolRaw : 'pipe';
-  const permissionRaw = typeof profile.permission === 'string' ? profile.permission.trim().toLowerCase() : '';
-  const permission = PERMISSION_MODES.includes(permissionRaw) ? permissionRaw : 'yolo';
-  return {
-    profile: {
-      name,
-      rank,
-      command,
-      args: normalizeArgList(profile.args),
-      model: typeof profile.model === 'string' ? profile.model.trim() : '',
-      capabilities: normalizeCapabilities(profile.capabilities),
-      sandbox,
-      image,
-      terminal,
-      protocol,
-      permission,
-      env: normalizeEnvMap(profile.env),
-    },
-  };
 }
 
 /**
@@ -2826,10 +2667,6 @@ function effectiveHarnessProtocol(protocol, isContainer) {
   return isContainer ? 'pipe' : String(protocol || 'pipe').trim().toLowerCase();
 }
 
-const SANDBOXES = ['none', 'docker', 'podman'];
-// Only container-based sandboxes need an image / disk hygiene / a runtime bin.
-const CONTAINER_SANDBOXES = new Set(['docker', 'podman']);
-
 // Result-nudge (#678). A weak / non-Claude agent can finish a result-contract
 // job (exit 0, real work done) yet never emit the machine-readable result — the
 // downstream gateway then falls through to its default (e.g. a completed review
@@ -3060,23 +2897,10 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   return { stdout, nudged: true, truncated, acpOutcome: nudge?.acpOutcome ?? result?.acpOutcome ?? null, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason };
 }
 
-function coerceBool(v, dflt = false) {
-  if (typeof v === 'boolean') return v;
-  if (v == null) return dflt;
-  const s = String(v).trim().toLowerCase();
-  if (['true', '1', 'yes', 'on'].includes(s)) return true;
-  if (['false', '0', 'no', 'off', ''].includes(s)) return false;
-  return dflt;
-}
-
 function coerceInt(v, dflt) {
   if (v == null || v === '') return dflt;
   const n = Number.parseInt(String(v), 10);
   return Number.isFinite(n) ? n : dflt;
-}
-
-function isPlainObject(v) {
-  return v != null && typeof v === 'object' && !Array.isArray(v);
 }
 
 function deepMerge(base, over) {
@@ -4186,16 +4010,6 @@ function bindJobSettle(settle, job) {
     fail: (opts2) => settle.fail(job.jobKey, { ...(opts2 || {}), leaseToken: job.leaseToken }),
   };
 }
-
-// #254: how long a settlement-pending ghost may linger before it self-expires.
-// A ghost is process-local (see settlementPendingJobs), so a same-key
-// reactivation on ANOTHER worker can never clear this worker's in-memory entry;
-// the TTL bounds the stale-observation window without shared cross-worker state.
-// Module-scoped so BOTH the producer (writeActivity prunes on write) and the
-// reader (summarizeSupervisorWorker drops on read) enforce the same bound — an
-// idle worker stops writing activity, so read-time enforcement is what actually
-// expires a ghost on an otherwise-quiet worker.
-const SETTLEMENT_PENDING_GHOST_TTL_MS = 30 * 60 * 1000;
 // #256 review: cap the per-key `settleInFlightByKey` entry Map. A same-key
 // redelivery loop whose fenced settles never resolve could otherwise append
 // unboundedly many live entries WITHIN the ghost TTL window (TTL GC only drops
@@ -4759,140 +4573,6 @@ async function resolveLinkedPromptSource(camunda, env = process.env, { baseUrl: 
   return { baseUrl, authHeaders };
 }
 
-// Secrets are referenced by NAME, never by value, in the model. A resolver maps
-// a name → value at run time. The wrapper injects them into the child ENV, so
-// values never appear in argv or `docker inspect`.
-//
-// Default secrets file path (`<stateHome>/secrets.env`, chmod 600, issue #266):
-// gives headless launchd/systemd workers a durable, gh-keyring-independent
-// secret channel that survives plugin updates and plist regeneration.
-function defaultSecretsFilePath() {
-  return join(getStateHome(), 'secrets.env');
-}
-
-// Parse a secrets file (JSON object `{ "NAME": "VALUE" }` or dotenv `NAME=VALUE`
-// lines with `#` comments, optional `export `, and single/double quotes).
-// Non-empty string values only. Pure for unit tests.
-function parseSecretsFileContent(raw) {
-  const out = {};
-  if (typeof raw !== 'string') return out;
-  const trimmed = raw.trim();
-  if (!trimmed) return out;
-  if (trimmed.startsWith('{')) {
-    let parsed;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      // Never forward the parser's message: JSON syntax errors can include
-      // excerpts of the input, which for a secrets file means credentials
-      // leaking into resolver warnings and `supervisor secret list` output.
-      throw new Error('secrets JSON file is not valid JSON');
-    }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      throw new Error('secrets JSON file must contain a top-level object');
-    }
-    for (const [k, v] of Object.entries(parsed)) {
-      if (!k || typeof v !== 'string' || v === '') continue;
-      out[k] = v;
-    }
-    return out;
-  }
-  for (const rawLine of raw.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
-    const body = line.startsWith('export ') ? line.slice(7).trim() : line;
-    const eq = body.indexOf('=');
-    if (eq <= 0) continue;
-    const key = body.slice(0, eq).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
-    let val = body.slice(eq + 1).trim();
-    // Strip a trailing inline comment outside quotes: for a quoted value, cut
-    // at its (unescaped) closing quote when only whitespace/`# comment` follows;
-    // for an unquoted value, a `#` preceded by whitespace starts a comment.
-    if (val.startsWith('"') || val.startsWith("'")) {
-      const q = val[0];
-      let end = -1;
-      for (let i = 1; i < val.length; i++) {
-        if (q === '"' && val[i] === '\\') { i++; continue; }
-        if (val[i] === q) { end = i; break; }
-      }
-      if (end > 0 && /^\s*(#.*)?$/.test(val.slice(end + 1))) val = val.slice(0, end + 1);
-    } else {
-      const m = val.match(/\s#/);
-      if (m) val = val.slice(0, m.index).trim();
-    }
-    if (val.length >= 2 && ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))) {
-      const quote = val[0];
-      val = val.slice(1, -1);
-      if (quote === '"') {
-        // Decode escapes in ONE pass: successive replacements would decode the
-        // `n`/`r`/`t` of an escaped backslash's second char a second time
-        // (e.g. `C:\\new\\token` → `C:\<LF>ew\token`), corrupting the secret on
-        // a write/read round trip. A single regex pass consumes each escape
-        // pair atomically, so an escaped backslash is never re-decoded.
-        val = val.replace(/\\([nrt"\\])/g, (_m, c) => {
-          if (c === 'n') return '\n';
-          if (c === 'r') return '\r';
-          if (c === 't') return '\t';
-          return c; // `\"` → `"`, `\\` → `\`
-        });
-      }
-    }
-    if (val !== '') out[key] = val;
-  }
-  return out;
-}
-
-// Read a secrets file from disk. Returns `{ secrets, exists, error, insecureMode }`.
-// Never throws; callers decide whether to warn on parse/permission issues.
-function readSecretsFile(filePath) {
-  try {
-    if (!existsSync(filePath)) return { secrets: {}, exists: false, error: null, insecureMode: false };
-    let insecureMode = false;
-    if (process.platform !== 'win32') {
-      try {
-        const mode = statSync(filePath).mode & 0o777;
-        if ((mode & 0o077) !== 0) insecureMode = true;
-      } catch { /* ignore stat error */ }
-    }
-    const raw = readFileSync(filePath, 'utf8');
-    const secrets = parseSecretsFileContent(raw);
-    return { secrets, exists: true, error: null, insecureMode };
-  } catch (err) {
-    return { secrets: {}, exists: existsSync(filePath), error: err?.message || String(err), insecureMode: false };
-  }
-}
-
-// Atomically write a secret map to `<filePath>` in dotenv format with mode 0600.
-function writeSecretsFile(filePath, secrets) {
-  const dir = dirname(filePath);
-  mkdirSync(dir, { recursive: true });
-  const keys = Object.keys(secrets).sort();
-  const lines = [
-    '# Managed by `c8ctl nano supervisor secret` (chmod 600).',
-    '# One KEY=VALUE per line; readable by headless launchd/systemd workers.',
-  ];
-  for (const k of keys) {
-    const v = String(secrets[k]);
-    const escaped = v
-      .replace(/\\/g, '\\\\')
-      .replace(/"/g, '\\"')
-      .replace(/\n/g, '\\n')
-      .replace(/\r/g, '\\r')
-      .replace(/\t/g, '\\t');
-    lines.push(`${k}="${escaped}"`);
-  }
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, `${lines.join('\n')}\n`, { encoding: 'utf8', mode: 0o600 });
-  if (process.platform !== 'win32') {
-    try { chmodSync(tmp, 0o600); } catch { /* best effort */ }
-  }
-  renameSync(tmp, filePath);
-  if (process.platform !== 'win32') {
-    try { chmodSync(filePath, 0o600); } catch { /* best effort */ }
-  }
-}
-
 // Memoize a resolver for ONE job activation: every name is read at most once,
 // so all consumers within the job see one consistent credential snapshot.
 // A fresh wrapper per job keeps rotation effective between jobs.
@@ -4908,48 +4588,6 @@ function snapshotSecretResolver(resolver) {
     return cache.get(name);
   };
   return snap;
-}
-
-// Serialize a read-modify-write of the secrets file across processes with an
-// exclusive lock file (O_EXCL). The map is re-read AFTER the lock is held so
-// concurrent `set`/`unset` invocations can't drop each other's updates. A lock
-// older than `staleMs` (crashed holder) is broken. `mutate(secrets)` returns
-// false to skip the write. Throws on a read error or lock timeout.
-function updateSecretsFile(filePath, mutate, { timeoutMs = 10_000, staleMs = 30_000 } = {}) {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const lockPath = `${filePath}.lock`;
-  const deadline = Date.now() + timeoutMs;
-  const owner = `${process.pid}:${Date.now()}:${Math.random().toString(36).slice(2)}`;
-  let fd = null;
-  while (fd === null) {
-    try {
-      fd = openSync(lockPath, 'wx', 0o600);
-      writeFileSync(fd, owner);
-    } catch (err) {
-      if (err?.code !== 'EEXIST') throw err;
-      // Never auto-delete another holder's lock: two waiters could both judge
-      // the same lock stale and one would unlink the other's LIVE replacement.
-      // Fail closed with manual-recovery guidance instead.
-      let stale = false;
-      try { stale = Date.now() - statSync(lockPath).mtimeMs > staleMs; } catch { continue; }
-      if (stale) {
-        throw new Error(`secrets lock ${lockPath} looks stale (older than ${Math.round(staleMs / 1000)}s); if no other \`nano secret\` command is running, remove it manually and retry`);
-      }
-      if (Date.now() > deadline) throw new Error(`timed out waiting for secrets lock ${lockPath}`);
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
-    }
-  }
-  try {
-    const { secrets, exists, error } = readSecretsFile(filePath);
-    if (error) throw new Error(`Failed to read existing secrets file ${filePath}: ${error}`);
-    const changed = mutate(secrets, { exists });
-    if (changed !== false) writeSecretsFile(filePath, secrets);
-    return changed !== false;
-  } finally {
-    try { closeSync(fd); } catch { /* ignore */ }
-    // Release only our own lock (identified by the owner token we wrote).
-    try { if (readFileSync(lockPath, 'utf8') === owner) rmSync(lockPath, { force: true }); } catch { /* gone */ }
-  }
 }
 
 // File-based secret resolver (issue #266): reads secrets from a `chmod 600`
@@ -9229,49 +8867,6 @@ const OWNER_RECORD = 'owner.json';
 const RECLAIM_LOCK = '.reclaiming';
 const LIVE_MARKER_DIR = 'live';
 
-// A process-start fingerprint for `pid`, used to defeat PID reuse: a recorded
-// owner is only "the same process" if the PID is alive AND its start token still
-// matches. Best-effort + cross-platform: Linux reads field 22 (starttime) from
-// `/proc/<pid>/stat`; elsewhere (macOS/BSD) it shells out to `ps -o lstart=`.
-// Returns null when neither source is available — callers treat a null/absent
-// token conservatively (cannot prove reuse ⇒ never reclaim).
-function pidStartToken(pid = process.pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return null;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf-8');
-    // comm (field 2) is parenthesised and may itself contain spaces/parens, so
-    // split AFTER the last ')'. starttime is overall field 22 ⇒ index 19 of the
-    // remaining whitespace-separated fields.
-    const rparen = stat.lastIndexOf(')');
-    if (rparen !== -1) {
-      const rest = stat.slice(rparen + 2).trim().split(/\s+/);
-      const starttime = rest[19];
-      if (starttime && /^\d+$/.test(starttime)) return `lx:${starttime}`;
-    }
-  } catch { /* not Linux / no procfs */ }
-  try {
-    // #382 review: `lstart` is rendered in the caller's timezone/locale, so pin
-    // both (UTC, C locale) and tag the normalized format `psu:` so it is never
-    // compared against a legacy, zone-dependent `ps:` token.
-    const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-      encoding: 'utf-8', timeout: 5_000, env: { ...process.env, TZ: 'UTC', LC_ALL: 'C', LANG: 'C' },
-    }).trim();
-    if (out) return `psu:${out}`;
-  } catch { /* best effort */ }
-  return null;
-}
-
-// Compare a recorded start token with a fresh one: 'same' | 'different' |
-// 'unknown'. Tokens of different schemes (e.g. a legacy zone-dependent `ps:`
-// vs normalized `psu:`, or `lx:` vs `ps*`) are INCOMPARABLE ⇒ 'unknown', so a
-// format change can never masquerade as PID reuse.
-export function compareStartTokens(recorded, current) {
-  if (recorded == null || current == null) return 'unknown';
-  const scheme = (t) => { const i = String(t).indexOf(':'); return i === -1 ? '' : String(t).slice(0, i); };
-  if (scheme(recorded) !== scheme(current) || scheme(recorded) === 'ps') return 'unknown';
-  return recorded === current ? 'same' : 'different';
-}
-
 // A fresh, unique-per-process incarnation id. NOT the reusable configured worker
 // name: two processes running the same profile must land in distinct namespaces.
 function newIncarnationId() {
@@ -12852,14 +12447,6 @@ function withIpv4FirstNodeOptions(env) {
   return { ...base, NODE_OPTIONS: ipv4FirstNodeOptions(base.NODE_OPTIONS) };
 }
 
-// The reverse-DNS label prefix of the session-independent supervisor LaunchAgent
-// (macOS). A daemon/worker spawned by that service inherits `XPC_SERVICE_NAME`
-// set to `<prefix><stateHomeHash>`, so its presence is a reliable "am I running
-// under the launchd `gui/$UID` service (not an interactive SSH/Terminal
-// session)?" signal — the axis that decides whether macOS Local Network Privacy
-// applies. `supervisorServiceLabel()` composes the full label from this prefix.
-const SUPERVISOR_SERVICE_LABEL_PREFIX = 'io.nanobpm.c8ctl-nano.supervisor.';
-
 /**
  * True when THIS process is running under the supervisor's launchd LaunchAgent
  * (the `gui/$UID` service, macOS). Keyed off the inherited `XPC_SERVICE_NAME`.
@@ -16353,30 +15940,6 @@ const SUPERVISOR_BACKOFF_MAX_MS = 30_000;
 // A child that stayed up at least this long before exiting is not crash-looping,
 // so its restart backoff is reset to zero.
 const SUPERVISOR_HEALTHY_UPTIME_MS = 60_000;
-// sysexits.h EX_CONFIG: a worker that exits with this code refused to start on a
-// NON-RESTARTABLE configuration failure (a missing/invalid/hand-edited profile, a
-// command↔protocol mismatch, bad --env). Restarting it would re-hit the identical
-// refusal forever, re-allocating startup state and re-emitting the same error
-// (thread 4118560521) — so the supervisor's death handler treats this code as
-// terminal and does NOT schedule a restart, surfacing one actionable failure.
-const NANO_EXIT_CONFIG = 78;
-// Log `msg` and exit with NANO_EXIT_CONFIG (EX_CONFIG). Used for the non-restartable
-// configuration failures a worker can hit BEFORE it starts polling — under `nano
-// supervisor` a plain exit(1) is indistinguishable from a crash and the daemon would
-// restart-loop the same refusal forever (thread 4118560521). Pure-ish (exits).
-function exitConfigError(logger, msg) {
-  logger.error(msg);
-  process.exit(NANO_EXIT_CONFIG);
-}
-const SUPERVISOR_CONNECT_TIMEOUT_MS = 6_000;
-// End-to-end deadline for a single request: once connected, a wedged/incompatible
-// daemon that accepts but never sends a `final` frame must not hang the client.
-const SUPERVISOR_RESPONSE_TIMEOUT_MS = 15_000;
-// Tighter end-to-end deadline for quick liveness probes (status checks used by
-// liveSupervisor/ensureSupervisor). Without this, a daemon that accepts the
-// connection but never returns a `final` frame would still block the "fast"
-// probe for the full SUPERVISOR_RESPONSE_TIMEOUT_MS, hanging stop/remove/restart.
-const SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS = 2_000;
 // Hard cap on a single connection's inbound buffer, so a misbehaving client
 // can't grow the daemon's memory without bound with a newline-free frame.
 const SUPERVISOR_MAX_FRAME_BYTES = 1 << 20; // 1 MiB
@@ -16453,23 +16016,6 @@ function reconstructWorkArgs(flags) {
   return out;
 }
 
-// The c8ctl connection profile (its global `--profile` flag) resolved for THIS
-// invocation, for handing to `createClient(profile)`. c8ctl core builds the
-// plugin handler's third `ctx` argument with `ctx.profile = --profile override
-// ?? activeProfile` (index.js), then exposes a lazy `createClient(pluginProfile)`
-// — but this plugin creates its own client via `globalThis.c8ctl.createClient()`
-// and, before this, called it with NO profile, so `work`/`supervisor` always
-// connected to the ACTIVE session profile and silently ignored a per-invocation
-// `--profile <name>` (jwulf/c8ctl-plugin-nano#189). Threading this value into
-// `createClient(profile)` makes them honour `--profile` the way core c8ctl
-// commands do. Returns undefined when ctx carries no profile, so
-// `createClient(undefined)` resolves the active session profile itself (its own
-// documented default) — byte-identical to the old no-arg call. Pure.
-function resolveConnectionProfile(ctx) {
-  const p = ctx && typeof ctx.profile === 'string' ? ctx.profile.trim() : '';
-  return p || undefined;
-}
-
 // c8ctl strips the global `--profile` before the plugin parser sees it, so it
 // never lands in `flags`; we recover it from `ctx.profile` and re-emit it as a
 // `--profile` token in each supervised `nano work` child's argv (c8ctl core
@@ -16490,54 +16036,6 @@ function withConnectionProfileArg(workArgs, ctx) {
   // Idempotent: an explicit `--profile`/`--profile=` already in the argv wins.
   if (base.some((t) => t === '--profile' || (typeof t === 'string' && t.startsWith('--profile=')))) return base;
   return conn ? [...base, '--profile', conn] : base;
-}
-
-/**
- * Sanitize one token for use inside a worker name: keep `[A-Za-z0-9._-]`,
- * collapse every other run to a single `-`, and trim leading/trailing
- * separators. Returns `fallback` when nothing survives (e.g. an all-symbol
- * input). Pure.
- */
-function sanitizeNameToken(raw, fallback = 'x') {
-  const s = String(raw ?? '')
-    .trim()
-    .replace(/[^A-Za-z0-9._-]+/g, '-')
-    .replace(/^[-._]+|[-._]+$/g, '');
-  return s || fallback;
-}
-
-/**
- * An explicit worker name (`--name`) is valid iff — after trimming — it is a
- * non-empty run of `[A-Za-z0-9._-]`. That charset is the intersection of what
- * is safe in a broker `workerName` (no `:` to corrupt the `‹name›:‹jobType›`
- * form) and what survives `supervisorWorkerLogFile`'s filename sanitization
- * unchanged (so distinct ids can never collapse onto the same `worker-‹id›.log`
- * or escape the log dir). Auto-generated names are already in this shape;
- * operator-supplied names are validated against it so both invariants hold.
- * Pure.
- */
-function isValidWorkerName(name) {
-  const s = typeof name === 'string' ? name.trim() : '';
-  return s !== '' && /^[A-Za-z0-9._-]+$/.test(s);
-}
-
-/** A short, lowercase, collision-resistant suffix for auto worker names. */
-function randomNameSuffix(bytes = 4) {
-  return randomBytes(bytes).toString('hex');
-}
-
-/**
- * Auto-generated worker name: `‹short-hostname›-‹profile›-‹random›`. The host
- * defaults to this machine's short hostname (the first dot-label, lowercased);
- * the random suffix keeps two same-profile workers on the same host distinct.
- * `host`/`rand` are injectable so tests can assert a deterministic shape. Pure
- * given its options.
- */
-function autoWorkerName(profile, { host = hostname(), rand = randomNameSuffix } = {}) {
-  const shortHost = sanitizeNameToken(String(host || '').split('.')[0].toLowerCase(), 'host');
-  const prof = sanitizeNameToken(profile, 'worker');
-  const suffix = sanitizeNameToken(typeof rand === 'function' ? rand() : rand, '0');
-  return `${shortHost}-${prof}-${suffix}`;
 }
 
 /**
@@ -16669,37 +16167,6 @@ function redactWorkArgs(args) {
 function supervisorBackoffMs(restarts, base = SUPERVISOR_BACKOFF_BASE_MS, max = SUPERVISOR_BACKOFF_MAX_MS) {
   const n = Math.max(0, Number(restarts) || 0);
   return Math.min(max, base * 2 ** Math.min(n, 20));
-}
-
-/** Newline-delimited JSON framing for the control socket (pure). */
-function encodeFrame(obj) {
-  return JSON.stringify(obj) + '\n';
-}
-
-/** Split a buffered string into complete JSON frames + a remainder (pure). */
-function decodeFrames(buffer) {
-  const frames = [];
-  let rest = String(buffer ?? '');
-  let idx;
-  while ((idx = rest.indexOf('\n')) >= 0) {
-    const line = rest.slice(0, idx).trim();
-    rest = rest.slice(idx + 1);
-    if (!line) continue;
-    try { frames.push(JSON.parse(line)); } catch { /* skip malformed frame */ }
-  }
-  return { frames, rest };
-}
-
-/** Humanise a millisecond duration compactly (pure). */
-function formatDuration(ms) {
-  const s = Math.floor((Number(ms) || 0) / 1000);
-  if (s < 60) return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60) return `${m}m${s % 60}s`;
-  const h = Math.floor(m / 60);
-  if (h < 24) return `${h}h${m % 60}m`;
-  const d = Math.floor(h / 24);
-  return `${d}d${h % 24}h`;
 }
 
 /** Project a live/stored worker record to a status row (pure w.r.t. `now`).
@@ -16894,29 +16361,6 @@ function supervisorStatusSignature(workers) {
         `${r.pid}\u0000${r.version ?? ''}\u0000${r.drainingSinceMs ?? ''}\u0000${r.stoppingIdleSinceMs ?? ''}\u0000${(Array.isArray(r.jobs) ? [...r.jobs].sort() : []).join(',')}`),
     ]),
   );
-}
-
-/**
- * #467: one line per running worker whose secret preflight blocks leasing, with
- * the full reason (the JOB cell may be clamped in the live view). Pure.
- */
-// `nano status`: best-effort probe of a running supervisor for blocked workers.
-async function supervisorBlockedStatusLines() {
-  try {
-    const res = await supervisorRequest({ op: 'status' }, { socketPath: getSupervisorSocketPath(), timeoutMs: 500, responseTimeoutMs: SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS });
-    if (!res || !res.ok) return [];
-    return supervisorBlockedLines(res.workers);
-  } catch { return []; }
-}
-
-function supervisorBlockedLines(workers) {
-  const out = [];
-  for (const w of Array.isArray(workers) ? workers : []) {
-    if (!w || w.state !== 'running' || !w.blocked || !w.blocked.reason) continue;
-    const since = Number.isFinite(w.blocked.sinceMs) ? ` for ${formatDuration(Math.max(0, Date.now() - w.blocked.sinceMs))}` : '';
-    out.push(`  ⚠ worker ${w.id} blocked${since}: ${w.blocked.reason} — not leasing jobs; it resumes on its own once the secret resolves`);
-  }
-  return out;
 }
 
 /** One-line JOB cell for a status row: the serviced job key, `idle`, or `-`. */
@@ -17341,28 +16785,6 @@ function printSupervisorStatus(logger, status) {
   if (logger && typeof logger.output === 'function') logger.output(text);
   else if (logger && typeof logger.info === 'function') logger.info(text);
   else console.log(text);
-}
-
-function readSupervisorState() {
-  const file = getSupervisorStateFile();
-  if (!existsSync(file)) return null;
-  try {
-    return JSON.parse(readFileSync(file, 'utf-8'));
-  } catch {
-    return null;
-  }
-}
-
-function writeSupervisorState(state) {
-  mkdirSync(getStateHome(), { recursive: true });
-  // Atomic + owner-only: write to a same-dir temp file (mode 0600) then rename
-  // over the target, so a concurrent reader never sees a torn file and the
-  // state (which records worker argv) isn't world-readable.
-  const target = getSupervisorStateFile();
-  const tmp = `${target}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-  try { renameSync(tmp, target); }
-  catch (err) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } throw err; }
 }
 
 // #367 escalation: a stop that lands on a SUCCESSOR mid-handoff is RECORDED
@@ -18379,12 +17801,6 @@ async function clearFleetAfterDaemonExit(daemonPid, opts = {}) {
   return true;
 }
 
-/** Running daemon state (pid alive) or null. */
-function runningSupervisor() {
-  const state = readSupervisorState();
-  return state && isPidAlive(state.pid) ? state : null;
-}
-
 /**
  * The canonical daemon-descriptor field set — the single source of truth for the
  * daemon object embedded in the persisted state (`persist()`), the socket
@@ -18404,23 +17820,6 @@ function supervisorDaemonDescriptor({ pid, startedAt, version, socket, logFile, 
   return { pid, startedAt, version, socket, logFile, ...(repeatStopSafe === true ? { repeatStopSafe: true } : {}) };
 }
 
-/** Synthesize a state-file-shaped object from a live `status` response. */
-function stateFromStatus(res, socketPath) {
-  return {
-    pid: res.daemon?.pid,
-    startedAt: res.daemon?.startedAt,
-    version: res.daemon?.version,
-    socket: res.daemon?.socket || socketPath,
-    logFile: res.daemon?.logFile,
-    ...(res.daemon?.repeatStopSafe === true ? { repeatStopSafe: true } : {}),
-    // #309 review: carry the daemon's in-flight upgrade block so a stop client
-    // can see the handoff (and the successor's pid) even when it connected to
-    // the PREDECESSOR just before the socket flipped.
-    ...(res.upgrade && typeof res.upgrade === 'object' ? { upgrade: res.upgrade } : {}),
-    workers: res.workers || [],
-  };
-}
-
 /**
  * Synthesize a `status`-shaped object from a persisted state file — the inverse
  * of `stateFromStatus`. Used by `supervisor status` when the daemon pid is alive
@@ -18437,28 +17836,6 @@ function statusFromState(running) {
     ...(running && running.upgrade && typeof running.upgrade === 'object' ? { upgrade: running.upgrade } : {}),
     workers: (running.workers || []).map((w) => summarizeSupervisorWorker(w)),
   };
-}
-
-/**
- * Resolve a live supervisor, healing a missing/stale state file. Returns the
- * running state (pid alive) if present; otherwise probes the deterministic
- * control socket and, if a daemon answers, re-persists and returns its state so
- * management commands still work when supervisor.json was deleted/cleaned.
- * Returns null when nothing is listening.
- */
-async function liveSupervisor() {
-  const running = runningSupervisor();
-  if (running) return running;
-  try {
-    const socketPath = getSupervisorSocketPath();
-    const res = await supervisorRequest({ op: 'status' }, { socketPath, timeoutMs: 500, responseTimeoutMs: SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS });
-    if (res && res.ok) {
-      const state = stateFromStatus(res, socketPath);
-      try { writeSupervisorState(state); } catch { /* best effort */ }
-      return state;
-    }
-  } catch { /* no live daemon on the socket */ }
-  return null;
 }
 
 /** How to re-invoke the c8ctl CLI to spawn the daemon + `work` children. */
@@ -18497,118 +17874,6 @@ function waitForChildExit(child, timeoutMs) {
     }
     child.once('exit', finish);
   });
-}
-
-/**
- * Self-terminate a supervised worker if its parent daemon dies *ungracefully*.
- *
- * The daemon reaps its `nano work` children on a clean stop/SIGTERM/SIGINT (see
- * `shutdown`). But a `SIGKILL`, a crash, or the daemon's host process being
- * force-killed cannot run that path, and the children — spawned attached, with
- * no controlling TTY — would otherwise survive forever as orphans reparented to
- * init (ppid 1). That is exactly how a test/agent run that force-kills its
- * supervisor leaks a whole idle worker fleet.
- *
- * The watchdog closes that gap from the child's side. The parent to watch is the
- * daemon pid the spawn recorded (`parentPid`, forwarded via
- * NANO_SUPERVISOR_DAEMON_PID) rather than a late `process.ppid` sample: a worker
- * whose ~async startup (an 8k-line dynamic import) is outrun by the daemon's
- * death is *already* reparented to init by the time it arms, so a bare
- * `process.ppid` read would miss the very race that leaks. Given the known pid,
- * the worker self-reaps whenever it is reparented away from it OR that pid is
- * gone — and does so *immediately* if it was orphaned during its own startup.
- *
- * The poll timer is unref'd so it never keeps an otherwise-idle worker alive;
- * the real work loop (or, in tests, an explicit keep-alive) holds the event loop
- * open while the worker is meant to run.
- *
- * Unix-only: reparent-to-init is a POSIX semantic; Windows job objects are the
- * equivalent lifecycle tie and are out of scope here (matching the daemon's
- * other `win32` guards). Returns a canceller so callers/tests can stop it.
- *
- * Rolling daemon hot-upgrade (issue #309): `retargetToPid` re-arms the SAME
- * watchdog installation at a NEW daemon pid — the successor daemon the old one
- * is handing the fleet to. Without it the swap is impossible: the old daemon
- * exits once the successor owns the socket, the worker reparents to init, and
- * an un-retargeted watchdog would read exactly that as "daemon died
- * ungracefully" and self-reap — killing every in-flight job mid-upgrade, the
- * precise outcome the rolling replace exists to avoid. The retarget is safe
- * against a stale signal because the watched pid is only ever advanced to the
- * successor the CURRENT daemon named (via NANO_SUPERVISOR_UPGRADE_PID, set by
- * the CLI that spawned it); a SIGUSR2 with no upgrade in flight keeps the
- * legacy graceful-drain semantics (the caller branches on the env var, not
- * here). No-op on win32 / when the pid is invalid; returns whether the
- * retarget landed.
- */
-function installParentDeathWatchdog({ intervalMs = 2000, parentPid, onOrphan, readPpid } = {}) {
-  if (osPlatform() === 'win32') return () => {};
-  // `readPpid` is an injectable seam (defaults to the live value) so the pid-1
-  // container case — which a normal test process can't reproduce, since its own
-  // ppid is never 1 — is unit-testable.
-  const ppid = typeof readPpid === 'function' ? readPpid : () => process.ppid;
-  // Prefer the daemon pid the spawn recorded (`explicit`); fall back to the
-  // current parent. An explicit pid is authoritative even if it is 1 — the
-  // daemon may legitimately run as PID 1 (a container entrypoint) — so we must
-  // NOT treat that as "orphaned". A *fallback* ppid of 1, by contrast, means we
-  // were already reparented to init with no daemon left to watch.
-  const explicit = Number.isInteger(parentPid) && parentPid > 0;
-  // `watched` is deliberately MUTABLE: a rolling daemon upgrade (#309) retargets
-  // it at the successor daemon's pid the moment the old daemon hands over, so
-  // the watchdog keeps guarding the worker across the swap instead of reading
-  // the (expected) reparent-to-init as an orphan event and self-reaping.
-  let watched = explicit ? parentPid : ppid();
-  // #309: after a retarget, the ppid leg changes meaning. The old daemon exits
-  // on purpose once the successor owns the socket, so this worker reparents to
-  // init — and that is the EXPECTED end state, not an orphan event. From the
-  // retarget on, only the SUCCESSOR's death orphans the worker (the ppid leg
-  // would fire immediately and forever on the already-reparented worker).
-  let retargeted = false;
-  // #309 review (rollback): the guard state BEFORE the latest retarget. If the
-  // successor dies mid-handoff while the predecessor is still alive (it rolls
-  // back and keeps the fleet), the worker must fall back to guarding the
-  // predecessor instead of self-reaping an in-flight job. Once the predecessor
-  // has exited too, both are gone and the worker is genuinely orphaned.
-  let fallback = null;
-  const orphaned = typeof onOrphan === 'function' ? onOrphan : () => process.exit(0);
-  const isOrphan = () => {
-    // Reparented away from the daemon (typically to init, pid 1) → orphaned.
-    // Skipped after an upgrade retarget: the reparent to init IS the handoff.
-    if (!retargeted && ppid() !== watched) return true;
-    // The watched daemon is gone (ESRCH ⇒ gone; EPERM ⇒ alive but not ours to
-    // signal). After an upgrade retarget this is the ONLY orphan signal — the
-    // ppid leg above is skipped (the reparent to init is expected), so the
-    // worker self-reaps exactly when the SUCCESSOR daemon dies.
-    const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
-    if (alive(watched)) return false;
-    if (fallback && alive(fallback.watched) && (fallback.retargeted || ppid() === fallback.watched)) {
-      ({ watched, retargeted } = fallback);
-      fallback = null;
-      return false;
-    }
-    return true;
-  };
-  // Orphaned already — self-reap now rather than idle forever. Either we fell
-  // back to ppid and it is already init (no known parent), or the recorded
-  // daemon is verifiably gone/reparented (e.g. it died before we armed).
-  if ((!explicit && watched === 1) || isOrphan()) { orphaned(); return () => {}; }
-  const timer = setInterval(() => { if (isOrphan()) { clearInterval(timer); orphaned(); } }, intervalMs);
-  if (typeof timer.unref === 'function') timer.unref();
-  const cancel = () => { try { clearInterval(timer); } catch { /* ignore */ } };
-  // #309: re-arm at the successor daemon's pid. The ppid leg of isOrphan() then
-  // reads "reparented to init" as expected (the old daemon exited on purpose),
-  // and only the SUCCESSOR's death orphans the worker from here on.
-  cancel.retarget = (newPid) => {
-    if (!Number.isInteger(newPid) || newPid <= 0) return false;
-    if (newPid !== watched) fallback = { watched, retargeted };
-    watched = newPid;
-    retargeted = true;
-    return true;
-  };
-  // The pid this installation currently guards — the daemon stamps it on the
-  // worker's activity marker as the upgrade ack (the old daemon waits, bounded,
-  // for it to name the successor before exiting).
-  cancel.watchedPid = () => watched;
-  return cancel;
 }
 
 /**
@@ -20982,35 +20247,6 @@ async function runSupervisorDaemon() {
   await new Promise(() => {});
 }
 
-// --- Client (management subcommands + attach) ------------------------------
-
-/** Connect to the control socket, resolving with the socket once connected. */
-function supervisorConnect(socketPath, { timeoutMs = SUPERVISOR_CONNECT_TIMEOUT_MS } = {}) {
-  return new Promise((resolve, reject) => {
-    const sock = createConnection(socketPath);
-    let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      sock.destroy();
-      reject(new Error(`timed out connecting to supervisor at ${socketPath}`));
-    }, timeoutMs);
-    sock.once('connect', () => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      sock.setEncoding('utf8');
-      resolve(sock);
-    });
-    sock.once('error', (err) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      reject(err);
-    });
-  });
-}
-
 /**
  * #361 review: hand a stop received mid-handover to the successor over its
  * control socket. Resolves (never rejects) once the successor answers with its
@@ -21050,39 +20286,6 @@ function forwardStopToSuccessor(socketPath, { force = true, timeoutMs = 3000 } =
       sock.on('error', () => finish(false));
       sock.on('close', () => finish(false));
     } catch { finish(false); }
-  });
-}
-
-/** Send one request and collect frames until a `final:true` frame arrives. */
-function supervisorRequest(req, { socketPath, timeoutMs, responseTimeoutMs = SUPERVISOR_RESPONSE_TIMEOUT_MS } = {}) {
-  const path = socketPath || (readSupervisorState()?.socket) || getSupervisorSocketPath();
-  return new Promise((resolve, reject) => {
-    supervisorConnect(path, { timeoutMs }).then((sock) => {
-      let buf = '';
-      let settled = false;
-      const finish = (fn, arg) => { if (settled) return; settled = true; clearTimeout(timer); try { sock.end(); } catch { /* ignore */ } fn(arg); };
-      const done = (result) => finish(resolve, result);
-      const fail = (err) => finish(reject, err);
-      // End-to-end response deadline: a daemon that accepts the connection but
-      // never sends a `final` frame must not hang the caller forever.
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try { sock.destroy(); } catch { /* ignore */ }
-        reject(new Error(`timed out waiting for supervisor response from ${path}`));
-      }, responseTimeoutMs);
-      sock.on('data', (chunk) => {
-        buf += chunk;
-        const { frames, rest } = decodeFrames(buf);
-        buf = rest;
-        for (const frame of frames) {
-          if (frame.final) return done(frame);
-        }
-      });
-      sock.on('error', fail);
-      sock.on('close', () => done({ ok: false, error: 'connection closed before response' }));
-      sock.write(encodeFrame(req));
-    }).catch(reject);
   });
 }
 
@@ -23761,17 +22964,6 @@ function lastManifestValue(flags) {
 
 function workforceManifestName(flags) {
   return lastManifestValue(flags) || DEFAULT_WORKFORCE_MANIFEST;
-}
-
-/** Fetch the live supervisor worker set, or `[]` when no daemon is running. */
-async function fetchSupervisorWorkers() {
-  const running = await liveSupervisor();
-  if (!running) return { running: false, reachable: false, workers: [] };
-  try {
-    const res = await supervisorRequest({ op: 'status' });
-    if (res && res.ok) return { running: true, reachable: true, workers: Array.isArray(res.workers) ? res.workers : [] };
-  } catch { /* socket unreachable */ }
-  return { running: true, reachable: false, workers: [] };
 }
 
 async function workforceAddCmd(req, flags, manifestName) {

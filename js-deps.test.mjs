@@ -64,3 +64,35 @@ test('Biome home and logs are per-run dirs created before the agent starts', asy
   await ensureJsDeps(d, { conf: { enabled: false }, env: { BIOME_HOME: join(d, 'b'), BIOME_LOG_PATH: join(d, 'b', 'logs') } });
   assert.ok(existsSync(join(d, 'b', 'logs')));
 });
+
+test('#515 review: hooks, credentials, symlinks, shrinkwrap, cache key, workspaces', async () => {
+  const { jsInstallHash, jsInstallEnv, resolveInsideWorkspace, hasJsWorkspaces } = await import('./js-deps.mjs');
+  // repo startup hooks off with scripts off
+  assert.ok(jsInstallArgv('pnpm')[1].includes('--ignore-pnpmfile'));
+  assert.ok(jsInstallArgv('yarn')[1].includes('--no-default-rc'));
+  assert.equal(jsInstallArgv('yarn', { modernYarn: true }), null);
+  assert.deepEqual(jsInstallArgv('yarn', { modernYarn: true, scripts: true }), ['yarn', ['install', '--immutable']]);
+  assert.equal(detectJsInstall(ws({ 'package.json': PKG, 'yarn.lock': '__metadata:\n  version: 8\n' })).modernYarn, true);
+  // credentials stripped, including aliases
+  const e = jsInstallEnv({ GITHUB_TOKEN: 'ghp_secretvalue1', ALIAS: 'ghp_secretvalue1', PATH: '/bin', NPM_TOKEN: 'n' });
+  assert.deepEqual(e, { PATH: '/bin', NPM_TOKEN: 'n' });
+  // symlinked dir escaping the workspace
+  const outside = mkdtempSync(join(tmpdir(), 'jsdeps-out-'));
+  const w = ws({ 'package.json': PKG });
+  (await import('node:fs')).symlinkSync(outside, join(w, 'web'));
+  assert.equal(resolveInsideWorkspace(w, 'web'), null);
+  assert.ok(resolveInsideWorkspace(w, '.'));
+  // shrinkwrap precedence
+  assert.equal(detectJsInstall(ws({ 'package.json': PKG, 'package-lock.json': LOCK, 'npm-shrinkwrap.json': LOCK })).lockfile, 'npm-shrinkwrap.json');
+  // key covers ABI/platform, install config, env
+  const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const need = detectJsInstall(a);
+  const h = jsInstallHash(need, {}, { env: {} });
+  assert.notEqual(h, jsInstallHash(need, {}, { env: {}, runtime: { versions: { modules: '1' }, platform: 'x', arch: 'y' } }));
+  assert.notEqual(h, jsInstallHash(need, {}, { env: { npm_config_omit: 'dev' } }));
+  writeFileSync(join(a, '.npmrc'), 'omit=dev\n');
+  assert.notEqual(h, jsInstallHash(need, {}, { env: {} }));
+  // workspaces are not cached
+  assert.equal(hasJsWorkspaces(ws({ 'package.json': JSON.stringify({ workspaces: ['p/*'] }) })), true);
+  assert.equal(hasJsWorkspaces(a), false);
+});

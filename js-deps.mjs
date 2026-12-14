@@ -10,7 +10,10 @@
 // cache (the job's shared, capped build-env cache). A repository can never opt
 // itself in, because the worker runs the install outside the agent sandbox.
 //
-// Installs are cached by a hash of the lockfile + package.json + manager under
+// GitHub credentials are stripped from the installer env, and with scripts off
+// pnpm's pnpmfile / Yarn Classic's .yarnrc are ignored and Yarn 2+ is skipped.
+// Installs are cached by a hash of the lockfile + package.json + manager +
+// install config (.npmrc etc., npm_config_*/NODE_ENV) + Node ABI/platform under
 // `<stateHome>/js-deps/<hash>/node_modules`; a hit copies the cached tree and
 // skips the install. Fail-open: any failure is logged and the agent starts anyway.
 //
@@ -20,13 +23,15 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync } from 'node:fs';
-import { isAbsolute, join, normalize, sep } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync } from 'node:fs';
+import { cp, rename, rm } from 'node:fs/promises';
+import { isAbsolute, join, normalize, relative, sep } from 'node:path';
 
 // Ordered: the first lockfile present picks the manager.
 export const JS_LOCKFILES = Object.freeze([
-  { file: 'package-lock.json', manager: 'npm' },
+  // npm ci prefers npm-shrinkwrap.json over package-lock.json: detect (and hash) the one it reads.
   { file: 'npm-shrinkwrap.json', manager: 'npm' },
+  { file: 'package-lock.json', manager: 'npm' },
   { file: 'pnpm-lock.yaml', manager: 'pnpm' },
   { file: 'yarn.lock', manager: 'yarn' },
 ]);
@@ -56,31 +61,79 @@ function safeRelDir(d) {
   return n !== '..' && !n.startsWith('..' + sep);
 }
 
+// The real path of `rel` under `workspaceDir`, or null when a symlink takes it
+// outside the workspace (or it does not exist).
+export function resolveInsideWorkspace(workspaceDir, rel) {
+  try {
+    const root = realpathSync(workspaceDir);
+    const real = realpathSync(join(root, rel));
+    const r = relative(root, real);
+    if (r === '' || (!isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep))) return real;
+  } catch { /* missing */ }
+  return null;
+}
+
+// Yarn 2+ (berry): a .yarnrc.yml or a `__metadata:` lockfile.
+export function isModernYarn(dir) {
+  if (existsSync(join(dir, '.yarnrc.yml'))) return true;
+  try { return /^__metadata:/m.test(readFileSync(join(dir, 'yarn.lock'), 'utf8').slice(0, 4096)); } catch { return false; }
+}
+
 // The install a dir needs, or null (no lockfile, or node_modules already present).
 export function detectJsInstall(dir) {
   try { if (!statSync(join(dir, 'package.json')).isFile()) return null; } catch { return null; }
   if (existsSync(join(dir, 'node_modules'))) return null;
   for (const l of JS_LOCKFILES) {
-    if (existsSync(join(dir, l.file))) return { dir, manager: l.manager, lockfile: l.file };
+    if (!existsSync(join(dir, l.file))) continue;
+    const modernYarn = l.manager === 'yarn' && isModernYarn(dir);
+    return { dir, manager: l.manager, lockfile: l.file, ...(modernYarn ? { modernYarn: true } : {}) };
   }
   return null;
 }
 
 // Pure: argv for a locked install.
-export function jsInstallArgv(manager, { scripts = false } = {}) {
+// With scripts off, repository-controlled package-manager startup code is disabled
+// too: pnpm's .pnpmfile.cjs (--ignore-pnpmfile) and Yarn Classic's .yarnrc
+// (`yarn-path` runs a repo file; --no-default-rc). Modern Yarn runs the repo's
+// yarnPath release and plugins, so it returns null (not installed) with scripts off.
+export function jsInstallArgv(manager, { scripts = false, modernYarn = false } = {}) {
   const ig = scripts ? [] : ['--ignore-scripts'];
-  if (manager === 'pnpm') return ['pnpm', ['install', '--frozen-lockfile', ...ig]];
-  if (manager === 'yarn') return ['yarn', ['install', '--frozen-lockfile', ...ig]];
+  if (manager === 'pnpm') return ['pnpm', ['install', '--frozen-lockfile', ...ig, ...(scripts ? [] : ['--ignore-pnpmfile'])]];
+  if (manager === 'yarn' && modernYarn) return scripts ? ['yarn', ['install', '--immutable']] : null;
+  if (manager === 'yarn') return ['yarn', ['install', '--frozen-lockfile', ...ig, ...(scripts ? [] : ['--no-default-rc'])]];
   return ['npm', ['ci', '--no-audit', '--no-fund', ...ig]];
 }
 
-export function jsInstallHash({ dir, manager, lockfile }, { scripts = false } = {}) {
+// Files and env that change the installed tree besides the lockfile.
+export const JS_INSTALL_CONFIG_FILES = Object.freeze(['.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml']);
+const INSTALL_ENV_RE = /^(NODE_ENV|npm_config_.*|NPM_CONFIG_.*|YARN_.*|PNPM_.*)$/;
+
+// Workspaces put node_modules under member packages too; only the root is cached.
+export function hasJsWorkspaces(dir) {
+  if (existsSync(join(dir, 'pnpm-workspace.yaml'))) return true;
+  try { return JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))?.workspaces != null; } catch { return true; }
+}
+
+export function jsInstallHash({ dir, manager, lockfile }, { scripts = false } = {}, { env = process.env, runtime = process } = {}) {
   const h = createHash('sha256');
   h.update(`${manager}\0${lockfile}\0${scripts ? 1 : 0}\0`);
+  h.update(`${runtime.versions?.modules}\0${runtime.platform}\0${runtime.arch}\0`);
+  for (const k of Object.keys(env || {}).filter((k) => INSTALL_ENV_RE.test(k)).sort()) h.update(`${k}=${env[k]}\0`);
   h.update(readFileSync(join(dir, lockfile)));
   h.update('\0');
   h.update(readFileSync(join(dir, 'package.json')));
+  for (const f of JS_INSTALL_CONFIG_FILES) { h.update(`\0${f}\0`); try { h.update(readFileSync(join(dir, f))); } catch { h.update('-'); } }
   return h.digest('hex').slice(0, 32);
+}
+
+// GitHub credentials never reach the installer: it runs outside the sandbox.
+export const JS_INSTALL_STRIP_ENV = Object.freeze(['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK']);
+export function jsInstallEnv(env = {}) {
+  const out = { ...env };
+  const values = JS_INSTALL_STRIP_ENV.map((k) => out[k]).filter((v) => typeof v === 'string' && v.length >= 8 && !v.includes('/'));
+  for (const k of JS_INSTALL_STRIP_ENV) delete out[k];
+  for (const [k, v] of Object.entries(out)) if (typeof v === 'string' && values.some((s) => v.includes(s))) delete out[k];
+  return out;
 }
 
 function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn }) {
@@ -100,11 +153,18 @@ function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn })
   });
 }
 
-function pruneCache(root, keep) {
+async function pruneCache(root, keep) {
   let entries;
   try { entries = readdirSync(root).filter((n) => !n.startsWith('.')).map((n) => { const p = join(root, n); return { p, m: statSync(p).mtimeMs }; }); } catch { return; }
   entries.sort((a, b) => b.m - a.m);
-  for (const e of entries.slice(keep)) { try { rmSync(e.p, { recursive: true, force: true }); } catch { /* best effort */ } }
+  for (const e of entries.slice(keep)) { try { await rm(e.p, { recursive: true, force: true }); } catch { /* best effort */ } }
+}
+
+// Async (never blocks heartbeats) and abort-aware: an abort between steps throws.
+async function copyTree(from, to, signal) {
+  if (signal?.aborted) throw new Error('aborted');
+  await cp(from, to, { recursive: true, verbatimSymlinks: true });
+  if (signal?.aborted) throw new Error('aborted');
 }
 
 // Install the dependencies of every configured dir of `workspaceDir` that needs it.
@@ -114,29 +174,35 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
   if (!conf?.enabled || !workspaceDir) return out;
+  const installEnv = jsInstallEnv(env || {});
   for (const rel of conf.dirs) {
     if (signal?.aborted) break;
-    const need = detectJsInstall(join(workspaceDir, rel));
+    const real = resolveInsideWorkspace(workspaceDir, rel);
+    if (!real) { if (rel !== '.') logger?.warn?.(`${prefix} JS deps (${rel}): skipped, not a directory inside the workspace`); continue; }
+    const need = detectJsInstall(real);
     if (!need) continue;
+    const argv = jsInstallArgv(need.manager, { ...conf, modernYarn: !!need.modernYarn });
+    if (!argv) { logger?.info?.(`${prefix} JS deps (${rel}): Yarn 2+ runs repository code (yarnPath/plugins); not installed while scripts are off`); out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'modern yarn needs jsDeps.scripts' }); continue; }
     const t0 = now();
     let hash = null;
-    try { hash = jsInstallHash(need, conf); } catch { /* no cache */ }
+    try { if (!hasJsWorkspaces(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {
-        cpSync(cached, join(need.dir, 'node_modules'), { recursive: true, verbatimSymlinks: true });
+        await copyTree(cached, join(need.dir, 'node_modules'), signal);
         try { const d = new Date(); utimesSync(join(cacheRoot, hash), d, d); } catch { /* lru hint */ }
         const ms = now() - t0;
         logger?.info?.(`${prefix} JS deps (${rel}): node_modules restored from cache ${hash.slice(0, 12)} in ${ms}ms`);
         out.push({ dir: rel, manager: need.manager, source: 'cache', ok: true, ms });
         continue;
       } catch (e) {
-        try { rmSync(join(need.dir, 'node_modules'), { recursive: true, force: true }); } catch { /* fall through */ }
+        try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); } catch { /* fall through */ }
+        if (signal?.aborted) break;
         logger?.warn?.(`${prefix} JS deps (${rel}): cache restore failed (${e?.code || e?.message}); installing`);
       }
     }
-    const [cmd, args] = jsInstallArgv(need.manager, conf);
-    const r = await runInstall(cmd, args, { cwd: need.dir, env, timeoutMs: conf.timeoutMs, signal, spawnFn });
+    const [cmd, args] = argv;
+    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn });
     const ms = now() - t0;
     if (r.ok) {
       // A lockfile with no dependencies installs nothing; keep the result cacheable.
@@ -146,10 +212,10 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
         const tmp = join(cacheRoot, `.tmp-${hash}-${process.pid}-${t0}`);
         try {
           mkdirSync(tmp, { recursive: true });
-          cpSync(join(need.dir, 'node_modules'), join(tmp, 'node_modules'), { recursive: true, verbatimSymlinks: true });
-          renameSync(tmp, join(cacheRoot, hash));
-          pruneCache(cacheRoot, conf.cacheEntries);
-        } catch { try { rmSync(tmp, { recursive: true, force: true }); } catch { /* best effort */ } }
+          await copyTree(join(need.dir, 'node_modules'), join(tmp, 'node_modules'), signal);
+          await rename(tmp, join(cacheRoot, hash));
+          await pruneCache(cacheRoot, conf.cacheEntries);
+        } catch { try { await rm(tmp, { recursive: true, force: true }); } catch { /* best effort */ } }
       }
     } else {
       logger?.warn?.(`${prefix} JS deps (${rel}): ${cmd} ${args.join(' ')} failed after ${ms}ms (${r.error}); the agent starts without node_modules`);

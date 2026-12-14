@@ -176,6 +176,16 @@ export function usesYarnPnp(dir) {
   try { const pkg = JSON.parse(readRepoFile(join(dir, 'package.json'), 'utf8')); return !!(pkg?.installConfig && pkg.installConfig.pnp); } catch { return true; }
 }
 
+// A pnpm virtual store / modules dir (or Yarn modules-folder) configured away from
+// node_modules puts packages outside the cached tree: restoring only node_modules would
+// leave dangling links (#515). Fail closed: any such key disables caching.
+const OUTSIDE_STORE_NPMRC = /^\s*(virtual-store-dir|modules-dir|store-dir|node-linker)\s*=/im;
+const OUTSIDE_STORE_YAML = /^\s*(virtualStoreDir|modulesDir|storeDir|nodeLinker)\s*:/m;
+const OUTSIDE_STORE_YARNRC = /(^|\s)-?-?modules-folder\b/m;
+export function installsOutsideNodeModules(dir) {
+  const probe = (f, re) => { try { return re.test(readRepoFile(join(dir, f), 'utf8')); } catch (e) { return e?.code !== 'ENOENT'; } };
+  return probe('.npmrc', OUTSIDE_STORE_NPMRC) || probe('pnpm-workspace.yaml', OUTSIDE_STORE_YAML) || probe('.yarnrc', OUTSIDE_STORE_YARNRC);
+}
 const PNP_ARTIFACTS = ['.pnp.js', '.pnp.cjs', '.pnp.loader.mjs', '.pnp.data.json'];
 export function hasPnpArtifacts(dir) { return PNP_ARTIFACTS.some((f) => existsSync(join(dir, f))); }
 
@@ -234,8 +244,18 @@ function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, o
     let stderr = '';
     let done = false;
     const kill = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } } };
-    const t = setTimeout(() => { kill(); finish({ ok: false, error: `timed out after ${timeoutMs}ms` }); }, timeoutMs);
-    const onAbort = () => { kill(); finish({ ok: false, error: 'aborted' }); };
+    // On timeout/abort, resolve only once the killed installer has exited (bounded), so the
+    // caller never starts the harness or reaps the workspace while it is still writing (#515).
+    let killing = false;
+    const killAndWait = (error) => {
+      if (done || killing) return; killing = true; kill();
+      const gone = () => child?.exitCode != null || child?.signalCode != null || !child?.pid;
+      if (gone() || typeof child?.once !== 'function') { finish({ ok: false, error }); return; }
+      const w = setTimeout(() => finish({ ok: false, error: `${error}; installer exit not confirmed`, unconfirmed: true }), KILL_DRAIN_MS);
+      child.once('exit', () => { clearTimeout(w); finish({ ok: false, error }); });
+    };
+    const t = setTimeout(() => killAndWait(`timed out after ${timeoutMs}ms`), timeoutMs);
+    const onAbort = () => killAndWait('aborted');
     if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
     function finish(r) {
       if (done) return; done = true; clearTimeout(t); signal?.removeEventListener?.('abort', onAbort);
@@ -246,10 +266,11 @@ function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, o
       resolve(r);
     }
     child.stderr?.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
-    child.on('error', (e) => finish({ ok: false, error: e?.code === 'ENOENT' ? `${cmd} not found on PATH` : (e?.message || String(e)) }));
-    child.on('close', (code) => finish(code === 0 ? { ok: true } : { ok: false, error: `exit ${code}: ${stderr.trim().split('\n').slice(-3).join(' | ')}` }));
+    child.on('error', (e) => { if (!killing) finish({ ok: false, error: e?.code === 'ENOENT' ? `${cmd} not found on PATH` : (e?.message || String(e)) }); });
+    child.on('close', (code) => { if (!killing) finish(code === 0 ? { ok: true } : { ok: false, error: `exit ${code}: ${stderr.trim().split('\n').slice(-3).join(' | ')}` }); });
   });
 }
+export const KILL_DRAIN_MS = 5000;
 
 const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 function pidAlive(pid) {
@@ -329,7 +350,7 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     let hash = null;
     // Not cached: workspaces (nested node_modules), local-path deps (contents not
     // keyed), Yarn PnP (.pnp.js lives outside node_modules) and enabled lifecycle scripts (their outputs live outside node_modules).
-    try { if (!conf.scripts && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
+    try { if (!conf.scripts && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir) && !installsOutsideNodeModules(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {

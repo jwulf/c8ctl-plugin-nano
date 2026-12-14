@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
-import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash, usesYarnPnp, hasPnpArtifacts } from './js-deps.mjs';
+import { detectJsInstall, jsInstallArgv, resolveJsDepsConfig, ensureJsDeps, jsInstallEnv, hasLocalJsDeps, isModernYarn, repoNpmrcRisk, hasJsWorkspaces, jsInstallHash, usesYarnPnp, hasPnpArtifacts, installsOutsideNodeModules } from './js-deps.mjs';
 import { symlinkSync } from 'node:fs';
 import { resolveBuildEnvConfig, buildJobEnv } from './build-env.mjs';
 // ensureJsDeps skips installs on Windows; mocked-install tests pin a supported platform (#515 review).
@@ -282,4 +282,27 @@ test('#515: Yarn Classic PnP projects bypass the node_modules cache', () => {
     assert.equal(hasPnpArtifacts(d), false);
     for (const f of ['.pnp.js', '.pnp.cjs']) { writeFileSync(join(d, f), ''); assert.equal(hasPnpArtifacts(d), true, f); rmSync(join(d, f)); }
   } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('ensureJsDeps waits for a killed installer to exit before returning on abort (#515)', async () => {
+  const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const ac = new AbortController();
+  let exited = false;
+  const spawnFn = () => {
+    const c = new EventEmitter(); c.pid = 2147480; c.exitCode = null; c.signalCode = null; c.stderr = new EventEmitter();
+    c.kill = () => { setTimeout(() => { exited = true; c.signalCode = 'SIGKILL'; c.emit('exit', null, 'SIGKILL'); c.emit('close', null); }, 40); };
+    setImmediate(() => ac.abort());
+    return c;
+  };
+  const rows = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, signal: ac.signal });
+  assert.equal(exited, true, 'returned while the installer was still running');
+  assert.equal(rows[0].ok, false);
+});
+
+test('installsOutsideNodeModules disables caching for stores outside node_modules (#515)', () => {
+  assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG })), false);
+  assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG, '.npmrc': 'virtual-store-dir=.pnpm\n' })), true);
+  assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG, '.npmrc': 'modules-dir = deps\n' })), true);
+  assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG, 'pnpm-workspace.yaml': 'virtualStoreDir: .pnpm\n' })), true);
+  assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG, '.yarnrc': '--modules-folder deps\n' })), true);
 });

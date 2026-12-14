@@ -1083,7 +1083,9 @@ After checkout and before the sandboxed harness starts, a HOST job reads the rep
 toolchain pin files (`TOOLCHAIN_PROVIDERS`; Rust: `rust-toolchain.toml` / legacy
 `rust-toolchain` — `channel`, `components`, `targets`) and installs the pin in the
 worker, unsandboxed: `rustup toolchain install <channel> --profile minimal` with the
-declared components/targets plus `clippy` and `rustfmt`. A present toolchain is skipped
+declared components/targets plus `clippy` and `rustfmt`. A present toolchain is skipped; an installed toolchain missing
+some components/targets is SHARED, so it is never updated or reinstalled — only the missing
+parts are added (`rustup component|target add --toolchain`, `rustInstall`, issue #506).
 (`rustup toolchain list` / `component list --installed`); installs are serialised by a
 host-wide mkdir lock under `<stateHome>/toolchains/<provider>.lock`. Every value reaching
 argv is validated first (`RUST_CHANNEL_RE`: `1.x[.y]`, `stable`, `beta`, `nightly[-YYYY-MM-DD]`).

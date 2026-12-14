@@ -335,3 +335,27 @@ test('#514: a -preview component pin matches rustup\'s renamed listing (skip ins
   const r = await provisionPinnedToolchains(d, { run, lockDir: tmp(), lock: async (_p, fn) => fn(), logger: quiet });
   assert.notEqual(r[0].status, 'present');
 });
+
+// #506: a shared, already-installed toolchain is never updated; only missing parts are added.
+import { rustInstall } from './toolchain-provision.mjs';
+test('#506 rustInstall adds only missing components/targets to an installed toolchain', async () => {
+  const calls = [];
+  const run = async (cmd, args) => {
+    calls.push(args.join(' '));
+    if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: 'stable-x86_64-unknown-linux-gnu (default)\n', stderr: '' };
+    if (args[0] === 'component' && args[1] === 'list') return { code: 0, stdout: 'rustc-x86_64-unknown-linux-gnu\nclippy-x86_64-unknown-linux-gnu\n', stderr: '' };
+    if (args[0] === 'target' && args[1] === 'list') return { code: 0, stdout: 'x86_64-unknown-linux-gnu\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const r = await rustInstall({ channel: 'stable', components: ['clippy', 'rustfmt'], targets: ['wasm32-unknown-unknown'] }, run);
+  assert.equal(r.code, 0);
+  assert.ok(!calls.some((c) => c.startsWith('toolchain install')), calls.join('|'));
+  assert.ok(calls.includes('component add --toolchain stable rustfmt'));
+  assert.ok(calls.includes('target add --toolchain stable wasm32-unknown-unknown'));
+});
+test('#506 rustInstall installs a missing toolchain', async () => {
+  const calls = [];
+  const run = async (cmd, args) => { calls.push(args.join(' ')); return args[1] === 'list' ? { code: 0, stdout: 'stable-x\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }; };
+  await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
+  assert.ok(calls.some((c) => c.startsWith('toolchain install 1.80.0')));
+});

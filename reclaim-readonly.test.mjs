@@ -11,6 +11,7 @@ import {
   forceRemoveTree, assertNoSymlinkAncestors, parsePsEtime, goModCacheRwEnv, parseNamespaceName, ownerlessNamespaceLiveness,
   reclaimOrphanNamespaces, reapOwnedNamespace, allocateWorkerNamespace, writeJobMarker, RECOVERY_HOLD, namespaceHasLiveHarness,
 } from './c8ctl-plugin.js';
+import { processCwdInsideDir } from './lib/worker-namespace.mjs';
 
 const HOUR = 3_600_000;
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -185,6 +186,36 @@ test('an empty-harnessPids marker older than the reap age no longer pins the nam
     assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: Date.now() + 2 * HOUR }), false);
     assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: 0, now: Date.now() + 2 * HOUR }), true, 'no age gate ⇒ conservative');
   } finally { cleanup(); }
+});
+
+test('an aged empty marker stays pinned while an unregistered harness still runs inside, or when that is unknown', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: '9-a-c', pid: 999999, root });
+    writeJobMarker(nsDir, { jobKey: 'j1' });
+    const later = Date.now() + 2 * HOUR;
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: later, dirInUse: () => true }), true, 'process inside ⇒ live');
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: later, dirInUse: () => null }), true, 'unknown ⇒ live');
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: later, dirInUse: () => { throw new Error('x'); } }), true, 'probe error ⇒ live');
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: later, dirInUse: () => false }), false);
+    const r = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, now: later, liveness: () => 'dead', harnessAlive: () => false, dirInUse: () => true });
+    assert.equal(r.reclaimed.length, 0, JSON.stringify(r));
+  } finally { cleanup(); }
+});
+
+test('processCwdInsideDir sees a live child whose cwd is inside the dir', { skip: !['linux', 'darwin'].includes(process.platform) }, async () => {
+  const { root, cleanup } = freshRoot();
+  const { spawn } = await import('node:child_process');
+  const child = spawn('sleep', ['30'], { cwd: root, stdio: 'ignore' });
+  try {
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(processCwdInsideDir(root), true);
+    child.kill('SIGKILL');
+    await new Promise((r) => child.once('exit', r));
+    const { mkdtempSync } = await import('node:fs');
+    const empty = mkdtempSync(join(root, 'e-'));
+    assert.equal(processCwdInsideDir(empty), false);
+  } finally { try { child.kill('SIGKILL'); } catch {} cleanup(); }
 });
 
 test('a reused harness pid (start token differs) is not a live harness', () => {

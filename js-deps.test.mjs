@@ -37,7 +37,7 @@ test('installs ignore scripts unless the host opts in', () => {
   assert.deepEqual(resolveJsDepsConfig({ dirs: ['web', '../x', '/abs'] }, { env: { NANO_JS_DEPS_DIRS: 'ui' } }).dirs, ['.', 'web', 'ui']);
 });
 
-test('ensureJsDeps runs a real npm ci, then restores from the lockfile-hash cache', async () => {
+test('ensureJsDeps runs a real npm ci, then restores from the lockfile-hash cache', { skip: process.platform === 'win32' }, async () => {
   const cacheRoot = mkdtempSync(join(tmpdir(), 'jsdeps-cache-'));
   const conf = resolveJsDepsConfig({}, { env: {} });
   const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });

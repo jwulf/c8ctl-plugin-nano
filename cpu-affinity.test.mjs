@@ -165,21 +165,21 @@ t3('a not-yet-applied worker is pinned first', async () => {
 
 t3('containerCpusetArgs mirrors a narrowed worker affinity only', () => {
   const rf = (l) => () => `Name:\tx\nCpus_allowed_list:\t${l}\n`;
-  assert3.deepEqual(containerCpusetArgs({ enabled: true, readFile: rf('0-3'), hostCpuIds: () => 8 }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ enabled: true, env: { DOCKER_CONTEXT: 'default' }, readFile: rf('0-3'), hostCpuIds: () => 8 }), ['--cpuset-cpus', '0-3']);
   assert3.deepEqual(containerCpusetArgs({ enabled: true, readFile: rf('0-7'), hostCpuIds: () => 8 }), []);
   assert3.deepEqual(containerCpusetArgs({ enabled: false, readFile: rf('0-3'), hostCpuIds: () => 8 }), []);
 });
 
 t3('containerCpusetArgs skips rootless runtimes without a delegated cpuset controller', () => {
   const rf = (l, ctrl) => (path) => path.includes('cgroup.controllers') ? (ctrl ?? (() => { throw new Error('ENOENT'); })()) : `Cpus_allowed_list:\t${l}\n`;
-  const base = { enabled: true, hostCpuIds: () => 8, env: {} };
+  const base = { enabled: true, hostCpuIds: () => 8, env: { DOCKER_CONTEXT: 'default' } };
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'podman', uid: 1000 }), []);
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3', 'cpu memory pids'), engine: 'podman', uid: 1000 }), []);
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3', 'cpuset cpu memory'), engine: 'podman', uid: 1000 }), ['--cpuset-cpus', '0-3']);
-  assert3.deepEqual(containerCpusetArgs({ ...base, env: { DOCKER_HOST: 'unix:///run/user/1000/docker.sock' }, readFile: rf('0-3'), engine: 'docker', uid: 1000 }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { DOCKER_CONTEXT: 'default', DOCKER_HOST: 'unix:///run/user/1000/docker.sock' }, readFile: rf('0-3'), engine: 'docker', uid: 1000 }), []);
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'podman', uid: 0 }), ['--cpuset-cpus', '0-3']);
   assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'docker', uid: 1000 }), ['--cpuset-cpus', '0-3']);
-  assert3.deepEqual(containerCpusetArgs({ ...base, env: { NANO_CONTAINER_CPUSET: 'off' }, readFile: rf('0-3'), engine: 'docker', uid: 0 }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { DOCKER_CONTEXT: 'default', NANO_CONTAINER_CPUSET: 'off' }, readFile: rf('0-3'), engine: 'docker', uid: 0 }), []);
 });
 
 t3('resume() resets the real setter cache so rollback re-applies the original mask (#511)', async () => {
@@ -282,4 +282,22 @@ test('procCpuList reads and normalizes Cpus_allowed_list', async () => {
   const { procCpuList } = await import('./lib/cpu-affinity.mjs');
   assert.equal(procCpuList(1, { readFile: () => 'Name:\tx\nCpus_allowed_list:\t0,1,2,3\n' }), '0-3');
   assert.equal(procCpuList(1, { readFile: () => { throw new Error('x'); } }), null);
+});
+
+t3('containerCpusetArgs fails closed on remote daemons and non-default contexts (#511)', () => {
+  const enoent = () => { const e = new Error('x'); e.code = 'ENOENT'; throw e; };
+  const rf = (cfg) => (p) => { if (String(p).endsWith('config.json')) { if (cfg === null) enoent(); return cfg; } if (String(p).includes('cgroup.controllers')) return 'cpu'; return 'Cpus_allowed_list:\t0-3\n'; };
+  const base = { enabled: true, hostCpuIds: () => 8, engine: 'docker', uid: 1000 };
+  const H = { HOME: '/home/u' };
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H, DOCKER_HOST: 'tcp://10.0.0.5:2376' }, readFile: rf(null) }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H, DOCKER_HOST: 'ssh://u@remote' }, readFile: rf(null) }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, uid: 0, env: { ...H, DOCKER_HOST: 'tcp://10.0.0.5:2376' }, readFile: rf(null) }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf('{"currentContext":"rootless"}') }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H, DOCKER_CONTEXT: 'remote' }, readFile: rf(null) }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf('not json') }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, engine: 'podman', uid: 0, env: { ...H, CONTAINER_HOST: 'ssh://core@vm/run/podman/podman.sock' }, readFile: rf(null) }), []);
+  // confirmed local stays on
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf(null) }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf('{"currentContext":"default"}') }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H, DOCKER_HOST: 'unix:///var/run/docker.sock' }, readFile: rf(null) }), ['--cpuset-cpus', '0-3']);
 });

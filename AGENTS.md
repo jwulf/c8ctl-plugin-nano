@@ -368,7 +368,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   daemon's allowed CPUs (`Cpus_allowed_list`; unknown → skip), includes live retiring (surge) children, and applies
   asynchronously (bounded `taskset`s, non-overlapping passes, only new/changed pids). `NANO_SUPERVISOR_CPU_RESERVE` / config
   `supervisor.cpuReserve` keeps the first n CPUs free; config `supervisor.workerCpus: {id: "0-3"}`
-  pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. A new worker is spawned already pinned (`taskset -c <its planned share>`, `initialCpus`/`pinnedSpawnCommand`), and `supervisor install` writes the CPU env controls (`CPU_CONTROL_ENV_KEYS`) into the unit/plist. Container jobs get `--cpuset-cpus` (skipped for rootless podman/docker unless the cpuset controller is delegated; `NANO_CONTAINER_CPUSET=off` opts out). `supervisor status` shows a
+  pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. A new worker is spawned already pinned (`taskset -c <its planned share>`, `initialCpus`/`pinnedSpawnCommand`), and `supervisor install` writes the CPU env controls (`CPU_CONTROL_ENV_KEYS`) into the unit/plist. Container jobs get `--cpuset-cpus` only for a confirmed-local daemon (`containerEndpoint`: remote `DOCKER_HOST`/`CONTAINER_HOST` or a non-default Docker CLI context → skipped; skipped for rootless podman/docker unless the cpuset controller is delegated; `NANO_CONTAINER_CPUSET=off` opts out). `supervisor status` shows a
   CPUS column. Tests: `cpu-affinity.test.mjs`.
 - **Read-only trees in agent-runs (issue #482).** Every agent-runs removal (job cleanup,
   `reapChildRunDirs`, orphan reclamation, worker namespace) goes through `forceRemoveTree`

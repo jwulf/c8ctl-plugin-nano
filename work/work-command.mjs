@@ -3455,7 +3455,9 @@ export async function workAgent(req, flags, ctx) {
       onCleanTeardown: () => {
         // #205: tear down this worker's own namespace on a clean exit (skipped
         // under --keep-runs so kept workspaces age out via reclamation).
-        if (workerNsDir && !keepRuns) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
+        // #515 review: an unconfirmed JS deps installer still holds a run dir
+        // (liveRunDirs): keep the namespace for orphan reclamation instead.
+        if (workerNsDir && !keepRuns && liveRunDirs.size === 0) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
       },
       onAbortStart: (signal) => {
         draining = true;

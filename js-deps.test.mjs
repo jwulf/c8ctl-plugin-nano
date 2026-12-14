@@ -336,6 +336,15 @@ test('#515 review: a stale activation cannot delete a retry\'s job marker; retry
   assert.deepEqual(JSON.parse(readFileSync(jobMarkerPath(ns, 'k'), 'utf8')).harnessPids, [process.pid]);
   removeJobMarker(ns, 'k', { owner: 'a' });
   assert.ok(existsSync(jobMarkerPath(ns, 'k')));
+  // The retry finishing first must not drop the earlier installer's live pid.
   removeJobMarker(ns, 'k', { owner: 'b' });
+  assert.deepEqual(JSON.parse(readFileSync(jobMarkerPath(ns, 'k'), 'utf8')).harnessPids, [process.pid]);
+  removeJobMarker(ns, 'k', { owner: 'b', isAlive: () => false });
   assert.ok(!existsSync(jobMarkerPath(ns, 'k')));
+});
+
+test('#515 review: clean teardown keeps the namespace while a run dir is still live', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  assert.match(src, /workerNsDir && !keepRuns && liveRunDirs\.size === 0\) \{ removeRunTree\(workerNsDir/);
 });

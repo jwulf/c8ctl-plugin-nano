@@ -375,3 +375,26 @@ _t5('#509: repository URL passwords are registered (raw, decoded, base64) but us
   assert.ok(!out.includes('p@ssW0rd9x') && !out.includes(Buffer.from('p@ssW0rd9x').toString('base64')), out);
   assert.ok(out.includes('alice'));
 });
+
+test('#509 lowercase percent escapes of a known secret are masked (URI + form)', () => {
+  const m = createSecretMasker({ values: ['p@ss/w0rd+secret!'] });
+  for (const s of ['p%40ss%2fw0rd%2bsecret!', 'p%40ss%2Fw0rd%2bsecret%21', 'x=p%40ss%2fw0rd%2bsecret%21&y=1']) {
+    assert.ok(!m.mask(s).includes('w0rd'), s);
+  }
+  // clipped edge with lowercase escapes
+  assert.ok(!m.maskEdges('tail p%40ss%2fw0').includes('w0'));
+  // case-sensitive raw secret stays case-sensitive
+  assert.equal(m.mask('P@SS/W0RD+SECRET!'), 'P@SS/W0RD+SECRET!');
+});
+
+test('#509 key-name and URL-scheme patterns do not rescan inside long identifiers (linear time)', () => {
+  const m = createSecretMasker();
+  const hy = 'a-'.repeat(20000) + 'x';
+  const sch = 'a'.repeat(40000) + '://x';
+  const t0 = Date.now();
+  m.mask(hy); m.mask(sch); m.mask('b_'.repeat(20000));
+  assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0}ms`);
+  // detection unchanged
+  assert.ok(!m.mask('db_password=s3cr3tPass1').includes('s3cr3tPass1'));
+  assert.ok(!m.mask('see https://u:s3cr3tPass1@h/x').includes('s3cr3tPass1'));
+});

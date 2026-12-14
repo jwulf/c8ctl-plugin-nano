@@ -98,6 +98,7 @@ import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instanc
 // so the new agent CONTINUES rather than cold-reruns — at-least-once delivery becomes
 // a continuation, not a duplicate. Best-effort; degrades to the legacy cold rerun.
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
+import { hydratePartialClone, runHydrateSync, describeHydrate, brokeredFetchAndHydrate } from './lib/partial-clone.mjs';
 import { buildGhScope, startGhBroker, installGhShim, withGhBrokerNote, ghBrokerEnabled, brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, brokerGhEnv, brokerSetupBlocked, installGitShim, gitPushBrokerEnabled, brokerPushEnv, brokerPushUrlConfig, agentUrlRewritesFor, agentClientCertConfig, CLIENT_CERT_CONFIG_RE, sshPushGateScript, brokerCredentialScope, brokerCredentialConfig, brokerCredentialHelperScript } from './gh-broker.mjs';
 import { hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync, fingerprintC8ctlState, checkC8ctlTamper, c8ctlTamperMessage } from './c8ctl-isolation.mjs';
 import { createSecretPreflight, secretPreflightEnabled, requiredPreflightSecrets } from './secret-preflight.mjs';
@@ -6897,6 +6898,8 @@ function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, lo
   // exactly when a real work branch was resolved that is not the base itself
   // (false for a read-only base checkout with push disabled, or a detached HEAD).
   const hasPrBranch = !!workingBranch && workingBranch !== effectiveBase;
+  // #505: a partial clone gets origin/<base> plus every blob of HEAD/base/merge-base now, so the sandboxed agent's rebase/diff never lazy-fetches.
+  if (repo.filter) { const h = runHydrateSync(hydratePartialClone({ base: effectiveBase, fetchBase: true }), { local: (a) => runGitFn(a, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: provTimeoutMs() }), fetch: (a) => runGitFn([...credArgs(), 'fetch', ...a], { cwd: workspaceDir, env: gitEnv, timeoutMs: provTimeoutMs() }) }); if (!h.skipped) log.info?.(`partial clone hydrated${cs}: ${describeHydrate(h)}`); }
   // Authentication is not synonymous with a token: an author-embedded HTTPS
   // userinfo URL or an SSH remote authenticates the push with no `token`. Stamp
   // the authoritative result so eligibility (auto checkpointing) doesn't
@@ -7871,14 +7874,14 @@ function computeRelayCloseReason(result, runCompleted, gitResult) {
 // Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
 // and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
 // Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
-function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push' }) {
+function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push' }) {
   // The full rationale for the retry lives in the #293 notes: only a gh-cache
   // credential may be swapped; only a DIFFERENT fresh token retries; the
   // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
   // inside the worktree) and restores global config; the env is rebound to the
   // fresh credential whenever the retry ran; a failed retry is the reported one.
   const pushTimeout = timeoutMs();
-  let push = yield { args: [...credArgs(gitEnv), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
+  let push = yield { args: [...credArgs(gitEnv), verb, ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
   let pushFailureToken = token;
   let pushFailureTimeout = pushTimeout;
   if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
@@ -7894,7 +7897,7 @@ function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credenti
         }
       }
       const retryTimeout = timeoutMs();
-      const retry = yield { args: [...credArgs(retryEnv), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
+      const retry = yield { args: [...credArgs(retryEnv), verb, ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
       gitEnv = retryEnv;
       token = fresh;
       push = retry;
@@ -8000,7 +8003,7 @@ function brokeredAgentPush(opts) {
 // connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
 // `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
 // per-push nonce username, at which the transport/proxy/TLS config is pinned.
-async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
@@ -8027,7 +8030,7 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
   // A remote helper (`remote.<n>.vcs`) would run a host program with the credential.
   // A receive-pack override is multi-valued (git uses the FIRST, i.e. the repo's), so refuse it.
   if (trackingRemote && localGit(['config', '--get', `remote.${trackingRemote}.vcs`]).status === 0) return refuse(`remote '${trackingRemote}' sets a remote helper (vcs); not available through the broker`);
-  if (trackingRemote && localGit(['config', '--get-all', `remote.${trackingRemote}.receivepack`]).status === 0) return refuse(`remote '${trackingRemote}' sets receivepack; not available through the broker`);
+  for (const k of verb === 'fetch' ? ['uploadpack', 'receivepack'] : ['receivepack']) if (trackingRemote && localGit(['config', '--get-all', `remote.${trackingRemote}.${k}`]).status === 0) return refuse(`remote '${trackingRemote}' sets ${k}; not available through the broker`);
   // Refuse when agent-writable config carries a rewrite EQUAL to a URL we pin (equal-length
   // rewrites keep the first one read, i.e. the repo's, over our pin).
   {
@@ -8116,7 +8119,7 @@ async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origi
     // A transport retry reuses any credential the first attempt's auth recovery refreshed, so it
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
-      pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource,
+      pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
       timeoutMs: () => timeoutMs, log: logger, label,
     }), runner);
     let outcome = await attempt();
@@ -14545,6 +14548,8 @@ async function workAgent(req, flags, ctx) {
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
               }) : null;
+              const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
+              const gitFetch = pushBrokered ? ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, base: provisioned.baseBranch, logger, label: fetchOpts.label, local: (args) => runGit(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000 }), fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
               try {
                 {
                   const socketPath = join(jobTmpPath, 'ghb.sock');
@@ -14557,7 +14562,7 @@ async function workAgent(req, flags, ctx) {
                     env: brokerGhEnv({ repoToken, scope }),
                     audit: { jobKey: job.jobKey, elementInstanceKey: job.elementInstanceKey, jobType },
                     signal: abortSignal,
-                    gitPush,
+                    gitPush, gitFetch,
                     pushRoots: provisioned?.workspaceDir ? [provisioned.workspaceDir] : [],
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';

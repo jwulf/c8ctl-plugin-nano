@@ -562,8 +562,8 @@ export function shimRewriteFiles(argv) {
 export const GH_BROKER_AGENT_NOTE = [
   '',
   '## gh through the broker',
-  '`gh` and `git` (including `git push`) work normally through the broker. Denied: `gh auth token`/`gh auth status -t`, aliases and',
-  'extensions, host file paths, and other hosts.',
+  '`gh` and `git` (including `git push` and `git fetch`) work normally through the broker. Denied: `gh auth token`/`gh auth status -t`, aliases and',
+  'extensions, host file paths, and other hosts. `git pull` is not brokered: run `git fetch` then `git merge`/`git rebase`.',
 ].join('\n');
 
 /** Append GH_BROKER_AGENT_NOTE to an envelope's task prompt (idempotent, never mutates). */
@@ -821,6 +821,19 @@ export async function remotePushRepos(cwd, _gitOut = gitOut) {
   return out;
 }
 
+/** { remoteName → single github.com repo of every fetch AND push URL | null } (issue #505). */
+export async function remoteFetchRepos(cwd, _gitOut = gitOut) {
+  const names = String(await _gitOut(cwd, ['remote'])).split('\n').map((n) => n.trim()).filter(Boolean).slice(0, 32);
+  const out = {};
+  for (const n of names) {
+    const urls = String(await _gitOut(cwd, ['remote', 'get-url', '--all', n])).split('\n').map((u) => u.trim()).filter(Boolean);
+    const repos = new Set(urls.map((u) => normalizeGitRemoteRepo(u)));
+    const push = await originPushRepo(cwd, _gitOut, n);
+    out[n] = urls.length && repos.size === 1 && !repos.has(null) && !repos.has(undefined) && push === [...repos][0] ? push : null;
+  }
+  return out;
+}
+
 export const CWD_CONTEXT_DEADLINE_MS = 5000;
 
 function isUnder(p, roots) {
@@ -878,7 +891,7 @@ export function redactText(text, secrets = []) {
  * Start the per-job broker. Returns { socketPath, close() }.
  * opts: { socketPath, scope, roots (dirs the agent cwd may be in), defaultCwd, ghBin='gh', env (host env for the real gh), logger, audit: { jobKey, elementInstanceKey, jobType }, timeoutMs }
  */
-export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, gitPush = null, pushRoots = null, _spawn = spawn, _cwdContext = cwdContext }) {
+export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, gitPush = null, gitFetch = null, pushRoots = null, _spawn = spawn, _cwdContext = cwdContext }) {
   try { rmSync(socketPath, { force: true }); } catch { /* fresh */ }
   const children = new Set();
   const sockets = new Set();
@@ -940,6 +953,43 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if (r?.timedOut) send({ t: 'err', d: Buffer.from('git (nano broker): push timed out\n').toString('base64') });
       return finish(Number.isInteger(r?.status) ? r.status : 1);
     };
+    // Issue #505: `git fetch` with the host credential, then the blobs rebase/diff need.
+    const handleFetch = async (req) => {
+      const argv = req.argv;
+      if (!gitFetch) {
+        logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — git fetch is not brokered for this job`);
+        return finish(1, 'git (nano broker): refused — git fetch is not brokered for this job (no provisioned workspace)');
+      }
+      const pctx = await _cwdContext(req.cwd, pushRoots || roots);
+      const ctxCwd = pctx.cwd ? await pushWorktreeOf(pctx.cwd, pushRoots || roots) : null;
+      const remoteRepos = ctxCwd ? await remoteFetchRepos(ctxCwd) : {};
+      if (closing) return finish(1, 'git (nano broker): the job has ended');
+      if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
+      const decision = evaluateFetchPolicy(argv, scope, { cwd: ctxCwd, remoteRepos });
+      if (!decision.allow) {
+        const reason = redactText(decision.reason, secretVals);
+        logger.warn?.(`${tag} DENY git ${redactArgv(argv, secretVals)} — ${reason}`);
+        return finish(1, `git (nano broker): refused — ${reason}`);
+      }
+      logger.info?.(`${tag} ALLOW(git-fetch ${decision.repo}) git ${redactArgv(argv, secretVals)}`);
+      const ac = new AbortController();
+      const kill = () => ac.abort();
+      sock.on('close', kill);
+      if (sock.destroyed || callerGone) ac.abort();
+      const timer = setTimeout(kill, timeoutMs);
+      let r;
+      pushAborts.add(kill);
+      const rawUrls = await remoteRawUrls(ctxCwd, decision.trackingRemote);
+      const p = Promise.resolve().then(() => gitFetch({ fetchArgs: decision.fetchArgs, remote: decision.remote, rawUrls, cwd: ctxCwd, repo: decision.repo, trackingRemote: decision.trackingRemote, signal: ac.signal }));
+      activePushes.add(p);
+      try { r = await p; }
+      catch (e) { r = { status: 1, stdout: '', stderr: `git fetch failed (${e?.message})` }; }
+      finally { clearTimeout(timer); sock.off('close', kill); activePushes.delete(p); pushAborts.delete(kill); }
+      if (r?.stdout) send({ t: 'out', d: Buffer.from(redactText(r.stdout, secretVals)).toString('base64') });
+      if (r?.stderr) send({ t: 'err', d: Buffer.from(redactText(r.stderr, secretVals)).toString('base64') });
+      if (r?.timedOut) send({ t: 'err', d: Buffer.from('git (nano broker): fetch timed out\n').toString('base64') });
+      return finish(Number.isInteger(r?.status) ? r.status : 1);
+    };
     const handle = async (chunk) => {
       if (started) return;
       buf = Buffer.concat([buf, chunk]);
@@ -954,6 +1004,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const envStr = (v) => (typeof v === 'string' && v ? v : undefined);
       if ((req.cwd != null && typeof req.cwd !== 'string') || (req.stdin != null && typeof req.stdin !== 'string')) return finish(2, 'gh broker: malformed request');
       if (req.kind === GIT_PUSH_REQUEST) return handlePush(req);
+      if (req.kind === GIT_FETCH_REQUEST) return handleFetch(req);
       const argv = req.argv;
       const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)) };
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
@@ -1345,6 +1396,74 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: argv.slice(i0 + 1), remote, branches: heads, repo, trackingRemote };
 }
 
+export const GIT_FETCH_REQUEST = 'git-fetch';
+/** Fetch options that run a program, reach other repositories or read host files (issue #505). */
+const FETCH_DENY = {
+  '--upload-pack': '--upload-pack runs a program and is not allowed',
+  '--all': '--all fetches every configured remote; name the remote (`git fetch origin`)',
+  '--multiple': '--multiple fetches other remotes; fetch one remote at a time',
+  '--stdin': '--stdin is not available through the broker; pass the refspecs as arguments',
+};
+const FETCH_RESTRICTED_LONG = ['--upload-pack', '--all', '--multiple', '--stdin', '--recurse-submodules', '--recurse-submodules-default'];
+const FETCH_KNOWN_LONG = new Set(['--append', '--atomic', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--unshallow', '--update-shallow', '--negotiation-tip', '--negotiate-only', '--dry-run', '--porcelain', '--write-fetch-head', '--no-write-fetch-head', '--force', '--keep', '--prefetch', '--prune', '--prune-tags', '--no-tags', '--tags', '--refetch', '--jobs', '--no-recurse-submodules', '--set-upstream', '--update-head-ok', '--quiet', '--verbose', '--progress', '--no-progress', '--show-forced-updates', '--no-show-forced-updates', '--ipv4', '--ipv6', '--filter', '--auto-maintenance', '--no-auto-maintenance', '--auto-gc', '--no-auto-gc', '--write-commit-graph', '--no-write-commit-graph', '--server-option', '--refmap', '--submodule-prefix']);
+const FETCH_VALUE_OPTS = new Set(['--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--jobs', '--filter', '--server-option', '--refmap', '--submodule-prefix']);
+/** Expand an abbreviation of a restricted fetch option (an ambiguous one is treated as restricted). */
+export function canonicalFetchOption(name) {
+  if (!name.startsWith('--') || FETCH_KNOWN_LONG.has(name) || FETCH_RESTRICTED_LONG.includes(name)) return name;
+  return FETCH_RESTRICTED_LONG.find((r) => name.length > 2 && r.startsWith(name)) ?? name;
+}
+
+/**
+ * Pure fetch policy (issue #505). Same shape and philosophy as evaluatePushPolicy: the agent's
+ * argv runs unchanged on the host (the broker holds the credential and pins WHERE it connects);
+ * refused are only options that run a program, reach other remotes/repositories, or read stdin,
+ * and destinations that are not one github.com repository. A missing <repository> is `origin`.
+ */
+export function evaluateFetchPolicy(argv, scope, ctx = {}) {
+  const deny = (reason) => ({ allow: false, kind: GIT_FETCH_REQUEST, reason });
+  if (!Array.isArray(argv)) return deny('only `git fetch` is brokered');
+  let i0 = 0;
+  while (argv[i0] === '-c' || (typeof argv[i0] === 'string' && argv[i0].startsWith('-c') && argv[i0].length > 2 && !argv[i0].startsWith('--'))) {
+    const kv = argv[i0] === '-c' ? argv[i0 + 1] : argv[i0].slice(2);
+    if (typeof kv !== 'string') return deny('-c needs a key=value');
+    const key = kv.includes('=') ? kv.slice(0, kv.indexOf('=')) : kv;
+    if (dangerousGitConfigKey(key)) return deny(`-c ${key} is not allowed (credential / ssh-command / URL-rewrite overrides are refused)`);
+    if (!COSMETIC_GIT_CONFIG_KEY.test(key)) return deny(`-c ${key} is not forwarded to the brokered fetch; set it in the repository config (\`git config ${key} …\`) instead`);
+    i0 += argv[i0] === '-c' ? 2 : 1;
+  }
+  if (argv[i0] !== 'fetch') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered fetch (use \`cd\` instead)` : 'only `git fetch` is brokered');
+  if (!scope) return deny('no repository scope for this job');
+  if (!ctx.cwd) return deny('the current directory is outside the job workspace');
+  const pos = [];
+  for (let i = i0 + 1; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
+    if (!a.startsWith('--')) {
+      // short cluster: -u (--upload-pack) is refused, -j takes a value
+      for (let j = 1; j < a.length; j++) {
+        if (a[j] === 'u') return deny(FETCH_DENY['--upload-pack']);
+        if (a[j] === 'j' || a[j] === 'o') { if (j === a.length - 1) i++; break; }
+      }
+      continue;
+    }
+    const name = canonicalFetchOption(a.includes('=') ? a.slice(0, a.indexOf('=')) : a);
+    if (FETCH_DENY[name]) return deny(FETCH_DENY[name]);
+    if ((name === '--recurse-submodules' || name === '--recurse-submodules-default') && !/=no$/.test(a)) return deny('fetching submodules is not available through the broker (it would fetch other repositories); use --recurse-submodules=no');
+    if (FETCH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); i++; }
+  }
+  const remote = pos.length ? pos.shift() : 'origin';
+  if (isUrlRemote(remote) && !(ctx.remoteRepos && Object.prototype.hasOwnProperty.call(ctx.remoteRepos, remote))) {
+    return deny(`'${remote}' is a URL; fetch a configured remote (e.g. \`git fetch origin\`)`);
+  }
+  const repos = ctx.remoteRepos || {};
+  if (!Object.prototype.hasOwnProperty.call(repos, remote)) return deny(`no remote named '${remote}'`);
+  const repo = repos[remote];
+  if (!repo) return deny(`remote '${remote}' does not point (every URL) at a single github.com repository`);
+  if (pos.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${pos.length}); fetch at most ${MAX_PUSH_REFSPECS} refs at once`);
+  return { allow: true, kind: GIT_FETCH_REQUEST, reason: 'pass-through', fetchArgs: argv.slice(i0 + 1), remote, repo, trackingRemote: remote };
+}
+
 /** The remote `git push` with no <repository> would use, resolved by git (`%(push:remotename)`). */
 export async function gitPushRemoteOf(cwd, branch, _gitOut = gitOut) {
   if (branch) {
@@ -1409,7 +1528,7 @@ export function installGitShim(binDir, { socketPath, nodePath = process.execPath
   const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   const git = join(binDir, 'git');
   writeFileSync(git, `#!/bin/sh
-# nano git broker shim (issue #438): only \`git push\` is brokered (no credentials here);
+# nano git broker shim (issues #438, #505): only \`git push\` and \`git fetch\` are brokered (no credentials here);
 # every other subcommand runs the real git unchanged.
 real=${q(real)}
 skip=0; sub=
@@ -1421,7 +1540,7 @@ for a in "$@"; do
     *) sub=$a; break ;;
   esac
 done
-if [ "$sub" = push ]; then
+if [ "$sub" = push ] || [ "$sub" = fetch ]; then
   ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" exec ${q(nodePath)} ${q(client)} "$@"
 fi
 exec "$real" "$@"
@@ -1448,7 +1567,9 @@ export function shimGitArgv(argv, cwd) {
 export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['credential.useHttpPath', 'false'],
   // No submodule pushes (they'd run from other repos to unchecked remotes/branches), no signing
   // program, no git:// proxy command (the transport itself is pinned per URL in brokerPushUrlConfig).
-  ['push.recurseSubmodules', 'no'], ['core.alternateRefsCommand', 'true'], ['core.alternateRefsPrefixes', ''], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none']];
+  ['push.recurseSubmodules', 'no'], ['core.alternateRefsCommand', 'true'], ['core.alternateRefsPrefixes', ''], ['submodule.recurse', 'false'], ['push.gpgSign', 'false'], ['core.gitProxy', 'none'],
+  // Issue #505: the brokered fetch never recurses into submodules or starts auto gc/maintenance.
+  ['fetch.recurseSubmodules', 'false'], ['gc.auto', '0'], ['maintenance.auto', 'false'], ['fetch.writeCommitGraph', 'false']];
 
 /**
  * Repo-local URL rewrites (`url.<base>.insteadOf`/`pushInsteadOf`, scope local/worktree, incl.

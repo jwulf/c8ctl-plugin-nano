@@ -292,10 +292,12 @@ test('broker without a gitPush handler refuses pushes with a reason', { skip: pr
 test('finalizeGit and the broker share ONE push implementation (pushWithAuthRecovery)', async () => {
   const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
   // The only `git push` invocations in the plugin are inside the shared generator.
-  const pushSites = [...src.matchAll(/credArgs\(\w*\), 'push'/g)].length;
-  assert.equal(pushSites, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');
+  // (#505: the generator's `verb` is 'push' by default; the brokered fetch reuses it with 'fetch'.)
+  assert.equal([...src.matchAll(/credArgs\(\w*\), 'push'/g)].length, 0, 'no git push outside pushWithAuthRecovery');
+  assert.equal([...src.matchAll(/credArgs\(\w*\), verb/g)].length, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');
   const gen = src.slice(src.indexOf('function* pushWithAuthRecovery'), src.indexOf('function runPushSync'));
-  assert.equal([...gen.matchAll(/credArgs\(\w*\), 'push'/g)].length, 2);
+  assert.equal([...gen.matchAll(/credArgs\(\w*\), verb/g)].length, 2);
+  assert.match(gen, /verb = 'push'/);
   assert.match(src.slice(src.indexOf('function finalizeGit(')), /runPushSync\(pushWithAuthRecovery\(/);
   assert.match(src.slice(src.indexOf('async function brokeredAgentPush')), /runPushAsync\(pushWithAuthRecovery\(/);
 

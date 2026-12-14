@@ -169,3 +169,15 @@ t3('containerCpusetArgs mirrors a narrowed worker affinity only', () => {
   assert3.deepEqual(containerCpusetArgs({ enabled: true, readFile: rf('0-7'), hostCpuIds: () => 8 }), []);
   assert3.deepEqual(containerCpusetArgs({ enabled: false, readFile: rf('0-3'), hostCpuIds: () => 8 }), []);
 });
+
+t3('containerCpusetArgs skips rootless runtimes without a delegated cpuset controller', () => {
+  const rf = (l, ctrl) => (path) => path.includes('cgroup.controllers') ? (ctrl ?? (() => { throw new Error('ENOENT'); })()) : `Cpus_allowed_list:\t${l}\n`;
+  const base = { enabled: true, hostCpuIds: () => 8, env: {} };
+  assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'podman', uid: 1000 }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3', 'cpu memory pids'), engine: 'podman', uid: 1000 }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3', 'cpuset cpu memory'), engine: 'podman', uid: 1000 }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { DOCKER_HOST: 'unix:///run/user/1000/docker.sock' }, readFile: rf('0-3'), engine: 'docker', uid: 1000 }), []);
+  assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'podman', uid: 0 }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ ...base, readFile: rf('0-3'), engine: 'docker', uid: 1000 }), ['--cpuset-cpus', '0-3']);
+  assert3.deepEqual(containerCpusetArgs({ ...base, env: { NANO_CONTAINER_CPUSET: 'off' }, readFile: rf('0-3'), engine: 'docker', uid: 0 }), []);
+});

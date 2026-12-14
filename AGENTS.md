@@ -317,7 +317,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   daemon's allowed CPUs (`Cpus_allowed_list`; unknown → skip), includes live retiring (surge) children, and applies
   asynchronously (bounded `taskset`s, non-overlapping passes, only new/changed pids). `NANO_SUPERVISOR_CPU_RESERVE` / config
   `supervisor.cpuReserve` keeps the first n CPUs free; config `supervisor.workerCpus: {id: "0-3"}`
-  pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. `supervisor status` shows a
+  pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. Container jobs get `--cpuset-cpus` (skipped for rootless podman/docker unless the cpuset controller is delegated; `NANO_CONTAINER_CPUSET=off` opts out). `supervisor status` shows a
   CPUS column. Tests: `cpu-affinity.test.mjs`.
 - **Adopted-worker stdio (issue #459, `worker-stdio.mjs`).** On the ringed log path a
   worker's stdout/stderr are pipes into the daemon that SPAWNED it; an upgrade successor

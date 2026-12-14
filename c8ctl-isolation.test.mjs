@@ -167,6 +167,6 @@ test('checkpoint git runners share the private C8CTL_DATA_DIR and drain before i
   const share = src.indexOf('Object.assign(checkpointGitEnv, jobC8ctlEnv)', prep);
   assert.ok(prep > 0 && share > prep);
   const close = src.indexOf('await checkpointing.close(closeOpts)');
-  const release = src.indexOf('await releaseJobBuildEnv();', close - 6000);
+  const release = src.indexOf('await afterJsDepsInstaller(releaseJobBuildEnv);', close - 6000);
   assert.ok(close > 0 && release > close, 'checkpointing drains before releaseJobBuildEnv removes the private dir');
 });

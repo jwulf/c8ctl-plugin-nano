@@ -14,6 +14,7 @@ import { ghCredentialEnvName } from './git-identity.mjs';
 import { ptyAvailable } from './harness-shell.mjs';
 import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
 import { withIpv4FirstNodeOptions } from './engine-network.mjs';
+import { containerCpusetArgs } from '../lib/cpu-affinity.mjs';
 import { credentialValuesFor } from './job-secrets.mjs';
 import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
 import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
@@ -347,7 +348,7 @@ export function runAgentJob(profile, job, opts = {}) {
     '--label', `nano.jobKey=${job.jobKey}`,
     '--label', `nano.run=${runId}`,
     '--log-opt', 'max-size=10m',
-    '--log-opt', 'max-file=3',
+    '--log-opt', 'max-file=3', ...containerCpusetArgs({ engine, env: containerEnv }), // #511: containers don't inherit worker affinity
     ...mountArgs,
     ...envArgs,
     image,

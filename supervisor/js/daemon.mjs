@@ -7,6 +7,7 @@ import { platform as osPlatform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createLogRing, resolveLogMaxBytes } from '../../supervisor-log-ring.mjs';
 import { WORKER_LOG_FILE_ENV } from '../../worker-stdio.mjs';
+import { createCpuAffinityBalancer, pinnedSpawnCommand } from '../../lib/cpu-affinity.mjs';
 import { credentialIsolationStatus, fleetCredentialIsolation } from '../../gh-broker.mjs';
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
 import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
@@ -389,7 +390,7 @@ export async function runSupervisorDaemon() {
     };
   };
 
-  let surgeIncarnationSeq = 0;
+  let surgeIncarnationSeq = 0; const cpuBalancer = createCpuAffinityBalancer({ workers: () => [...workers.values()], log: dlog }); // #511 split CPUs among workers
   const startWorker = (w, { fresh = false } = {}) => {
     // A fresh (re)start attempts the profile again, so clear any prior
     // non-restartable config-failure latch — the operator may have fixed the
@@ -456,7 +457,8 @@ export async function runSupervisorDaemon() {
     if (Array.isArray(w.retiring) && w.retiring.length > 0) {
       childEnv.NANO_WORKER_INCARNATION = `r${Date.now().toString(36)}${(++surgeIncarnationSeq).toString(36)}`;
     }
-    const child = spawn(exec, [entry, 'nano', 'work', w.profile, '--name', w.id, ...w.args], {
+    const launch = pinnedSpawnCommand(exec, [entry, 'nano', 'work', w.profile, '--name', w.id, ...w.args], cpuBalancer.initialCpus(w.id)); // #511 start pinned
+    const child = spawn(launch.command, launch.args, {
       env: childEnv,
       stdio: ['ignore', ringed ? 'pipe' : fd, ringed ? 'pipe' : fd],
     });
@@ -495,7 +497,7 @@ export async function runSupervisorDaemon() {
     w.child = child;
     w.pid = child.pid || null;
     w.startedAt = new Date().toISOString();
-    w.spawnedAt = Date.now();
+    w.spawnedAt = Date.now(); try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
     dlog(`worker '${w.id}' (profile ${w.profile}) started pid ${w.pid}: work ${[w.profile, ...redactWorkArgs(w.args)].join(' ')}`);
     broadcast({ type: 'event', event: 'worker-start', worker: workerPublic(w) });
 
@@ -509,7 +511,7 @@ export async function runSupervisorDaemon() {
       if (w.child !== child || settled) return;
       settled = true;
       w.pid = null;
-      w.lastExit = reason;
+      w.lastExit = reason; try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
       // Drop the activity marker — a dead worker services no job.
       try { rmSync(w.activityFile || supervisorWorkerActivityFile(w.id), { force: true }); } catch { /* best effort */ }
       const ranMs = Date.now() - (w.spawnedAt || Date.now());
@@ -973,7 +975,7 @@ export async function runSupervisorDaemon() {
       try { rmSync(old.activityFile, { force: true }); } catch { /* best effort */ }
     }
     dlog(`worker '${w.id}' old-code child pid ${old.pid} exited (drained)`);
-    finishDrainRemove(w);
+    finishDrainRemove(w); try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
     persist();
     if (!shuttingDown) { try { broadcast(statusFrame(false)); } catch { /* best effort */ } }
   };
@@ -1410,8 +1412,8 @@ export async function runSupervisorDaemon() {
       armSuccessorWatch(successorPid);
       // Wait for any ALREADY-ADMITTED mutation (e.g. a restart mid-respawn) to
       // settle before snapshotting, so the successor adopts its replacement.
-      try { await opQueue; } catch { /* mutation already logged */ }
-      if (!upgrading) return; // rolled back while draining the queue
+      try { await opQueue; } catch { /* mutation already logged */ } try { await cpuBalancer.suspend(); } catch { /* #511: drain CPU affinity work before quiescing */ }
+      if (!upgrading) { try { cpuBalancer.resume(); } catch { /* ignore */ } return; } // rolled back while draining
       if (liveRetiringIds().length > 0) {
         rollbackFromUpgrade(successorPid, 'old-code children are still draining after a reload');
         const err = new Error(`worker(s) ${liveRetiringIds().join(', ')} still have old-code children draining after a reload — retry the daemon upgrade once they exit`);
@@ -1463,7 +1465,7 @@ export async function runSupervisorDaemon() {
     dlog(`daemon upgrade: ${reason ? `${reason} (successor pid ${deadSuccessorPid})` : `successor pid ${deadSuccessorPid} died before handover`} — rolling back: re-opening the control socket and resuming normal operation`);
     upgrading = false;
     quiesced = false;
-    upgradeInfo = null;
+    upgradeInfo = null; try { cpuBalancer.resume(); } catch { /* #511 */ }
     // Capture the snapshot BEFORE clearing it — the membership reconcile below
     // reads this copy (clearing first made every rollback drop the whole fleet).
     // A null snapshot (quiesce never reached the snapshot point) means there is
@@ -2115,7 +2117,7 @@ export async function runSupervisorDaemon() {
       rw.spawnedBySuccessor = true; // its watchdog already guards this daemon
       adopted.push(rw.id);
     }
-    fleetRestoring = false;
+    fleetRestoring = false; try { cpuBalancer.rebalance(); } catch { /* #511: apply the split to the adopted fleet (starts the timer) */ }
     dlog(`upgrade: adopted ${adopted.length} worker(s) from predecessor pid ${predecessorPid}: ${adopted.join(', ') || '(none)'}`);
     broadcast({ type: 'event', event: 'daemon-adopted', predecessorPid, workers: adopted });
 

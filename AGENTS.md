@@ -360,6 +360,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   commit subject + commit bodies + the report `summary`, keeping the commits' closing keyword
   (`buildRecoveredPrContent`); ready only when the agent succeeded (`agentSucceeded`: clean harness exit + a success report status), else draft (blocked, needs_input, escalated, failed, crashed, timed out, no report) or when the agent asked for a draft; always ends with
   `RECOVERED_PR_FOOTER`. Tests: `recovered-pr.test.mjs`, `agent-workers.test.mjs` (#477).
+- **CPU split by affinity (issue #511, `lib/cpu-affinity.mjs`).** On Linux the supervisor daemon
+  splits the host CPUs among its live workers (`planCpuAffinity`: 8 CPUs, 2 workers → 0-3 / 4-7) and
+  pins each worker's threads and descendants with `taskset -a -p -c` (jobs inherit it, so Node/cargo/
+  nextest size themselves to the share). It re-splits on every worker start/death and re-applies on a
+  15s timer (adopted workers, jobs started mid-change), and after an upgrade adopts the fleet. It splits only the
+  daemon's allowed CPUs (`Cpus_allowed_list`; unknown → skip), includes live retiring (surge) children, and applies
+  asynchronously (bounded `taskset`s, non-overlapping passes, only new/changed pids). `NANO_SUPERVISOR_CPU_RESERVE` / config
+  `supervisor.cpuReserve` keeps the first n CPUs free; config `supervisor.workerCpus: {id: "0-3"}`
+  pins a worker explicitly; `NANO_SUPERVISOR_CPU_AFFINITY=off` disables. A new worker is spawned already pinned (`taskset -c <its planned share>`, `initialCpus`/`pinnedSpawnCommand`), and `supervisor install` writes the CPU env controls (`CPU_CONTROL_ENV_KEYS`) into the unit/plist. Container jobs get `--cpuset-cpus` only for a confirmed-local daemon (`containerEndpoint`: remote `DOCKER_HOST`/`CONTAINER_HOST` or a non-default Docker CLI context, or a podman default system connection / `active_service` → skipped; skipped for rootless podman/docker unless the cpuset controller is delegated; `NANO_CONTAINER_CPUSET=off` opts out). `supervisor status` shows a
+  CPUS column. Tests: `cpu-affinity.test.mjs`.
 - **Read-only trees in agent-runs (issue #482).** Every agent-runs removal (job cleanup,
   `reapChildRunDirs`, orphan reclamation, worker namespace) goes through `forceRemoveTree`
   (on EACCES/EPERM it `chmod u+w`s the dirs under the tree, never following symlinks, and

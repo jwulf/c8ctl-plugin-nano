@@ -340,7 +340,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
     id: w.id,
     profile: w.profile,
     pid: alive ? w.pid : null,
-    state: w.stopping ? 'stopping' : alive ? 'running' : 'down',
+    state: w.stopping ? 'stopping' : alive ? 'running' : 'down', cpus: alive && typeof w.cpus === 'string' ? w.cpus : null,
     restarts: Number(w.restarts) || 0,
     // True when the worker last exited with NANO_EXIT_CONFIG (a NON-RESTARTABLE
     // configuration failure) — the daemon left it down rather than restart-looping
@@ -416,7 +416,7 @@ export function supervisorStatusSignature(workers) {
       w.state,
       w.pid ?? 0,
       Number(w.restarts) || 0,
-      w.lastExit ?? '',
+      w.lastExit ?? '', w.cpus ?? '', // #511: a CPU-only rebalance must repaint attached consoles
       w.activity ? w.activity.state : null,
       w.activity
         ? w.activity.jobs.map((j) => `${j.key}\u0000${j.type ?? ''}\u0000${j.settlementPending ? `sp\u0000${j.sinceEpochMs ?? ''}\u0000${j.settlePhase ?? ''}` : ''}`).sort()
@@ -825,7 +825,7 @@ export function formatSupervisorStatus(status) {
     agentic: supervisorAgenticCell(w),
     ghAuth: supervisorGhAuthCell(w),
     job: supervisorJobCell(w),
-    pid: w.pid ? String(w.pid) : '-',
+    pid: w.pid ? String(w.pid) : '-', cpus: w.cpus ? String(w.cpus) : '-',
     restarts: String(w.restarts),
     uptime: w.state === 'running' ? formatDuration(w.uptimeMs) : '-',
     last: w.lastExit ? String(w.lastExit) : '-',
@@ -833,8 +833,8 @@ export function formatSupervisorStatus(status) {
   // ENGINE + AGENTIC sit early (just after STATE) so the pinned live view's
   // width clamp (which trims from the right) drops the least-critical columns
   // (LAST EXIT, UPTIME) first and keeps the visibility diagnostics visible.
-  const head = { id: 'ID', profile: 'PROFILE', state: 'STATE', engine: 'ENGINE', agentic: 'AGENTIC', ghAuth: 'GH AUTH', job: 'JOB', pid: 'PID', restarts: 'RESTARTS', uptime: 'UPTIME', last: 'LAST EXIT' };
-  const cols = ['id', 'profile', 'state', 'engine', 'agentic', 'ghAuth', 'job', 'pid', 'restarts', 'uptime', 'last'];
+  const head = { id: 'ID', profile: 'PROFILE', state: 'STATE', engine: 'ENGINE', agentic: 'AGENTIC', ghAuth: 'GH AUTH', job: 'JOB', pid: 'PID', cpus: 'CPUS', restarts: 'RESTARTS', uptime: 'UPTIME', last: 'LAST EXIT' };
+  const cols = ['id', 'profile', 'state', 'engine', 'agentic', 'ghAuth', 'job', 'pid', 'cpus', 'restarts', 'uptime', 'last'];
   const width = {};
   for (const c of cols) width[c] = Math.max(head[c].length, ...rows.map((r) => r[c].length));
   const fmt = (r) => '  ' + cols.map((c) => r[c].padEnd(width[c])).join('  ');

@@ -136,3 +136,18 @@ test('#515 round 2: job credential names/values are scrubbed; local deps and scr
     assert.equal(hasLocalJsDeps(d), false);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+import { jsInstallEnv as _jie } from './js-deps.mjs';
+import { test as _t } from 'node:test';
+import _assert from 'node:assert/strict';
+_t('jsInstallEnv strips slash-containing credential aliases but keeps fs vars', () => {
+  const out = _jie({ REPO_AUTH: 'example/credential-123', TOKEN_ALIAS: 'example/credential-123', HOME: '/home/u', PATH: '/usr/bin' }, { stripNames: ['REPO_AUTH'] });
+  _assert.equal(out.REPO_AUTH, undefined);
+  _assert.equal(out.TOKEN_ALIAS, undefined);
+  _assert.equal(out.HOME, '/home/u');
+});
+_t('jsInstallEnv drops relative and empty PATH entries', () => {
+  const d = process.platform === 'win32' ? ';' : ':';
+  const out = _jie({ PATH: ['.', '/usr/bin', '', 'node_modules/.bin', '/bin'].join(d) });
+  _assert.equal(out.PATH, ['/usr/bin', '/bin'].join(d));
+});

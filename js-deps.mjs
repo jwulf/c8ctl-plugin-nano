@@ -26,7 +26,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync } from 'node:fs';
 import { cp, rename, rm } from 'node:fs/promises';
-import { isAbsolute, join, normalize, relative, sep } from 'node:path';
+import { delimiter, isAbsolute, join, normalize, relative, sep } from 'node:path';
 
 // Ordered: the first lockfile present picks the manager.
 export const JS_LOCKFILES = Object.freeze([
@@ -171,12 +171,20 @@ export function jsInstallHash({ dir, manager, lockfile }, { scripts = false } = 
 export const JS_INSTALL_STRIP_ENV = Object.freeze(['GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GIT_ASKPASS', 'SSH_AUTH_SOCK']);
 // `stripNames` adds the job's own credential names (e.g. a custom repository.authRef)
 // and `secretValues` its known credential values (repo token, resolved secrets).
+export const JS_INSTALL_FS_ENV = new Set(['PATH', 'HOME', 'PWD', 'OLDPWD', 'TMPDIR', 'TMP', 'TEMP', 'SHELL', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'XDG_CACHE_HOME', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'NODE', 'COMSPEC', 'SYSTEMROOT']);
 export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [] } = {}) {
   const out = { ...env };
   const names = [...new Set([...JS_INSTALL_STRIP_ENV, ...(stripNames || []).filter((k) => typeof k === 'string' && k)])];
-  const values = [...names.map((k) => out[k]), ...(secretValues || [])].filter((v) => typeof v === 'string' && v.length >= 8 && !v.includes('/'));
+  const values = [...names.map((k) => out[k]), ...(secretValues || [])].filter((v) => typeof v === 'string' && v.length >= 8);
   for (const k of names) delete out[k];
-  for (const [k, v] of Object.entries(out)) if (typeof v === 'string' && values.some((s) => v.includes(s))) delete out[k];
+  // Slash-containing secrets are matched too; only known filesystem variables are exempt
+  // (by NAME), so a credential alias can never survive because its value has a '/'.
+  for (const [k, v] of Object.entries(out)) if (!JS_INSTALL_FS_ENV.has(k.toUpperCase()) && typeof v === 'string' && values.some((s) => v.includes(s))) delete out[k];
+  // A relative/empty PATH entry resolves against the checkout, so a repo-provided
+  // npm/pnpm/yarn could run outside the sandbox: drop cwd-dependent entries.
+  for (const pk of ['PATH', 'Path', 'path']) {
+    if (typeof out[pk] === 'string') out[pk] = out[pk].split(delimiter).filter((e) => e !== '' && isAbsolute(e)).join(delimiter);
+  }
   return out;
 }
 

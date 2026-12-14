@@ -83,3 +83,44 @@ test('a stale lock of a previous incarnation with our reused pid is broken', () 
   assert.equal(acquireReclaimLock(s.ns, opts({ isAlive: () => true, startToken: () => 'lx:now' })), true);
   s.done();
 });
+
+import { createHash } from 'node:crypto';
+import { readdirSync } from 'node:fs';
+function leftoverTakeover(takeover, ageMs = 2 * HOUR) {
+  const raw = JSON.stringify({ pid: 999999, start: 'lx:A' });
+  const s = staleLock(raw);
+  const id = createHash('sha256').update(raw).digest('hex').slice(0, 16);
+  const p = join(s.lock, `takeover-${id}`);
+  writeFileSync(p, JSON.stringify(takeover));
+  const t = (Date.now() - ageMs) / 1000; utimesSync(p, t, t);
+  const lt = (Date.now() - 2 * HOUR) / 1000; utimesSync(s.lock, lt, lt);
+  return { ...s, p };
+}
+
+test('a stale takeover marker of a dead sweep does not wedge the lock', () => {
+  const s = leftoverTakeover({ pid: 888888, start: 'lx:X' });
+  assert.equal(acquireReclaimLock(s.ns, opts({ isAlive: (pid) => pid === process.pid })), true);
+  assert.equal(JSON.parse(readFileSync(join(s.lock, 'holder.json'), 'utf8')).pid, process.pid);
+  s.done();
+});
+
+test('a takeover marker of a live sweep, or a young one, is respected', () => {
+  const live = leftoverTakeover({ pid: 888888, start: 'lx:T' });
+  assert.equal(acquireReclaimLock(live.ns, opts({ isAlive: (pid) => pid === 888888 })), false);
+  live.done();
+  const young = leftoverTakeover({ pid: 888888, start: 'lx:X' }, 0);
+  assert.equal(acquireReclaimLock(young.ns, opts()), false);
+  young.done();
+});
+
+test('a failed takeover removes its marker so a later sweep can retry', () => {
+  const s = staleLock({ pid: 999999, start: 'lx:A' });
+  let calls = 0;
+  // the 2nd startToken call is the holder.json rewrite after the marker claim: fail it.
+  const failing = opts({ startToken: () => { if (++calls === 2) throw new Error('ENOSPC'); return 'lx:T'; } });
+  assert.equal(acquireReclaimLock(s.ns, failing), false);
+  assert.deepEqual(readdirSync(s.lock).filter((e) => e.startsWith('takeover-')), []);
+  const lt = (Date.now() - 2 * HOUR) / 1000; utimesSync(s.lock, lt, lt);
+  assert.equal(acquireReclaimLock(s.ns, opts()), true);
+  s.done();
+});

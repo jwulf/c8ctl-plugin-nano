@@ -798,3 +798,18 @@ test('#523: empty-source deletions and abbreviated force options cannot touch pr
   assert.equal(evaluatePushPolicy(['push', 'origin', ':feat/x'], scope, c).allow, true);
   assert.equal(evaluatePushPolicy(['push', '--forc', 'origin', 'feat/x'], scope, c).allow, true);
 });
+
+test('#523: abbreviated --delete, matching/wildcard refspecs and configured destinations cannot force protected branches', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  for (const [argv, extra] of [
+    [['push', '--del', 'origin', 'main']], [['push', '--dele', 'origin', 'master']],
+    [['push', '--force', 'origin', ':']], [['push', 'origin', '+:']],
+    [['push', 'origin', '+refs/heads/*:refs/heads/*']], [['push', '--force', 'origin', 'refs/heads/*:refs/heads/*']],
+    [['push', '--force'], { configuredPush: ['refs/heads/feat/x:refs/heads/main'] }],
+    [['push', '--force'], { configuredPush: ['refs/heads/*:refs/heads/*'] }],
+    [['push', '--force-with-lease'], { implicitDests: ['main'] }],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, { ...c, ...(extra || {}) }).allow, false, argv.join(' '));
+  assert.equal(evaluatePushPolicy(['push', '--del', 'origin', 'feat/x'], scope, c).allow, true);
+  assert.equal(evaluatePushPolicy(['push', '--force-with-lease'], scope, { ...c, implicitDests: ['feat/x'] }).allow, true);
+  assert.equal(evaluatePushPolicy(['push', 'origin', 'refs/heads/*:refs/heads/*'], scope, c).allow, true);
+});

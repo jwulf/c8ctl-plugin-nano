@@ -306,3 +306,17 @@ test('maskDeep masks numeric scalars equal to a known secret', () => {
   assert.equal(v.n, 42);
   assert.equal(v.arr[0], '[redacted:known]');
 });
+
+test('a known value overlapping a key label cannot expose the labelled credential (review)', () => {
+  for (const [text, secret] of [
+    ['password=Zx9qLm2Vt7Pw', 'Zx9qLm2Vt7Pw'],
+    ['password: "Zx9qLm2Vt7Pw"', 'Zx9qLm2Vt7Pw'],
+    ['{\\"password\\":\\"Zx9qLm2Vt7Pw\\"}', 'Zx9qLm2Vt7Pw'],
+    ['Authorization: Bearer Zx9qLm2Vt7Pw', 'Zx9qLm2Vt7Pw'],
+    ['https://user:Zx9qLm2Vt7Pw@host/x', 'Zx9qLm2Vt7Pw'],
+  ]) {
+    const m = createSecretMasker({ values: ['password', 'Authorization', 'https://user'] });
+    const out = m.mask(text);
+    assert.ok(!out.includes(secret), `${text} -> ${out}`);
+  }
+});

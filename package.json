@@ -23,6 +23,7 @@
     "c8ctl-plugin.js",
     "commands",
     "supervisor/js",
+    "work",
     "agent-instance.mjs",
     "c8ctl-isolation.mjs",
     "secret-preflight.mjs",

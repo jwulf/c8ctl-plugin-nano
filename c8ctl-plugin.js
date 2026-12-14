@@ -125,6 +125,9 @@ import { compareStartTokens, installParentDeathWatchdog, pidStartToken } from '.
 export { compareStartTokens } from './lib/process-identity.mjs';
 import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updateSecretsFile, writeSecretsFile } from './lib/secrets-file.mjs';
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
+import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from './lib/provider-timeout.mjs';
+export { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning };
+import { collectAgentResultFile, createSandboxLineScanner, isResultPathConfined, parseHarnessSandboxMode, prepareAgentResultFile, resultRootFor } from './work/agent-result-path.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 import { startCluster, stopCluster } from './commands/cluster.mjs';
 import { statusCluster } from './commands/status.mjs';
@@ -1523,8 +1526,8 @@ function parseAgentResultObject(text) {
 // only a regular file no larger than the cap is read. A well-formed result is a
 // tiny JSON object, so the cap is generous.
 const MAX_RESULT_FILE_BYTES = 1_048_576; // 1 MiB
-function readAgentResultFile(path) {
-  if (!path) return null;
+function readAgentResultFile(path, root = null) {
+  if (!path || (root && !isResultPathConfined(path, root))) return null; // #335: no symlinked ancestor
   try {
     const st = lstatSync(path); // lstat: never follow a symlink the agent planted
     if (!st.isFile() || st.size > MAX_RESULT_FILE_BYTES) return null;
@@ -1895,7 +1898,7 @@ export function downgradeBudgetStopResult(raw, { stopReason, git } = {}) {
   };
 }
 
-async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, logPrefix = '' }) {
+async function resolveAgentResultWithNudge({ result, resultFile, resultRoot = null, rerun, logger, logPrefix = '' }) {
   const stdout0 = result && typeof result.stdout === 'string' ? result.stdout : '';
   // A parsed result only counts as usable if it still carries at least one
   // *effective* var after sanitizeResultVars strips the reserved / io.nanobpm.* /
@@ -1906,7 +1909,7 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   const hasUsableResult = (parsed) => hasEffectiveResultVars(parsed);
   // A `blocked` ACP outcome is a usable result (it escalates), so it needs no nudge.
   const already = pickAgentResult(
-    () => readAgentResultFile(resultFile),
+    () => readAgentResultFile(resultFile, resultRoot),
     () => parseResultFromStdout(stdout0),
     () => resultVarsFromAcpOutcome(result?.acpOutcome),
   );
@@ -1942,7 +1945,7 @@ async function resolveAgentResultWithNudge({ result, resultFile, rerun, logger, 
   // flag so `truncated` stays consistent with the returned stdout (and with the
   // no-nudge early return above).
   const truncated = result?.truncated === true || capped.truncated;
-  const recovered = hasUsableResult(readAgentResultFile(resultFile) ?? parseResultFromStdout(stdout));
+  const recovered = hasUsableResult(readAgentResultFile(resultFile, resultRoot) ?? parseResultFromStdout(stdout));
   // The nudge turn has its OWN ACP `stopReason` (#301, Copilot review on #302,
   // discussion_r4464312610). It must NOT be discarded: when the first turn ended
   // cleanly (`end_turn`) but the NUDGE was itself cut off (`max_turn_requests`,
@@ -8827,6 +8830,7 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
     let humanBytes = 0;
     let humanTruncated = false;
     const stderrChunks = [];
+    const sandboxScan = createSandboxLineScanner();
     let stderrBytes = 0;
     let stderrTruncated = false;
     let settled = false;
@@ -9134,7 +9138,7 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
     // status, pr), then its stderr diagnostics, then a fixed explanatory note.
     const buildFloorText = () => {
       const resultPath = env && typeof env === 'object' ? env[AGENT_RESULT_FILE_ENV] : null;
-      const res = readAgentResultFile(resultPath);
+      const res = readAgentResultFile(resultPath, resultRootFor(resultPath, cwd)); // #335: confine to workspace
       if (res && typeof res === 'object') {
         const parts = [];
         if (typeof res.summary === 'string' && res.summary.trim()) parts.push(res.summary.trim());
@@ -9331,6 +9335,8 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
       // carries protocol frames, so teeing/relaying it can't corrupt the
       // relayed human stream.
       const text = buf.toString('utf8');
+      // #335: log the sandbox mode the harness reports (once).
+      { const sb = sandboxScan.push(text); if (sb) { try { getLogger().info(`[acp] harness sandbox: ${sb.mode}${sb.source ? ` (${sb.source})` : ''}`); } catch { /* best effort */ } } }
       if (teeSink) teeErr(text, false);
       if (relayTap && typeof relayTap.onData === 'function') {
         try { relayTap.onData(text); } catch { /* relay best-effort */ }
@@ -9778,30 +9784,6 @@ export function createWorkerStopLifecycle({
     forceAbort, gracefulDrain, inFlightCount,
     get state() { return { quiescing, aborting, finished, exited, backstopArmed }; },
   };
-}
-
-export const PROVIDER_TIMEOUT_ENV = 'NANO_CODER_PROVIDER_TIMEOUT_SECS';
-export function deriveProviderTimeoutSecs(idleTimeoutMs) {
-  const ms = Number(idleTimeoutMs);
-  if (!Number.isFinite(ms) || ms <= 0) return null;
-  const secs = Math.floor(ms / 1000 / 2);
-  return secs >= 1 ? secs : null;
-}
-export function providerTimeoutEnv(idleTimeoutMs) {
-  const secs = deriveProviderTimeoutSecs(idleTimeoutMs);
-  return secs == null ? {} : { [PROVIDER_TIMEOUT_ENV]: String(secs) };
-}
-// #305: startup guard — a profile-configured harness provider timeout that is
-// >= the idle budget means a hung request idle-kills the run. Returns a warning
-// string (or null).
-export function providerTimeoutWarning(env, idleTimeoutMs) {
-  const raw = env && typeof env === 'object' ? env[PROVIDER_TIMEOUT_ENV] : undefined;
-  const ms = Number(idleTimeoutMs);
-  if (raw == null || String(raw).trim() === '' || !Number.isFinite(ms) || ms <= 0) return null;
-  const secs = Number(String(raw).trim());
-  if (!Number.isFinite(secs)) return null;
-  if (secs * 1000 < ms) return null;
-  return `configured harness provider timeout ${PROVIDER_TIMEOUT_ENV}=${raw}s is >= the worker idle budget (${ms}ms) — a hung model request will idle-kill the whole run instead of being retried inside the harness; lower it below ${Math.floor(ms / 1000)}s (derived default: ${deriveProviderTimeoutSecs(ms) ?? 'unset'}s)`;
 }
 
 /**
@@ -13607,6 +13589,8 @@ async function workAgent(req, flags, ctx) {
               try { mkdirSync(dir, { recursive: true, mode: 0o700 }); jobTmpDir = dir; } catch { jobTmpDir = null; }
               if (jobTmpDir) ({ path: jobTmpPath, alias: jobTmpAlias } = boundJobTmpPath(jobTmpDir));
             }
+            // #335: the result file must be writable under nano-coder's workspace sandbox.
+            if (resultFile && cwd) resultFile = prepareAgentResultFile({ cwd, resultDir, fallback: resultFile });
             // #433: broker `gh` through the worker — the sandbox can't read the
             // host's gh credentials (and must not), so a credential-less shim on
             // PATH forwards each call over a per-job socket to a repo-scoped policy.
@@ -14087,7 +14071,7 @@ async function workAgent(req, flags, ctx) {
           if (result.ok) {
             const { stdout, nudged, truncated, acpOutcome, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason } = await resolveAgentResultWithNudge({
               result,
-              resultFile,
+              resultFile, resultRoot: resultFile && cwd && dirname(resultFile) !== resultDir ? cwd : null,
               logger,
               logPrefix: `[${jobType}] job ${job.jobKey}:`,
               rerun: (nudgeText) => runAgentJob(profile, job, {
@@ -14178,6 +14162,8 @@ async function workAgent(req, flags, ctx) {
             logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired while draining the push broker — yielding WITHOUT finalizeGit/settle (lease lost or force-stopped).`);
             return;
           }
+          // #335: copy a workspace-held result into the result dir before the run dir is reaped.
+          if (resultDir && resultFile) resultFile = collectAgentResultFile(resultFile, resultDir, { root: cwd });
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({

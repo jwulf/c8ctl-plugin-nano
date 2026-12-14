@@ -1671,6 +1671,16 @@ export function brokerRemoteConfigRefusal(localGit, { verb = 'push', trackingRem
   const out = String(sr.stdout || '').trim();
   if (sr.status !== 0 && !(sr.status === 1 && !out)) return 'could not audit fsck skip-list settings';
   if (out) return `repository config sets an fsck skip list (${out.split('\n').join(', ')}); remove it`;
+  // #505 r8: the fetch runs with GIT_DIR on a private dir, so a conditional include
+  // (`includeIf.gitdir:…`) could load config — e.g. fetch.bundleURI — only in that context,
+  // after these audits. Refuse every repository-scope include so the audited config IS the
+  // config the fetch sees.
+  for (const scope of ['--local', '--worktree']) {
+    const ir = localGit(['config', scope, '--name-only', '--get-regexp', '^include(if\\..*)?\\.path$']);
+    const iout = String(ir.stdout || '').trim();
+    if (ir.status !== 0 && !(ir.status === 1 && !iout)) return 'could not audit config includes';
+    if (iout) return `repository config uses includes (${[...new Set(iout.split('\n'))].join(', ')}); not available through the fetch broker`;
+  }
   // #505 r5: fetch.bundleURI makes git copy an arbitrary (local) URI into the workspace.
   const br = localGit(['config', '--name-only', '--get-regexp', '^fetch\\.bundleuri$']);
   const bout = String(br.stdout || '').trim();

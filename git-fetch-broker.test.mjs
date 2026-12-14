@@ -233,6 +233,30 @@ test('#505 review r5: host fetch never writes through a FETCH_HEAD symlink and r
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('#505 review r8: a repository config include (conditional or not) is refused before the isolated fetch', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const { writeFileSync } = await import('node:fs');
+  const root = mkdtempSync(join(process.env.TMPDIR || '/tmp', 'r8-'));
+  try {
+    const bare = join(root, 'b.git'); const ws = join(root, 'ws'); const inc = join(root, 'inc.cfg');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', ['-C', ws, 'push', '-q', bare, 'HEAD:refs/heads/main']);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', `file://${bare}`]);
+    writeFileSync(inc, `[fetch]\n\tbundleURI = file://${join(root, 'victim')}\n`);
+    const go = () => brokeredAgentPush({ verb: 'fetch', pushArgs: ['origin', 'main'], trackingRemote: 'origin', workspaceDir: ws, _remoteUrl: `file://${bare}`, _hostCa: {}, gitEnv: process.env, token: null, credentialSource: null });
+    for (const key of ['includeIf.gitdir:**/nano-fetchdir-*/.path', 'include.path']) {
+      execFileSync('git', ['-C', ws, 'config', key, inc]);
+      const r = await go();
+      assert.notEqual(r.status, 0);
+      assert.match(r.stderr, /includes/);
+      execFileSync('git', ['-C', ws, 'config', '--unset', key]);
+    }
+    assert.equal((await go()).status, 0);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('#505 review r6: re-enabled FETCH_HEAD write is isolated, --append keeps entries, failed publish fails the fetch', { skip: process.platform === 'win32' }, async () => {
   const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
   const { symlinkSync, writeFileSync, readFileSync, lstatSync, mkdirSync } = await import('node:fs');

@@ -174,3 +174,12 @@ test('ensureJsDeps refuses to install when PATH has no absolute entries', async 
   const rows = await ensureJsDeps(d, { conf: { enabled: true, dirs: ['.'], scripts: false }, env: { PATH: '.' }, spawnFn: () => { spawned = true; throw new Error('x'); } });
   assert.equal(spawned, false); assert.deepEqual(rows, []);
 });
+
+test('jsInstallEnv: scripts off drops NODE_OPTIONS (checkout preload); scripts on keeps it', async () => {
+  const { jsInstallEnv } = await import('./js-deps.mjs');
+  const off = jsInstallEnv({ PATH: '/usr/bin', NODE_OPTIONS: '--require ./bootstrap.cjs', node_options: '--import ./x.mjs' });
+  assert.equal(off.NODE_OPTIONS, undefined);
+  assert.equal(off.node_options, undefined);
+  const on = jsInstallEnv({ PATH: '/usr/bin', NODE_OPTIONS: '--max-old-space-size=4096' }, { scripts: true });
+  assert.equal(on.NODE_OPTIONS, '--max-old-space-size=4096');
+});

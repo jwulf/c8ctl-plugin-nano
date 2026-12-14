@@ -193,7 +193,12 @@ export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [], scr
   for (const pk of ['PATH', 'Path', 'path']) {
     if (typeof out[pk] === 'string') out[pk] = out[pk].split(delimiter).filter((e) => e !== '' && isAbsolute(e)).join(delimiter);
   }
-  if (!scripts) Object.assign(out, JS_INSTALL_COREPACK_LOCK);
+  if (!scripts) {
+    Object.assign(out, JS_INSTALL_COREPACK_LOCK);
+    // NODE_OPTIONS (--require/--import/--loader ./x) can preload checkout code into the
+    // installer's Node process before --ignore-scripts applies: drop it (any case).
+    for (const k of Object.keys(out)) if (k.toUpperCase() === 'NODE_OPTIONS') delete out[k];
+  }
   return out;
 }
 

@@ -259,6 +259,12 @@ export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [], scr
   return out;
 }
 
+/** Names (never values) of variables jsInstallEnv would strip from `env`: credential names plus aliases carrying a credential value. */
+export function credentialAliasNames(env = {}, { stripNames = [], secretValues = [] } = {}) {
+  const kept = jsInstallEnv(env, { stripNames, secretValues, scripts: true });
+  return Object.keys(env || {}).filter((k) => !(k in kept) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).sort();
+}
+
 function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, onSpawn = null, onExit = null }) {
   return new Promise((resolve) => {
     let child;
@@ -366,7 +372,7 @@ async function copyTree(from, to, signal) {
 
 // Install the dependencies of every configured dir of `workspaceDir` that needs it.
 // Returns one row per dir acted on: { dir, manager, source: 'cache'|'install', ok, ms, error? }.
-export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, onExit = null, now = Date.now, stripNames = [], secretValues = [], platform = process.platform } = {}) {
+export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, onExit = null, now = Date.now, stripNames = [], secretValues = [], harnessEnv = null, platform = process.platform } = {}) {
   const out = [];
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
@@ -426,7 +432,9 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     if (!host) {
       // Sandboxed (default): the worker never runs the installer; the agent runs this
       // command inside its sandbox before its first turn (scripts off, no credentials).
-      const command = sandboxInstallCommand(rel, argv, stripNames);
+      // Credential ALIASES (any variable whose value carries a credential) are unset by
+      // NAME too, derived from the effective harness env (profile/setup layers included).
+      const command = sandboxInstallCommand(rel, argv, [...stripNames, ...credentialAliasNames({ ...(env || {}), ...(harnessEnv || {}) }, { stripNames, secretValues })]);
       logger?.info?.(`${prefix} JS deps (${rel}): install deferred to the agent sandbox: ${command}`);
       out.push({ dir: rel, manager: need.manager, source: 'sandbox', ok: true, ms: 0, command });
       continue;

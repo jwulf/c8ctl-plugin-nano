@@ -440,3 +440,21 @@ test('#515 review: interpolated install config and configured subdirectories are
     rmSync(cacheRoot, { recursive: true, force: true });
   }
 });
+
+// #515 review: credential aliases are unset by name in the sandbox command.
+import { credentialAliasNames as _can, ensureJsDeps as _ejd } from './js-deps.mjs';
+import { mkdtempSync as _mk, writeFileSync as _wf, rmSync as _rm } from 'node:fs';
+import { tmpdir as _td } from 'node:os';
+import { join as _j } from 'node:path';
+_t('sandbox command unsets credential aliases from env and harness layers (#515)', async () => {
+  const tok = 'ghp_secretvalue123456';
+  _assert.deepEqual(_can({ GITHUB_TOKEN: tok, COPY: `x${tok}`, OTHER: 'fine', PATH: '/usr/bin' }), ['COPY', 'GITHUB_TOKEN']);
+  const d = _mk(_j(_td(), 'jsd-alias-'));
+  try {
+    _wf(_j(d, 'package.json'), '{"name":"x"}'); _wf(_j(d, 'package-lock.json'), '{"lockfileVersion":3}');
+    const rows = await _ejd(d, { conf: { enabled: true, dirs: ['.'], timeoutMs: 1000 }, env: { GITHUB_TOKEN: tok, COPY: tok, PATH: '/usr/bin' }, harnessEnv: { PROF: `a${tok}`, SEC: 'sekret-value-xyz' }, secretValues: ['sekret-value-xyz'] });
+    const cmd = rows.find((r) => r.source === 'sandbox')?.command || '';
+    for (const n of ['COPY', 'PROF', 'SEC', 'GITHUB_TOKEN']) _assert.match(cmd, new RegExp(`-u ${n} `));
+    _assert.ok(!cmd.includes(tok));
+  } finally { _rm(d, { recursive: true, force: true }); }
+});

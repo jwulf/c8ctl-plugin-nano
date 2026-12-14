@@ -3338,8 +3338,8 @@ function sameOrigin(a, b) {
 
 function resolveBrokerRestConfig(env = process.env, opts = {}) {
   // readConfig() swallows parse/IO errors and never throws (returns {}), so no
-  // local try/catch is needed here.
-  const cfg = readConfig() || {};
+  // local try/catch is needed here. `opts.config` injects the config (tests).
+  const cfg = opts.config || readConfig() || {};
   // `opts.baseUrl` lets a caller pin the effective base (e.g. the active c8ctl
   // profile's REST address — see resolveAutoRestConfig) while still running it
   // through the SAME token same-origin gate below, so the token logic stays

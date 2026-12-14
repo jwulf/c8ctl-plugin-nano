@@ -11,6 +11,7 @@
  * Each test below runs against a strict basic-auth stub that returns `401
  * Unauthorized` unless the exact `Authorization: Basic …` header is present.
  */
+import "./test-support/hermetic-state-home.mjs"; // issue #499: no real config.json
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {

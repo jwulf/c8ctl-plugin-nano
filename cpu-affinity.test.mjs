@@ -103,7 +103,7 @@ test('setter runs taskset only for new/changed pids, bounded, async', async () =
   let tree = [1, 2, 3];
   const ran = [];
   let inflight = 0; let peak = 0;
-  const set = makeSetAffinity({ tree: () => tree, concurrency: 2, run: async (p, l) => {
+  const set = makeSetAffinity({ tree: () => tree, startTime: () => '1', concurrency: 2, run: async (p, l) => {
     inflight += 1; peak = Math.max(peak, inflight); await new Promise((r) => setTimeout(r, 5)); inflight -= 1; ran.push([p, l]); return true; } });
   assert.equal(await set(1, '0-3'), true);
   assert.equal(ran.length, 3);
@@ -185,7 +185,7 @@ t3('containerCpusetArgs skips rootless runtimes without a delegated cpuset contr
 t3('resume() resets the real setter cache so rollback re-applies the original mask (#511)', async () => {
   const { makeSetAffinity: mk } = await import('./lib/cpu-affinity.mjs');
   const runs = [];
-  const setAffinity = mk({ tree: (p) => [p], run: async (p, l) => { runs.push(`${p}:${l}`); return true; } });
+  const setAffinity = mk({ tree: (p) => [p], startTime: () => '1', run: async (p, l) => { runs.push(`${p}:${l}`); return true; } });
   const ws = [{ id: 'a', pid: 11 }, { id: 'b', pid: 12 }];
   const bal = mkBal({ workers: () => ws, enabled: true, cpuIds: () => [0, 1, 2, 3], settings: () => ({}), setAffinity, intervalMs: 0 });
   await bal.rebalance();
@@ -200,4 +200,19 @@ t3('resume() resets the real setter cache so rollback re-applies the original ma
 t3('container jobs check the effective container env for rootless docker (#511)', async () => {
   const { readFileSync: rfs } = await import('node:fs');
   assert3.match(rfs(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8'), /containerCpusetArgs\(\{ engine, env: containerEnv \}\)/);
+});
+
+test('setter does not reuse a cached mask for a reused pid (new start time) (#511)', async () => {
+  const ran = [];
+  let st = '100';
+  const set = makeSetAffinity({ tree: (p) => [p], startTime: () => st, run: async (p, l) => { ran.push([p, l]); return true; } });
+  await set(7, '0-3');
+  await set(7, '0-3');
+  assert.equal(ran.length, 1);
+  st = '200'; // pid 7 exited and the kernel reused it
+  await set(7, '0-3');
+  assert.equal(ran.length, 2, 'reused pid gets taskset again');
+  st = null; // unknown identity never caches
+  await set(7, '0-3'); await set(7, '0-3');
+  assert.equal(ran.length, 4);
 });

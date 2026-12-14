@@ -209,6 +209,13 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     assert.ok(outBytes.includes(Buffer.from(uni, 'utf8')));
     assert.ok(!outBytes.toString('utf8').includes('\uFFFD'));
 
+    // PR 519: a denied GraphQL mutation piped on stdin is refused through the real (base64) transport.
+    const gq = await run(['api', 'graphql', '--input', '-'], '{"query":"mutation { addDeployKey(input:{}) { x } }"}');
+    assert.notEqual(gq.status, 0);
+    assert.match(gq.stderr, /addDeployKey/);
+    const gq2 = await run(['api', 'graphql', '-F', 'query=@-'], 'mutation { addDeployKey(input:{}) { x } }');
+    assert.notEqual(gq2.status, 0);
+
     const fail = await run(['issue', 'view', 'boom']);
     assert.equal(fail.status, 3);
     assert.match(fail.stderr, /bad/);
@@ -877,4 +884,34 @@ test('#510: normalizeApiPath', () => {
   assert.equal(normalizeApiPath('/repos/A/b/keys/?per_page=5'), 'repos/a/b/keys');
   assert.equal(normalizeApiPath('repos%252Fa%2Fb%2Fkeys'), 'repos/a/b/keys');
   assert.equal(normalizeApiPath('https://api.github.com/user/keys#x'), 'user/keys');
+});
+
+// ── PR 519 review: decoded stdin, escaped JSON, {branch} substitution, literal-only mentions ──
+import { decodeStdin as _decodeStdin } from './gh-broker.mjs';
+test('#510: GraphQL policy inspects the executed document, not encodings or literals', () => {
+  const ev = (argv, stdin, extra = {}) => _ev510(argv, {}, { stdin, ...extra });
+  // JSON \u escapes decode to the forbidden name.
+  assert.equal(ev(['api', 'graphql', '--input', '-'], '{"query":"mutation { \\u0061ddDeployKey(input:{}) { x } }"}').allow, false);
+  // Raw document on stdin via -F query=@-.
+  assert.equal(ev(['api', 'graphql', '-F', 'query=@-'], 'mutation { addDeployKey(input:{}) { x } }').allow, false);
+  // Unparseable --input falls back to the raw text (fail closed).
+  assert.equal(ev(['api', 'graphql', '--input', '-'], 'mutation { addDeployKey }').allow, false);
+  // Aliased mutation field.
+  assert.equal(ev(['api', 'graphql', '-f', 'query=mutation { k: addDeployKey(input:{}) { x } }']).allow, false);
+  // Mentions only in variables, string literals, or comments are allowed.
+  assert.equal(ev(['api', 'graphql', '-f', 'query=mutation($b:String!){ addComment(input:{subjectId:"x",body:$b}){clientMutationId} }', '-f', 'body=Please block addDeployKey']).allow, true);
+  assert.equal(ev(['api', 'graphql', '-f', 'query=mutation { addComment(input:{subjectId:"x",body:"no addDeployKey here"}){clientMutationId} }']).allow, true);
+  assert.equal(ev(['api', 'graphql', '-f', 'query={ viewer { login } } # addDeployKey']).allow, true);
+  assert.equal(ev(['api', 'graphql', '-f', 'query={ search(query:"addDeployKey", type:ISSUE, first:1){ issueCount } }']).allow, true);
+  assert.equal(ev(['api', 'graphql', '--input', '-'], '{"query":"mutation($b:String!){ addComment(input:{subjectId:\\"x\\",body:$b}){clientMutationId} }","variables":{"b":"addDeployKey"}}').allow, true);
+});
+
+test('#510: endpoint policy checks the {branch}-substituted path that executes', () => {
+  assert.equal(_ev510(['api', 'repos/a/b/{branch}', '-X', 'POST', '-f', 'key=k'], {}, { cwdBranch: 'keys' }).allow, false);
+  assert.equal(_ev510(['api', 'repos/a/b/branches/{branch}'], {}, { cwdBranch: 'keys' }).allow, true);
+});
+
+test('#510: broker decodes base64 stdin before policy', () => {
+  assert.equal(_decodeStdin(Buffer.from('mutation { addDeployKey }').toString('base64')), 'mutation { addDeployKey }');
+  assert.equal(_decodeStdin(undefined), undefined);
 });

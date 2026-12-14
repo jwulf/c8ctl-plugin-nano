@@ -323,7 +323,7 @@ const PR_SELECTOR_CMDS = new Set(['pr view', 'pr diff', 'pr checks', 'pr comment
  * Pure policy kernel (deny-list).
  *   argv  — the agent's gh argv (without `gh`)
  *   scope — buildGhScope(...) (unused by the policy; kept for the caller contract)
- *   ctx   — { env: { GH_REPO, GH_HOST }, cwdRepos, cwdBranch }
+ *   ctx   — { env: { GH_REPO, GH_HOST }, cwdRepos, cwdBranch, stdin (decoded text) }
  * Returns { allow, reason, kind, repo, argv (to execute), env (extra exec env) }.
  */
 /** #477: true only when the policy RESOLVED the command path to exactly `pr create` (not any argv mentioning both words). */
@@ -417,20 +417,58 @@ export function apiMethod(flags) {
   return flags.some((f) => API_BODY_FLAGS.includes(f.name)) ? 'POST' : 'GET';
 }
 
-/** Deny reason for a `gh api` call that writes credentials/secrets (issue #510), else null. */
-export function sensitiveApiWrite(ep, flags, stdin) {
+/** Strip GraphQL comments and string literals (block and plain), leaving only executable tokens. */
+export function stripGraphqlNoise(doc) {
+  return String(doc).replace(/"""[\s\S]*?(?:"""|$)|"(?:\\.|[^"\\\n])*(?:"|$)|#[^\n]*/g, ' ');
+}
+
+/** The GraphQL documents a `gh api graphql` call executes: `query`/`--raw-field query=` values,
+ *  `-F query=@-` (raw stdin) and `--input -` (JSON-decoded `query`; unparseable → raw, fail closed). */
+export function graphqlDocuments(flags, stdin) {
+  const docs = [];
+  const raw = typeof stdin === 'string' ? stdin : '';
+  for (const f of flags) {
+    if (!API_BODY_FLAGS.includes(f.name)) continue;
+    const v = String(f.value);
+    if (f.name === '--input') {
+      if (v !== '-') continue;
+      let j; try { j = JSON.parse(raw); } catch { docs.push(raw); continue; }
+      if (j && typeof j === 'object' && !Array.isArray(j) && typeof j.query === 'string') docs.push(j.query);
+      else if (!(j && typeof j === 'object' && !Array.isArray(j) && j.query === undefined)) docs.push(raw);
+      continue;
+    }
+    const eq = v.indexOf('=');
+    if (eq < 0 || v.slice(0, eq).trim().toLowerCase() !== 'query') continue;
+    const val = v.slice(eq + 1);
+    if ((f.name === '-F' || f.name === '--field') && val === '@-') docs.push(raw);
+    else docs.push(val);
+  }
+  return docs;
+}
+
+/** Deny reason for a `gh api` call that writes credentials/secrets (issue #510), else null.
+ *  `stdin` is the DECODED request body; `cwdBranch` substitutes `{branch}` exactly as execution does. */
+export function sensitiveApiWrite(ep, flags, stdin, cwdBranch) {
   if (typeof ep !== 'string') return null;
-  const path = normalizeApiPath(ep);
+  const effective = cwdBranch ? ep.split('{branch}').join(encodeURIComponent(cwdBranch)) : ep;
+  const path = normalizeApiPath(effective);
   const method = apiMethod(flags);
   if (path === 'graphql') {
-    const text = [...flags.filter((f) => API_BODY_FLAGS.includes(f.name)).map((f) => String(f.value)), typeof stdin === 'string' ? stdin : ''].join('\n');
-    const m = GRAPHQL_DENY_RE.exec(text);
-    if (m) return `gh api graphql mutation ${m[1]}: creates or changes lasting access or credentials; ${OPERATOR_ONLY}`;
+    for (const doc of graphqlDocuments(flags, stdin)) {
+      const m = GRAPHQL_DENY_RE.exec(stripGraphqlNoise(doc));
+      if (m) return `gh api graphql mutation ${m[1]}: creates or changes lasting access or credentials; ${OPERATOR_ONLY}`;
+    }
     return null;
   }
   if (method === 'GET' || method === 'HEAD') return null;
   for (const [re, what] of SENSITIVE_API_PATHS) if (re.test(path)) return `gh api ${method} /${path}: writes ${what} (lasting credentials/secrets); ${OPERATOR_ONLY}`;
   return null;
+}
+
+/** The shim sends stdin base64-encoded: policy must inspect the bytes the child will receive. */
+export function decodeStdin(b64) {
+  if (typeof b64 !== 'string') return undefined;
+  try { return Buffer.from(b64, 'base64').toString('utf8'); } catch { return ''; }
 }
 
 function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
@@ -513,7 +551,7 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   if (isApi) {
     for (const v of flagValues(flags, '-F', '--field')) if (/^[^=]*=@/.test(String(v)) && !/^[^=]*=@-$/.test(String(v))) return deny(`gh api -F ${v}: @file references are resolved on the host; inline the value or use @-`);
     const ep = positionals[0];
-    const sensitive = sensitiveApiWrite(ep, flags, ctx.stdin);
+    const sensitive = sensitiveApiWrite(ep, flags, ctx.stdin, ctx.cwdBranch);
     if (sensitive) return deny(sensitive);
     if (typeof ep === 'string' && /^[a-z][a-z0-9+.-]*:/i.test(ep)) {
       if (!/^https:\/\//i.test(ep)) return deny('gh api: only https:// URLs are brokered (a plaintext URL would expose the credential)');
@@ -1028,7 +1066,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       if ((req.cwd != null && typeof req.cwd !== 'string') || (req.stdin != null && typeof req.stdin !== 'string')) return finish(2, 'gh broker: malformed request');
       if (req.kind === GIT_PUSH_REQUEST) return handlePush(req);
       const argv = req.argv;
-      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)), stdin: typeof req.stdin === 'string' ? req.stdin : undefined };
+      const ctx = { env: { GH_REPO: envStr(reqEnv.GH_REPO), GH_HOST: envStr(reqEnv.GH_HOST) }, ...(await _cwdContext(req.cwd, roots)), stdin: decodeStdin(req.stdin) };
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       const decision = evaluateGhPolicy(argv, scope, ctx);
       // One sanitized env for BOTH the head lookup and the execution, so they target the

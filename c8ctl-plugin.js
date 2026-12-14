@@ -14035,7 +14035,7 @@ async function workAgent(req, flags, ctx) {
             if (isContainer) liveRunIds.delete(runId);
             return;
           }
-          agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep((registerExplicitSecret(jobMasker, () => envelope.repository?.url && githubCloneTokenWithSource({ provider: envelope.repository.provider || 'github', authRef: envelope.repository.authRef, secretResolver: jobSecretResolver, ghAuthToken: () => null }).token), envelope)), logger, runtimeVersion: pluginVersion, agentCliVersion });
+          registerExplicitSecret(jobMasker, () => envelope.repository?.url && githubCloneTokenWithSource({ provider: envelope.repository.provider || 'github', authRef: envelope.repository.authRef, secretResolver: jobSecretResolver, ghAuthToken: () => null }).token); agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep(envelope), logger, runtimeVersion: pluginVersion, agentCliVersion });
           try {
             // `createAgentInstanceProducer` always returns an object — including a
             // DISABLED facade when the host SDK lacks createAgentInstance/

@@ -146,7 +146,7 @@ _test('#509 r1: runOpts carries the masker; stream tee + producer prompt + short
   _assert.match(src, /runAgentJob\(profile, job, runOpts\)/);
   _assert.match(src, /logger\.info\(jobMasker\.mask\(line\)\)/);
   _assert.match(src, /logger\.warn\(jobMasker\.mask\(line\)\)/);
-  _assert.match(src, /envelope: jobMasker\.maskDeep\(\(registerExplicitSecret\(jobMasker, [^\n]*githubCloneTokenWithSource[^\n]*, envelope\)\)/);
+  _assert.match(src, /registerExplicitSecret\(jobMasker, [^\n]*githubCloneTokenWithSource[^\n]*\.token\); agentInstanceProducer = createAgentInstanceProducer\(\{[^}]*envelope: jobMasker\.maskDeep\(envelope\)/);
   _assert.match(src, /secretValues: \[\.\.\.Object\.values\(resolved/);
 });
 

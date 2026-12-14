@@ -2088,7 +2088,7 @@ test('job handler wires checkpoints: notify on ACP updates, flush on abort/failu
   assert.ok(awaitRecover > race, 'recover is AWAITED after the race so it is settled/cancelled before the job yields');
   assert.ok(src.lastIndexOf('try { recoverySdkAbort.abort(); } catch { /* best effort */ }') > race, 'the SDK signal is aborted after the race (budget-win path) before awaiting recover');
   assert.ok(lastChance > decide && lastChance < close, 'the exception path flushes a failed checkpoint before close()');
-  assert.ok(close > decide && close < src.indexOf('rmSync(runDir', close), 'in-flight git work drains before the run dir is reaped');
+  assert.ok(close > decide && close < src.indexOf('removeRunTree(runDir', close), 'in-flight git work drains before the run dir is reaped');
 });
 
 test('#296 (r4245472572) the recovery-pointer write is occurrence-fenced and natively abort-cancellable', () => {

@@ -9,8 +9,8 @@
 // sees: `<workspace>/.git/nano-result/result.json` for a clone (inside the
 // workspace, outside the worktree, like the #336 TMPDIR), `<cwd>/.nano-result/`
 // for a repo-less run dir. Without a cwd it stays in the result dir.
-import { closeSync, constants as fsc, fstatSync, lstatSync, mkdirSync, openSync, readSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
-import { dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { closeSync, constants as fsc, fstatSync, lstatSync, mkdirSync, realpathSync, openSync, readSync, statSync, unlinkSync, writeFileSync, writeSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve, relative, sep } from 'node:path';
 
 export const AGENT_RESULT_BASENAME = 'result.json';
 
@@ -101,6 +101,15 @@ export const MAX_AGENT_RESULT_BYTES = 1_048_576;
 // `root` (the trusted job workspace) confines the source: O_NOFOLLOW guards only
 // the final component, so every directory between `root` and the file must be a
 // real directory (no symlinked `.git/nano-result` pointing outside).
+function isTrustedResultDir(dir) {
+  try {
+    const abs = resolve(dir);
+    const st = lstatSync(abs);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    return realpathSync(abs) === join(realpathSync(dirname(abs)), basename(abs));
+  } catch { return false; }
+}
+
 export function collectAgentResultFile(file, resultDir, { root = null } = {}) {
   const dest = join(resultDir, AGENT_RESULT_BASENAME);
   if (!file || file === dest) return file;
@@ -119,6 +128,10 @@ export function collectAgentResultFile(file, resultDir, { root = null } = {}) {
     // The destination is created exclusively: an agent-planted entry (e.g. a
     // symlink to a host file) is unlinked — never followed — and O_EXCL refuses
     // one re-planted in between, so collection cannot overwrite a host file.
+    // The destination directory must be a real directory, not a symlink that
+    // redirects the unlink/create below outside the worker namespace (O_EXCL/
+    // O_NOFOLLOW guard only the final component).
+    if (!isTrustedResultDir(resultDir)) return null;
     try { unlinkSync(dest); } catch (e) { if (!e || e.code !== 'ENOENT') return null; }
     const out = openSync(dest, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | (fsc.O_NOFOLLOW || 0), 0o600);
     try { writeSync(out, buf, 0, n); } finally { closeSync(out); }

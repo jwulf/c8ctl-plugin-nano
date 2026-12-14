@@ -154,3 +154,15 @@ test('collectAgentResultFile never follows a planted destination symlink (review
     assert.equal(lstatSync(got).isSymbolicLink(), false);
   } finally { rmSync(ws, { recursive: true, force: true }); }
 });
+
+test('collectAgentResultFile refuses a result dir replaced by a directory symlink (review)', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'arp-dir-'));
+  try {
+    const outside = join(ws, 'outside'); mkdirSync(outside);
+    writeFileSync(join(outside, 'result.json'), 'host');
+    const res = join(ws, 'res'); symlinkSync(outside, res);
+    const src = join(ws, 'src.json'); writeFileSync(src, '{"status":"x"}');
+    assert.equal(collectAgentResultFile(src, res), null);
+    assert.equal(readFileSync(join(outside, 'result.json'), 'utf8'), 'host');
+  } finally { rmSync(ws, { recursive: true, force: true }); }
+});

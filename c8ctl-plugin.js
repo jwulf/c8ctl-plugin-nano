@@ -4018,6 +4018,15 @@ export function boundJobTmpPath(dir, { maxLen = JOB_TMP_MAX_PATH, base = tmpdir(
   return { path: dir, alias: null }; // fail open: long path beats no TMPDIR
 }
 
+// Issue #482: Go makes its module cache read-only (0555), so a job workspace
+// holding one can't be removed by rmSync. `-modcacherw` makes Go write a
+// deletable cache. Appended to any GOFLAGS already exported (idempotent).
+export function goModCacheRwEnv(existing = '') {
+  const cur = String(existing || '').trim();
+  if (/(^|\s)-modcacherw(=\S*)?(\s|$)/.test(cur)) return { GOFLAGS: cur };
+  return { GOFLAGS: cur ? `${cur} -modcacherw` : '-modcacherw' };
+}
+
 export function jobTmpEnv(dir) {
   if (!dir) return {};
   return Object.fromEntries(JOB_TMP_ENV_KEYS.map((k) => [k, dir]));
@@ -8036,6 +8045,11 @@ function recordHarnessPid(nsDir, jobKey, pid) {
     if (!Array.isArray(rec.harnessPids)) rec.harnessPids = [];
     if (!rec.harnessPids.includes(pid)) {
       rec.harnessPids.push(pid);
+      // #482: record the harness start token so a reused pid can't pin a dead namespace.
+      try {
+        const tok = pidStartToken(pid);
+        if (tok) rec.harnessStarts = { ...(rec.harnessStarts || {}), [pid]: tok };
+      } catch { /* best effort */ }
       const tmp = `${p}.${process.pid}.tmp`;
       writeFileSync(tmp, JSON.stringify(rec));
       renameSync(tmp, p);
@@ -8071,13 +8085,85 @@ function readJobMarkers(nsDir) {
 // in-flight marker that is malformed or records no harness pid (a registration
 // race — the job started but the harness pid was not yet recorded) is treated as
 // possibly-live (conservative). Otherwise probe each recorded pid.
-function namespaceHasLiveHarness(nsDir, { isAlive = isPidAlive } = {}) {
+//
+// Issue #482: a marker with NO harness pid that is older than `minAgeMs` (the
+// worker died between writing the marker and recording the spawn) no longer pins
+// the namespace forever, and an alive pid whose recorded start token differs from
+// the current one is a REUSED pid (common after a reboot) ⇒ not our harness.
+function namespaceHasLiveHarness(nsDir, { isAlive = isPidAlive, startToken = pidStartToken, now = Date.now(), minAgeMs = 0 } = {}) {
   for (const m of readJobMarkers(nsDir)) {
     const pids = Array.isArray(m.harnessPids) ? m.harnessPids : [];
-    if (m.malformed || pids.length === 0) return true;
-    for (const pid of pids) { try { if (isAlive(pid)) return true; } catch { return true; } }
+    if (m.malformed) return true;
+    if (pids.length === 0) {
+      const started = Date.parse(m.startedAt || '');
+      if (minAgeMs > 0 && Number.isFinite(started) && now - started >= minAgeMs) continue;
+      return true;
+    }
+    for (const pid of pids) {
+      let alive;
+      try { alive = isAlive(pid); } catch { return true; }
+      if (!alive) continue;
+      const recorded = m.harnessStarts && m.harnessStarts[pid];
+      if (recorded != null) {
+        let cur = null;
+        try { cur = startToken(pid); } catch { cur = null; }
+        if (compareStartTokens(recorded, cur) === 'different') continue;
+      }
+      return true;
+    }
   }
   return false;
+}
+
+// Issue #482: parse a namespace dir name `worker-<pid>-<base36 ms>-<hex>` (see
+// `newIncarnationId`). Returns { pid, createdMs } or null.
+export function parseNamespaceName(name) {
+  const m = /^worker-(\d+)-([0-9a-z]+)-[0-9a-f]+$/.exec(String(name));
+  if (!m) return null;
+  const pid = Number(m[1]);
+  const createdMs = parseInt(m[2], 36);
+  if (!Number.isInteger(pid) || pid <= 0 || !Number.isFinite(createdMs) || createdMs <= 0) return null;
+  return { pid, createdMs };
+}
+
+// Wall-clock start time (ms) of `pid`, via `ps -o etimes=` (Linux + macOS). Null if unknown.
+function pidStartEpochMs(pid, now = Date.now()) {
+  try {
+    const out = execFileSync('ps', ['-o', 'etimes=', '-p', String(pid)], { encoding: 'utf-8', timeout: 5_000, env: { ...process.env, LC_ALL: 'C' } }).trim();
+    if (/^\d+$/.test(out)) return now - Number(out) * 1000;
+  } catch { /* */ }
+  return null;
+}
+
+// Liveness of an OWNERLESS namespace (its owner.json was lost, e.g. to a partial
+// pre-#482 reclamation) from the pid + creation time encoded in its name: 'dead'
+// when the pid is gone or a process with that pid started well AFTER the
+// namespace was created (pid reuse); otherwise 'unknown' (retain).
+export function ownerlessNamespaceLiveness(parsed, { isAlive = isPidAlive, startMs = pidStartEpochMs, slackMs = 120_000 } = {}) {
+  if (!parsed) return 'unknown';
+  let alive;
+  try { alive = isAlive(parsed.pid); } catch { return 'unknown'; }
+  if (!alive) return 'dead';
+  let st = null;
+  try { st = startMs(parsed.pid); } catch { st = null; }
+  if (st != null && Number.isFinite(st) && st > parsed.createdMs + slackMs) return 'dead';
+  return 'unknown';
+}
+
+// Issue #482: remove a reclaimed namespace children-first, then owner.json, then
+// the dir itself, so a partial failure leaves a namespace that still carries its
+// owner record (and is therefore reclaimable on the next sweep).
+function removeNamespaceOwnerLast(nsDir, { root } = {}) {
+  let names = [];
+  try { names = readdirSync(nsDir); } catch (err) { if (err?.code !== 'ENOENT') throw err; return; }
+  let firstErr = null;
+  for (const n of names) {
+    if (n === OWNER_RECORD || n === RECLAIM_LOCK) continue;
+    try { forceRemoveTree(join(nsDir, n), { root }); } catch (err) { firstErr = firstErr || err; }
+  }
+  if (firstErr) throw firstErr;
+  rmSync(join(nsDir, OWNER_RECORD), { force: true });
+  forceRemoveTree(nsDir, { root });
 }
 
 // Shared eligibility used by BOTH the startup and periodic owner-scoped sweeps
@@ -8086,6 +8172,41 @@ function namespaceHasLiveHarness(nsDir, { isAlive = isPidAlive } = {}) {
 // lstat rejects a symlink — never followed). `onReap(path)` fires per removal for
 // evidence logging. Confined to `dir`; unrelated entries (owner.json, live/,
 // .reclaiming, operator files) are ignored.
+// Issue #482: remove a tree even when it holds non-writable directories (Go's
+// 0555 module cache, other tools' read-only dirs). rmSync throws EACCES/EPERM
+// part-way; on that error walk the tree (lstat — symlinks are never followed),
+// `chmod u+w` (+x) every directory that stays under `root`, and retry. Throws
+// the final error so callers can log it instead of swallowing it.
+export function forceRemoveTree(path, { root = null, rm = rmSync } = {}) {
+  try { rm(path, { recursive: true, force: true }); return; } catch (err) {
+    if (!err || (err.code !== 'EACCES' && err.code !== 'EPERM' && err.code !== 'ENOTEMPTY')) throw err;
+  }
+  const base = resolvePath(root || path);
+  const inside = (p) => { const r = resolvePath(p); return r === base || r.startsWith(base.endsWith(sep) ? base : base + sep); };
+  const stack = [path];
+  while (stack.length) {
+    const d = stack.pop();
+    if (!inside(d)) continue;
+    let st;
+    try { st = lstatSync(d); } catch { continue; }
+    if (!st.isDirectory()) continue;
+    try { chmodSync(d, (st.mode & 0o7777) | 0o700); } catch { /* best effort */ }
+    let names = [];
+    try { names = readdirSync(d); } catch { continue; }
+    for (const n of names) stack.push(join(d, n));
+  }
+  rm(path, { recursive: true, force: true });
+}
+
+// forceRemoveTree that logs (warn) instead of throwing. Returns true on success.
+function removeRunTree(path, { root = null, logger = null, what = 'run dir' } = {}) {
+  try { forceRemoveTree(path, { root }); return true; } catch (err) {
+    const log = logger || (typeof getLogger === 'function' ? getLogger() : console);
+    try { log.warn?.(`[cleanup] could not remove ${what} ${path}: ${err?.code || ''} ${err?.message || err}`); } catch { /* */ }
+    return false;
+  }
+}
+
 function reapChildRunDirs(dir, { maxAgeMs = 0, liveRunDirs = new Set(), now = Date.now(), onReap } = {}) {
   let reaped = 0;
   try {
@@ -8098,10 +8219,12 @@ function reapChildRunDirs(dir, { maxAgeMs = 0, liveRunDirs = new Set(), now = Da
         const st = lstatSync(p);
         if (!st.isDirectory()) continue;
         if (maxAgeMs > 0 && now - st.mtimeMs < maxAgeMs) continue;
-        rmSync(p, { recursive: true, force: true });
+        forceRemoveTree(p, { root: dir });
         reaped++;
         if (onReap) { try { onReap(p); } catch { /* */ } }
-      } catch { /* skip */ }
+      } catch (err) {
+        try { (typeof getLogger === 'function' ? getLogger() : console).warn?.(`[reaper] could not remove ${p}: ${err?.code || ''} ${err?.message || err}`); } catch { /* */ }
+      }
     }
   } catch (err) {
     return { reaped, error: err.message };
@@ -8137,6 +8260,8 @@ function reclaimOrphanNamespaces({
   minAgeMs = 0,
   liveness = incarnationLiveness,
   harnessAlive = isPidAlive,
+  harnessStartToken = pidStartToken,
+  ownerlessLiveness = ownerlessNamespaceLiveness,
   logger,
 } = {}) {
   const reclaimed = [];
@@ -8168,11 +8293,40 @@ function reclaimOrphanNamespaces({
     try { nsReal = realpathSync(nsDir); } catch (err) { note(name, `could not resolve real path (${err.code || err.message}) — retained`, null); continue; }
     if (dirname(nsReal) !== rootReal) { note(name, 'path escapes runs root — skipped', null); continue; }
     const owner = readOwnerRecord(nsDir);
-    if (!owner) { note(name, 'missing/malformed owner record — not garbage', null); continue; }
+    const harnessOpts = { isAlive: harnessAlive, startToken: harnessStartToken, now, minAgeMs };
+    if (!owner) {
+      // #482: recover a namespace whose owner.json was lost (pre-fix partial
+      // reclamation). Only with positive proof from the name-encoded pid/time.
+      const parsed = parseNamespaceName(name);
+      if (!parsed || minAgeMs <= 0) { note(name, 'missing/malformed owner record — not garbage', null); continue; }
+      const pseudo = { incarnation: name.slice(WORKER_NS_PREFIX.length), pid: parsed.pid };
+      if (selfIncarnation && pseudo.incarnation === String(selfIncarnation).replace(/[^\w.#-]/g, '_')) continue;
+      const ostate = ownerlessLiveness(parsed);
+      if (ostate !== 'dead') { note(name, `missing owner record, owner ${ostate}`, pseudo); continue; }
+      if (namespaceHasLiveHarness(nsDir, harnessOpts)) { note(name, 'a spawned harness may still be alive', pseudo); continue; }
+      const olock = join(nsDir, RECLAIM_LOCK);
+      try { mkdirSync(olock); } catch { note(name, 'another reclaimer holds the lock', pseudo); continue; }
+      try {
+        if (readOwnerRecord(nsDir)) { note(name, 'owner record appeared under lock', pseudo); continue; }
+        let r2;
+        try { r2 = realpathSync(nsDir); } catch (err) { note(name, `could not resolve real path under lock (${err.code || err.message}) — retained`, pseudo); continue; }
+        if (dirname(r2) !== rootReal) { note(name, 'path escaped runs root under lock', pseudo); continue; }
+        try { removeNamespaceOwnerLast(nsDir, { root: nsDir }); } catch (err) {
+          note(name, `removal failed (${err?.code || err?.message || err}) — will retry next sweep`, pseudo);
+          if (logger) logger.warn?.(`[reclaim] could not fully remove ${nsDir}: ${err?.code || ''} ${err?.message || err}`);
+          continue;
+        }
+        reclaimed.push({ name, owner: pseudo });
+        if (logger) logger.info(`[reclaim] ${stamp()} actor=${selfIncarnation ?? '?'} target=${name} owner=${pseudo.incarnation}(pid ${pseudo.pid}) RECLAIMED — ownerless namespace, owner proven dead from its name`);
+      } finally {
+        try { if (existsSync(nsDir)) rmSync(olock, { recursive: true, force: true }); } catch { /* best effort */ }
+      }
+      continue;
+    }
     if (selfIncarnation && owner.incarnation === selfIncarnation) continue; // never our own
     const state = liveness(owner);
     if (state !== 'dead') { note(name, `owner ${state}`, owner); continue; }
-    if (namespaceHasLiveHarness(nsDir, { isAlive: harnessAlive })) { note(name, 'a spawned harness may still be alive', owner); continue; }
+    if (namespaceHasLiveHarness(nsDir, harnessOpts)) { note(name, 'a spawned harness may still be alive', owner); continue; }
     // Exclusive reclamation ownership: an atomic mkdir lock. A loser retains.
     const lock = join(nsDir, RECLAIM_LOCK);
     try { mkdirSync(lock); } catch { note(name, 'another reclaimer holds the lock', owner); continue; }
@@ -8181,11 +8335,15 @@ function reclaimOrphanNamespaces({
       const owner2 = readOwnerRecord(nsDir);
       if (!owner2 || owner2.incarnation !== owner.incarnation) { note(name, 'ownership changed under lock', owner2 || owner); continue; }
       if (liveness(owner2) !== 'dead') { note(name, 'owner became alive under lock', owner2); continue; }
-      if (namespaceHasLiveHarness(nsDir, { isAlive: harnessAlive })) { note(name, 'harness became live under lock', owner2); continue; }
+      if (namespaceHasLiveHarness(nsDir, harnessOpts)) { note(name, 'harness became live under lock', owner2); continue; }
       let real2;
       try { real2 = realpathSync(nsDir); } catch (err) { note(name, `could not resolve real path under lock (${err.code || err.message}) — retained`, owner2); continue; }
       if (dirname(real2) !== rootReal) { note(name, 'path escaped runs root under lock', owner2); continue; }
-      rmSync(nsDir, { recursive: true, force: true });
+      try { removeNamespaceOwnerLast(nsDir, { root: nsDir }); } catch (err) {
+        note(name, `removal failed (${err?.code || err?.message || err}) — will retry next sweep`, owner2);
+        if (logger) logger.warn?.(`[reclaim] could not fully remove ${nsDir}: ${err?.code || ''} ${err?.message || err}`);
+        continue;
+      }
       reclaimed.push({ name, owner: owner2 });
       if (logger) logger.info(`[reclaim] ${stamp()} actor=${selfIncarnation ?? '?'} target=${name} owner=${owner2.incarnation}(pid ${owner2.pid}) RECLAIMED — owner proven dead, no surviving harness`);
     } finally {
@@ -13011,7 +13169,7 @@ async function workAgent(req, flags, ctx) {
           try { mkdirSync(workerNsDir, { recursive: true }); decideDir = mkdtempSync(join(workerNsDir, 'res-')); liveRunDirs.add(decideDir); } catch { decideDir = null; }
           const decideC8ctlEnv = prepareJobC8ctlDataDir(jobC8ctlDataDirFor({ resultDir: decideDir }));
           if (!decideC8ctlEnv.C8CTL_DATA_DIR) {
-            if (decideDir) { try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(decideDir); }
+            if (decideDir) { removeRunTree(decideDir, { root: decideDir }); liveRunDirs.delete(decideDir); }
             const retries = Math.max(1, Number(job.retries) || 1);
             logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
             return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
@@ -13045,7 +13203,7 @@ async function workAgent(req, flags, ctx) {
           } finally {
             const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
             if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
-            try { rmSync(decideDir, { recursive: true, force: true }); } catch { /* best effort */ }
+            removeRunTree(decideDir, { root: decideDir });
             liveRunDirs.delete(decideDir);
           }
           if (settlement.kind === 'aborted') return;
@@ -13336,7 +13494,7 @@ async function workAgent(req, flags, ctx) {
               GIT_COMMITTER_EMAIL: provisioned.committer.email,
             };
           } catch (err) {
-            if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); }
+            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
             if (isContainer) liveRunIds.delete(runId);
             // #222: guard the abort/error exit BEFORE settling. `provisionRepo` runs
             // blocking spawnSync clone/fetch/checkout ops and only observes the signal
@@ -13376,7 +13534,7 @@ async function workAgent(req, flags, ctx) {
             liveRunDirs.add(runDir);
             cwd = runDir;
           } catch (err) {
-            if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); runDir = null; }
+            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); runDir = null; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
@@ -13451,7 +13609,7 @@ async function workAgent(req, flags, ctx) {
           // orphaned instance after the runner exits, and an active one stays
           // unfinalized. This return only reaped the run dir before.
           await discardAgentInstanceProducer();
-          if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -13476,7 +13634,7 @@ async function workAgent(req, flags, ctx) {
           // activation on the about-to-be-reaped workspace.
           if (checkpointing?.close) { try { await checkpointing.close(); } catch { /* best effort */ } }
           await discardAgentInstanceProducer();
-          if (runDir) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -13724,7 +13882,7 @@ async function workAgent(req, flags, ctx) {
           // signal); the finally below unregisters the fence and reaps the run dirs.
           if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'fence-register', logger })) {
             checkpointFinalized = true;
-            if (resultDir) { try { rmSync(resultDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(resultDir); resultDir = null; }
+            if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); resultDir = null; }
             await discardAgentInstanceProducer();
             return;
           }
@@ -13764,7 +13922,7 @@ async function workAgent(req, flags, ctx) {
             cwd,
             extraEnv,
             fenceEnv,
-            tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
+            tmpEnv: { ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
             lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is
@@ -14321,7 +14479,7 @@ async function workAgent(req, flags, ctx) {
           if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
           // #336: always release the per-job TMPDIR — aborted returns and exceptions
           // skip the success-path cleanup, and --keep-runs retains the workspace.
-          if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } jobTmpDir = null; }
+          if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); jobTmpDir = null; }
           if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
           if (checkpointing?.checkpointer) liveCheckpointers.delete(checkpointing.checkpointer);
           if (isContainer) liveRunIds.delete(runId);
@@ -14340,7 +14498,7 @@ async function workAgent(req, flags, ctx) {
           // diagnostics to the AgentInstance / relay timelines even with concurrent
           // jobs — jobKey alone is not enough, so carry the process + element keys.
           const corr = `instance ${job.processInstanceKey ?? '-'}/elem ${job.elementInstanceKey ?? '-'}`;
-          if (runDir && !keepRuns && !preserveForRecovery) { try { rmSync(runDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+          if (runDir && !keepRuns && !preserveForRecovery) { removeRunTree(runDir, { root: runDir }); }
           else if (runDir && preserveForRecovery) {
             // Refresh the run dir's mtime so the age-gated reaper grants it a FULL
             // recovery window from NOW. The reaper deletes `run-*`/`res-*` dirs whose
@@ -14406,9 +14564,9 @@ async function workAgent(req, flags, ctx) {
             result.budgetDowngraded = true;
           }
         }
-        if (resultDir) { try { rmSync(resultDir, { recursive: true, force: true }); } catch { /* best effort */ } liveRunDirs.delete(resultDir); }
+        if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); }
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
-        if (jobTmpDir) { try { rmSync(jobTmpDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+        if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); }
         await releaseJobBuildEnv();
         const resultVars = sanitizeResultVars(rawResult);
 
@@ -14862,7 +15020,7 @@ async function workAgent(req, flags, ctx) {
       onCleanTeardown: () => {
         // #205: tear down this worker's own namespace on a clean exit (skipped
         // under --keep-runs so kept workspaces age out via reclamation).
-        if (workerNsDir && !keepRuns) { try { rmSync(workerNsDir, { recursive: true, force: true }); } catch { /* best effort */ } }
+        if (workerNsDir && !keepRuns) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
       },
       onAbortStart: (signal) => {
         draining = true;

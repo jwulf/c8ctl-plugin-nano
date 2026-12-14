@@ -1,0 +1,170 @@
+// Issue #482: dead workers' agent-runs leaked forever when a job left a
+// read-only tree (Go module cache, 0555 dirs) — rmSync threw EACCES part-way,
+// after deleting owner.json, so every later sweep retained the namespace.
+import './test-support/hermetic-service.mjs';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, existsSync, chmodSync, utimesSync, symlinkSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  forceRemoveTree, goModCacheRwEnv, parseNamespaceName, ownerlessNamespaceLiveness,
+  reclaimOrphanNamespaces, reapOwnedNamespace, allocateWorkerNamespace, writeJobMarker, namespaceHasLiveHarness,
+} from './c8ctl-plugin.js';
+
+const HOUR = 3_600_000;
+const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+const age = (p, ms) => { const t = (Date.now() - ms) / 1000; utimesSync(p, t, t); };
+
+function freshRoot() {
+  const home = mkdtempSync(join(tmpdir(), 'nano-482-'));
+  const root = join(home, 'agent-runs');
+  mkdirSync(root, { recursive: true });
+  return { home, root, cleanup: () => { try { forceRemoveTree(home); } catch { rmSync(home, { recursive: true, force: true }); } } };
+}
+
+// A Go-modcache-like read-only tree: dirs 0555 with files inside.
+function readOnlyTree(base) {
+  const d = join(base, 'workspace', '.git', 'nano-tmp', 'gomod', 'example.com', 'm@v1');
+  mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, 'go.mod'), 'module m\n');
+  for (const p of [d, join(base, 'workspace', '.git', 'nano-tmp', 'gomod', 'example.com')]) chmodSync(p, 0o555);
+  return d;
+}
+
+test('forceRemoveTree removes a tree containing 0555 directories', () => {
+  const { home, cleanup } = freshRoot();
+  try {
+    const run = join(home, 'run-x');
+    readOnlyTree(run);
+    forceRemoveTree(run, { root: home });
+    assert.equal(existsSync(run), false);
+  } finally { cleanup(); }
+});
+
+test('forceRemoveTree does not follow symlinks out of the tree', () => {
+  const { home, cleanup } = freshRoot();
+  try {
+    const outside = join(home, 'outside');
+    mkdirSync(outside); chmodSync(outside, 0o555);
+    const run = join(home, 'run-y');
+    readOnlyTree(run);
+    symlinkSync(outside, join(run, 'link'));
+    forceRemoveTree(run, { root: run });
+    assert.equal(existsSync(run), false);
+    assert.equal(existsSync(outside), true);
+    if (!isRoot) assert.equal(statSync(outside).mode & 0o777, 0o555);
+    chmodSync(outside, 0o755);
+  } finally { cleanup(); }
+});
+
+test('owner-scoped reaper removes an aged run dir holding a read-only tree', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: '1-a-b', pid: process.pid, root });
+    const run = join(nsDir, 'run-go');
+    readOnlyTree(run); age(run, 2 * HOUR);
+    const r = reapOwnedNamespace(nsDir, { maxAgeMs: HOUR });
+    assert.equal(r.reaped, 1);
+    assert.equal(existsSync(run), false);
+  } finally { cleanup(); }
+});
+
+test('orphan reclamation removes a dead namespace with a read-only tree, owner.json last', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: '999-a-b', pid: 999999, root });
+    readOnlyTree(join(nsDir, 'run-go'));
+    age(nsDir, 2 * HOUR);
+    const r = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false });
+    assert.equal(r.reclaimed.length, 1);
+    assert.equal(existsSync(nsDir), false);
+  } finally { cleanup(); }
+});
+
+test('a namespace whose reclamation fails part-way keeps owner.json and is reclaimed next sweep', { skip: isRoot && 'root bypasses permissions' }, () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: '999-a-c', pid: 999999, root });
+    const run = join(nsDir, 'run-a');
+    mkdirSync(join(run, 'sub'), { recursive: true });
+    writeFileSync(join(run, 'sub', 'f'), 'x');
+    age(nsDir, 2 * HOUR);
+    // First sweep: the namespace dir itself is read-only so children can't be unlinked
+    // and chmod of the namespace is outside the per-child root.
+    chmodSync(nsDir, 0o555);
+    const r1 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, now: Date.now(), liveness: () => 'dead', harnessAlive: () => false });
+    assert.equal(r1.reclaimed.length, 0);
+    assert.equal(existsSync(join(nsDir, 'owner.json')), true, 'owner.json must survive a partial failure');
+    chmodSync(nsDir, 0o755); age(nsDir, 2 * HOUR);
+    const r2 = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, now: Date.now(), liveness: () => 'dead', harnessAlive: () => false });
+    assert.equal(r2.reclaimed.length, 1);
+    assert.equal(existsSync(nsDir), false);
+  } finally { try { chmodSync(join(root), 0o755); } catch { /* */ } cleanup(); }
+});
+
+test('an ownerless namespace of a dead pid is reclaimed (with its read-only tree)', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const created = Date.now() - 3 * HOUR;
+    const name = `worker-4065057-${created.toString(36)}-abcdef012345`;
+    const nsDir = join(root, name);
+    readOnlyTree(join(nsDir, 'run-hLJwGc'));
+    age(nsDir, 2 * HOUR);
+    const r = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, harnessAlive: () => false, ownerlessLiveness: (p) => (p.pid === 4065057 ? 'dead' : 'unknown') });
+    assert.deepEqual(r.reclaimed.map((x) => x.name), [name]);
+    assert.equal(existsSync(nsDir), false);
+  } finally { cleanup(); }
+});
+
+test('ownerless namespaces are retained when unparseable, young, or the owner may be alive', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const odd = join(root, 'worker-not-a-real-name'); mkdirSync(odd); age(odd, 2 * HOUR);
+    const alive = join(root, `worker-1-${(Date.now() - 3 * HOUR).toString(36)}-aa`); mkdirSync(alive); age(alive, 2 * HOUR);
+    const young = join(root, `worker-2-${Date.now().toString(36)}-bb`); mkdirSync(young);
+    reclaimOrphanNamespaces({ root, minAgeMs: HOUR, harnessAlive: () => false, ownerlessLiveness: (p) => (p.pid === 2 ? 'dead' : 'unknown') });
+    assert.ok(existsSync(odd) && existsSync(alive) && existsSync(young));
+  } finally { cleanup(); }
+});
+
+test('parseNamespaceName / ownerlessNamespaceLiveness', () => {
+  const p = parseNamespaceName('worker-123-lz1abc-0a1b2c');
+  assert.equal(p.pid, 123);
+  assert.equal(p.createdMs, parseInt('lz1abc', 36));
+  assert.equal(parseNamespaceName('worker-x'), null);
+  assert.equal(ownerlessNamespaceLiveness(p, { isAlive: () => false }), 'dead');
+  assert.equal(ownerlessNamespaceLiveness(p, { isAlive: () => true, startMs: () => p.createdMs + HOUR }), 'dead', 'reused pid');
+  assert.equal(ownerlessNamespaceLiveness(p, { isAlive: () => true, startMs: () => p.createdMs - 1000 }), 'unknown');
+  assert.equal(ownerlessNamespaceLiveness(p, { isAlive: () => true, startMs: () => null }), 'unknown');
+});
+
+test('an empty-harnessPids marker older than the reap age no longer pins the namespace', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: '9-a-b', pid: 999999, root });
+    writeJobMarker(nsDir, { jobKey: 'j1' });
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: Date.now() }), true, 'young marker retains');
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: HOUR, now: Date.now() + 2 * HOUR }), false);
+    assert.equal(namespaceHasLiveHarness(nsDir, { minAgeMs: 0, now: Date.now() + 2 * HOUR }), true, 'no age gate ⇒ conservative');
+  } finally { cleanup(); }
+});
+
+test('a reused harness pid (start token differs) is not a live harness', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: '9-a-c', pid: 999999, root });
+    const p = join(nsDir, 'live', 'j.json');
+    writeFileSync(p, JSON.stringify({ jobKey: 'j', harnessPids: [4242], harnessStarts: { 4242: 'lx:100' }, startedAt: new Date().toISOString() }));
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => 'lx:999' }), false);
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => 'lx:100' }), true);
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => null }), true);
+  } finally { cleanup(); }
+});
+
+test('goModCacheRwEnv appends -modcacherw to an existing GOFLAGS once', () => {
+  assert.deepEqual(goModCacheRwEnv(''), { GOFLAGS: '-modcacherw' });
+  assert.deepEqual(goModCacheRwEnv(undefined), { GOFLAGS: '-modcacherw' });
+  assert.deepEqual(goModCacheRwEnv('-mod=mod'), { GOFLAGS: '-mod=mod -modcacherw' });
+  assert.deepEqual(goModCacheRwEnv('-modcacherw -x'), { GOFLAGS: '-modcacherw -x' });
+});

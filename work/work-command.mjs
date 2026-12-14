@@ -16,6 +16,7 @@ import { brokerGhEnv, brokerSetupBlocked, brokerTokenStripNames, buildGhScope, g
 import { c8ctlTamperMessage, checkC8ctlTamper, fingerprintC8ctlState, hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync } from '../c8ctl-isolation.mjs';
 import { createSecretPreflight, requiredPreflightSecrets, secretPreflightEnabled } from '../secret-preflight.mjs';
 import { buildJobEnv, checkSharedDirs, effectiveCacheDirs, jobBuildDirFor, killSccacheServersFor, liveJobsSince, readRecordedCaches, recordEffectiveCaches, recordLiveHarnessPid, resolveBuildEnvConfig, sccacheBinary, sccacheCleanupSupported, sccacheLifecycleEnv, sccacheStopTimeoutMs, stopJobSccache, sweepSharedCaches, sweepTargets, waitSccacheServersExit } from '../build-env.mjs';
+import { provisionPinnedToolchains, toolchainEnv, toolchainProvisionEnabled, toolchainStoreLock, withToolchainNote } from '../toolchain-provision.mjs';
 import { withCheckpointNote } from '../agent-checkpoint.mjs';
 import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.mjs';
 import { FORCE_STOP_RECOVERY_MS, PRE_ABORT_CHECKPOINT_MS, SUPERVISOR_DRAIN_SIGNAL, agentRunsRoot, agentRunsWhitespaceWarning, enableWorkerLogTimestamps, getLogger, getStateHome, syncWorkerLogTimestamps, workerLogTimestamps } from '../lib/paths.mjs';
@@ -2080,7 +2081,7 @@ export async function workAgent(req, flags, ctx) {
         let jobTmpPath = null;
         let jobTmpAlias = null;
         let jobBuildDir = null; // #413: class-1 per-run build output
-        let jobBuildEnv = {};
+        let jobBuildEnv = {}, jobToolchainEnv = {}, jobToolchainLockedEnv = {};
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
@@ -2264,6 +2265,8 @@ export async function workAgent(req, flags, ctx) {
                 ghStripEnv = ghFailClosedStrip();
               }
             }
+            // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
+            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
             // #413: per-job build environment (class-1 dirs under the run dir, shared
             // class-2 cache paths, class-3 daemons disabled or per-run). Host only.
             if (buildEnvConf.enabled) {
@@ -2341,9 +2344,9 @@ export async function workAgent(req, flags, ctx) {
             cwd,
             extraEnv,
             fenceEnv,
-            tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath) },
+            tmpEnv: { ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
-            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobC8ctlEnv, ...ghBrokerEnv },
+            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is
             // on (not only when this job's broker started), and values are matched too.
             ...(() => {

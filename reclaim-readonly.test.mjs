@@ -75,6 +75,7 @@ test('orphan reclamation removes a dead namespace with a read-only tree, owner.j
   try {
     const { nsDir } = allocateWorkerNamespace({ incarnation: '999-a-b', pid: 999999, root });
     readOnlyTree(join(nsDir, 'run-go'));
+    age(join(nsDir, 'run-go'), 2 * HOUR);
     age(nsDir, 2 * HOUR);
     const r = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false });
     assert.equal(r.reclaimed.length, 1);
@@ -86,7 +87,7 @@ test('a namespace whose reclamation fails part-way keeps owner.json and is recla
   const { root, cleanup } = freshRoot();
   try {
     const { nsDir } = allocateWorkerNamespace({ incarnation: '999-a-c', pid: 999999, root });
-    for (const c of ['run-a', 'run-b', 'res-c']) { mkdirSync(join(nsDir, c, 'sub'), { recursive: true }); writeFileSync(join(nsDir, c, 'sub', 'f'), 'x'); }
+    for (const c of ['run-a', 'run-b', 'res-c']) { mkdirSync(join(nsDir, c, 'sub'), { recursive: true }); writeFileSync(join(nsDir, c, 'sub', 'f'), 'x'); age(join(nsDir, c), 2 * HOUR); }
     age(nsDir, 2 * HOUR);
     // Inject a fault on the SECOND child removal so at least one child is really deleted first.
     let calls = 0;
@@ -110,6 +111,7 @@ test('a fresh stranded-commit recovery hold retains an old production-named name
     const nsDir = join(root, name);
     mkdirSync(join(nsDir, 'run-x'), { recursive: true });
     writeFileSync(join(nsDir, 'owner.json'), JSON.stringify({ incarnation: name.slice(7), pid: 999999 }));
+    age(join(nsDir, 'run-x'), 2 * HOUR);
     writeFileSync(join(nsDir, RECOVERY_HOLD), 'x');
     const opts = { root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false };
     assert.equal(reclaimOrphanNamespaces(opts).reclaimed.length, 0);
@@ -127,6 +129,7 @@ test('an ownerless namespace of a dead pid is reclaimed (with its read-only tree
     const name = `worker-4065057-${created.toString(36)}-abcdef012345`;
     const nsDir = join(root, name);
     readOnlyTree(join(nsDir, 'run-hLJwGc'));
+    age(join(nsDir, 'run-hLJwGc'), 2 * HOUR);
     age(nsDir, 2 * HOUR);
     const r = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, harnessAlive: () => false, ownerlessLiveness: (p) => (p.pid === 4065057 ? 'dead' : 'unknown') });
     assert.deepEqual(r.reclaimed.map((x) => x.name), [name]);
@@ -224,5 +227,32 @@ test('reclaim age gate uses the name-encoded creation time, not a refreshed mtim
     const res = reclaimOrphanNamespaces({ root, now, minAgeMs: HOUR, ownerlessLiveness: () => 'dead', harnessAlive: () => false });
     assert.ok(!res.retained.some((r) => /younger/.test(r.reason)), JSON.stringify(res));
     assert.equal(existsSync(ns), false);
+  } finally { cleanup(); }
+});
+
+test('an old worker exiting does not reclaim a fresh workspace: each workspace keeps its own reap-age window (--keep-runs)', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const created = Date.now() - 5 * HOUR;
+    const name = `worker-999999-${created.toString(36)}-abcdef012345`;
+    const nsDir = join(root, name);
+    mkdirSync(join(nsDir, 'run-old'), { recursive: true });
+    age(join(nsDir, 'run-old'), 3 * HOUR);
+    mkdirSync(join(nsDir, 'run-fresh')); // a workspace kept by --keep-runs moments ago
+    writeFileSync(join(nsDir, 'owner.json'), JSON.stringify({ incarnation: name.slice(7), pid: 999999 }));
+    age(nsDir, 5 * HOUR);
+    const opts = { root, minAgeMs: HOUR, liveness: () => 'dead', harnessAlive: () => false };
+    const r = reclaimOrphanNamespaces(opts);
+    assert.equal(r.reclaimed.length, 0);
+    assert.ok(r.retained.some((x) => /workspace younger/.test(x.reason)), JSON.stringify(r));
+    assert.equal(existsSync(join(nsDir, 'run-fresh')), true, 'fresh workspace survives');
+    // Ownerless path too.
+    rmSync(join(nsDir, 'owner.json'));
+    assert.equal(reclaimOrphanNamespaces({ ...opts, ownerlessLiveness: () => 'dead' }).reclaimed.length, 0);
+    assert.equal(existsSync(join(nsDir, 'run-fresh')), true);
+    // Once the fresh one ages past the window, the namespace goes.
+    age(join(nsDir, 'run-fresh'), 2 * HOUR);
+    assert.equal(reclaimOrphanNamespaces({ ...opts, ownerlessLiveness: () => 'dead' }).reclaimed.length, 1);
+    assert.equal(existsSync(nsDir), false);
   } finally { cleanup(); }
 });

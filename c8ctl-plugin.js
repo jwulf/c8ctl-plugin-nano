@@ -8301,6 +8301,22 @@ function reapOwnedNamespace(nsDir, { maxAgeMs = 0, liveRunDirs = new Set(), now 
 // RETAINED with a diagnostic. Legacy flat `run-*`/`res-*` (no `worker-` prefix)
 // are never considered. Injectable probes (`liveness`, `harnessAlive`, `now`)
 // make every branch deterministically testable.
+// Age (ms) of the youngest workspace/result dir directly under a namespace, by its
+// own mtime; bookkeeping entries are ignored. null when there is none. An unstat-able
+// entry counts as age 0 (fail closed: retain).
+export function youngestWorkspaceAgeMs(nsDir, now = Date.now()) {
+  let entries;
+  try { entries = readdirSync(nsDir); } catch { return 0; }
+  let youngest = null;
+  for (const e of entries) {
+    if (e === OWNER_RECORD || e === RECLAIM_LOCK || e === RECOVERY_HOLD || e === LIVE_MARKER_DIR) continue; // live markers: namespaceHasLiveHarness
+    let a;
+    try { a = Math.max(0, now - lstatSync(join(nsDir, e)).mtimeMs); } catch { a = 0; }
+    if (youngest === null || a < youngest) youngest = a;
+  }
+  return youngest;
+}
+
 function reclaimOrphanNamespaces({
   root = agentRunsRoot(),
   selfIncarnation = null,
@@ -8346,6 +8362,10 @@ function reclaimOrphanNamespaces({
       let hold = null;
       try { hold = lstatSync(join(nsDir, RECOVERY_HOLD)); } catch { /* no hold */ }
       if (hold && now - hold.mtimeMs < minAgeMs) { note(name, 'stranded-commit recovery hold still active', null); continue; }
+      // #482: each workspace keeps its OWN age-based window (--keep-runs inspection,
+      // --reap-age): an old worker exiting must not take a fresh workspace with it.
+      const young = youngestWorkspaceAgeMs(nsDir, now);
+      if (young !== null && young < minAgeMs) { note(name, 'holds a workspace younger than min reclaim age', null); continue; }
     }
     // Containment: the resolved namespace must sit directly under the resolved root.
     let nsReal;

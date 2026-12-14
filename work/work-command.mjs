@@ -58,6 +58,7 @@ import { reclaimOrphanNamespaces } from './orphan-namespaces.mjs';
 import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
+import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
 import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionProfile } from '../lib/worker-names.mjs';
 
 /**
@@ -2152,7 +2153,7 @@ export async function workAgent(req, flags, ctx) {
           // container sandbox sees it through the same /nano-agent mount).
           if (resultDir) {
             try {
-              const reg = await fences.register(job, join(resultDir, 'fence'));
+              const reg = await fences.register(job, (!isContainer && cwd && workspaceFencePath(cwd)) || join(resultDir, 'fence')); // #530
               fenceToken = reg.token;
               fenceEnv = reg.env;
             } catch { fenceEnv = null; }
@@ -2185,7 +2186,7 @@ export async function workAgent(req, flags, ctx) {
               if (jobTmpDir) ({ path: jobTmpPath, alias: jobTmpAlias } = boundJobTmpPath(jobTmpDir));
             }
             // #335: the result file must be writable under nano-coder's workspace sandbox.
-            if (resultFile && cwd) resultFile = prepareAgentResultFile({ cwd, resultDir, fallback: resultFile });
+            if (resultFile && cwd) resultFile = prepareAgentResultFile({ cwd, resultDir, fallback: resultFile }); if (fenceEnv && cwd) fenceEnv = withWorkspaceFenceCheck(fenceEnv, cwd); // #530: fence-check readable in the sandbox
             // #433: broker `gh` through the worker — the sandbox can't read the
             // host's gh credentials (and must not), so a credential-less shim on
             // PATH forwards each call over a per-job socket to a repo-scoped policy.

@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdtempSync, existsSync, readFileSync, writeFileSync, symlinkSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
-import { createFenceRegistry, runFenceCheck, writeFence, readFence, FENCE_READ_MAX, FENCE_CHECK_SCRIPT } from "./nano-fence.mjs";
+import { createFenceRegistry, runFenceCheck, writeFence, readFence, FENCE_READ_MAX, FENCE_CHECK_SCRIPT, installFenceCheckCopy } from "./nano-fence.mjs";
 import { createSupervisorDeps } from "./c8ctl-plugin.js";
 
 const BASIC = `Basic ${Buffer.from("u:p").toString("base64")}`;
@@ -380,4 +380,124 @@ test("#320 fence socket: extra requests on one connection are not handled", asyn
   assert.equal(calls, 1);
   assert.equal(out.trim().split("\n").length, 1);
   reg.close();
+});
+
+// Issue #530: the agent runs a COPY of fence-check in its run dir.
+test("#530: fence-check.mjs imports only Node built-ins (self-contained copy)", () => {
+  const src = readFileSync(FENCE_CHECK_SCRIPT, "utf8");
+  const specs = [...src.matchAll(/(?:import\s[^'"]*|import\s*\(\s*)['"]([^'"]+)['"]/g)].map((m) => m[1]);
+  assert.ok(specs.length > 0);
+  for (const s of specs) assert.match(s, /^node:/, `non-builtin import ${s}`);
+});
+
+async function runScript(path, env) {
+  const { spawn } = await import("node:child_process");
+  return new Promise((resolve) => {
+    const c = spawn(process.execPath, [path], { env, cwd: dirname(path) });
+    let err = "";
+    c.stderr.on("data", (d) => { err += d; });
+    c.on("close", (code) => resolve({ code, err }));
+  });
+}
+
+test("#530: NANO_FENCE_CHECK is a copy in the run dir that works with the plugin file gone", async () => {
+  const runDir = mkdtempSync(join(tmpdir(), "fence-530-"));
+  const fencePath = join(runDir, "fence");
+  let state = "held";
+  const fences = createFenceRegistry({ check: async () => ({ state, reason: "lease-lost: 409" }) });
+  try {
+    const { env } = await fences.register(job, fencePath);
+    assert.equal(env.NANO_FENCE_CHECK, join(runDir, "fence-check.mjs"));
+    assert.notEqual(env.NANO_FENCE_CHECK, FENCE_CHECK_SCRIPT);
+    // Simulate an unreadable/replaced plugin dir: the copy must not need it.
+    const isolated = mkdtempSync(join(tmpdir(), "fence-530-iso-"));
+    const copy = join(isolated, "fence-check.mjs");
+    writeFileSync(copy, readFileSync(env.NANO_FENCE_CHECK, "utf8"));
+    const held = await runScript(copy, env);
+    assert.equal(held.code, 0, held.err);
+    state = "lost";
+    const lost = await runScript(env.NANO_FENCE_CHECK, env);
+    assert.equal(lost.code, 1, lost.err);
+    assert.doesNotMatch(lost.err, /EACCES|MODULE_NOT_FOUND|ERR_MODULE/);
+  } finally {
+    fences.close();
+  }
+});
+
+test("#530: installFenceCheckCopy writes from the source captured at load, falls back when unwritable", () => {
+  const dir = mkdtempSync(join(tmpdir(), "fence-530-cp-"));
+  assert.equal(installFenceCheckCopy(dir, "// x\n"), join(dir, "fence-check.mjs"));
+  assert.equal(readFileSync(join(dir, "fence-check.mjs"), "utf8"), "// x\n");
+  assert.equal(installFenceCheckCopy(join(dir, "missing", "deeper"), "// x\n"), FENCE_CHECK_SCRIPT);
+  assert.equal(installFenceCheckCopy(null), FENCE_CHECK_SCRIPT);
+});
+
+test("#530: withWorkspaceFenceCheck puts the copy inside the workspace (.git for a clone, .nano-fence otherwise)", async () => {
+  const { withWorkspaceFenceCheck, fenceCheckDirFor } = await import("./nano-fence.mjs");
+  const clone = mkdtempSync(join(tmpdir(), "nano-fence-ws-"));
+  spawnSync("git", ["init", "-q", clone]);
+  const env = { NANO_FENCE: "/x/fence", NANO_FENCE_CHECK: "/plugin/fence-check.mjs" };
+  const out = withWorkspaceFenceCheck(env, clone, "// src\n");
+  assert.equal(out.NANO_FENCE_CHECK, join(clone, ".git", "nano-fence", "fence-check.mjs"));
+  assert.equal(env.NANO_FENCE_CHECK, "/plugin/fence-check.mjs", "input env not mutated");
+  assert.equal(readFileSync(out.NANO_FENCE_CHECK, "utf8"), "// src\n");
+  const plain = mkdtempSync(join(tmpdir(), "nano-fence-ws-"));
+  assert.equal(fenceCheckDirFor(plain), join(plain, ".nano-fence"));
+  assert.equal(withWorkspaceFenceCheck(env, plain, "// src\n").NANO_FENCE_CHECK, join(plain, ".nano-fence", "fence-check.mjs"));
+  // No cwd / unwritable cwd / no source → env unchanged (fallback stays usable).
+  assert.equal(withWorkspaceFenceCheck(env, null, "// src\n"), env);
+  assert.equal(withWorkspaceFenceCheck(env, join(plain, "missing-file-not-dir", "x"), null), env);
+  writeFileSync(join(plain, "f"), "");
+  assert.equal(withWorkspaceFenceCheck(env, join(plain, "f"), "// src\n"), env);
+});
+
+// #530: the check must run under the REAL harness sandbox, not plain Node. The
+// workspace copy is executed by a child of this test process, so when the suite
+// runs inside a nano-coder job (`--sandbox workspace`) the child inherits that
+// exact profile. Outside a job, NANO_SANDBOX_E2E=1 drives a real
+// `nano-coder --sandbox workspace -p` (needs a configured model).
+test("#530: the workspace fence-check copy runs under the nano-coder sandbox (no socket → 75, never EPERM)", async () => {
+  const { withWorkspaceFenceCheck } = await import("./nano-fence.mjs");
+  const clone = mkdtempSync(join(tmpdir(), "nano-fence-sb-"));
+  spawnSync("git", ["init", "-q", clone]);
+  const env = withWorkspaceFenceCheck({ NANO_FENCE: join(clone, "fence"), NANO_FENCE_CHECK: FENCE_CHECK_SCRIPT }, clone);
+  const childEnv = { ...process.env, NANO_FENCE: env.NANO_FENCE, NANO_FENCE_CHECK: env.NANO_FENCE_CHECK };
+  delete childEnv.NANO_FENCE_SOCKET; delete childEnv.NANO_FENCE_TOKEN;
+  const r = spawnSync(process.execPath, [env.NANO_FENCE_CHECK], { cwd: clone, env: childEnv, encoding: "utf8" });
+  assert.equal(r.status, 75, `stderr: ${r.stderr}`);
+  assert.doesNotMatch(String(r.stderr), /EPERM|Operation not permitted|Cannot find module/);
+});
+
+test("#530: e2e — fence-check readable from a real `nano-coder --sandbox workspace` run", { skip: process.env.NANO_SANDBOX_E2E !== "1" && "set NANO_SANDBOX_E2E=1 (needs nano-coder + a model)" }, async () => {
+  const { withWorkspaceFenceCheck } = await import("./nano-fence.mjs");
+  const clone = mkdtempSync(join(tmpdir(), "nano-fence-e2e-"));
+  spawnSync("git", ["init", "-q", clone]);
+  const env = withWorkspaceFenceCheck({ NANO_FENCE: join(clone, "fence"), NANO_FENCE_CHECK: FENCE_CHECK_SCRIPT }, clone);
+  const prompt = 'Run this exact shell command and nothing else: node "$NANO_FENCE_CHECK"; echo "FENCE_EXIT=$?". Then reply with its output verbatim.';
+  const childEnv = { ...process.env, NANO_FENCE: env.NANO_FENCE, NANO_FENCE_CHECK: env.NANO_FENCE_CHECK };
+  delete childEnv.NANO_FENCE_SOCKET; delete childEnv.NANO_FENCE_TOKEN;
+  const r = spawnSync("nano-coder", ["--sandbox", "workspace", "--yolo", "--no-session", "-p", prompt], { cwd: clone, env: childEnv, encoding: "utf8", timeout: 300_000 });
+  assert.match(`${r.stdout}${r.stderr}`, /nano-coder: sandbox workspace/);
+  assert.match(String(r.stdout), /FENCE_EXIT=75/);
+});
+
+test("#530: workspaceFencePath registers the host fence inside the workspace, and the workspace copy runs against it", async () => {
+  const { workspaceFencePath, withWorkspaceFenceCheck } = await import("./nano-fence.mjs");
+  const { mkdirSync } = await import("node:fs");
+  const clone = mkdtempSync(join(tmpdir(), "nf-ws-"));
+  mkdirSync(join(clone, ".git"));
+  assert.equal(workspaceFencePath(clone), join(clone, ".git", "nano-fence", "fence"));
+  const plain = mkdtempSync(join(tmpdir(), "nf-ws-"));
+  assert.equal(workspaceFencePath(plain), join(plain, ".nano-fence", "fence"));
+  assert.equal(workspaceFencePath(null), null);
+  // The real registration env: fence + script both inside the workspace.
+  const reg = createFenceRegistry({ check: async () => ({ state: "held" }) });
+  const r = await reg.register({ jobKey: "1" }, workspaceFencePath(clone));
+  try {
+    const env = withWorkspaceFenceCheck(r.env, clone);
+    assert.ok(env.NANO_FENCE.startsWith(clone) && env.NANO_FENCE_CHECK.startsWith(clone));
+    const { spawn } = await import("node:child_process");
+    const code = await new Promise((res) => spawn(process.execPath, [env.NANO_FENCE_CHECK], { env: { ...process.env, ...env } }).on("exit", res));
+    assert.equal(code, 0);
+  } finally { reg.close(); }
 });

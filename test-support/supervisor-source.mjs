@@ -9,7 +9,8 @@ export function supervisorSource() {
   const order = ['status.mjs', 'state.mjs', 'daemon.mjs', 'client.mjs', 'lifecycle.mjs', 'command.mjs', 'service.mjs', 'service-anchor.mjs'];
   const rest = readdirSync(new URL('supervisor/js/', root)).filter((f) => f.endsWith('.mjs') && !order.includes(f)).sort();
   const mods = [...order, ...rest];
-  return ['c8ctl-plugin.js', ...mods.map((f) => `supervisor/js/${f}`)]
+  // Split step 6 moved the workforce command (a daemon-starting path) to commands/.
+  return ['c8ctl-plugin.js', ...mods.map((f) => `supervisor/js/${f}`), 'commands/workforce.mjs']
     .map((f) => readFileSync(new URL(f, root), 'utf8'))
     .join('\n');
 }

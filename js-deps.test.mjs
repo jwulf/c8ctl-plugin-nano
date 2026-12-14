@@ -61,8 +61,8 @@ test('a failed install is fail-open and reported', async () => {
 
 test('Biome home and logs are per-run dirs created before the agent starts', async () => {
   const env = buildJobEnv(resolveBuildEnvConfig({}, { env: {} }), { buildDir: '/run/build', inheritedEnv: {} });
-  assert.equal(env.BIOME_HOME, '/run/build/biome');
-  assert.equal(env.BIOME_LOG_PATH, '/run/build/biome/logs');
+  assert.equal(env.BIOME_HOME, join('/run/build', 'biome'));
+  assert.equal(env.BIOME_LOG_PATH, join('/run/build', 'biome', 'logs'));
   const d = mkdtempSync(join(tmpdir(), 'jsdeps-b-'));
   await ensureJsDeps(d, { conf: { enabled: false }, env: { BIOME_HOME: join(d, 'b'), BIOME_LOG_PATH: join(d, 'b', 'logs') } });
   assert.ok(existsSync(join(d, 'b', 'logs')));

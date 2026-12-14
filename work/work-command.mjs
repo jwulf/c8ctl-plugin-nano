@@ -2089,6 +2089,10 @@ export async function workAgent(req, flags, ctx) {
         // #515: a killed JS deps installer whose exit was not confirmed may still be writing
         // into the workspace: no harness, and keep the workspace + job marker for the reaper.
         let jsDepsInstallerAlive = false;
+        // Releases that must wait for that installer's confirmed exit (shared-cache live
+        // marker, job marker, liveRunDirs): run from the installer's onExit (#515 review).
+        let jsDepsInstallerExited = false; const jsDepsDeferred = [];
+        const afterJsDepsInstaller = (fn) => { if (!jsDepsInstallerAlive || jsDepsInstallerExited) return fn(); jsDepsDeferred.push(fn); return undefined; };
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
         let lastPrCreateAttempt = null; // #477
         let ghBroker = null; // #433: per-job gh broker (shim on PATH, real gh in the worker)
@@ -2308,7 +2312,7 @@ export async function workAgent(req, flags, ctx) {
           // #205: in-flight marker BEFORE the JS deps installer (#507) and the harness; orphan
           // reclamation probes the recorded PIDs (none yet ⇒ conservative retention).
           writeJobMarker(workerNsDir, { jobKey: job.jobKey, workerPid: process.pid, incarnation: workerIncarnation });
-          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) jsDepsInstallerAlive = (await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; })).some((r) => r?.unconfirmed);
+          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) jsDepsInstallerAlive = (await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); if (jsDepsInstallerAlive) { jsDepsInstallerExited = true; for (const fn of jsDepsDeferred.splice(0)) { Promise.resolve().then(fn).catch(() => { /* best effort */ }); } } }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; })).some((r) => r?.unconfirmed);
           if (jsDepsInstallerAlive) throw new Error('JS deps installer did not exit after SIGKILL; not starting the harness (workspace preserved)'); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
           // force-stop may have won the race. Stop BEFORE the job marker and the
@@ -2903,8 +2907,9 @@ export async function workAgent(req, flags, ctx) {
             try { await checkpointing.close(closeOpts); } catch { /* best effort */ }
           }
           // #413: stop this job's sccache server (its UDS lives in the TMPDIR, so
-          // BEFORE the TMPDIR goes) and drop the class-1 build dir.
-          await releaseJobBuildEnv();
+          // BEFORE the TMPDIR goes) and drop the class-1 build dir. A still-live JS deps
+          // installer keeps its shared-cache live marker until its exit (#515 review).
+          await afterJsDepsInstaller(releaseJobBuildEnv);
           if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
           // #336: always release the per-job TMPDIR — aborted returns and exceptions
           // skip the success-path cleanup, and --keep-runs retains the workspace.
@@ -2915,7 +2920,7 @@ export async function workAgent(req, flags, ctx) {
           // #205: clear the in-flight job marker now the harness has stopped — the
           // owning lifecycle's finally is the authoritative "job finished" signal,
           // so this namespace no longer holds a surviving harness for this job.
-          if (!jsDepsInstallerAlive) removeJobMarker(workerNsDir, job.jobKey);
+          afterJsDepsInstaller(() => removeJobMarker(workerNsDir, job.jobKey));
           // Preserve the workspace when a push FAILED even under the default
           // --keep-runs=false (issue #231): a rejected push strands the new commits
           // in this throwaway clone's object database, so `strandedCommits` is only a
@@ -2954,7 +2959,7 @@ export async function workAgent(req, flags, ctx) {
               : 'push failed';
             logger.error(`[${jobType}] job ${job.jobKey} (${corr}): preserving workspace '${runDir}' (${reason}) so the stranded commit(s) remain recoverable — copy them out before the reaper ages it away`);
           }
-          if (runDir) liveRunDirs.delete(runDir);
+          if (runDir) { const rd = runDir; afterJsDepsInstaller(() => liveRunDirs.delete(rd)); }
           // Emit the relay session's `phase:close` lifecycle event and drain its
           // outbound buffer before the job settles (so the live-terminal tail is
           // flushed, nanobpm/nano-workforce#710), then detach its inbound-frame
@@ -2996,7 +3001,7 @@ export async function workAgent(req, flags, ctx) {
         if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); }
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
         if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); }
-        await releaseJobBuildEnv();
+        await afterJsDepsInstaller(releaseJobBuildEnv);
         const resultVars = sanitizeResultVars(rawResult);
 
         const resultEnvelope = buildResultEnvelope(result, { sandbox, image, git: gitResult, result: rawResult, promptResourceKey });

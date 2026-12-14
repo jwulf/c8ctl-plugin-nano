@@ -391,7 +391,9 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     } else {
       logger?.warn?.(`${prefix} JS deps (${rel}): ${cmd} ${args.join(' ')} failed after ${ms}ms (${r.error}); the agent starts without node_modules`);
     }
-    out.push({ dir: rel, manager: need.manager, source: 'install', ok: !!r.ok, ms, ...(r.ok ? {} : { error: r.error }) });
+    out.push({ dir: rel, manager: need.manager, source: 'install', ok: !!r.ok, ms, ...(r.ok ? {} : { error: r.error }), ...(r.unconfirmed ? { unconfirmed: true } : {}) });
+    // #515: an installer that may still be alive blocks every further spawn.
+    if (r.unconfirmed) break;
   }
   return out;
 }

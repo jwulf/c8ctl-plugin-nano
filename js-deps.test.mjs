@@ -289,7 +289,7 @@ test('ensureJsDeps waits for a killed installer to exit before returning on abor
   const ac = new AbortController();
   let exited = false;
   const spawnFn = () => {
-    const c = new EventEmitter(); c.pid = 2147480; c.exitCode = null; c.signalCode = null; c.stderr = new EventEmitter();
+    const c = new EventEmitter(); c.pid = 2 ** 31 + 7; /* out of pid range: process.kill(-pid) can never hit a real group */ c.exitCode = null; c.signalCode = null; c.stderr = new EventEmitter();
     c.kill = () => { setTimeout(() => { exited = true; c.signalCode = 'SIGKILL'; c.emit('exit', null, 'SIGKILL'); c.emit('close', null); }, 40); };
     setImmediate(() => ac.abort());
     return c;
@@ -305,4 +305,21 @@ test('installsOutsideNodeModules disables caching for stores outside node_module
   assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG, '.npmrc': 'modules-dir = deps\n' })), true);
   assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG, 'pnpm-workspace.yaml': 'virtualStoreDir: .pnpm\n' })), true);
   assert.equal(installsOutsideNodeModules(ws({ 'package.json': PKG, '.yarnrc': '--modules-folder deps\n' })), true);
+});
+
+test('ensureJsDeps reports an unconfirmed installer exit and spawns nothing more (#515)', async () => {
+  const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK, 'sub/package.json': PKG, 'sub/package-lock.json': LOCK });
+  const ac = new AbortController();
+  let spawns = 0;
+  const spawnFn = () => {
+    spawns++;
+    const c = new EventEmitter(); c.pid = 2 ** 31 + 9; c.exitCode = null; c.signalCode = null; c.stderr = new EventEmitter();
+    c.kill = () => {};
+    setImmediate(() => ac.abort());
+    return c;
+  };
+  const conf = resolveJsDepsConfig({ dirs: ['sub'] }, { env: {} });
+  const rows = await ensureJsDeps(a, { platform: INSTALL_PLATFORM, conf, cacheRoot: null, spawnFn, signal: ac.signal });
+  assert.equal(spawns, 1);
+  assert.equal(rows.at(-1).unconfirmed, true);
 });

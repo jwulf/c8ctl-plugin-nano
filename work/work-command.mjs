@@ -2086,6 +2086,9 @@ export async function workAgent(req, flags, ctx) {
         let jobBuildEnv = {}, jobToolchainEnv = {}, jobToolchainLockedEnv = {};
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
+        // #515: a killed JS deps installer whose exit was not confirmed may still be writing
+        // into the workspace: no harness, and keep the workspace + job marker for the reaper.
+        let jsDepsInstallerAlive = false;
         let jobC8ctlEnv = {}; // #431: private C8CTL_DATA_DIR for the harness tree
         let lastPrCreateAttempt = null; // #477
         let ghBroker = null; // #433: per-job gh broker (shim on PATH, real gh in the worker)
@@ -2305,7 +2308,8 @@ export async function workAgent(req, flags, ctx) {
           // #205: in-flight marker BEFORE the JS deps installer (#507) and the harness; orphan
           // reclamation probes the recorded PIDs (none yet ⇒ conservative retention).
           writeJobMarker(workerNsDir, { jobKey: job.jobKey, workerPid: process.pid, incarnation: workerIncarnation });
-          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`)); // #507
+          if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) jsDepsInstallerAlive = (await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; })).some((r) => r?.unconfirmed);
+          if (jsDepsInstallerAlive) throw new Error('JS deps installer did not exit after SIGKILL; not starting the harness (workspace preserved)'); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
           // force-stop may have won the race. Stop BEFORE the job marker and the
           // harness spawn (executors spawn before observing an already-aborted
@@ -2911,7 +2915,7 @@ export async function workAgent(req, flags, ctx) {
           // #205: clear the in-flight job marker now the harness has stopped — the
           // owning lifecycle's finally is the authoritative "job finished" signal,
           // so this namespace no longer holds a surviving harness for this job.
-          removeJobMarker(workerNsDir, job.jobKey);
+          if (!jsDepsInstallerAlive) removeJobMarker(workerNsDir, job.jobKey);
           // Preserve the workspace when a push FAILED even under the default
           // --keep-runs=false (issue #231): a rejected push strands the new commits
           // in this throwaway clone's object database, so `strandedCommits` is only a
@@ -2923,7 +2927,7 @@ export async function workAgent(req, flags, ctx) {
           // diagnostics to the AgentInstance / relay timelines even with concurrent
           // jobs — jobKey alone is not enough, so carry the process + element keys.
           const corr = `instance ${job.processInstanceKey ?? '-'}/elem ${job.elementInstanceKey ?? '-'}`;
-          if (runDir && !keepRuns && !preserveForRecovery) { removeRunTree(runDir, { root: runDir }); }
+          if (runDir && !keepRuns && !preserveForRecovery && !jsDepsInstallerAlive) { removeRunTree(runDir, { root: runDir }); }
           else if (runDir && preserveForRecovery) {
             // Refresh the run dir's mtime so the age-gated reaper grants it a FULL
             // recovery window from NOW. The reaper deletes `run-*`/`res-*` dirs whose

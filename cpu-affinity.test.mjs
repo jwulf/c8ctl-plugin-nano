@@ -103,7 +103,7 @@ test('setter runs taskset only for new/changed pids, bounded, async', async () =
   let tree = [1, 2, 3];
   const ran = [];
   let inflight = 0; let peak = 0;
-  const set = makeSetAffinity({ tree: () => tree, startTime: () => '1', concurrency: 2, run: async (p, l) => {
+  const set = makeSetAffinity({ tree: () => tree, startTime: () => '1', actual: () => null, concurrency: 2, run: async (p, l) => {
     inflight += 1; peak = Math.max(peak, inflight); await new Promise((r) => setTimeout(r, 5)); inflight -= 1; ran.push([p, l]); return true; } });
   assert.equal(await set(1, '0-3'), true);
   assert.equal(ran.length, 3);
@@ -185,7 +185,7 @@ t3('containerCpusetArgs skips rootless runtimes without a delegated cpuset contr
 t3('resume() resets the real setter cache so rollback re-applies the original mask (#511)', async () => {
   const { makeSetAffinity: mk } = await import('./lib/cpu-affinity.mjs');
   const runs = [];
-  const setAffinity = mk({ tree: (p) => [p], startTime: () => '1', run: async (p, l) => { runs.push(`${p}:${l}`); return true; } });
+  const setAffinity = mk({ tree: (p) => [p], startTime: () => '1', actual: () => null, run: async (p, l) => { runs.push(`${p}:${l}`); return true; } });
   const ws = [{ id: 'a', pid: 11 }, { id: 'b', pid: 12 }];
   const bal = mkBal({ workers: () => ws, enabled: true, cpuIds: () => [0, 1, 2, 3], settings: () => ({}), setAffinity, intervalMs: 0 });
   await bal.rebalance();
@@ -205,7 +205,7 @@ t3('container jobs check the effective container env for rootless docker (#511)'
 test('setter does not reuse a cached mask for a reused pid (new start time) (#511)', async () => {
   const ran = [];
   let st = '100';
-  const set = makeSetAffinity({ tree: (p) => [p], startTime: () => st, run: async (p, l) => { ran.push([p, l]); return true; } });
+  const set = makeSetAffinity({ tree: (p) => [p], startTime: () => st, actual: () => null, run: async (p, l) => { ran.push([p, l]); return true; } });
   await set(7, '0-3');
   await set(7, '0-3');
   assert.equal(ran.length, 1);
@@ -263,4 +263,23 @@ test('supervisor install keeps CPU-control settings in the unit and plist', () =
     assert.ok(unit.includes(`Environment=${k}=${src[k]}`), k);
     assert.ok(plist.includes(`<key>${k}</key>`) && plist.includes(`<string>${src[k]}</string>`), k);
   }
+});
+
+test('setter re-pins a cached pid whose live mask drifted (stale launcher mask) (#511 review)', async () => {
+  const ran = [];
+  let live = '0-3';
+  const set = makeSetAffinity({ tree: (p) => [p], startTime: () => '1', actual: () => live, run: async (p, l) => { ran.push([p, l]); live = l; return true; } });
+  await set(9, '0-1');
+  assert.equal(ran.length, 1);
+  await set(9, '0-1');
+  assert.equal(ran.length, 1, 'matching live mask: cache skip');
+  live = '0-3'; // launcher applied its stale captured mask after the balancer
+  await set(9, '0-1');
+  assert.equal(ran.length, 2, 'drifted mask is repaired despite the cache');
+});
+
+test('procCpuList reads and normalizes Cpus_allowed_list', async () => {
+  const { procCpuList } = await import('./lib/cpu-affinity.mjs');
+  assert.equal(procCpuList(1, { readFile: () => 'Name:\tx\nCpus_allowed_list:\t0,1,2,3\n' }), '0-3');
+  assert.equal(procCpuList(1, { readFile: () => { throw new Error('x'); } }), null);
 });

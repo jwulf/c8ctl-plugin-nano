@@ -399,7 +399,7 @@ test('#222 provisionRepo bails when the abort wins DURING the branch checkout â€
 test("#294 a post-await 'secrets' abort gate guards the resolveJobSecrets settlement", async () => {
   const { readFileSync } = await import('node:fs');
   const { fileURLToPath } = await import('node:url');
-  const src = readFileSync(fileURLToPath(new URL('./c8ctl-plugin.js', import.meta.url)), 'utf8');
+  const src = readFileSync(fileURLToPath(new URL('./work/work-command.mjs', import.meta.url)), 'utf8');
 
   const awaitIdx = src.indexOf('await resolveJobSecrets(jobSecretResolver, envelope)');
   assert.ok(awaitIdx !== -1, 'the awaited resolveJobSecrets call is present');

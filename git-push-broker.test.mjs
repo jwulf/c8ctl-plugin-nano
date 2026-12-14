@@ -813,3 +813,18 @@ test('#523: abbreviated --delete, matching/wildcard refspecs and configured dest
   assert.equal(evaluatePushPolicy(['push', '--force-with-lease'], scope, { ...c, implicitDests: ['feat/x'] }).allow, true);
   assert.equal(evaluatePushPolicy(['push', 'origin', 'refs/heads/*:refs/heads/*'], scope, c).allow, true);
 });
+
+test('#523: a configured "+" push refspec forces without a flag, and config is read for the destination remote', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x', remoteRepos: { origin: 'owner/repo', fork: 'owner/repo' }, pushRemote: 'origin' };
+  for (const [argv, extra] of [
+    [['push'], { configuredPush: ['+refs/heads/feat/x:refs/heads/main'] }],
+    [['push'], { configuredPush: ['+refs/heads/*:refs/heads/*'] }],
+    [['push', 'origin'], { configuredPushByRemote: { origin: ['+feat/x:main'], fork: [] } }],
+    [['push', '--force', 'fork'], { configuredPushByRemote: { origin: [], fork: ['feat/x:main'] } }],
+    [['push', '--force', '--repo=fork'], { configuredPushByRemote: { origin: [], fork: ['feat/x:main'] } }],
+    [['push', '--force', 'fork'], { configuredPush: [] }],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, { ...c, ...extra }).allow, false, `${argv.join(' ')} ${JSON.stringify(extra)}`);
+  assert.equal(evaluatePushPolicy(['push'], scope, { ...c, configuredPush: ['refs/heads/feat/x:refs/heads/main'] }).allow, true);
+  assert.equal(evaluatePushPolicy(['push', '--force', 'fork'], scope, { ...c, configuredPushByRemote: { origin: ['feat/x:main'], fork: [] } }).allow, true);
+  assert.equal(evaluatePushPolicy(['push'], scope, { ...c, configuredPush: ['+refs/heads/feat/x:refs/heads/feat/x'] }).allow, true);
+});

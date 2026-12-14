@@ -1039,7 +1039,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const pushRemote = ctxCwd ? await gitPushRemoteOf(ctxCwd, pctx.cwdBranch) : null;
       if (closing) return finish(1, 'git (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'git (nano broker): the caller disconnected');
-      const implicit = ctxCwd ? await gitImplicitPushDests(ctxCwd, pctx.cwdBranch, pushRemote) : { configuredPush: [], implicitDests: [] };
+      const implicit = ctxCwd ? await gitImplicitPushDests(ctxCwd, pctx.cwdBranch, pushRemote, gitOut, Object.keys(remoteRepos)) : { configuredPush: [], implicitDests: [], configuredPushByRemote: {} };
       const decision = evaluatePushPolicy(argv, scope, { cwd: ctxCwd, cwdBranch: pctx.cwdBranch, remoteRepos, pushRemote, ...implicit });
       if (!decision.allow) {
         const reason = redactText(decision.reason, secretVals);
@@ -1532,10 +1532,19 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     const forcedOpaque = (allForced && pos.some(opaque)) || pos.some((r) => r.startsWith('+') && opaque(r));
     // A refspec-less push goes where git's config sends it (remote.<r>.push, the upstream or
     // `%(push)` of the branch): check those too, and fail closed on wildcards/matching there.
-    const cfgPush = Array.isArray(ctx.configuredPush) ? ctx.configuredPush : [];
-    const implicit = !pos.length && anyForced ? [...cfgPush.map((r) => plusDest(`+${r.replace(/^\+/, '')}`)), ...(Array.isArray(ctx.implicitDests) ? ctx.implicitDests : [])] : [];
-    const implicitOpaque = !pos.length && allForced && cfgPush.some(opaque);
-    const forcedHeads = [...(allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest)), ...deletedHeads, ...(allForced ? implicit : [])];
+    // The config is read for the DESTINATION remote (positional / --repo / pushRemote); when the
+    // broker could not read it for that remote, fail closed on any forced refspec-less push.
+    const byRemote = ctx.configuredPushByRemote && typeof ctx.configuredPushByRemote === 'object' ? ctx.configuredPushByRemote : null;
+    const cfgKnown = byRemote ? Object.prototype.hasOwnProperty.call(byRemote, remote) : (remote === (ctx.pushRemote ?? 'origin'));
+    const rawCfg = byRemote ? byRemote[remote] : ctx.configuredPush;
+    const cfgPush = Array.isArray(rawCfg) ? rawCfg : [];
+    // A configured refspec with a leading '+' forces even without a force flag.
+    const forcedCfg = allForced ? cfgPush : cfgPush.filter((r) => r.startsWith('+'));
+    const sameRemote = remote === (ctx.pushRemote ?? 'origin');
+    const upstreamDests = allForced && sameRemote && Array.isArray(ctx.implicitDests) ? ctx.implicitDests : [];
+    const implicit = !pos.length ? [...forcedCfg.map((r) => plusDest(`+${r.replace(/^\+/, '')}`)), ...upstreamDests] : [];
+    const implicitOpaque = !pos.length && ((allForced && !cfgKnown) || forcedCfg.some(opaque));
+    const forcedHeads = [...(allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest)), ...deletedHeads, ...implicit];
     const hit = ((allForced && wholesale) || forcedOpaque || implicitOpaque) ? [...protectedSet] : forcedHeads.filter((h) => protectedSet.has(h));
     if (hit.length) return deny(`forced update or deletion of protected branch '${hit[0]}' is not allowed; force-push only the job's own work branch`);
   }
@@ -1640,15 +1649,19 @@ export async function gitPushRemoteOf(cwd, branch, _gitOut = gitOut) {
  * Where a refspec-less `git push` may send the current branch (issue #523 protected-branch guard):
  * `remote.<r>.push` refspecs, plus the branch's upstream merge ref and `%(push)` ref (as branch names).
  */
-export async function gitImplicitPushDests(cwd, branch, remote, _gitOut = gitOut) {
+export async function gitImplicitPushDests(cwd, branch, remote, _gitOut = gitOut, remotes = []) {
   const lines = async (args) => String(await _gitOut(cwd, args)).split('\n').map((x) => x.trim()).filter(Boolean);
   const configuredPush = remote ? await lines(['config', '--get-all', `remote.${remote}.push`]) : [];
+  // Every configured remote's push refspecs, so the policy checks the remote the push targets.
+  const configuredPushByRemote = {};
+  if (remote) configuredPushByRemote[remote] = configuredPush;
+  for (const r of remotes) if (!Object.prototype.hasOwnProperty.call(configuredPushByRemote, r)) configuredPushByRemote[r] = await lines(['config', '--get-all', `remote.${r}.push`]);
   const implicitDests = [];
   if (branch) {
     for (const m of await lines(['config', '--get', `branch.${branch}.merge`])) implicitDests.push(m.replace(/^refs\/heads\//, ''));
     for (const p of await lines(['for-each-ref', '--format=%(push)', `refs/heads/${branch}`])) implicitDests.push(remote && p.startsWith(`refs/remotes/${remote}/`) ? p.slice(`refs/remotes/${remote}/`.length) : p.replace(/^refs\/heads\//, ''));
   }
-  return { configuredPush, implicitDests };
+  return { configuredPush, implicitDests, configuredPushByRemote };
 }
 
 /** The raw (pre-rewrite) url + pushurl values configured for remote `name`. */

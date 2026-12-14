@@ -9,7 +9,7 @@
 // sees: `<workspace>/.git/nano-result/result.json` for a clone (inside the
 // workspace, outside the worktree, like the #336 TMPDIR), `<cwd>/.nano-result/`
 // for a repo-less run dir. Without a cwd it stays in the result dir.
-import { copyFileSync, statSync, mkdirSync } from 'node:fs';
+import { closeSync, constants as fsc, fstatSync, mkdirSync, openSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const AGENT_RESULT_BASENAME = 'result.json';
@@ -41,10 +41,50 @@ export function parseHarnessSandboxMode(text) {
   return m ? { mode: m[1], source: m[2] || null } : null;
 }
 
+// Buffers stderr chunks into complete lines (bounded) and reports the first
+// sandbox line once. A chunk boundary mid-line can never yield a truncated mode.
+const MAX_PENDING_LINE = 4096;
+export function createSandboxLineScanner() {
+  let pending = '';
+  let done = false;
+  return {
+    push(text) {
+      if (done || typeof text !== 'string') return null;
+      pending += text;
+      const nl = pending.lastIndexOf('\n');
+      if (nl === -1) { if (pending.length > MAX_PENDING_LINE) pending = ''; return null; }
+      const complete = pending.slice(0, nl + 1);
+      pending = pending.slice(nl + 1);
+      if (pending.length > MAX_PENDING_LINE) pending = '';
+      const sb = parseHarnessSandboxMode(complete);
+      if (sb) done = true;
+      return sb;
+    },
+  };
+}
+
+export const MAX_AGENT_RESULT_BYTES = 1_048_576;
+
 // Copies a result file held outside `resultDir` (in the workspace) into it, so it
-// survives the workspace being reaped. Returns the path to read from.
+// survives the workspace being reaped. Returns the path to read from, or null
+// when the source is unsafe (a symlink, not a regular file, or over the cap):
+// the file is agent-controlled, so it is opened with O_NOFOLLOW and validated
+// on the open descriptor before any byte is copied.
 export function collectAgentResultFile(file, resultDir) {
   const dest = join(resultDir, AGENT_RESULT_BASENAME);
   if (!file || file === dest) return file;
-  try { copyFileSync(file, dest); return dest; } catch { return file; }
+  let fd;
+  try {
+    fd = openSync(file, fsc.O_RDONLY | (fsc.O_NOFOLLOW || 0) | (fsc.O_NONBLOCK || 0));
+  } catch (e) { return e && e.code === 'ENOENT' ? file : null; }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_AGENT_RESULT_BYTES) return null;
+    const buf = Buffer.alloc(MAX_AGENT_RESULT_BYTES + 1);
+    let n = 0;
+    for (let r; n < buf.length && (r = readSync(fd, buf, n, buf.length - n, null)) > 0;) n += r;
+    if (n > MAX_AGENT_RESULT_BYTES) return null;
+    writeFileSync(dest, buf.subarray(0, n), { mode: 0o600 });
+    return dest;
+  } catch { return null; } finally { try { closeSync(fd); } catch { /* ignore */ } }
 }

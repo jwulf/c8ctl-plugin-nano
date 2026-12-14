@@ -127,7 +127,7 @@ import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updat
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from './lib/provider-timeout.mjs';
 export { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning };
-import { collectAgentResultFile, parseHarnessSandboxMode, prepareAgentResultFile } from './work/agent-result-path.mjs';
+import { collectAgentResultFile, createSandboxLineScanner, parseHarnessSandboxMode, prepareAgentResultFile } from './work/agent-result-path.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 import { startCluster, stopCluster } from './commands/cluster.mjs';
 import { statusCluster } from './commands/status.mjs';
@@ -8821,7 +8821,7 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
     let humanBytes = 0;
     let humanTruncated = false;
     const stderrChunks = [];
-    let sandboxLogged = false;
+    const sandboxScan = createSandboxLineScanner();
     let stderrBytes = 0;
     let stderrTruncated = false;
     let settled = false;
@@ -9327,7 +9327,7 @@ function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, i
       // relayed human stream.
       const text = buf.toString('utf8');
       // #335: log the sandbox mode the harness reports (once).
-      if (!sandboxLogged) { const sb = parseHarnessSandboxMode(text); if (sb) { sandboxLogged = true; try { getLogger().info(`[acp] harness sandbox: ${sb.mode}${sb.source ? ` (${sb.source})` : ''}`); } catch { /* best effort */ } } }
+      { const sb = sandboxScan.push(text); if (sb) { try { getLogger().info(`[acp] harness sandbox: ${sb.mode}${sb.source ? ` (${sb.source})` : ''}`); } catch { /* best effort */ } } }
       if (teeSink) teeErr(text, false);
       if (relayTap && typeof relayTap.onData === 'function') {
         try { relayTap.onData(text); } catch { /* relay best-effort */ }

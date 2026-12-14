@@ -62,3 +62,47 @@ test('a workspace-sandboxed agent can write $AGENT_RESULT_FILE but not the res d
     assert.equal(readFileSync(collectAgentResultFile(f, res), 'utf8'), '{"status":"opened"}');
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
+
+test('collectAgentResultFile hardening (review)', async (t) => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { collectAgentResultFile: collect, MAX_AGENT_RESULT_BYTES } = await import('./agent-result-path.mjs');
+  const mk = () => fs.mkdtempSync(path.join(os.tmpdir(), 'arp-'));
+  await t.test('refuses a symlinked result file and copies nothing', () => {
+    const ws = mk(); const res = mk();
+    fs.writeFileSync(path.join(ws, 'secret.json'), '{"token":"x"}');
+    fs.symlinkSync(path.join(ws, 'secret.json'), path.join(ws, 'result.json'));
+    assert.equal(collect(path.join(ws, 'result.json'), res), null);
+    assert.equal(fs.existsSync(path.join(res, 'result.json')), false);
+  });
+  await t.test('refuses an oversized result file', () => {
+    const ws = mk(); const res = mk();
+    fs.writeFileSync(path.join(ws, 'result.json'), Buffer.alloc(MAX_AGENT_RESULT_BYTES + 1, 32));
+    assert.equal(collect(path.join(ws, 'result.json'), res), null);
+  });
+  await t.test('refuses a directory', () => {
+    const ws = mk(); const res = mk();
+    fs.mkdirSync(path.join(ws, 'result.json'));
+    assert.equal(collect(path.join(ws, 'result.json'), res), null);
+  });
+  await t.test('copies a regular file', () => {
+    const ws = mk(); const res = mk();
+    fs.writeFileSync(path.join(ws, 'result.json'), '{"status":"ok"}');
+    assert.equal(collect(path.join(ws, 'result.json'), res), path.join(res, 'result.json'));
+    assert.equal(fs.readFileSync(path.join(res, 'result.json'), 'utf8'), '{"status":"ok"}');
+  });
+});
+
+test('createSandboxLineScanner (review)', async (t) => {
+  const { createSandboxLineScanner } = await import('./agent-result-path.mjs');
+  await t.test('does not match a line split across chunks until it completes', () => {
+    const s = createSandboxLineScanner();
+    assert.equal(s.push('nano-coder: sandbox work'), null);
+    assert.deepEqual(s.push('space (headless default)\n'), { mode: 'workspace', source: 'headless default' });
+    assert.equal(s.push('nano-coder: sandbox off\n'), null);
+  });
+  await t.test('ignores an unterminated tail', () => {
+    assert.equal(createSandboxLineScanner().push('nano-coder: sandbox work'), null);
+  });
+});

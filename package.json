@@ -21,6 +21,7 @@
   ],
   "files": [
     "c8ctl-plugin.js",
+    "commands",
     "agent-instance.mjs",
     "c8ctl-isolation.mjs",
     "secret-preflight.mjs",

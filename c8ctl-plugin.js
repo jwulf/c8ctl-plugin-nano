@@ -74,7 +74,7 @@ import { redactAgenticUrl, buildAgenticUrl } from './work-channel.mjs';
 import { createHostRelaySession, roleTerminalMode } from './work-relay.mjs';
 import { resolveBufferCapacity } from './work-buffer.mjs';
 import { createLogRing, resolveLogMaxBytes } from './supervisor-log-ring.mjs';
-import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs'; import { createCpuAffinityBalancer, containerCpusetArgs } from './lib/cpu-affinity.mjs';
+import { installDaemonStdioDetach, WORKER_LOG_FILE_ENV } from './worker-stdio.mjs'; import { createCpuAffinityBalancer, containerCpusetArgs, pinnedSpawnCommand, CPU_CONTROL_ENV_KEYS } from './lib/cpu-affinity.mjs';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor, mapSettledBounded, DEFAULT_XML_FETCH_CONCURRENCY } from './xml-cache.mjs';
 import { buildRecoveredPrContent, agentSucceeded, parsePrCreateAttempt, attemptTargetsJob, githubRepoOfUrl } from './recovered-pr.mjs';
 // Canonical ACP → transcript wire bridge (nanobpm/nano-ide#534), consumed through
@@ -18337,13 +18337,13 @@ async function runSupervisorDaemon() {
     // directly at the upgrade retarget (or on EPIPE) instead of dying.
     if (ringed) childEnv[WORKER_LOG_FILE_ENV] = w.logFile; else delete childEnv[WORKER_LOG_FILE_ENV];
     // #340 review: a child spawned while an older child of this worker is still
-    // draining (surge, or a replacement restart during the drain) gets a distinct
-    // agentic incarnation so the old child's teardown can't deregister it.
+    // draining (surge/replacement restart) gets a distinct incarnation so the old child's teardown can't deregister it.
     delete childEnv.NANO_WORKER_INCARNATION;
     if (Array.isArray(w.retiring) && w.retiring.length > 0) {
       childEnv.NANO_WORKER_INCARNATION = `r${Date.now().toString(36)}${(++surgeIncarnationSeq).toString(36)}`;
     }
-    const child = spawn(exec, [entry, 'nano', 'work', w.profile, '--name', w.id, ...w.args], {
+    const launch = pinnedSpawnCommand(exec, [entry, 'nano', 'work', w.profile, '--name', w.id, ...w.args], cpuBalancer.initialCpus(w.id)); // #511 start pinned
+    const child = spawn(launch.command, launch.args, {
       env: childEnv,
       stdio: ['ignore', ringed ? 'pipe' : fd, ringed ? 'pipe' : fd],
     });
@@ -21585,7 +21585,7 @@ const SUPERVISOR_SERVICE_PREFLIGHT_KEYS = ['NANO_SECRET_PREFLIGHT', 'NANO_SECRET
 const keepServiceEnvEntry = ([k, v]) => v != null && (v !== '' || k === 'NANO_SECRET_PREFLIGHT_REQUIRE');
 function supervisorServiceEnv(env = process.env) {
   const out = {};
-  for (const k of SUPERVISOR_SERVICE_ENV_KEYS) {
+  for (const k of [...SUPERVISOR_SERVICE_ENV_KEYS, ...CPU_CONTROL_ENV_KEYS]) { // #511: keep CPU-control settings
     if (env[k] != null && env[k] !== '') out[k] = String(env[k]);
   }
   // #467: non-secret preflight controls. REQUIRE keeps an explicitly EMPTY value

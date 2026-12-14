@@ -216,3 +216,38 @@ test('setter does not reuse a cached mask for a reused pid (new start time) (#51
   await set(7, '0-3'); await set(7, '0-3');
   assert.equal(ran.length, 4);
 });
+
+// #511 review: a new worker must start with its final mask, and installed services keep CPU settings.
+import { pinnedSpawnCommand, CPU_CONTROL_ENV_KEYS, createCpuAffinityBalancer as mkBal2 } from './lib/cpu-affinity.mjs';
+import { supervisorServiceEnv, buildSystemdUserUnit, buildLaunchAgentPlist } from './c8ctl-plugin.js';
+
+test('initialCpus: a worker about to spawn gets its share of the split including itself', () => {
+  const ws = [{ id: 'a', pid: 100 }];
+  const b = mkBal2({ workers: () => ws, enabled: true, intervalMs: 0, cpuIds: () => [0, 1, 2, 3, 4, 5, 6, 7], settings: () => ({ reserve: 0, overrides: {} }), setAffinity: async () => true });
+  assert.equal(b.initialCpus('b'), '4-7');
+  ws.push({ id: 'b', pid: null }); // registered but not yet spawned
+  assert.equal(b.initialCpus('b'), '4-7');
+  const off = mkBal2({ workers: () => ws, enabled: false, cpuIds: () => [0, 1, 2, 3] });
+  assert.equal(off.initialCpus('b'), null);
+  const ov = mkBal2({ workers: () => ws, enabled: true, intervalMs: 0, cpuIds: () => [0, 1, 2, 3], settings: () => ({ reserve: 0, overrides: { b: '2' } }), setAffinity: async () => true });
+  assert.equal(ov.initialCpus('b'), '2');
+});
+
+test('pinnedSpawnCommand: wraps in taskset -c only with a valid list and taskset', () => {
+  assert.deepEqual(pinnedSpawnCommand('/n', ['e', 'x'], '4-7', { taskset: '/usr/bin/taskset' }), { command: '/usr/bin/taskset', args: ['-c', '4-7', '/n', 'e', 'x'] });
+  assert.deepEqual(pinnedSpawnCommand('/n', ['e'], null, { taskset: '/usr/bin/taskset' }), { command: '/n', args: ['e'] });
+  assert.deepEqual(pinnedSpawnCommand('/n', ['e'], '4-7', { taskset: null }), { command: '/n', args: ['e'] });
+  assert.deepEqual(pinnedSpawnCommand('/n', ['e'], '-c;rm', { taskset: '/t' }), { command: '/n', args: ['e'] });
+});
+
+test('supervisor install keeps CPU-control settings in the unit and plist', () => {
+  const src = { PATH: '/usr/bin', NANO_SUPERVISOR_CPU_AFFINITY: 'off', NANO_SUPERVISOR_CPU_RESERVE: '2', NANO_CONTAINER_CPUSET: 'off' };
+  const env = supervisorServiceEnv(src);
+  for (const k of CPU_CONTROL_ENV_KEYS) assert.equal(env[k], src[k]);
+  const unit = buildSystemdUserUnit({ exec: '/n', entry: '/e', env });
+  const plist = buildLaunchAgentPlist({ label: 'l', exec: '/n', entry: '/e', env, stdoutPath: '/o', stderrPath: '/r' });
+  for (const k of CPU_CONTROL_ENV_KEYS) {
+    assert.ok(unit.includes(`Environment=${k}=${src[k]}`), k);
+    assert.ok(plist.includes(`<key>${k}</key>`) && plist.includes(`<string>${src[k]}</string>`), k);
+  }
+});

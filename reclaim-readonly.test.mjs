@@ -319,3 +319,20 @@ test('processCwdInsideDir: an unreadable cwd of our own uid is unknown (null), n
     assert.equal(processCwdInsideDir(root, { ...base, readCwd: (p) => (p === '1' ? eacces() : root), ownerUid: () => 1000 }), true);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('processCwdInsideDir on darwin: truncated lsof output (timeout/maxBuffer/kill) is unknown, not outside', () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-lsof-'));
+  try {
+    const fail = (props) => () => { throw Object.assign(new Error('lsof'), { stdout: 'p1\nn/elsewhere\n' }, props); };
+    const run = (runLsof) => processCwdInsideDir(root, { platform: 'darwin', runLsof });
+    assert.equal(run(fail({ code: 'ETIMEDOUT', signal: 'SIGTERM', status: null })), null);
+    assert.equal(run(fail({ code: 'ENOBUFS', status: null })), null);
+    assert.equal(run(fail({ code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER', status: null })), null);
+    assert.equal(run(fail({ signal: 'SIGKILL', status: null })), null);
+    assert.equal(run(fail({ status: 2 })), null);
+    assert.equal(run(fail({ status: 1 })), false, 'exit 1 (some processes uninspectable) is a complete listing');
+    assert.equal(run(() => { throw Object.assign(new Error('x'), { stdout: `n${realpathSync(root)}/a\n`, code: 'ETIMEDOUT' }); }), true, 'a match in partial output still proves in use');
+    assert.equal(run(() => { throw Object.assign(new Error('x'), { stdout: '' }); }), null);
+    assert.equal(run(() => 'p1\nn/elsewhere\n'), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

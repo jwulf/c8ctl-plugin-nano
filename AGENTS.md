@@ -36,7 +36,7 @@ c8ctl-plugin.js   entry only: metadata, the command table, re-exports
 lib/              shared leaves: config, paths, argument parsing, process helpers
 commands/         one module per engine command (start, stop, status, update, processos, workforce, …)
 work/             the `nano hire` / `nano work` harness, split by concern
-supervisor/       the supervisor daemon, client and service (next to the TypeScript core in supervisor/src)
+supervisor/js/    the supervisor daemon, client and service (raw JS; the TypeScript core stays in supervisor/src)
 ```
 
 Rules (guarded by `module-structure.test.mjs`):

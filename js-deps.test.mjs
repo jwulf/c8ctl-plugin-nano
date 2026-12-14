@@ -323,3 +323,19 @@ test('ensureJsDeps reports an unconfirmed installer exit and spawns nothing more
   assert.equal(spawns, 1);
   assert.equal(rows.at(-1).unconfirmed, true);
 });
+
+test('#515 review: a stale activation cannot delete a retry\'s job marker; retry keeps old pids', async () => {
+  const { mkdtempSync, existsSync, readFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const path = await import('node:path');
+  const { writeJobMarker, removeJobMarker, recordHarnessPid, jobMarkerPath } = await import('./lib/worker-namespace.mjs');
+  const ns = mkdtempSync(path.join(tmpdir(), 'jm-owner-'));
+  writeJobMarker(ns, { jobKey: 'k', owner: 'a' });
+  recordHarnessPid(ns, 'k', process.pid);
+  writeJobMarker(ns, { jobKey: 'k', owner: 'b' });
+  assert.deepEqual(JSON.parse(readFileSync(jobMarkerPath(ns, 'k'), 'utf8')).harnessPids, [process.pid]);
+  removeJobMarker(ns, 'k', { owner: 'a' });
+  assert.ok(existsSync(jobMarkerPath(ns, 'k')));
+  removeJobMarker(ns, 'k', { owner: 'b' });
+  assert.ok(!existsSync(jobMarkerPath(ns, 'k')));
+});

@@ -6899,7 +6899,7 @@ function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, lo
   // (false for a read-only base checkout with push disabled, or a detached HEAD).
   const hasPrBranch = !!workingBranch && workingBranch !== effectiveBase;
   // #505: a partial clone gets origin/<base> plus every blob of HEAD/base/merge-base now, so the sandboxed agent's rebase/diff never lazy-fetches.
-  if (repo.filter) { const h = runHydrateSync(hydratePartialClone({ base: effectiveBase, fetchBase: true, refs: base ? [base] : [] }), { local: (a) => runGitFn(a, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: provTimeoutMs(), maxBuffer: HYDRATE_LIST_MAX_BUFFER }), fetch: (a) => runGitFn([...credArgs(), 'fetch', ...a], { cwd: workspaceDir, env: gitEnv, timeoutMs: provTimeoutMs() }) }); if (!h.skipped) log.info?.(`partial clone hydrated${cs}: ${describeHydrate(h)}`); }
+  if (repo.filter) { const h = runHydrateSync(hydratePartialClone({ base: effectiveBase, fetchBase: true, refs: base ? [base] : [] }), { local: (a) => runGitFn(a, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: provTimeoutMs(), maxBuffer: HYDRATE_LIST_MAX_BUFFER }), fetch: (a) => runGitFn([...credArgs(), 'fetch', ...a], { cwd: workspaceDir, env: gitEnv, timeoutMs: provTimeoutMs() }) }); if (!h.skipped) log.info?.(`partial clone hydrated${cs}: ${redactToken(describeHydrate(h), token)}`); }
   // Authentication is not synonymous with a token: an author-embedded HTTPS
   // userinfo URL or an SSH remote authenticates the push with no `token`. Stamp
   // the authoritative result so eligibility (auto checkpointing) doesn't
@@ -7927,7 +7927,7 @@ async function runPushAsync(gen, runner = runGitAsyncForPush) {
 // process-group leader (POSIX) so a timeout/abort terminates git AND its transport/askpass
 // descendants (SIGTERM, then SIGKILL after a grace window), and the promise settles only on
 // `close` — after all child I/O has closed — never on an abort `error` while git still runs.
-function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000 } = {}) {
+function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000, maxBuffer = Infinity } = {}) {
   return new Promise((resolveRun) => {
     if (signal?.aborted) return resolveRun({ status: null, stdout: '', stderr: 'git push aborted', signal: null, timedOut: false, timeoutMs });
     let child;
@@ -7944,14 +7944,14 @@ function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killG
     const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
     const onAbort = () => terminate();
     signal?.addEventListener?.('abort', onAbort, { once: true });
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    let overflow = false; const cap = (d, cur) => { if (cur.length + d.length > maxBuffer) { if (!overflow) { overflow = true; terminate(); } return cur; } return cur + d; };
+    child.stdout.on('data', (d) => { stdout = cap(d, stdout); }); child.stderr.on('data', (d) => { stderr = cap(d, stderr); });
     child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
     child.on('close', (code, sig) => {
       clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener?.('abort', onAbort);
       if (spawnError) return resolveRun({ status: null, stdout, stderr: [stderr.trim(), [spawnError.code, spawnError.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs });
-      resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
+      if (overflow) return resolveRun({ status: null, stdout, stderr: `${stderr}\ngit output exceeded ${maxBuffer} bytes`, signal: sig || null, timedOut, timeoutMs }); resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
     });
   });
 }
@@ -14549,7 +14549,7 @@ async function workAgent(req, flags, ctx) {
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
               }) : null;
               const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
-              const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGit(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER }), fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
+              const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGitAsyncForPush(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER, signal }), /* async: never blocks the event loop */ fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
               try {
                 {
                   const socketPath = join(jobTmpPath, 'ghb.sock');

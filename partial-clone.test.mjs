@@ -6,7 +6,7 @@ import { mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { hydratePartialClone, runHydrateSync, describeHydrate } from './lib/partial-clone.mjs';
+import { hydratePartialClone, runHydrateSync, describeHydrate, redactUrlUserinfo, brokeredFetchAndHydrate } from './lib/partial-clone.mjs';
 
 const BASE_ENV = { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' };
 const run = (cwd, args, env = BASE_ENV) => spawnSync('git', args, { cwd, env, encoding: 'utf8' });
@@ -145,4 +145,33 @@ test('#505 review: fetchRefspecDestinations / fetchedTips read refspec destinati
     assert.deepEqual(tips, ['1'.repeat(40), '2'.repeat(40)]);
     assert.deepEqual(await fetchedTips(['--no-write-fetch-head', 'origin'], async () => assert.fail('no read')), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#505 review r2: an upstream file edited twice keeps its intermediate blob for rebase patch detection', { skip: process.platform === 'win32' }, () => {
+  const f = partialFixture();
+  try {
+    commit(f.up, 'twice.txt', 'u1\n', 'u1'); commit(f.up, 'twice.txt', 'u2\n', 'u2');
+    const r = runHydrateSync(hydratePartialClone({ base: 'main', fetchBase: true }), hostRunners(f.ws));
+    assert.deepEqual(r.errors, [], describeHydrate(r));
+    const u1 = git(f.ws, 'rev-parse', 'origin/main~1:twice.txt');
+    assert.equal(run(f.ws, ['cat-file', '-e', u1], { ...BASE_ENV, GIT_NO_LAZY_FETCH: '1' }).status, 0, 'upstream intermediate blob hydrated');
+    const rebase = sandbox(f)(['rebase', 'origin/main']);
+    assert.equal(rebase.status, 0, rebase.stderr);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('#505 review r2: hydration diagnostics strip URL userinfo (every scheme)', () => {
+  assert.equal(redactUrlUserinfo('fatal: https://x:SECRET@github.com/o/r and ssh://u:P@h/x'), 'fatal: https://***@github.com/o/r and ssh://***@h/x');
+  const local = (a) => (a[0] === 'config' ? { status: 0, stdout: 'true' } : a[0] === 'rev-parse' ? { status: 0, stdout: 'a'.repeat(40) } : { status: 0, stdout: `?${'b'.repeat(40)}\n` });
+  const r = runHydrateSync(hydratePartialClone({}), { local, fetch: () => ({ status: 1, stderr: "fatal: unable to access 'https://tok:SECRET@github.com/o/r/'\n" }) });
+  assert.ok(!describeHydrate(r).includes('SECRET'), describeHydrate(r));
+});
+
+test('#505 review r2: `git fetch -n` (--no-tags) is a real fetch and is hydrated; --dry-run is not', async () => {
+  for (const [args, want] of [[['-n', 'origin'], true], [['--dry-run', 'origin'], false]]) {
+    let listed = false;
+    const local = async (a) => { if (a[0] === 'rev-list') listed = true; return a[0] === 'config' ? { status: 0, stdout: 'true' } : a[0] === 'rev-parse' ? { status: 0, stdout: 'a'.repeat(40) } : { status: 0, stdout: '' }; };
+    await brokeredFetchAndHydrate({ fetchArgs: args, fetch: async () => ({ status: 0, stdout: '', stderr: '' }), local });
+    assert.equal(listed, want, args.join(' '));
+  }
 });

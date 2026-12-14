@@ -12,6 +12,7 @@
 //
 // GitHub credentials are stripped from the installer env, and with scripts off
 // pnpm's pnpmfile / Yarn Classic's .yarnrc are ignored and Yarn 2+ is skipped.
+// A repository .npmrc that sets a program-running key (git, script-shell, …) skips the install.
 // Installs are cached by a hash of the lockfile + package.json + manager +
 // install config (.npmrc etc., npm_config_*/NODE_ENV) + Node ABI/platform under
 // `<stateHome>/js-deps/<hash>/node_modules`; a hit copies the cached tree and
@@ -104,6 +105,32 @@ export function jsInstallArgv(manager, { scripts = false, modernYarn = false } =
   return ['npm', ['ci', '--no-audit', '--no-fund', ...ig]];
 }
 
+// With scripts off, a repository .npmrc must not configure anything that runs a
+// program (npm/pnpm/Yarn Classic all read it): refuse the install when it does.
+const NPMRC_EXEC_KEYS = /^(git|script-shell|shell|node-options|onload-script|userconfig|globalconfig|init-module|editor|browser|viewer|prefix|globalignorefile|node-gyp|npm-path|pnpmfile|global-pnpmfile|package-manager-strict|manage-package-manager-versions|use-node-version|node-version|yarn-path)$/i;
+export function unsafeNpmrcKeys(text) {
+  const bad = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line[0] === '#' || line[0] === ';' || line[0] === '[') continue;
+    const eq = line.indexOf('=');
+    const key = (eq < 0 ? line : line.slice(0, eq)).trim().replace(/^["']|["']$/g, '').replace(/\[\]$/, '');
+    if (NPMRC_EXEC_KEYS.test(key) && !bad.includes(key.toLowerCase())) bad.push(key.toLowerCase());
+  }
+  return bad;
+}
+export function repoNpmrcRisk(dir, workspaceDir = dir) {
+  const dirs = [dir];
+  if (workspaceDir && workspaceDir !== dir) dirs.push(workspaceDir);
+  for (const d of dirs) {
+    let text;
+    try { text = readFileSync(join(d, '.npmrc'), 'utf8'); } catch (e) { if (e?.code === 'ENOENT') continue; return `unreadable .npmrc (${e?.code || 'error'})`; }
+    const bad = unsafeNpmrcKeys(text);
+    if (bad.length) return `.npmrc sets ${bad.join(', ')}`;
+  }
+  return null;
+}
+
 // Files and env that change the installed tree besides the lockfile.
 export const JS_INSTALL_CONFIG_FILES = Object.freeze(['.npmrc', '.yarnrc', '.yarnrc.yml', 'pnpm-workspace.yaml']);
 const INSTALL_ENV_RE = /^(NODE_ENV|npm_config_.*|NPM_CONFIG_.*|YARN_.*|PNPM_.*)$/;
@@ -183,6 +210,11 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     if (!need) continue;
     const argv = jsInstallArgv(need.manager, { ...conf, modernYarn: !!need.modernYarn });
     if (!argv) { logger?.info?.(`${prefix} JS deps (${rel}): Yarn 2+ runs repository code (yarnPath/plugins); not installed while scripts are off`); out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'modern yarn needs jsDeps.scripts' }); continue; }
+    if (!conf.scripts) {
+      let realWs = workspaceDir; try { realWs = realpathSync(workspaceDir); } catch { /* keep */ }
+      const risk = repoNpmrcRisk(need.dir, realWs);
+      if (risk) { logger?.warn?.(`${prefix} JS deps (${rel}): ${risk} (can run repository code on the host); not installed while scripts are off`); out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: `repository ${risk}` }); continue; }
+    }
     const t0 = now();
     let hash = null;
     try { if (!hasJsWorkspaces(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }

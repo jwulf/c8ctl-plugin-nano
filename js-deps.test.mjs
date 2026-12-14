@@ -96,3 +96,27 @@ test('#515 review: hooks, credentials, symlinks, shrinkwrap, cache key, workspac
   assert.equal(hasJsWorkspaces(ws({ 'package.json': JSON.stringify({ workspaces: ['p/*'] }) })), true);
   assert.equal(hasJsWorkspaces(a), false);
 });
+
+test('#515 adversarial: a repository .npmrc that can run code blocks the install while scripts are off', async () => {
+  const { unsafeNpmrcKeys } = await import('./js-deps.mjs');
+  assert.deepEqual(unsafeNpmrcKeys('registry=https://r\n# git=x\ngit=./evil.sh\n script-shell = ./s\nnode-options=--require ./x\n'), ['git', 'script-shell', 'node-options']);
+  assert.deepEqual(unsafeNpmrcKeys('registry=https://r\n@a:registry=https://b\n'), []);
+  for (const [manager, lock] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['yarn', 'yarn.lock']]) {
+    const w = mkdtempSync(join(tmpdir(), 'jsd-npmrc-'));
+    writeFileSync(join(w, 'package.json'), '{}');
+    writeFileSync(join(w, lock), manager === 'yarn' ? '# yarn lockfile v1\n' : '{}');
+    writeFileSync(join(w, '.npmrc'), 'git=./evil.sh\n');
+    const r = await ensureJsDeps(w, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
+    assert.equal(r[0]?.source, 'skipped', manager);
+    assert.match(r[0].error, /\.npmrc sets git/);
+    rmSync(w, { recursive: true, force: true });
+  }
+  // the host opt-in (scripts on) trusts the repository, so it installs
+  const w = mkdtempSync(join(tmpdir(), 'jsd-npmrc-'));
+  writeFileSync(join(w, 'package.json'), '{}'); writeFileSync(join(w, 'package-lock.json'), '{}'); writeFileSync(join(w, '.npmrc'), 'git=./evil.sh\n');
+  let spawned = false;
+  const spawnFn = () => { spawned = true; throw new Error('stub'); };
+  await ensureJsDeps(w, { conf: { ...resolveJsDepsConfig({}, { env: {} }), scripts: true }, cacheRoot: null, spawnFn });
+  assert.equal(spawned, true);
+  rmSync(w, { recursive: true, force: true });
+});

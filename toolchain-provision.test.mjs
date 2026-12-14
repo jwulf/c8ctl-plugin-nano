@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { tryReclaimMutex,
+import { tryReclaimMutex, takeBreaker,
   parseRustToolchain, validRustChannel, provisionPinnedToolchains, withHostLock,
   toolchainFailureNote, withToolchainNote, toolchainEnv, toolchainProvisionEnabled, TOOLCHAIN_PROVIDERS, readPinFile, runCommand,
 } from './toolchain-provision.mjs';
@@ -237,17 +237,43 @@ test('#504: breaking an abandoned reclaim mutex never deletes a fresh replacemen
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('#504: a waiter never removes a held breaker, even an old-looking one', () => {
+test('#504: a fresh breaker is never removed by a waiter', () => {
   const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
   try {
     const mutex = join(d, 'l.reclaim');
     mkdirSync(mutex);
     const old = new Date(Date.now() - 60_000);
     utimesSync(mutex, old, old);
-    mkdirSync(`${mutex}.break`);
-    utimesSync(`${mutex}.break`, old, old);
+    mkdirSync(`${mutex}.break`); // fresh: a live holder
     assert.equal(tryReclaimMutex(mutex, Date.now), false);
     assert.ok(existsSync(`${mutex}.break`), 'held breaker must not be removed by a waiter');
     assert.ok(existsSync(mutex), 'mutex untouched while another breaker holds the break');
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('#504: a breaker that turns fresh between stat and rename is restored, not deleted', () => {
+  const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
+  try {
+    const b = join(d, 'l.reclaim.break');
+    mkdirSync(b);
+    const old = new Date(Date.now() - 60_000);
+    utimesSync(b, old, old);
+    let calls = 0;
+    const now = () => { if (++calls === 1) { rmSync(b, { recursive: true }); mkdirSync(b); } return Date.now(); };
+    assert.equal(takeBreaker(b, now), false);
+    assert.ok(existsSync(b), 'fresh breaker restored');
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('#504: an abandoned breaker AND an abandoned mutex are both recovered', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
+  try {
+    const lock = join(d, 'l');
+    const old = new Date(Date.now() - 60 * 60_000);
+    for (const p of [lock, `${lock}.reclaim`, `${lock}.reclaim.break`]) { mkdirSync(p); utimesSync(p, old, old); }
+    let ran = false;
+    await withHostLock(lock, async () => { ran = true; }, { timeoutMs: 2000, pollMs: 5 });
+    assert.ok(ran, 'lock acquired after recovering the stale breaker and mutex');
+    assert.ok(!existsSync(lock) && !existsSync(`${lock}.reclaim`) && !existsSync(`${lock}.reclaim.break`));
   } finally { rmSync(d, { recursive: true, force: true }); }
 });

@@ -164,6 +164,28 @@ const LOCK_OWNER = 'owner';
 
 const MUTEX_STALE_MS = 10_000;
 
+/**
+ * Take the breaker mutex, recovering one abandoned by a crash. The old breaker is RENAMED to a
+ * unique tombstone (atomic: only one waiter wins), then the tombstone is re-checked: if it turns
+ * out fresh (a holder took it between our stat and rename) it is restored and we back off, so a
+ * live breaker is never deleted. Returns whether the breaker is now held by us.
+ */
+export function takeBreaker(breaker, now) {
+  try { mkdirSync(breaker); return true; } catch (e) { if (e?.code !== 'EEXIST') return false; }
+  try {
+    if (now() - statSync(breaker).mtimeMs <= MUTEX_STALE_MS) return false;
+    const tomb = `${breaker}.dead-${process.pid}-${randomBytes(4).toString('hex')}`;
+    renameSync(breaker, tomb);
+    if (now() - statSync(tomb).mtimeMs <= MUTEX_STALE_MS) {
+      try { renameSync(tomb, breaker); } catch { rmSync(tomb, { recursive: true, force: true }); }
+      return false;
+    }
+    rmSync(tomb, { recursive: true, force: true });
+    mkdirSync(breaker);
+    return true;
+  } catch { return false; /* raced: another waiter recovered or took it */ }
+}
+
 /** Try to take the reclaim mutex (also held by release); clears an abandoned one. Returns whether taken. */
 export function tryReclaimMutex(mutex, now) {
   try { mkdirSync(mutex); return true; } catch (e) {
@@ -174,10 +196,9 @@ export function tryReclaimMutex(mutex, now) {
     try {
       if (now() - statSync(mutex).mtimeMs <= MUTEX_STALE_MS) return false;
       const breaker = `${mutex}.break`;
-      // A held breaker is NEVER removed by anyone but its holder: a check-then-remove of an
-      // "abandoned" breaker could delete a fresh one taken in between. A breaker abandoned by a
-      // crash mid-break (a microsecond window) only leaves waiters to the bounded lock timeout.
-      try { mkdirSync(breaker); } catch { return false; }
+      // A breaker is held for microseconds, so an old one was abandoned by a crash mid-break;
+      // left alone it would wedge reclamation forever. Recover it without check-then-remove.
+      if (!takeBreaker(breaker, now)) return false;
       try {
         if (now() - statSync(mutex).mtimeMs > MUTEX_STALE_MS) rmSync(mutex, { recursive: true, force: true });
       } finally { try { rmdirSync(breaker); } catch { /* best effort */ } }

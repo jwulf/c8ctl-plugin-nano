@@ -5,7 +5,8 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
-import { CLIENT_CERT_CONFIG_RE, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerPushUrlConfig, sshPushGateScript } from '../gh-broker.mjs';
+import { CLIENT_CERT_CONFIG_RE, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript } from '../gh-broker.mjs';
+import { prepareIsolatedFetch, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { brokerPushQueues, brokeredPushFailureSummary, credArgs, describeGitFailure, hostGitHttp, isTransientPushDisconnect, oneLineLog, redactToken, runGit, runGitAsyncForPush, runPushAsync, runPushSync, writeAskpass } from './git-exec.mjs';
@@ -26,14 +27,14 @@ import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 // Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
 // and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
 // Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
-export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push' }) {
+export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push' }) {
   // The full rationale for the retry lives in the #293 notes: only a gh-cache
   // credential may be swapped; only a DIFFERENT fresh token retries; the
   // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
   // inside the worktree) and restores global config; the env is rebound to the
   // fresh credential whenever the retry ran; a failed retry is the reported one.
   const pushTimeout = timeoutMs();
-  let push = yield { args: [...credArgs(gitEnv), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
+  let push = yield { args: [...credArgs(gitEnv), verb, ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
   let pushFailureToken = token;
   let pushFailureTimeout = pushTimeout;
   if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
@@ -49,7 +50,7 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
         }
       }
       const retryTimeout = timeoutMs();
-      const retry = yield { args: [...credArgs(retryEnv), 'push', ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
+      const retry = yield { args: [...credArgs(retryEnv), verb, ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
       gitEnv = retryEnv;
       token = fresh;
       push = retry;
@@ -87,7 +88,7 @@ export function brokeredAgentPush(opts) {
 // connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
 // `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
 // per-push nonce username, at which the transport/proxy/TLS config is pinned.
-export async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+export async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
@@ -95,7 +96,7 @@ export async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote =
   const localEnv = brokerPushEnv(baseEnv);
   for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN']) delete localEnv[k];
   const localGit = (args) => runGit(args, { cwd: workspaceDir, env: localEnv, timeoutMs: 5000 });
-  const dest = remote ?? trackingRemote ?? 'origin';
+  const dest = remote ?? trackingRemote ?? 'origin'; { const why = workspaceGitStoreRefusal(workspaceDir); if (why) return refuse(why); } // #505 r10: before any config read
   let url = _remoteUrl;
   if (!url) {
     if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return refuse('no validated repository to push to');
@@ -114,7 +115,7 @@ export async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote =
   // A remote helper (`remote.<n>.vcs`) would run a host program with the credential.
   // A receive-pack override is multi-valued (git uses the FIRST, i.e. the repo's), so refuse it.
   if (trackingRemote && localGit(['config', '--get', `remote.${trackingRemote}.vcs`]).status === 0) return refuse(`remote '${trackingRemote}' sets a remote helper (vcs); not available through the broker`);
-  if (trackingRemote && localGit(['config', '--get-all', `remote.${trackingRemote}.receivepack`]).status === 0) return refuse(`remote '${trackingRemote}' sets receivepack; not available through the broker`);
+  { const why = brokerRemoteConfigRefusal(localGit, { verb, trackingRemote, dest }); if (why) return refuse(why); }
   // Refuse when agent-writable config carries a rewrite EQUAL to a URL we pin (equal-length
   // rewrites keep the first one read, i.e. the repo's, over our pin).
   {
@@ -141,7 +142,7 @@ export async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote =
     if (clash) return refuse('a configured remote is named like the push URL; remove it');
   }
   const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
-  const pins = [...brokerPushUrlConfig(url, ca)];
+  const pins = [...brokerPushUrlConfig(url, ca), ...(verb === 'fetch' ? [['fetch.all', 'false']] : [])]; // #505 r4: no fan-out to other remotes
   for (const raw of raws) if (raw !== url) pins.push([`url.${url}.insteadOf`, raw], [`url.${url}.pushInsteadOf`, raw]);
   if (trackingRemote) pins.push([`remote.${trackingRemote}.proxy`, ca.hostProxy || '']);
   // Issue #472: hand the token out through a credential helper scoped to the validated repo path
@@ -192,18 +193,20 @@ export async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote =
       pushEnv[`GIT_CONFIG_VALUE_${n}`] = `${q(process.execPath)} ${q(gate)}`;
       pushEnv.GIT_CONFIG_COUNT = String(n + 1);
       pushEnv.GIT_SSH_VARIANT = 'ssh';
-      pushEnv.NANO_SSH_ONLY_REPO = sshRepo;
+      Object.assign(pushEnv, { NANO_SSH_ONLY_REPO: sshRepo, NANO_SSH_GATE_SERVICE: verb === 'fetch' ? 'git-upload-pack' : 'git-receive-pack' }); // #505: fetch needs upload-pack
     } catch (e) {
       if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
       if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
       return refuse(`could not install the ssh destination gate (${e?.message || e})`);
     }
   }
+  const fetchIso = verb === 'fetch' ? prepareIsolatedFetch(localGit, pushArgs, { workTree: workspaceDir }) : null; // #505 r5: FETCH_HEAD lands in a private git dir
   try {
+    if (fetchIso?.refuse) return refuse(fetchIso.refuse); else if (fetchIso?.env) Object.assign(pushEnv, fetchIso.env);
     // A transport retry reuses any credential the first attempt's auth recovery refreshed, so it
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
-      pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource,
+      pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
       timeoutMs: () => timeoutMs, log: logger, label,
     }), runner);
     let outcome = await attempt();
@@ -216,8 +219,9 @@ export async function brokeredAgentPushOnce({ pushArgs, signal, trackingRemote =
       if (outcome.pushFailureToken == null) outcome.pushFailureToken = first.pushFailureToken;
     }
     if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.token, outcome.pushFailureToken])}`);
-    return outcome.push;
+    return fetchIso?.privDir ? publishFetchResult(fetchIso, outcome.push, (m) => logger?.warn?.(`${label}: ${m}`)) : outcome.push;
   } finally {
+    cleanupIsolatedFetch(fetchIso); // FIRST: never leaves the private git dir behind
     if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }
     if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
   }

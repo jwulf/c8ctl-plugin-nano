@@ -1,10 +1,13 @@
 // Git command execution, token redaction, askpass, credential args and push runners. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { isGitAuthFailure } from './git-identity.mjs';
+import { hostGitHttp } from '../lib/host-git-http.mjs';
+import { isSshRemoteUrl } from '../lib/ssh-remote-url.mjs';
+import { brokerProtectedBranches } from '../lib/broker-protected-branches.mjs';
+export { hostGitHttp, isSshRemoteUrl, brokerProtectedBranches };
 
 // Redact a token that may have been embedded in a URL or surfaced in git output,
 // plus any https userinfo (x-access-token:secret@host), before it hits a log or
@@ -39,9 +42,9 @@ export function gitErrorDetail(results, token, limit = 500) {
   return [body, ctxStr].filter(Boolean).join(' ') || 'unknown error';
 }
 
-export function runGit(args, { cwd, env, timeoutMs = 120_000 } = {}) {
+export function runGit(args, { cwd, env, timeoutMs = 120_000, maxBuffer = undefined } = {}) {
   try {
-    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout: timeoutMs });
+    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout: timeoutMs, ...(maxBuffer ? { maxBuffer } : {}) });
     // spawnSync does not throw on timeout — it returns with `error.code` set to
     // 'ETIMEDOUT' and the child SIGTERM-killed (signal set, status null). Surface
     // that as `timedOut` so callers can report a timeout instead of an
@@ -232,7 +235,7 @@ export async function runPushAsync(gen, runner = runGitAsyncForPush) {
 // process-group leader (POSIX) so a timeout/abort terminates git AND its transport/askpass
 // descendants (SIGTERM, then SIGKILL after a grace window), and the promise settles only on
 // `close` — after all child I/O has closed — never on an abort `error` while git still runs.
-export function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000 } = {}) {
+export function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000, maxBuffer = Infinity } = {}) {
   return new Promise((resolveRun) => {
     if (signal?.aborted) return resolveRun({ status: null, stdout: '', stderr: 'git push aborted', signal: null, timedOut: false, timeoutMs });
     let child;
@@ -249,27 +252,16 @@ export function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal
     const timer = setTimeout(() => { timedOut = true; terminate(); }, timeoutMs);
     const onAbort = () => terminate();
     signal?.addEventListener?.('abort', onAbort, { once: true });
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    let overflow = false; const cap = (d, cur) => { if (cur.length + d.length > maxBuffer) { if (!overflow) { overflow = true; terminate(); } return cur; } return cur + d; };
+    child.stdout.on('data', (d) => { stdout = cap(d, stdout); }); child.stderr.on('data', (d) => { stderr = cap(d, stderr); });
     child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
     child.on('close', (code, sig) => {
       clearTimeout(timer); if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener?.('abort', onAbort);
       if (spawnError) return resolveRun({ status: null, stdout, stderr: [stderr.trim(), [spawnError.code, spawnError.message].filter(Boolean).join(': ')].filter(Boolean).join('\n'), signal: null, timedOut, timeoutMs });
-      resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
+      if (overflow) return resolveRun({ status: null, stdout, stderr: `${stderr}\ngit output exceeded ${maxBuffer} bytes`, signal: sig || null, timedOut, timeoutMs }); resolveRun({ status: code ?? (sig ? 128 : null), stdout, stderr: signal?.aborted && !timedOut ? `${stderr}git push aborted\n` : stderr, signal: sig || null, timedOut, timeoutMs });
     });
   });
-}
-
-export function isSshRemoteUrl(url) {
-  const s = String(url ?? '').trim();
-  if (/^[^/@:]+@[^/:]+:/.test(s)) return true;
-  try { return new URL(s).protocol === 'ssh:'; } catch { return false; }
-}
-
-export function brokerProtectedBranches(provisioned, envelope) {
-  return [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
-    .filter((b) => typeof b === 'string' && b.trim()).map((b) => b.trim()))];
 }
 
 // #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
@@ -277,19 +269,6 @@ export function brokerProtectedBranches(provisioned, envelope) {
 // host credential and the repo-local code-running/redirecting git config pinned off.
 // The push goes to an EXPLICIT url built from the policy-validated repo (never re-resolving the
 // agent-writable `origin`), with per-URL proxy/resolve/CA/rewrite pins (brokerPushUrlConfig).
-export const HOST_CA_CANDIDATES = ['/etc/ssl/certs/ca-certificates.crt', '/etc/pki/tls/certs/ca-bundle.crt', '/etc/ssl/ca-bundle.pem', '/etc/ssl/cert.pem'];
-export function hostGitHttp(url, env) {
-  // The host's own setting, read from a neutral cwd (no repo config in play).
-  const read = (key) => {
-    const r = spawnSync('git', ['config', '--get-urlmatch', key, url], { cwd: tmpdir(), env: { ...env, GIT_DIR: join(tmpdir(), 'nano-no-such-repo') }, encoding: 'utf8', timeout: 5000 });
-    return r.status === 0 ? String(r.stdout).trim() || null : null;
-  };
-  const caInfo = env.GIT_SSL_CAINFO || read('http.sslcainfo') || HOST_CA_CANDIDATES.find((p) => { try { return statSync(p).isFile(); } catch { return false; } }) || null;
-  // The host-approved proxy (git config from a neutral context, else the standard env vars) —
-  // pinned instead of the workspace's, so proxy-only hosts still reach GitHub.
-  const hostProxy = read('http.proxy') || env.https_proxy || env.HTTPS_PROXY || env.all_proxy || env.ALL_PROXY || null;
-  return { hostCaInfo: caInfo, hostCaPath: env.GIT_SSL_CAPATH || read('http.sslcapath'), hostProxy };
-}
 // Per-workspace serialization: concurrent brokered pushes + their tracking-ref updates run one at a
 // time, so an older push that returns late can never overwrite a newer recorded remote tip.
 export const brokerPushQueues = new Map();

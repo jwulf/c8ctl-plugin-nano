@@ -300,6 +300,21 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
   `NANO_GH_BROKER=off` disables it; not on Windows or containers.  **Shim-side conveniences (issue #443):** `shimPrepare` (pure) runs in the sandbox before the request is sent: `-q/--jq` and `-t/--template` (not the `-t` title of `pr|issue create|edit`) are stripped and applied LOCALLY to the brokered stdout (`applyShimFilter`: sandbox `jq -r`, or the `renderGoTemplate` subset), `api -F k=@path` is read in the sandbox and sent as `-f k=<contents>`, a missing `-R` on `issue`/`pr`/`run` is inferred from the cwd's git remote (`cwdGitRepo`, still scope-checked), and `gh auth …` (except `auth status`, which reaches the broker) is answered locally; the command path is resolved (`-R` hoisted) before any shim rewrite, and `release create -F`, `secret|variable set -f/--env-file` files are inlined like `--body-file`. The broker policy is unchanged and still denies the raw forms. `withGhBrokerNote` appends a "gh through the broker" note to the job prompt when the broker is active. Tests: `gh-broker.test.mjs`.
+- **Partial clones + `git fetch` broker (issue #505, `lib/partial-clone.mjs`).** A blob-filtered
+  (`repository.filter`) workspace is hydrated on the host before the harness starts: `origin/<base>`
+  is fetched when the single-branch clone lacks it, and every missing blob of HEAD, `origin/<base>`
+  and their merge base is downloaded in batched `git fetch origin <oid>…` calls
+  (`hydratePartialClone`, a generator driven sync by provisioning and async by the broker), so the
+  sandboxed agent's rebase/merge/`git diff origin/<base>...HEAD` never lazy-fetch. The git shim also
+  brokers `git fetch` (`kind: 'git-fetch'`, `evaluateFetchPolicy`, pure): pass-through like push, denying
+  only `--upload-pack`/`-u`, `--all`/`--multiple`, `--stdin`, submodule recursion, URL destinations and
+  remotes whose URLs are not one github.com repo. The host fetch refuses repository `fetch.bundleURI` and writes `FETCH_HEAD` into a private
+  git dir (`lib/fetch-head-isolation.mjs`, `commondir` → the workspace store), published by exclusive
+  create + rename so an agent-planted `.git/FETCH_HEAD` symlink is replaced, never written through. It runs through the SAME credential/URL-pinning path
+  as the brokered push (`brokeredAgentPush` with `verb: 'fetch'`; `remote.<n>.uploadpack` is refused)
+  and re-hydrates afterwards (`brokeredFetchAndHydrate`). `git pull` is not brokered (git runs its
+  internal fetch from the exec path, bypassing the shim). Tests: `partial-clone.test.mjs`,
+  `git-fetch-broker.test.mjs`.
 - **Secret preflight (issue #467, `secret-preflight.mjs`).** A host, non-decide worker
   checks GITHUB_TOKEN (resolver, then a forced async `gh auth token`) BEFORE its activation
   loop starts; while it (or a secret a job reported missing) is unresolvable the registry is

@@ -211,3 +211,9 @@ test('#509 review: registerExplicitSecret registers a resolved credential before
   registerExplicitSecret(m, () => null);
   assert.equal(m.mask('prompt cloneTok42'), 'prompt [redacted:known]');
 });
+
+test('JSON-escaped Authorization is masked; unquoted header stops at an unbalanced quote (#509)', () => {
+  assert.equal(maskSecrets('{\\"Authorization\\":\\"Bearer abcdefghijk123\\"}'), '{\\"Authorization\\":\\"Bearer [redacted:authorization]\\"}');
+  assert.equal(maskSecrets('curl -H "Authorization: Negotiate YIIabcdefgh123" https://x'), 'curl -H "Authorization: Negotiate [redacted:authorization]" https://x');
+  assert.equal(maskSecrets('Authorization: Digest username="bob", response="abcdef123456"'), 'Authorization: Digest [redacted:authorization]');
+});

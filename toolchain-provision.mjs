@@ -162,23 +162,24 @@ export function readPinFile(p) {
 
 const LOCK_OWNER = 'owner';
 
-/** Reclaim a stale lock dir: rename it away atomically (only one reclaimer wins), then delete the tombstone. */
+/** Reclaim a stale lock dir: rename it away atomically (only one reclaimer wins), then delete the tombstone. Returns whether it reclaimed. */
 function reclaimStale(lockDir, staleMs, now) {
   // Serialise reclamation: re-check staleness under a short-lived reclaim mutex so a reclaimer
   // that observed the OLD stale lock can never remove a FRESH lock another worker just acquired.
   const mutex = `${lockDir}.reclaim`;
   try { mkdirSync(mutex); } catch (e) {
-    if (e?.code !== 'EEXIST') return;
+    if (e?.code !== 'EEXIST') return false;
     // A crashed reclaimer: the mutex is held for microseconds, so an old one is abandoned.
     try { if (now() - statSync(mutex).mtimeMs > 10_000) rmSync(mutex, { recursive: true, force: true }); } catch { /* raced */ }
-    return;
+    return false;
   }
   try {
-    if (now() - statSync(lockDir).mtimeMs <= staleMs) return; // re-checked: no longer stale
+    if (now() - statSync(lockDir).mtimeMs <= staleMs) return false; // re-checked: no longer stale
     const tomb = `${lockDir}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
     renameSync(lockDir, tomb);
     rmSync(tomb, { recursive: true, force: true });
-  } catch { /* raced: gone or replaced */ } finally { try { rmdirSync(mutex); } catch { /* best effort */ } }
+    return true;
+  } catch { return false; /* raced: gone or replaced */ } finally { try { rmdirSync(mutex); } catch { /* best effort */ } }
 }
 
 /**
@@ -193,12 +194,17 @@ export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_00
     try { mkdirSync(lockDir, { recursive: false }); } catch (e) {
       if (e?.code === 'ENOENT') { mkdirSync(join(lockDir, '..'), { recursive: true }); continue; }
       if (e?.code !== 'EEXIST') throw e;
-      try { if (now() - statSync(lockDir).mtimeMs > staleMs) { reclaimStale(lockDir, staleMs, now); continue; } } catch { /* raced */ }
+      try { if (now() - statSync(lockDir).mtimeMs > staleMs && reclaimStale(lockDir, staleMs, now)) continue; } catch { /* raced */ }
       if (now() - start > timeoutMs) throw new Error(`timed out waiting for toolchain lock ${lockDir}`);
       await sleep(pollMs);
       continue;
     }
-    try { writeFileSync(join(lockDir, LOCK_OWNER), token, { flag: 'wx' }); break; } catch { /* reclaimed under us; retry */ }
+    try { writeFileSync(join(lockDir, LOCK_OWNER), token, { flag: 'wx' }); break; } catch (e) {
+      if (e?.code === 'ENOENT') continue; // reclaimed under us; retry
+      // Don't leave an owner-less lock behind for everyone to wait on until staleMs.
+      try { rmSync(join(lockDir, LOCK_OWNER), { force: true }); rmdirSync(lockDir); } catch { /* raced */ }
+      throw e;
+    }
   }
   try { return await fn(); } finally {
     try {

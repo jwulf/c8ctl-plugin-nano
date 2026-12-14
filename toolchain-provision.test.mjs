@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -181,4 +181,17 @@ test('release does not remove a lock now owned by someone else', async () => {
     mkdirSync(lock); writeFileSync(join(lock, 'owner'), 'other');
   });
   assert.ok(existsSync(lock));
+});
+
+test('a stale lock whose reclaim mutex is held sleeps and honours the timeout (no busy spin)', async () => {
+  const lock = join(tmp(), 'rust.lock');
+  mkdirSync(lock); writeFileSync(join(lock, 'owner'), 'dead');
+  mkdirSync(`${lock}.reclaim`); // a fresh reclaim mutex held by someone else
+  let t = Date.now() + 60 * 60_000; // the lock looks stale
+  const now = () => t;
+  utimesSync(`${lock}.reclaim`, t / 1000, t / 1000); // mutex is fresh relative to the fake clock
+  let sleeps = 0;
+  const sleep = async () => { sleeps++; t += 1000; };
+  await assert.rejects(withHostLock(lock, async () => 1, { now, sleep, pollMs: 1, timeoutMs: 3500, staleMs: 1000 }), /timed out/);
+  assert.ok(sleeps >= 1 && sleeps < 10, `slept ${sleeps}`);
 });

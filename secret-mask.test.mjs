@@ -286,3 +286,23 @@ _t5('uncapped log ring (NANO_SUPERVISOR_LOG_MAX_BYTES=0) still masks', async () 
   const r = createLogRing(f, 0); r.write(`x ghp_${'a'.repeat(36)}\n`); r.close();
   _a5.doesNotMatch(fs.readFileSync(f, 'utf8'), /ghp_a/); fs.rmSync(d, { recursive: true, force: true });
 });
+
+// #509 review round 6: overlapping detectors and numeric known secrets.
+test('a known value inside a token shape does not split the token', () => {
+  const m = createSecretMasker({ values: ['github'] });
+  const tok = 'github_pat_' + 'A'.repeat(40);
+  const out = m.mask(`x ${tok} y`);
+  assert.ok(!out.includes('AAAA'), out);
+  assert.equal(out, 'x [redacted:github] y');
+  const m2 = createSecretMasker({ values: ['ghp_' + 'B'.repeat(10) + 'zz'] });
+  assert.ok(!m2.mask('ghp_' + 'B'.repeat(10) + 'zz' + 'C'.repeat(30)).includes('CCC'));
+});
+
+test('maskDeep masks numeric scalars equal to a known secret', () => {
+  const m = createSecretMasker();
+  m.addValues(['12345678901'], { explicit: true });
+  const v = m.maskDeep({ pin: 12345678901, n: 42, arr: [12345678901] });
+  assert.equal(v.pin, '[redacted:known]');
+  assert.equal(v.n, 42);
+  assert.equal(v.arr[0], '[redacted:known]');
+});

@@ -1,7 +1,7 @@
 // Issue #335: $AGENT_RESULT_FILE must be writable under a workspace-only sandbox.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, realpathSync, rmSync, symlinkSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, relative, isAbsolute } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -139,4 +139,18 @@ test('resultRootFor confines only workspace-held result paths (ACP floor, review
   assert.equal(resultRootFor('/w2/r.json', '/w'), null);
   assert.equal(resultRootFor(null, '/w'), null);
   assert.equal(resultRootFor('/w/r.json', null), null);
+});
+
+test('collectAgentResultFile never follows a planted destination symlink (review)', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'arp-dst-'));
+  try {
+    const res = join(ws, 'res'); mkdirSync(res);
+    const victim = join(ws, 'victim.txt'); writeFileSync(victim, 'host');
+    symlinkSync(victim, join(res, 'result.json'));
+    const src = join(ws, 'src.json'); writeFileSync(src, '{"status":"x"}');
+    const got = collectAgentResultFile(src, res);
+    assert.equal(readFileSync(victim, 'utf8'), 'host');
+    assert.equal(readFileSync(got, 'utf8'), '{"status":"x"}');
+    assert.equal(lstatSync(got).isSymbolicLink(), false);
+  } finally { rmSync(ws, { recursive: true, force: true }); }
 });

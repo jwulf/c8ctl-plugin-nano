@@ -148,3 +148,37 @@ _test('#509 r1: runOpts carries the masker; stream tee + producer prompt + short
   _assert.match(src, /envelope: jobMasker\.maskDeep\(envelope\)/);
   _assert.match(src, /secretValues: \[\.\.\.Object\.values\(resolved/);
 });
+
+// ---- review round 2 (#509) ----
+import { maskTranscriptChunk, maskLogger } from './lib/secret-mask.mjs';
+test('#509: explicit short secrets are masked; inferred short ones are not', () => {
+  const m = createSecretMasker();
+  m.addValues(['aB12!'], { explicit: true });
+  assert.equal(m.mask('val aB12! end'), 'val [redacted:known] end');
+  const n = createSecretMasker(); n.addValues(['aB12!']);
+  assert.equal(n.mask('aB12!'), 'aB12!');
+});
+test('#509: transcript events are decoded and masked structurally', () => {
+  const m = createSecretMasker();
+  const ev = JSON.stringify({ nwfTranscriptEvent: 1, kind: 'text', text: '{"password":"Very.Strong123"} Authorization: "x"' });
+  const out = maskTranscriptChunk(m, ev);
+  const parsed = JSON.parse(out);
+  assert.ok(!out.includes('Very.Strong123'));
+  assert.equal(parsed.kind, 'text');
+  const plain = 'not json';
+  assert.equal(maskTranscriptChunk(m, plain), plain);
+});
+test('#509: maskLogger masks job-scoped log strings with registered values', () => {
+  const m = createSecretMasker(); m.addValues(['customSecretXYZ'], { explicit: true });
+  const lines = [];
+  const log = maskLogger({ info: (s) => lines.push(s), warn: (s) => lines.push(s) }, m);
+  log.info('gh api -f body=customSecretXYZ'); log.warn?.('ok');
+  assert.deepEqual(lines, ['gh api -f body=[redacted:known]', 'ok']);
+});
+test('#509: a rotated token added later is masked alongside the old one', () => {
+  const m = createSecretMasker();
+  m.addValues(['oldTokenValue1'], { explicit: true }); m.addValues(['newTokenValue2'], { explicit: true });
+  const b64 = Buffer.from('newTokenValue2').toString('base64');
+  assert.ok(!m.mask(`oldTokenValue1 ${b64}`).includes('oldTokenValue1'));
+  assert.ok(!m.mask(b64).includes(b64));
+});

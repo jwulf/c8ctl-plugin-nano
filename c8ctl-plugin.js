@@ -89,7 +89,7 @@ import { sessionAcp as agenticSessionAcp } from './agentic.mjs';
 // deltas into coherent blocks and keeps distinct same-speaker messages apart —
 // falling back to byte-identical bridge output when the provider omits identity.
 import { acpUpdateToDisplayChunk } from './acp-transcript-producer.mjs';
-import { createJobSecretMasker, maskSettleJob, maskAgentResult, maskChunk } from './lib/secret-mask.mjs';
+import { createJobSecretMasker, maskSettleJob, maskAgentResult, maskChunk, maskTranscriptChunk, maskLogger } from './lib/secret-mask.mjs';
 // Engine-native AgentInstance / AgentHistory durable-transcript producer (issue
 // #194): mints an AgentInstance for an `external` agent job and appends each ACP
 // turn to the engine's append-only AgentHistory via the host SDK client.
@@ -10847,7 +10847,7 @@ function runAgentJob(profile, job, opts = {}) {
         // minimal-mode floor). Best-effort: a relay-transport failure must never
         // crash the worker, so swallow here.
         relayTranscriptChunk: (chunk) => {
-          try { relaySession.relay(`${maskChunk(secretMasker, chunk)}\n`); } catch { /* relay best-effort */ }
+          try { relaySession.relay(`${maskTranscriptChunk(secretMasker, chunk)}\n`); } catch { /* relay best-effort */ }
         },
         attachSteer: (write) => relaySession.attachSteer(write),
       }
@@ -13774,9 +13774,9 @@ async function workAgent(req, flags, ctx) {
       // is still unwinding, so a map lookup could fence the completion with the
       // WRONG (newer) token and clobber the new activation — the very lease bypass
       // this fence exists to prevent. `job.leaseToken` in the closure cannot drift.
-      const jobMasker = createJobSecretMasker(); // #509: every outcome leaving the worker is secret-masked (and counted).
-      const settleJob = maskSettleJob(composeFencedSettleJob(settle, job, recordSettlementPending), jobMasker);
-      try {
+      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(composeFencedSettleJob(settle, job, recordSettlementPending), jobMasker);
+      const jobLogger = maskLogger(logger, jobMasker); // #509: job-scoped logs (broker audit, decide runner, …) masked with resolved secrets
+      try { const logger = jobLogger; // eslint-disable-line no-shadow
         logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)}`);
 
         // #222: setup-abort gate (stage: prompt). If a lock-loss race already won
@@ -13884,7 +13884,7 @@ async function workAgent(req, flags, ctx) {
         // Only the GitHub credential names + authRef: other secretRefs (e.g. a
         // model API key) must survive the scrub.
         for (const v of [primedGhAuthTokenValue(), ...activationSecretCredValues(resolved, envelope)]) if (typeof v === 'string' && v) activationCredValues.push(v);
-        jobMasker.addValues([...Object.values(resolved || {}), ...activationCredValues]);
+        jobMasker.addValues([...Object.values(resolved || {}), ...activationCredValues], { explicit: true });
         // #222: recheck after the awaited secret resolution (stage: secrets) —
         // resolveJobSecrets AWAITS the gh-cache-miss forced refresh, so a
         // force-stop / lease loss can win DURING that await. Gate BEFORE the
@@ -14212,7 +14212,7 @@ async function workAgent(req, flags, ctx) {
           // custom authRef; Copilot review on #293).
           const cred = githubCloneTokenWithSource({ provider, authRef, secretResolver: jobSecretResolver });
           repoToken = cred.token; // absent → anonymous clone
-          if (typeof repoToken === 'string' && repoToken) { activationCredValues.push(repoToken); jobMasker.addValues([repoToken]); }
+          if (typeof repoToken === 'string' && repoToken) { activationCredValues.push(repoToken); jobMasker.addValues([repoToken], { explicit: true }); }
           repoCredentialSource = cred.source;
           try {
             mkdirSync(workerNsDir, { recursive: true });
@@ -14225,7 +14225,7 @@ async function workAgent(req, flags, ctx) {
             // finalizeGit's push/PR-reconcile and the checkpoint GC/ref-delete
             // askpass — so they don't keep failing with the stale pre-provision
             // token (Copilot review on #293).
-            if (provisioned.effectiveToken) repoToken = provisioned.effectiveToken;
+            if (provisioned.effectiveToken) { repoToken = provisioned.effectiveToken; jobMasker.addValues([repoToken], { explicit: true }); } // #509: rotated credential masked too (old forms kept)
             if (provisioned.credentialSource) repoCredentialSource = provisioned.credentialSource;
             // #293: when the rotation above swapped a gh-cache credential, the
             // `resolved` secret map (built pre-provisioning, forwarded to the

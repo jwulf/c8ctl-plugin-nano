@@ -128,6 +128,7 @@ import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVI
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
 import { hostGitHttp } from './lib/host-git-http.mjs';
 import { isSshRemoteUrl } from './lib/ssh-remote-url.mjs';
+import { brokerProtectedBranches } from './lib/broker-protected-branches.mjs';
 
 // ---------------------------------------------------------------------------
 // start
@@ -7953,15 +7954,6 @@ function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killG
 }
 
 
-/**
- * #438: the broker's protected set — base names (provisioned, envelope base, baseRef) plus
- * main/master, ALWAYS kept, even when one of them is also the working branch (a job working on
- * `main` must not get a brokered mid-job push to it; finalizeGit's own policy handles that).
- */
-function brokerProtectedBranches(provisioned, envelope) {
-  return [...new Set([provisioned?.baseBranch, envelope?.branch?.base, envelope?.repository?.baseRef, 'main', 'master']
-    .filter((b) => typeof b === 'string' && b.trim()).map((b) => b.trim()))];
-}
 
 // #438: an agent's brokered mid-job push. Same implementation as finalizeGit's push
 // (pushWithAuthRecovery), driven asynchronously; runs in the job worktree with the

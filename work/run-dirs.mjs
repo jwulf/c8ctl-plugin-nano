@@ -149,6 +149,21 @@ export function recordHarnessPid(nsDir, jobKey, pid) {
   } catch { /* best effort */ }
 }
 
+// Drop a PID that has exited (e.g. a finished JS deps installer, #507), so a later spawn
+// is not hidden behind a dead PID: an empty list means conservative retention.
+export function unrecordHarnessPid(nsDir, jobKey, pid) {
+  if (!nsDir || !Number.isInteger(pid) || pid <= 0) return;
+  try {
+    const p = jobMarkerPath(nsDir, jobKey);
+    const rec = JSON.parse(readFileSync(p, 'utf-8'));
+    if (!Array.isArray(rec.harnessPids) || !rec.harnessPids.includes(pid)) return;
+    rec.harnessPids = rec.harnessPids.filter((x) => x !== pid);
+    const tmp = `${p}.${process.pid}.tmp`;
+    writeFileSync(tmp, JSON.stringify(rec));
+    renameSync(tmp, p);
+  } catch { /* best effort */ }
+}
+
 export function removeJobMarker(nsDir, jobKey) {
   try { rmSync(jobMarkerPath(nsDir, jobKey), { force: true }); } catch { /* best effort */ }
 }

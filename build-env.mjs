@@ -683,6 +683,18 @@ export function recordLiveHarnessPid(marker, pid) {
   } catch { /* best effort */ }
 }
 
+// Drop an exited PID (a finished JS deps installer, #507) from a live marker; keeps mtime.
+export function unrecordLiveHarnessPid(marker, pid) {
+  if (!marker || !Number.isInteger(pid) || pid <= 0) return;
+  try {
+    const st = statSync(marker);
+    const j = JSON.parse(readFileSync(marker, 'utf8') || '{}') || {};
+    if (!Array.isArray(j.harnessPids) || !j.harnessPids.includes(pid)) return;
+    writeFileSync(marker, JSON.stringify({ harnessPids: j.harnessPids.filter((x) => x !== pid) }));
+    utimesSync(marker, st.atime, st.mtime);
+  } catch { /* best effort */ }
+}
+
 export function sccacheInstalled(env = process.env) {
   const bin = findOnPath('sccache', env);
   if (!bin) return null;

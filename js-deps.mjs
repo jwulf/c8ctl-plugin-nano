@@ -216,7 +216,7 @@ export function jsInstallEnv(env = {}, { stripNames = [], secretValues = [], scr
   return out;
 }
 
-function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, onSpawn = null }) {
+function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, onSpawn = null, onExit = null }) {
   return new Promise((resolve) => {
     let child;
     try { child = spawnFn(cmd, args, { cwd, env, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { resolve({ ok: false, error: e?.message || String(e) }); return; }
@@ -227,7 +227,14 @@ function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, o
     const t = setTimeout(() => { kill(); finish({ ok: false, error: `timed out after ${timeoutMs}ms` }); }, timeoutMs);
     const onAbort = () => { kill(); finish({ ok: false, error: 'aborted' }); };
     if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
-    function finish(r) { if (done) return; done = true; clearTimeout(t); signal?.removeEventListener?.('abort', onAbort); resolve(r); }
+    function finish(r) {
+      if (done) return; done = true; clearTimeout(t); signal?.removeEventListener?.('abort', onAbort);
+      // Unrecord the installer PID only once it is gone (a kill may still be in flight on
+      // timeout/abort), so a later spawn never sits behind a stale dead PID (#507).
+      const unrecord = () => { if (onExit && child?.pid) { try { onExit(child.pid); } catch { /* best effort */ } } };
+      if (child?.pid && child.exitCode == null && child.signalCode == null && typeof child.once === 'function') child.once('exit', unrecord); else unrecord();
+      resolve(r);
+    }
     child.stderr?.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
     child.on('error', (e) => finish({ ok: false, error: e?.code === 'ENOENT' ? `${cmd} not found on PATH` : (e?.message || String(e)) }));
     child.on('close', (code) => finish(code === 0 ? { ok: true } : { ok: false, error: `exit ${code}: ${stderr.trim().split('\n').slice(-3).join(' | ')}` }));
@@ -238,7 +245,13 @@ async function pruneCache(root, keep) {
   let entries;
   try { entries = readdirSync(root).filter((n) => !n.startsWith('.')).map((n) => { const p = join(root, n); return { p, m: statSync(p).mtimeMs }; }); } catch { return; }
   entries.sort((a, b) => b.m - a.m);
-  for (const e of entries.slice(keep)) { try { await rm(e.p, { recursive: true, force: true }); } catch { /* best effort */ } }
+  // Unpublish atomically (rename out of the hash path) before the recursive delete, so a
+  // concurrent restore never copies a half-deleted tree (#507).
+  for (const e of entries.slice(keep)) {
+    const dead = join(root, `.evict-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    try { await rename(e.p, dead); } catch { continue; }
+    try { await rm(dead, { recursive: true, force: true }); } catch { /* best effort */ }
+  }
 }
 
 // Async (never blocks heartbeats) and abort-aware: an abort between steps throws.
@@ -250,7 +263,7 @@ async function copyTree(from, to, signal) {
 
 // Install the dependencies of every configured dir of `workspaceDir` that needs it.
 // Returns one row per dir acted on: { dir, manager, source: 'cache'|'install', ok, ms, error? }.
-export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, now = Date.now, stripNames = [], secretValues = [], platform = process.platform } = {}) {
+export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, onExit = null, now = Date.now, stripNames = [], secretValues = [], platform = process.platform } = {}) {
   const out = [];
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
@@ -284,7 +297,13 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {
+        const entry = join(cacheRoot, hash);
+        const before = statSync(entry);
         await copyTree(cached, join(need.dir, 'node_modules'), signal);
+        // An eviction (rename-then-delete) or re-publish during the copy changes the entry's
+        // identity: the copy may be incomplete, so fall back to installing.
+        const after = statSync(entry);
+        if (after.ino !== before.ino || after.dev !== before.dev) throw Object.assign(new Error('cache entry changed during restore'), { code: 'ECHANGED' });
         try { const d = new Date(); utimesSync(join(cacheRoot, hash), d, d); } catch { /* lru hint */ }
         const ms = now() - t0;
         logger?.info?.(`${prefix} JS deps (${rel}): node_modules restored from cache ${hash.slice(0, 12)} in ${ms}ms`);
@@ -297,7 +316,7 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       }
     }
     const [cmd, args] = argv;
-    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn });
+    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn, onExit });
     const ms = now() - t0;
     if (r.ok) {
       // A lockfile with no dependencies installs nothing; keep the result cacheable.

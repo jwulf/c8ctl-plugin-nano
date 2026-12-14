@@ -220,3 +220,26 @@ test('Windows: install is skipped without spawning (.cmd launchers need a shell)
   assert.equal(spawned, false); assert.deepEqual(out, []);
   rmSync(ws, { recursive: true, force: true });
 });
+
+test('ensureJsDeps unrecords the installer PID once it has exited (#507)', async () => {
+  const a = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const ev = [];
+  const spawnFn = () => { const c = new EventEmitter(); c.pid = 4243; c.exitCode = null; c.signalCode = null; c.stderr = new EventEmitter(); setImmediate(() => { c.emit('close', 1); setImmediate(() => { c.exitCode = 1; c.emit('exit', 1); }); }); return c; };
+  await ensureJsDeps(a, { conf: resolveJsDepsConfig({}, { env: {} }), cacheRoot: null, spawnFn, onSpawn: (p) => ev.push(['+', p]), onExit: (p) => ev.push(['-', p]) });
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(ev, [['+', 4243], ['-', 4243]]);
+});
+
+test('unrecord helpers drop an exited PID from both markers', async () => {
+  const { writeJobMarker, recordHarnessPid, unrecordHarnessPid } = await import('./work/run-dirs.mjs');
+  const { recordLiveHarnessPid, unrecordLiveHarnessPid } = await import('./build-env.mjs');
+  const { readFileSync } = await import('node:fs');
+  const ns = mkdtempSync(join(tmpdir(), 'jsdeps-ns-'));
+  const p = writeJobMarker(ns, { jobKey: 'k1' });
+  recordHarnessPid(ns, 'k1', 11); recordHarnessPid(ns, 'k1', 12); unrecordHarnessPid(ns, 'k1', 11);
+  assert.deepEqual(JSON.parse(readFileSync(p, 'utf8')).harnessPids, [12]);
+  const m = join(ns, 'live-marker'); writeFileSync(m, '');
+  recordLiveHarnessPid(m, 21); unrecordLiveHarnessPid(m, 21);
+  assert.deepEqual(JSON.parse(readFileSync(m, 'utf8')).harnessPids, []);
+  rmSync(ns, { recursive: true, force: true });
+});

@@ -422,3 +422,21 @@ test('the sandbox command really runs scripts-off with no credential env (#515)'
     assert.match(readFileSync(join(w, 'args'), 'utf8'), /--ignore-scripts/);
   } finally { rmSync(w, { recursive: true, force: true }); }
 });
+
+test('#515 review: interpolated install config and configured subdirectories are never cached', { skip: process.platform === 'win32' }, async () => {
+  const { usesConfigInterpolation } = await import('./js-deps.mjs');
+  assert.equal(usesConfigInterpolation(ws({ '.npmrc': 'omit=${DEPS_TO_OMIT}\n' })), true);
+  assert.equal(usesConfigInterpolation(ws({ '.yarnrc.yml': 'x: ${Y}\n' })), true);
+  assert.equal(usesConfigInterpolation(ws({ '.npmrc': 'omit=dev\n' })), false);
+  const conf = resolveJsDepsConfig({ host: true, dirs: ['sub'] }, { env: {} });
+  for (const files of [
+    { 'package.json': PKG, 'package-lock.json': LOCK, '.npmrc': 'omit=${DEPS_TO_OMIT}\n' },
+    { 'sub/package.json': PKG, 'sub/package-lock.json': LOCK },
+  ]) {
+    const cacheRoot = mkdtempSync(join(tmpdir(), 'jsdeps-cache-'));
+    const r = await ensureJsDeps(ws(files), { conf, cacheRoot, env: { PATH: process.env.PATH, DEPS_TO_OMIT: 'dev' } });
+    assert.ok(r.length >= 1 && r.every((x) => x.ok), JSON.stringify(r));
+    assert.equal(readdirSync(cacheRoot).length, 0);
+    rmSync(cacheRoot, { recursive: true, force: true });
+  }
+});

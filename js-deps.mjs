@@ -172,6 +172,12 @@ export function hasJsWorkspaces(dir) {
   try { return JSON.parse(readRepoFile(join(dir, 'package.json'), 'utf8'))?.workspaces != null; } catch { return true; }
 }
 
+// Install config that interpolates the environment (`${VAR}` in .npmrc etc.) resolves to values
+// the cache key does not see, so such trees are never cached.
+export function usesConfigInterpolation(dir) {
+  return JS_INSTALL_CONFIG_FILES.some((f) => { try { return readRepoFile(join(dir, f), 'utf8').includes('${'); } catch (e) { return e?.code !== 'ENOENT'; } });
+}
+
 // Local-path dependency specs (file:/link:/portal: or a relative/absolute path):
 // their contents are not in the cache key, so such manifests are never cached.
 const LOCAL_DEP_RE = /^(file:|link:|portal:|\.{1,2}\/|\/|~\/)/;
@@ -392,7 +398,9 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     let hash = null;
     // Not cached: workspaces (nested node_modules), local-path deps (contents not
     // keyed), Yarn PnP (.pnp.js lives outside node_modules) and enabled lifecycle scripts (their outputs live outside node_modules).
-    try { if (!scriptsOn && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir) && !installsOutsideNodeModules(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
+    // Only the checkout root is cached: a configured subdirectory can belong to an enclosing
+    // workspace (npm then installs into the ancestor), even without a `workspaces` field of its own.
+    try { if (!scriptsOn && rel === '.' && !usesConfigInterpolation(need.dir) && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir) && !installsOutsideNodeModules(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {

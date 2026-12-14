@@ -229,3 +229,19 @@ test('#505 review r5: host fetch never writes through a FETCH_HEAD symlink and r
     assert.match((await go()).stderr, /fetch\.bundleURI/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('#505 r5: readRegularFileNoFollow refuses a FIFO / non-regular file without blocking', { skip: process.platform === 'win32' }, async () => {
+  const { readRegularFileNoFollow } = await import('./lib/fetch-head-isolation.mjs');
+  const { symlinkSync } = await import('node:fs');
+  const d = mkdtempSync(join(realpathSync((await import('node:os')).tmpdir()), 'nano-fifo-'));
+  try {
+    const fifo = join(d, 'FETCH_HEAD');
+    execFileSync('mkfifo', [fifo]);
+    assert.equal(readRegularFileNoFollow(fifo), null);
+    assert.equal(readRegularFileNoFollow(d), null); // directory
+    writeFileSync(join(d, 'f'), 'ok\n');
+    symlinkSync(join(d, 'f'), join(d, 'l'));
+    assert.equal(readRegularFileNoFollow(join(d, 'l')), null);
+    assert.equal(readRegularFileNoFollow(join(d, 'f')), 'ok\n');
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});

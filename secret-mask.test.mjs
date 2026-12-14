@@ -151,7 +151,7 @@ _test('#509 r1: runOpts carries the masker; stream tee + producer prompt + short
 });
 
 // ---- review round 2 (#509) ----
-import { maskTranscriptChunk, maskLogger } from './lib/secret-mask.mjs';
+import { maskTranscriptChunk, maskLogger, maskStdoutKeepingResults } from './lib/secret-mask.mjs';
 test('#509: explicit short secrets are masked; inferred short ones are not', () => {
   const m = createSecretMasker();
   m.addValues(['aB12!'], { explicit: true });
@@ -416,4 +416,38 @@ test('preflight requirement list is a list of names, not a secret (#509 review)'
   const vals = secretValuesFromEnv({ NANO_SECRET_PREFLIGHT_REQUIRE: 'GITHUB_TOKEN', MY_TOKEN: 'Zq9-real-secret-77' });
   assert.ok(!vals.includes('GITHUB_TOKEN'));
   assert.ok(vals.includes('Zq9-real-secret-77'));
+});
+
+// #509 round 15: classes the reviewer cited.
+test('#509 r15: masks CLI option assignments (--password=, --api-key=, quoted)', () => {
+    const m = createSecretMasker();
+    for (const s of ['tool --password=ExampleSecret42', 'tool --api-key=ExampleSecret42', 'tool --client-secret="Example Secret42"', '-token=ExampleSecret42']) {
+      assert.ok(!m.mask(s).includes('ExampleSecret42') && !m.mask(s).includes('Example Secret42'), s);
+    }
+});
+test('#509 r15: detects a PEM key when a result sentinel line follows', () => {
+    const m = createSecretMasker();
+    const pem = '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----';
+    const out = maskStdoutKeepingResults(`x\n${pem}\n::nano:result:: {"status":"ok"}\n`, m);
+    assert.ok(!out.includes('MIIEvQIBADANBgkqhkiG9w0BAQEFAASC'));
+    assert.ok(out.includes('::nano:result:: {"status":"ok"}'));
+});
+test('#509 r15: maskChunk keeps split UTF-8 bytes at both edges of a buffer that holds a secret', () => {
+    const m = createSecretMasker({ values: ['KnownSecretValue123'] });
+    const euro = Buffer.from('€', 'utf8');
+    const buf = Buffer.concat([euro.subarray(2), Buffer.from(' KnownSecretValue123 '), euro.subarray(0, 1)]);
+    const out = maskChunk(m, buf);
+    assert.ok(!out.toString('latin1').includes('KnownSecretValue123'));
+    assert.deepEqual(out.subarray(0, 1), euro.subarray(2));
+    assert.deepEqual(out.subarray(out.length - 1), euro.subarray(0, 1));
+});
+
+import { settleRunError } from './work/git-exec.mjs';
+test('#509 r15: settleRunError masks the full message before truncating', async () => {
+  const secret = 'KnownSecretValue123';
+  const m = createSecretMasker({ values: [secret] });
+  let seen;
+  const err = new Error(`${'x'.repeat(1995 - 'agent "p" settlement error: '.length)}${secret}`);
+  await settleRunError({ err, settleJob: { fail: async (o) => { seen = o; } }, profileName: 'p', jobType: 't', jobKey: '1', retries: 1, logger: { error() {}, warn() {} }, secretMasker: m });
+  assert.ok(!seen.errorMessage.includes(secret.slice(0, 5)));
 });

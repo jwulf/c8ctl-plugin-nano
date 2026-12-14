@@ -223,6 +223,7 @@ export function runAgentJob(profile, job, opts = {}) {
         timeoutMs,
         idleTimeoutMs,
         recoveryWindowMs,
+        secretMasker,
         relayTap,
         stream,
         streamPrefix,

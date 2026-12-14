@@ -1517,3 +1517,25 @@ test('spawnCaptureAcp bounds a hung tool call by the absolute hard cap (#313)', 
     rmSync(resDir, { recursive: true, force: true });
   }
 });
+
+test('#509: spawnCaptureAcp masks a framing-violation preview before truncating it', async () => {
+  const resDir = mkdtempSync(join(tmpdir(), 'acp-res-'));
+  const { createSecretMasker } = await import('./lib/secret-mask.mjs');
+  try {
+    const result = await spawnCaptureAcp({
+      command: 'node',
+      args: [FAKE_AGENT],
+      cwd: workRoot,
+      env: { ...baseEnv(), AGENT_RESULT_FILE: join(resDir, 'result.json'), FAKE_BAD_FRAME: '1' },
+      stdinData: 'prompt',
+      timeoutMs: 20_000,
+      permission: 'yolo',
+      secretMasker: createSecretMasker({ values: ['this is not json'] }),
+    });
+    assert.equal(result.ok, false);
+    assert.ok(/framing violation/i.test(result.error || ''));
+    assert.ok(!(result.error || '').includes('this is not json'), result.error);
+  } finally {
+    rmSync(resDir, { recursive: true, force: true });
+  }
+});

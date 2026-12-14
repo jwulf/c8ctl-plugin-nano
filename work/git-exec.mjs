@@ -99,7 +99,12 @@ export const oneLineLog = (v) => String(v ?? '').replace(/[\r\n\t\f\v\u0085\u202
 // is exercised directly by tests (empty-job-guard.test.mjs) rather than only scanned
 // in source. Returns the settleJob.fail result on the fail path, and undefined when the
 // run was aborted or the fallback fail itself rejected (matching the runner's `return;`).
-export async function settleRunError({ err, abortSignal, settleJob, profileName, jobType, jobKey, retries, logger }) {
+function maskFull(text, masker) {
+  if (!masker || typeof masker.mask !== 'function') return text;
+  try { return masker.mask(text); } catch { return text; }
+}
+
+export async function settleRunError({ err, abortSignal, settleJob, profileName, jobType, jobKey, retries, logger, secretMasker = null }) {
   // An ABORTED run (force-stop / lock-loss) must NOT be failed here: its lease is
   // already being yielded/transferred, so return WITHOUT settling and let the
   // force-stop yield win — exactly as the setup-abort gates do.
@@ -110,8 +115,10 @@ export async function settleRunError({ err, abortSignal, settleJob, profileName,
   const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);
   logger.error(`[${jobType}] job ${jobKey}: settlement-path error — failing job rather than leaving it unsettled (retries left ${retries}) — ${oneLineLog(errMsg)}`);
   try {
+    // #509: mask the COMPLETE message before the 2000-char cut (a cut through a
+    // known secret would leave an unrecognisable prefix behind).
     return await settleJob.fail({
-      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(err?.message || err)}`.slice(0, 2000),
+      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(err?.message || err)}`.replace(/^[\s\S]*$/, (m) => maskFull(m, secretMasker)).slice(0, 2000),
       retries,
     });
   } catch (settleErr) {

@@ -1666,6 +1666,11 @@ export function brokerRemoteConfigRefusal(localGit, { verb = 'push', trackingRem
   const out = String(sr.stdout || '').trim();
   if (sr.status !== 0 && !(sr.status === 1 && !out)) return 'could not audit fsck skip-list settings';
   if (out) return `repository config sets an fsck skip list (${out.split('\n').join(', ')}); remove it`;
+  // #505 r5: fetch.bundleURI makes git copy an arbitrary (local) URI into the workspace.
+  const br = localGit(['config', '--name-only', '--get-regexp', '^fetch\\.bundleuri$']);
+  const bout = String(br.stdout || '').trim();
+  if (br.status !== 0 && !(br.status === 1 && !bout)) return 'could not audit fetch.bundleURI';
+  if (bout) return 'repository config sets fetch.bundleURI; remove it';
   return null;
 }
 

@@ -296,7 +296,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   sandboxed agent's rebase/merge/`git diff origin/<base>...HEAD` never lazy-fetch. The git shim also
   brokers `git fetch` (`kind: 'git-fetch'`, `evaluateFetchPolicy`, pure): pass-through like push, denying
   only `--upload-pack`/`-u`, `--all`/`--multiple`, `--stdin`, submodule recursion, URL destinations and
-  remotes whose URLs are not one github.com repo. It runs through the SAME credential/URL-pinning path
+  remotes whose URLs are not one github.com repo. The host fetch refuses repository `fetch.bundleURI` and writes `FETCH_HEAD` into a private
+  git dir (`lib/fetch-head-isolation.mjs`, `commondir` → the workspace store), published by exclusive
+  create + rename so an agent-planted `.git/FETCH_HEAD` symlink is replaced, never written through. It runs through the SAME credential/URL-pinning path
   as the brokered push (`brokeredAgentPush` with `verb: 'fetch'`; `remote.<n>.uploadpack` is refused)
   and re-hydrates afterwards (`brokeredFetchAndHydrate`). `git pull` is not brokered (git runs its
   internal fetch from the exec path, bypassing the shim). Tests: `partial-clone.test.mjs`,

@@ -204,3 +204,28 @@ test('#505 review r4: host fetch refuses remote groups and fsck skip lists, pins
     assert.equal(calls.length, 1);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('#505 review r5: host fetch never writes through a FETCH_HEAD symlink and refuses fetch.bundleURI', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const { symlinkSync, writeFileSync, readFileSync, lstatSync } = await import('node:fs');
+  const root = mkdtempSync(join(process.env.TMPDIR || '/tmp', 'r5-'));
+  try {
+    const bare = join(root, 'b.git'); const ws = join(root, 'ws'); const victim = join(root, 'victim');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', ['-C', ws, 'push', '-q', bare, 'HEAD:refs/heads/main']);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', `file://${bare}`]);
+    writeFileSync(victim, 'worker secret\n');
+    symlinkSync(victim, join(ws, '.git', 'FETCH_HEAD'));
+    const go = () => brokeredAgentPush({ verb: 'fetch', pushArgs: ['origin', 'main'], trackingRemote: 'origin', workspaceDir: ws, _remoteUrl: `file://${bare}`, _hostCa: {}, gitEnv: process.env, token: null, credentialSource: null });
+    const r = await go();
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(readFileSync(victim, 'utf8'), 'worker secret\n');
+    assert.ok(!lstatSync(join(ws, '.git', 'FETCH_HEAD')).isSymbolicLink());
+    assert.match(readFileSync(join(ws, '.git', 'FETCH_HEAD'), 'utf8'), /^[0-9a-f]{40}\t/);
+    assert.equal(execFileSync('git', ['-C', ws, 'rev-parse', 'origin/main'], { encoding: 'utf8' }).trim(), execFileSync('git', ['-C', bare, 'rev-parse', 'main'], { encoding: 'utf8' }).trim());
+    execFileSync('git', ['-C', ws, 'config', 'fetch.bundleURI', `file://${victim}`]);
+    assert.match((await go()).stderr, /fetch\.bundleURI/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

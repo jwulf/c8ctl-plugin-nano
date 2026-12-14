@@ -187,7 +187,7 @@ test('downloadProcessosBinary uses a unique temp file per download', async () =>
 
 test('ensureProcessosBinary threads the RAW version.json tag to the verifier (no silent drop)', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./commands/processos.mjs', import.meta.url), 'utf8');
   assert.match(src, /tag: meta\?\.tag,\n/);
   assert.doesNotMatch(src, /tag: safeProcessosTag\(meta\?\.tag\) \|\| undefined/);
 });

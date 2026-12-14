@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { tryReclaimMutex, takeBreaker, ownerWriteRetryable,
+import { tryReclaimMutex, ownerWriteRetryable,
   parseRustToolchain, validRustChannel, provisionPinnedToolchains, withHostLock,
   toolchainFailureNote, withToolchainNote, toolchainEnv, toolchainProvisionEnabled, TOOLCHAIN_PROVIDERS, readPinFile, runCommand,
 } from './toolchain-provision.mjs';
@@ -213,69 +213,33 @@ test('release is serialised with stale reclamation: it waits for the reclaim mut
   assert.ok(!existsSync(mutex), 'release left the mutex behind');
 });
 
-test('#504: breaking an abandoned reclaim mutex never deletes a fresh replacement', () => {
+test('#504: an existing reclaim mutex, even an old one, is never removed by a waiter', () => {
   const d = mkdtempSync(join(tmpdir(), 'tp-mutex-'));
   try {
     const mutex = join(d, 'l.reclaim');
     mkdirSync(mutex);
+    writeFileSync(join(mutex, 'marker'), 'live'); // a replacement holder after any staleness check
     const old = new Date(Date.now() - 60_000);
     utimesSync(mutex, old, old);
-    // After the first (stale) observation, another worker breaks it and takes a FRESH mutex.
-    let calls = 0;
-    const now = () => {
-      if (++calls === 2) { rmSync(mutex, { recursive: true }); mkdirSync(mutex); }
-      return Date.now();
-    };
-    assert.equal(tryReclaimMutex(mutex, now), false);
-    assert.ok(existsSync(mutex), 'fresh replacement mutex must survive');
-    assert.ok(!existsSync(`${mutex}.break`), 'breaker released');
-    // Genuinely abandoned: broken, then takeable.
-    utimesSync(mutex, old, old);
-    assert.equal(tryReclaimMutex(mutex, Date.now), false);
-    assert.ok(!existsSync(mutex));
-    assert.equal(tryReclaimMutex(mutex, Date.now), true);
+    assert.equal(tryReclaimMutex(mutex), false);
+    assert.ok(existsSync(join(mutex, 'marker')), 'mutex untouched (a fresh holder is never displaced)');
+    rmSync(mutex, { recursive: true });
+    assert.equal(tryReclaimMutex(mutex), true);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 
-test('#504: a fresh breaker is never removed by a waiter', () => {
-  const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
-  try {
-    const mutex = join(d, 'l.reclaim');
-    mkdirSync(mutex);
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(mutex, old, old);
-    mkdirSync(`${mutex}.break`); // fresh: a live holder
-    assert.equal(tryReclaimMutex(mutex, Date.now), false);
-    assert.ok(existsSync(`${mutex}.break`), 'held breaker must not be removed by a waiter');
-    assert.ok(existsSync(mutex), 'mutex untouched while another breaker holds the break');
-  } finally { rmSync(d, { recursive: true, force: true }); }
-});
-
-test('#504: an existing breaker, even an old one, is never removed or renamed by a waiter', () => {
-  const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
-  try {
-    const b = join(d, 'l.reclaim.break');
-    mkdirSync(b);
-    writeFileSync(join(b, 'marker'), 'live');
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(b, old, old);
-    assert.equal(takeBreaker(b), false);
-    assert.ok(existsSync(join(b, 'marker')), 'breaker untouched (a replacement holder is never displaced)');
-  } finally { rmSync(d, { recursive: true, force: true }); }
-});
-
-test('#504: an abandoned breaker bounds waiters by the timeout and the error names it', async () => {
-  const d = mkdtempSync(join(tmpdir(), 'tp-break-'));
+test('#504: an abandoned reclaim mutex bounds waiters by the timeout and the error names it', async () => {
+  const d = mkdtempSync(join(tmpdir(), 'tp-mutex-'));
   try {
     const lock = join(d, 'l');
     const old = new Date(Date.now() - 60 * 60_000);
-    for (const p of [lock, `${lock}.reclaim`, `${lock}.reclaim.break`]) { mkdirSync(p); utimesSync(p, old, old); }
-    await assert.rejects(withHostLock(lock, async () => {}, { timeoutMs: 100, pollMs: 5 }), (e) => e.message.includes(`${lock}.reclaim.break`));
-    assert.ok(existsSync(`${lock}.reclaim.break`), 'breaker left for the operator');
-    rmSync(`${lock}.reclaim.break`, { recursive: true });
+    for (const p of [lock, `${lock}.reclaim`]) { mkdirSync(p); utimesSync(p, old, old); }
+    await assert.rejects(withHostLock(lock, async () => {}, { timeoutMs: 100, pollMs: 5 }), (e) => e.message.includes(`${lock}.reclaim behind`));
+    assert.ok(existsSync(`${lock}.reclaim`), 'mutex left for the operator');
+    rmSync(`${lock}.reclaim`, { recursive: true });
     let ran = false;
     await withHostLock(lock, async () => { ran = true; }, { timeoutMs: 2000, pollMs: 5 });
-    assert.ok(ran, 'recovers once the breaker is removed');
+    assert.ok(ran, 'recovers once the mutex is removed');
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
 

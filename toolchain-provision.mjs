@@ -166,42 +166,23 @@ const LOCK_OWNER = 'owner';
 const MUTEX_STALE_MS = 10_000;
 
 /**
- * Take the breaker mutex. An existing breaker is NEVER touched: any check-then-remove or
- * rename-away of it can displace a live holder that replaced it after the staleness check.
- * A breaker abandoned by a crash (held for microseconds, so practically never) is therefore
- * left for an operator: waiters stay bounded by withHostLock's timeout, whose error names the
- * stale breaker to remove (staleBreakerHint).
+ * A message naming an abandoned reclaim mutex for `lockDir`, or '' when there is none.
+ * The reclaim mutex is NEVER broken automatically: ordinary acquire/release cannot coordinate
+ * with any breaker, so a check-then-remove could delete a fresh mutex another worker took
+ * after the staleness check. A crash-abandoned one (held for microseconds, so practically
+ * never) is left for an operator; waiters stay bounded by withHostLock's timeout.
  */
-export function takeBreaker(breaker) {
-  try { mkdirSync(breaker); return true; } catch { return false; }
-}
-
-/** A message naming an abandoned breaker for `lockDir`, or '' when there is none. */
-export function staleBreakerHint(lockDir, now = Date.now) {
-  const breaker = `${lockDir}.reclaim.break`;
+export function staleMutexHint(lockDir, now = Date.now) {
+  const mutex = `${lockDir}.reclaim`;
   try {
-    if (now() - statSync(breaker).mtimeMs > MUTEX_STALE_MS) return `; a crash left the reclaim breaker ${breaker} behind: remove it once no toolchain provisioning is running`;
+    if (now() - statSync(mutex).mtimeMs > MUTEX_STALE_MS) return `; a crash left the reclaim mutex ${mutex} behind: remove it once no toolchain provisioning is running`;
   } catch { /* absent */ }
   return '';
 }
 
-/** Try to take the reclaim mutex (also held by release); clears an abandoned one. Returns whether taken. */
-export function tryReclaimMutex(mutex, now) {
-  try { mkdirSync(mutex); return true; } catch (e) {
-    if (e?.code !== 'EEXIST') return false;
-    // A crashed holder: the mutex is held for microseconds, so an old one is abandoned. Break it
-    // only under a second "breaker" mutex and RE-CHECK staleness there, so a delayed breaker that
-    // observed the old abandoned mutex can never delete a fresh replacement another worker took.
-    try {
-      if (now() - statSync(mutex).mtimeMs <= MUTEX_STALE_MS) return false;
-      const breaker = `${mutex}.break`;
-      if (!takeBreaker(breaker)) return false;
-      try {
-        if (now() - statSync(mutex).mtimeMs > MUTEX_STALE_MS) rmSync(mutex, { recursive: true, force: true });
-      } finally { try { rmdirSync(breaker); } catch { /* best effort */ } }
-    } catch { /* raced */ }
-    return false;
-  }
+/** Try to take the reclaim mutex (also held by release). Never removes an existing one. Returns whether taken. */
+export function tryReclaimMutex(mutex) {
+  try { mkdirSync(mutex); return true; } catch { return false; }
 }
 
 /** An owner-token write error that means the lock changed hands under us: retry, never clean up. */
@@ -212,7 +193,7 @@ function reclaimStale(lockDir, staleMs, now) {
   // Serialise reclamation: re-check staleness under a short-lived reclaim mutex so a reclaimer
   // that observed the OLD stale lock can never remove a FRESH lock another worker just acquired.
   const mutex = `${lockDir}.reclaim`;
-  if (!tryReclaimMutex(mutex, now)) return false;
+  if (!tryReclaimMutex(mutex)) return false;
   try {
     if (now() - statSync(lockDir).mtimeMs <= staleMs) return false; // re-checked: no longer stale
     const tomb = `${lockDir}.stale-${process.pid}-${randomBytes(4).toString('hex')}`;
@@ -235,7 +216,7 @@ export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_00
       if (e?.code === 'ENOENT') { mkdirSync(join(lockDir, '..'), { recursive: true }); continue; }
       if (e?.code !== 'EEXIST') throw e;
       try { if (now() - statSync(lockDir).mtimeMs > staleMs && reclaimStale(lockDir, staleMs, now)) continue; } catch { /* raced */ }
-      if (now() - start > timeoutMs) throw new Error(`timed out waiting for toolchain lock ${lockDir}${staleBreakerHint(lockDir, now)}`);
+      if (now() - start > timeoutMs) throw new Error(`timed out waiting for toolchain lock ${lockDir}${staleMutexHint(lockDir, now)}`);
       await sleep(pollMs);
       continue;
     }
@@ -259,7 +240,7 @@ export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_00
     // wait), leave the lock; it is reclaimed once stale rather than risk deleting a foreign one.
     const mutex = `${lockDir}.reclaim`;
     let held = false;
-    for (let i = 0; i < 400 && !(held = tryReclaimMutex(mutex, now)); i++) await sleep(Math.min(pollMs, 50));
+    for (let i = 0; i < 400 && !(held = tryReclaimMutex(mutex)); i++) await sleep(Math.min(pollMs, 50));
     if (held) {
       try {
         if (readFileSync(join(lockDir, LOCK_OWNER), 'utf8') === token) {

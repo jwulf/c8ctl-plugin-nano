@@ -17,6 +17,7 @@ import { withIpv4FirstNodeOptions } from './engine-network.mjs';
 import { credentialValuesFor } from './job-secrets.mjs';
 import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
 import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
+import { createSecretMasker, maskChunk, maskTranscriptChunk, secretValuesFromEnv } from '../lib/secret-mask.mjs';
 
 // Issue #172 retired `createSingleFlight` (the process-wide capacity-1 mutex the
 // per-type SDK pollers shared) and `startLockExtender` (the per-job broker-lock
@@ -88,10 +89,11 @@ export async function runDecideJob(profile, job, opts = {}) {
     logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
     return { kind: 'aborted' };
   }
-  const outcome = interpretDecideRun(run, req.resultVariable);
+  const masker = opts.secretMasker || createSecretMasker(); masker.addValues(secretValuesFromEnv(decideEnv)); // #509
+  const outcome = interpretDecideRun(run, req.resultVariable, { masker });
   const ms = Date.now() - started;
   if (outcome.kind === 'complete') {
-    logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(outcome.variables[req.resultVariable]).slice(0, 500)}`);
+    logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(masker.maskDeep(outcome.variables[req.resultVariable])).slice(0, 500)}`);
     return { kind: 'complete', variables: outcome.variables };
   }
   const retries = outcome.retryable ? retriesLeft : 0;
@@ -100,7 +102,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 export function runAgentJob(profile, job, opts = {}) {
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -151,7 +153,7 @@ export function runAgentJob(profile, job, opts = {}) {
   // tap is inert when there is no session, preserving legacy behaviour exactly.
   const relayTap = relaySession
     ? {
-        onData: (buf) => relaySession.relay(buf),
+        onData: (buf) => relaySession.relay(maskChunk(secretMasker, buf)),
         // #110 / nanobpm/nano-ide#534: canonical transcript-chunk publish seam. The
         // ACP producer maps each session/update to the exact `{ nwfTranscriptEvent:
         // 1, kind, … }` chunk bytes via `acpUpdateToTranscriptChunk` and hands them
@@ -163,7 +165,7 @@ export function runAgentJob(profile, job, opts = {}) {
         // minimal-mode floor). Best-effort: a relay-transport failure must never
         // crash the worker, so swallow here.
         relayTranscriptChunk: (chunk) => {
-          try { relaySession.relay(`${chunk}\n`); } catch { /* relay best-effort */ }
+          try { relaySession.relay(`${maskTranscriptChunk(secretMasker, chunk)}\n`); } catch { /* relay best-effort */ }
         },
         attachSteer: (write) => relaySession.attachSteer(write),
       }
@@ -221,6 +223,7 @@ export function runAgentJob(profile, job, opts = {}) {
         timeoutMs,
         idleTimeoutMs,
         recoveryWindowMs,
+        secretMasker,
         relayTap,
         stream,
         streamPrefix,

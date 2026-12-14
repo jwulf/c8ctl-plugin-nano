@@ -6,9 +6,9 @@ import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawn, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import {
-  evaluatePushPolicy, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
+  evaluatePushPolicy, protectedRefUpdateViolation, buildGhScope, startGhBroker, installGitShim, resolveRealGit, shimGitArgv,
   brokerPushEnv, brokerPushUrlConfig, gitPushBrokerEnabled, GH_BROKER_SOCKET_ENV, GIT_PUSH_REQUEST, ghBrokerRequest,
   pushWorktreeOf, originPushRepo, GIT_PUSH_SAFE_CONFIG, PUSH_DENY_DOCS, agentClientCertConfig,
 } from './gh-broker.mjs';
@@ -28,7 +28,7 @@ const ALLOW = [
   [['push', 'origin', 'HEAD'], ['origin', 'HEAD:refs/heads/feat/x'], 'acme/app', 'origin'],
   [['push', 'origin', 'HEAD:feat/x'], ['origin', 'HEAD:refs/heads/feat/x'], 'acme/app', 'origin'],
   [['push', '-u', 'origin', 'feat/x'], ['-u', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
-  [['push', '--force-with-lease=main', 'origin', 'HEAD:main'], ['--force-with-lease=main', 'origin', 'HEAD:refs/heads/main'], 'acme/app', 'origin'],
+  [['push', '--force-with-lease=rel', 'origin', 'HEAD:rel'], ['--force-with-lease=rel', 'origin', 'HEAD:refs/heads/rel'], 'acme/app', 'origin'],
   [['push', '--force', 'origin', 'feat/x'], ['--force', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
   [['push', '-f', 'origin', 'feat/x'], ['-f', 'origin', 'feat/x:feat/x'], 'acme/app', 'origin'],
   [['push', 'origin', '+feat/x'], ['origin', '+feat/x:feat/x'], 'acme/app', 'origin'],
@@ -534,7 +534,9 @@ test('round 9: abbreviated restricted options and the refspec cap are refused; l
   assert.equal(pol(['push', '--repo', 'origin']).allow, true);
   // git's precedence: a positional <repository> wins over --repo.
   assert.equal(pol(['push', '--repo', 'origin', 'nosuch'], pctx).allow, false);
-  for (const argv of [['push', '--force-if-includes', '--force-with-lease', 'origin', 'feat/x'], ['push', '--all', '--force-with-lease', 'origin'], ['push', '--mirror', 'origin']]) assert.equal(pol(argv, pctx).allow, true, argv.join(' '));
+  assert.equal(pol(['push', '--force-if-includes', '--force-with-lease', 'origin', 'feat/x'], pctx).allow, true);
+  // #523: a forced --all / --mirror would rewrite the protected base branches too.
+  for (const argv of [['push', '--all', '--force-with-lease', 'origin'], ['push', '--mirror', 'origin']]) assert.equal(pol(argv, pctx).allow, false, argv.join(' '));
 });
 
 test('filesystem-path destinations are never treated as GitHub repos (#438)', async () => {
@@ -671,6 +673,12 @@ test('every documented push deny is enforced', { skip: process.platform === 'win
       assert.match(await hostDeny((f) => git(f.ws, 'config', 'http.https://github.com/.sslKey', '/evil/key')), /client certificate/);
       assert.match(await hostDeny((f) => git(f.ws, 'config', 'http.sslKeyType', 'ENG')), /client certificate/);
     },
+    'protected-force': () => {
+      for (const a of [['push', '--force-with-lease', 'origin', 'HEAD:main'], ['push', '-f', 'origin', 'HEAD:master'], ['push', 'origin', '+HEAD:refs/heads/main'], ['push', '--delete', 'origin', 'main'], ['push', '--mirror', 'origin'], ['push', '--force', 'origin', 'main']]) assert.match(denied(a, { ...pctx, cwdBranch: 'main' }), /protected branch/);
+      for (const a of [['push', '--force-with-lease', 'origin', 'feat/x'], ['push', '--force-with-lease'], ['push', 'origin', '+HEAD'], ['push', 'origin', 'HEAD:main']]) assert.equal(pol(a, { ...pctx, cwdBranch: 'feat/x' }).allow, true, a.join(' '));
+      // A refspec-less push is resolved by git; the pre-push guard judges it exactly (#523).
+      for (const a of [['push', '--force'], ['push', '--force', '--tags']]) assert.equal(pol(a, { ...pctx, cwdBranch: 'main' }).allow, true, a.join(' '));
+    },
     'remote-helper': async () => {
       assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.origin.vcs', 'evil')), /remote helper/);
       assert.match(await hostDeny((f) => git(f.ws, 'config', 'remote.origin.receivepack', 'evil')), /receivepack/);
@@ -754,4 +762,176 @@ test('#505 review: the ssh gate is operation-aware (fetch allows upload-pack, pu
   assert.equal(sshPushGateAllows(['git@github.com', "git-upload-pack 'evil/app.git'"], 'acme/app', 'git-upload-pack'), false);
   assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app', 'bogus'), false);
   assert.match(sshPushGateScript(), /NANO_SSH_GATE_SERVICE/);
+});
+
+test('#523: an amended commit force-pushed with --force-with-lease from a single-branch clone reaches the remote', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const { trackWorkBranch, runGit } = await import('./work/git-exec.mjs');
+  const f = fixture();
+  try {
+    // Single-branch clone shape: origin only fetches main.
+    git(f.ws, 'config', '--replace-all', 'remote.origin.fetch', '+refs/heads/main:refs/remotes/origin/main');
+    assert.equal(trackWorkBranch(runGit, f.ws, process.env, 'feat/x'), true);
+    assert.equal(trackWorkBranch(runGit, f.ws, process.env, 'feat/x'), false, 'idempotent');
+    // A plain fetch before the work branch exists remotely still succeeds (no exact refspec).
+    const fe = spawnSync('git', ['fetch', 'origin'], { cwd: f.ws, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_GLOBAL: f.hostGlobal } });
+    assert.equal(fe.status, 0, fe.stderr);
+    const push = (pushArgs) => brokeredAgentPush({ pushArgs, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    let r = await push(['-u', 'origin', 'feat/x']);
+    assert.equal(r.status, 0, r.stderr);
+    git(f.ws, 'commit', '-q', '--amend', '-m', 'amended');
+    const head = git(f.ws, 'rev-parse', 'HEAD').trim();
+    r = await push(['--force-with-lease', 'origin', 'feat/x']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(execFileSync('git', ['--git-dir', f.bare, 'rev-parse', 'refs/heads/feat/x'], { encoding: 'utf8' }).trim(), head, 'the amend reached the remote');
+    // A stale lease is refused loudly (non-zero + git's reason), never a silent success.
+    git(f.ws, 'update-ref', 'refs/remotes/origin/feat/x', 'HEAD~1');
+    git(f.ws, 'commit', '-q', '--amend', '-m', 'again');
+    r = await push(['--force-with-lease', 'origin', 'feat/x']);
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /stale info/);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('#523: empty-source deletions and abbreviated force options cannot touch protected branches', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  for (const argv of [
+    ['push', 'origin', ':main'], ['push', 'origin', '+:main'], ['push', 'origin', ':refs/heads/master'],
+    ['push', '--forc', 'origin', 'main'], ['push', '--force-with=main', 'origin', 'HEAD:main'],
+    ['push', '--force-with-l', 'origin', 'HEAD:main'], ['push', '--forc', '--al', 'origin'], ['push', '--mirr', 'origin'], ['push', '--m', 'origin'], ['push', '--mi', 'origin'], ['push', '--a', '--force', 'origin'], ['push', '--fo', 'origin', 'HEAD:main'],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, false, argv.join(' '));
+  assert.equal(evaluatePushPolicy(['push', 'origin', ':feat/x'], scope, c).allow, true);
+  assert.equal(evaluatePushPolicy(['push', '--forc', 'origin', 'feat/x'], scope, c).allow, true);
+});
+
+test('#523: abbreviated --delete and matching/wildcard refspecs cannot force protected branches; --no-verify is refused', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  for (const argv of [
+    ['push', '--del', 'origin', 'main'], ['push', '--dele', 'origin', 'master'],
+    ['push', '--force', 'origin', ':'], ['push', 'origin', '+:'],
+    ['push', 'origin', '+refs/heads/*:refs/heads/*'], ['push', '--force', 'origin', 'refs/heads/*:refs/heads/*'],
+    ['push', '--no-verify', 'origin', 'feat/x'], ['push', '--no-ver', 'origin', 'feat/x'],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, false, argv.join(' '));
+  assert.equal(evaluatePushPolicy(['push', '--del', 'origin', 'feat/x'], scope, c).allow, true);
+  assert.equal(evaluatePushPolicy(['push', 'origin', 'refs/heads/*:refs/heads/*'], scope, c).allow, true);
+  // Config-resolved destinations are left to the exact pre-push guard: no false positives from an
+  // unrelated pull upstream (push.default=current, explicit push mapping, tag-only pushes).
+  for (const argv of [['push', '--force-with-lease'], ['push', '--force', '--tags', 'origin'], ['push']]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, true, argv.join(' '));
+});
+
+test('#523: protectedRefUpdateViolation refuses deletions and non-fast-forwards of protected refs only', () => {
+  const Z = '0'.repeat(40); const A = 'a'.repeat(40); const B = 'b'.repeat(40);
+  const ff = (o, n) => o === A && n === B;
+  const v = (lines) => protectedRefUpdateViolation(lines, ['main', 'master'], ff);
+  assert.equal(v([`(delete) ${Z} refs/heads/main ${A}`]), 'main');
+  assert.equal(v([`refs/heads/x ${A} refs/heads/master ${B}`]), 'master', 'non-ff');
+  assert.equal(v([`refs/heads/x ${B} refs/heads/main ${A}`]), null, 'fast-forward');
+  assert.equal(v([`refs/heads/x ${B} refs/heads/main ${Z}`]), null, 'creation');
+  assert.equal(v([`refs/heads/x ${A} refs/heads/feat/x ${B}`, `(delete) ${Z} refs/tags/main ${A}`]), null, 'unprotected / tags');
+  assert.equal(protectedRefUpdateViolation([`refs/heads/x ${A} refs/heads/main ${B}`], ['main'], () => false), 'main', 'unknown ancestry fails closed');
+});
+
+test('#523: the pre-push guard refuses config-resolved protected deletions and forced updates on a real push', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    const push = (pushArgs) => brokeredAgentPush({ protectedBranches: ['main'], pushArgs, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    const mainSha = () => execFileSync('git', ['--git-dir', f.bare, 'rev-parse', 'refs/heads/main'], { encoding: 'utf8' }).trim();
+    const before = mainSha();
+    git(f.ws, 'branch', '-q', '-D', 'main');
+    // --prune with a wildcard deletes remote main when no local main exists.
+    let r = await push(['--prune', 'origin', 'refs/heads/*:refs/heads/*']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    // A configured empty-source refspec deletes without any force flag.
+    git(f.ws, 'config', 'remote.origin.push', ':refs/heads/main');
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    // A configured '+' refspec forcing an unrelated commit over main.
+    git(f.ws, 'config', '--replace-all', 'remote.origin.push', '+refs/heads/feat/x:refs/heads/main');
+    git(f.ws, 'commit', '-q', '--amend', '-m', 'diverge');
+    git(f.ws, 'checkout', '-q', '--orphan', 'other'); git(f.ws, 'commit', '-q', '-m', 'orphan');
+    git(f.ws, 'checkout', '-q', 'feat/x');
+    git(f.ws, 'config', '--replace-all', 'remote.origin.push', '+refs/heads/other:refs/heads/main');
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    // A replacement ref grafting the orphan onto main must not fool the ancestry check.
+    const otherSha = git(f.ws, 'rev-parse', 'other').trim();
+    git(f.ws, 'replace', '--graft', 'other', before);
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /protected branch 'main'/);
+    git(f.ws, 'replace', '-d', otherSha);
+    // remote.origin.mirror=true forces and deletes without a flag.
+    git(f.ws, 'config', '--unset-all', 'remote.origin.push');
+    git(f.ws, 'config', 'remote.origin.mirror', 'true');
+    r = await push(['origin']);
+    assert.notEqual(r.status, 0); assert.match(r.stderr, /sets mirror/);
+    assert.equal(mainSha(), before, 'remote main untouched');
+    // The job's own branch still force-pushes (push.default=current, unrelated upstream = main).
+    // mirror=false is explicitly disabled: not refused.
+    git(f.ws, 'config', 'remote.origin.mirror', 'false');
+    r = await push(['origin', 'feat/x']);
+    assert.doesNotMatch(r.stderr, /sets mirror/);
+    git(f.ws, 'config', '--unset', 'remote.origin.mirror');
+    git(f.ws, 'config', 'push.default', 'current');
+    git(f.ws, 'config', 'branch.feat/x.remote', 'origin'); git(f.ws, 'config', 'branch.feat/x.merge', 'refs/heads/main');
+    r = await push(['--force', 'origin']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(mainSha(), before);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('#523: force applies only to the ref being force-updated (tag pushes, leases on other refs)', () => {
+  const onMain = { ...ctx, cwdBranch: 'main' };
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  for (const [argv, cx] of [
+    [['push', '--force', '--tags', 'origin'], onMain], [['push', '--force', 'origin', '--tags'], onMain],
+    [['push', '-f', 'origin', 'refs/tags/v1'], onMain], [['push', '--force', 'origin', 'v1.0:refs/tags/v1.0'], onMain],
+    [['push', '--force-with-lease'], onMain], [['push', 'origin', '+refs/tags/v1:refs/tags/v1'], onMain],
+    [['push', '--force-with-lease=feat/x', 'origin', 'feat/x', 'main'], c],
+    [['push', '--force-with-lease=feat/x:abc123', 'origin', 'feat/x', 'HEAD:main'], c],
+    [['push', '--force-with-lease=refs/heads/feat/x', 'origin', '+feat/x', 'main'], c],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, cx).allow, true, argv.join(' '));
+  for (const argv of [
+    ['push', '--force-with-lease=main', 'origin', 'feat/x', 'main'], ['push', '--force-with-lease=feat/x', 'origin', 'feat/x', '+main'],
+    ['push', '--force-with-lease=feat/x', '--force', 'origin', 'feat/x', 'main'], ['push', '--force-with-lease', 'origin', 'feat/x', 'main'],
+  ]) assert.equal(evaluatePushPolicy(argv, scope, c).allow, false, argv.join(' '));
+});
+
+test('#523: real pushes — tag from main and fast-forward beside a lease pass; non-ff to a protected branch is refused', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  try {
+    const push = (pushArgs) => brokeredAgentPush({ protectedBranches: ['main'], pushArgs, workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null' }, token: null });
+    const remote = (ref) => execFileSync('git', ['--git-dir', f.bare, 'rev-parse', ref], { encoding: 'utf8' }).trim();
+    const before = remote('refs/heads/main');
+    // Tag-only push while on main.
+    git(f.ws, 'checkout', '-q', 'main'); git(f.ws, 'tag', 'v1');
+    let r = await push(['--force', 'origin', '--tags']);
+    assert.equal(r.status, 0, r.stderr); assert.equal(remote('refs/tags/v1'), before);
+    // Fast-forward of main alongside a lease force-push of the work branch.
+    git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'ff');
+    const ff = git(f.ws, 'rev-parse', 'HEAD').trim();
+    git(f.ws, 'checkout', '-q', 'feat/x'); git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'work');
+    r = await push(['--force-with-lease=feat/x', 'origin', 'feat/x', 'main']);
+    assert.equal(r.status, 0, r.stderr); assert.equal(remote('refs/heads/main'), ff);
+    // A real non-fast-forward of main (lease names another ref) is refused by the guard.
+    git(f.ws, 'checkout', '-q', 'main'); git(f.ws, 'reset', '-q', '--hard', before); git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'diverge');
+    git(f.ws, 'checkout', '-q', 'feat/x');
+    r = await push(['--force-with-lease=feat/x', 'origin', 'feat/x', '+main']);
+    assert.notEqual(r.status, 0);
+    r = await push(['origin', 'feat/x', 'main']);
+    assert.notEqual(r.status, 0);
+    assert.equal(remote('refs/heads/main'), ff, 'remote main untouched');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('#523 r9: qualified protected names and push-option values', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  const q = { ...scope, protectedBranches: ['refs/heads/develop'] };
+  assert.equal(evaluatePushPolicy(['push', 'origin', ':develop'], q, c).allow, false);
+  assert.equal(evaluatePushPolicy(['push', '--force', 'origin', 'HEAD:refs/heads/develop'], q, c).allow, false);
+  assert.equal(protectedRefUpdateViolation(['refs/heads/x 0000000000000000000000000000000000000000 refs/heads/develop aaaa'], ['refs/heads/develop'], () => true), 'develop');
+  for (const argv of [['push', '-o', '--force', 'origin', 'HEAD:main'], ['push', '--push-option', '--no-verify', 'origin', 'feat/x'], ['push', '-o', '--mirror', 'origin', 'feat/x'], ['push', '--push-option', '-f', 'origin', 'HEAD:main']]) {
+    assert.equal(evaluatePushPolicy(argv, scope, c).allow, true, argv.join(' '));
+  }
 });

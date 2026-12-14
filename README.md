@@ -1235,6 +1235,7 @@ one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
 - a configured remote named like the destination URL
 - a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set
 - repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)
+- a forced update (`--force`, `--force-with-lease`, `+refspec`, `--mirror`) or deletion of a protected/base branch (the job's base, `branch.base`, `repository.baseRef`, `main`, `master`); force-pushing the job's own work branch is allowed; `--no-verify` and a `remote.<name>.mirror` destination are refused because they would bypass the host pre-push guard that checks git's resolved ref updates
 <!-- push-deny-list:end -->
 
   `finalizeGit` still pushes whatever is left as the safety net and still reports

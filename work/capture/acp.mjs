@@ -105,7 +105,17 @@ export function ensureAcpFlag(commandLine) {
 }
 
 
-export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, idleTimeoutMs, recoveryWindowMs, relayTap = null, stream = false, streamPrefix = '', onStreamOut, onStreamErr, permission = 'yolo', shell = false, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null }) {
+export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, idleTimeoutMs, recoveryWindowMs, relayTap = null, stream = false, streamPrefix = '', onStreamOut, onStreamErr, permission = 'yolo', shell = false, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null }) {
+  // #509: diagnostics are masked BEFORE any cut, so a truncation never leaves an
+  // unrecognisable fragment of a known secret behind.
+  const maskDiag = (text, clipped = false) => {
+    if (!secretMasker || typeof text !== 'string') return text;
+    try {
+      let out = secretMasker.mask(text);
+      if (clipped && typeof secretMasker.maskEdges === 'function') out = secretMasker.maskEdges(out);
+      return out;
+    } catch { return text; }
+  };
   return new Promise((resolve) => {
     const logger = getLogger();
     const humanChunks = [];
@@ -429,7 +439,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
         else if (res.pr && typeof res.pr === 'object' && typeof res.pr.url === 'string' && res.pr.url.trim()) parts.push(`PR: ${res.pr.url.trim()}`);
         if (parts.length) return parts.join(' ');
       }
-      const diag = joinCapped(stderrChunks).trim();
+      const diag = maskDiag(joinCapped(stderrChunks), stderrTruncated).trim();
       if (diag) {
         // Surface the tail of the agent's stderr (its own diagnostics) as the
         // floor — capped so a chatty agent can't blow up a single transcript card.
@@ -590,7 +600,8 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
           // skipping it would mask a misconfigured agent as an opaque idle
           // timeout (and keep re-arming the idle timer on garbage). Fail fast
           // with an explicit error, mirroring the un-terminated-frame cap below.
-          const preview = line.length > 200 ? `${line.slice(0, 200)}…` : line;
+          const safeLine = maskDiag(line);
+          const preview = safeLine.length > 200 ? `${safeLine.slice(0, 200)}…` : safeLine;
           rxBuf = '';
           try { killTree(child); } catch { /* best effort */ }
           finish({ ok: false, exitCode: null, stdout: humanStdout(), stderr: joinCapped(stderrChunks), error: `ACP framing violation: non-JSON line on stdout: ${preview}`, truncated: humanTruncated, stderrTruncated });
@@ -683,10 +694,12 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       let error;
       if (!ok) {
         if (framingViolation && promptResolved && code === 0) {
-          const preview = framingViolation.length > 200 ? `${framingViolation.slice(0, 200)}…` : framingViolation;
+          const safeLine = maskDiag(framingViolation);
+          const preview = safeLine.length > 200 ? `${safeLine.slice(0, 200)}…` : safeLine;
           error = `ACP framing violation: non-JSON line on stdout at exit: ${preview}`;
         } else if (unterminatedTail && promptResolved && code === 0) {
-          const preview = unterminatedTail.length > 200 ? `${unterminatedTail.slice(0, 200)}…` : unterminatedTail;
+          const safeTail = maskDiag(unterminatedTail);
+          const preview = safeTail.length > 200 ? `${safeTail.slice(0, 200)}…` : safeTail;
           error = `ACP framing violation: un-terminated JSON-RPC frame on stdout at exit: ${preview}`;
         } else {
           const how = signal ? `signal ${signal}` : `code ${code}`;
@@ -733,7 +746,11 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
         sessionId,
         prompt: [{ type: 'text', text: String(stdinData ?? '') }],
       });
-      acpOutcome = acpOutcomeFrom(prompted);
+      // #509: mask the full summary before acpOutcomeFrom's 8,000-char cut.
+      const promptedOutcome = prompted?._meta?.outcome;
+      acpOutcome = acpOutcomeFrom(promptedOutcome && typeof promptedOutcome.summary === 'string'
+        ? { ...prompted, _meta: { ...prompted._meta, outcome: { ...promptedOutcome, summary: maskDiag(promptedOutcome.summary) } } }
+        : prompted);
       acpStopReason = acpStopReasonFrom(prompted);
       // End-of-turn: the main session/prompt request resolved. Mark it so the
       // `close` handler can tell a completed turn from an early/handshake exit.

@@ -6,7 +6,7 @@ import { isAuthenticatedRemote, sanitizeBranchSegment } from '../agent-checkpoin
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { EDITOR_NOOP_ENV } from './agent-result.mjs';
-import { ProvisionError, authUrl, credArgs, describeGitFailure, gitErrorDetail, redactToken, runGit, writeAskpass } from './git-exec.mjs';
+import { ProvisionError, authUrl, trackWorkBranch, credArgs, describeGitFailure, gitErrorDetail, redactToken, runGit, writeAskpass } from './git-exec.mjs';
 import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { CONVENTIONAL_BASE_BRANCHES, isGitAuthFailure, resolveCommitterIdentity } from './git-identity.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
@@ -689,7 +689,7 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   // BEFORE the HEAD/base-tip probes below, so a lock-loss race that won DURING the
   // checkout stops at this boundary (cleanup + no-settle) rather than continuing
   // through the remaining synchronous provisioning until the later relay-open gate.
-  throwIfAborted('post-branch-checkout');
+  throwIfAborted('post-branch-checkout'); if (workingBranch) trackWorkBranch(runGitFn, workspaceDir, gitEnv, workingBranch, provTimeoutMs()); // #523: lease force-pushes need a tracking ref
   const sha = runGitFn(['rev-parse', 'HEAD'], { cwd: workspaceDir, env: gitEnv, timeoutMs: provTimeoutMs() });
   // Capture the base ref's SHA AT CLONE TIME (issue #229/#231 observability): the
   // harness runs arbitrary code between here and finalizeGit and can itself advance

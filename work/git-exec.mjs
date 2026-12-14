@@ -99,7 +99,12 @@ export const oneLineLog = (v) => String(v ?? '').replace(/[\r\n\t\f\v\u0085\u202
 // is exercised directly by tests (empty-job-guard.test.mjs) rather than only scanned
 // in source. Returns the settleJob.fail result on the fail path, and undefined when the
 // run was aborted or the fallback fail itself rejected (matching the runner's `return;`).
-export async function settleRunError({ err, abortSignal, settleJob, profileName, jobType, jobKey, retries, logger }) {
+function maskFull(text, masker) {
+  if (!masker || typeof masker.mask !== 'function') return text;
+  try { return masker.mask(text); } catch { return text; }
+}
+
+export async function settleRunError({ err, abortSignal, settleJob, profileName, jobType, jobKey, retries, logger, secretMasker = null }) {
   // An ABORTED run (force-stop / lock-loss) must NOT be failed here: its lease is
   // already being yielded/transferred, so return WITHOUT settling and let the
   // force-stop yield win — exactly as the setup-abort gates do.
@@ -108,10 +113,12 @@ export async function settleRunError({ err, abortSignal, settleJob, profileName,
     return undefined;
   }
   const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);
-  logger.error(`[${jobType}] job ${jobKey}: settlement-path error — failing job rather than leaving it unsettled (retries left ${retries}) — ${oneLineLog(errMsg)}`);
+  logger.error(`[${jobType}] job ${jobKey}: settlement-path error — failing job rather than leaving it unsettled (retries left ${retries}) — ${oneLineLog(maskFull(errMsg, secretMasker))}`);
   try {
+    // #509: mask the COMPLETE message before the 2000-char cut (a cut through a
+    // known secret would leave an unrecognisable prefix behind).
     return await settleJob.fail({
-      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(err?.message || err)}`.slice(0, 2000),
+      errorMessage: `agent "${profileName}" settlement error: ${oneLineLog(maskFull(String(err?.message || err), secretMasker))}`.slice(0, 2000),
       retries,
     });
   } catch (settleErr) {
@@ -119,7 +126,7 @@ export async function settleRunError({ err, abortSignal, settleJob, profileName,
     // reclaimed the job — a 409/404). There is nothing more this worker can do: log
     // and return so the error does not propagate as a SECOND, masking failure. The
     // job is then the broker's to re-deliver.
-    logger.error(`[${jobType}] job ${jobKey}: settlement-path fail also failed — job left for the broker to re-deliver — ${oneLineLog(settleErr?.message || settleErr)}`);
+    logger.error(`[${jobType}] job ${jobKey}: settlement-path fail also failed — job left for the broker to re-deliver — ${oneLineLog(maskFull(String(settleErr?.message || settleErr), secretMasker))}`);
     return undefined;
   }
 }
@@ -294,4 +301,25 @@ export function isTransientPushDisconnect(push, token) {
   const err = String(push.stderr || '');
   if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass:|nano credential helper:|unable to read askpass response|git \(nano broker\): refused/.test(err)) return false;
   return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
+}
+
+/**
+ * Issue #523: a `--single-branch` clone only tracks `ref` (remote.origin.fetch names that one
+ * branch), so the work branch never gets `refs/remotes/origin/<branch>` — and a later
+ * `git push --force-with-lease` (the agent amending its own PR branch) is rejected as
+ * "stale info" because git has no lease to compare against. Add the work branch to the fetch
+ * refspecs (as a glob, so fetching before the first push still works) so a push updates its tracking ref and a lease force-push behaves like on a full clone.
+ * Best-effort and local only (no network).
+ */
+export function trackWorkBranch(runGitFn, workspaceDir, gitEnv, branch, timeoutMs = 5000) {
+  if (typeof branch !== 'string' || !branch || branch.startsWith('-') || /[\s*:?[\\^~]/.test(branch)) return false;
+  // A glob (`<branch>*`), not an exact refspec: an exact configured refspec makes every plain
+  // `git fetch origin` fail with "couldn't find remote ref" until the work branch is first pushed,
+  // whereas a glob matching nothing is fine. Over-matching only tracks a few extra branches.
+  const want = `+refs/heads/${branch}*:refs/remotes/origin/${branch}*`;
+  const cur = runGitFn(['config', '--get-all', 'remote.origin.fetch'], { cwd: workspaceDir, env: gitEnv, timeoutMs });
+  if (cur.status !== 0) return false; // no origin fetch config at all — leave it alone
+  const specs = String(cur.stdout || '').split('\n').map((s) => s.trim().replace(/^\+/, '')).filter(Boolean);
+  if (specs.includes(want.slice(1)) || specs.includes('refs/heads/*:refs/remotes/origin/*')) return false;
+  return runGitFn(['config', '--add', 'remote.origin.fetch', want], { cwd: workspaceDir, env: gitEnv, timeoutMs }).status === 0;
 }

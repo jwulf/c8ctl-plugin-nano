@@ -335,3 +335,57 @@ test('#514: a -preview component pin matches rustup\'s renamed listing (skip ins
   const r = await provisionPinnedToolchains(d, { run, lockDir: tmp(), lock: async (_p, fn) => fn(), logger: quiet });
   assert.notEqual(r[0].status, 'present');
 });
+
+// #506: a shared, already-installed toolchain is never updated; only missing parts are added.
+import { rustInstall } from './toolchain-provision.mjs';
+test('#506 rustInstall adds only missing components/targets to an installed toolchain', async () => {
+  const calls = [];
+  const run = async (cmd, args) => {
+    calls.push(args.join(' '));
+    if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: 'stable-x86_64-unknown-linux-gnu (default)\n', stderr: '' };
+    if (args[0] === 'component' && args[1] === 'list') return { code: 0, stdout: 'rustc-x86_64-unknown-linux-gnu\nclippy-x86_64-unknown-linux-gnu\n', stderr: '' };
+    if (args[0] === 'target' && args[1] === 'list') return { code: 0, stdout: 'x86_64-unknown-linux-gnu\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const r = await rustInstall({ channel: 'stable', components: ['clippy', 'rustfmt'], targets: ['wasm32-unknown-unknown'] }, run);
+  assert.equal(r.code, 0);
+  assert.ok(!calls.some((c) => c.startsWith('toolchain install')), calls.join('|'));
+  assert.ok(calls.includes('component add --toolchain stable rustfmt'));
+  assert.ok(calls.includes('target add --toolchain stable wasm32-unknown-unknown'));
+});
+test('#506 rustInstall installs a missing toolchain', async () => {
+  const calls = [];
+  const run = async (cmd, args) => { calls.push(args.join(' ')); return args[1] === 'list' ? { code: 0, stdout: 'stable-x\n', stderr: '' } : { code: 0, stdout: '', stderr: '' }; };
+  await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
+  assert.ok(calls.some((c) => c.startsWith('toolchain install 1.80.0')));
+});
+
+test('#506: a foreign-host-only toolchain is missing on this host and gets installed, not inspected', async () => {
+  for (const listed of ['1.80.0-aarch64-unknown-linux-gnu\n', 'stable-x86_64-unknown-linux-gnu\n1.80.0-aarch64-apple-darwin\n']) {
+    const calls = [];
+    const run = async (cmd, args) => {
+      calls.push(args.join(' '));
+      if (args[0] === 'show') return { code: 0, stdout: 'Default host: x86_64-unknown-linux-gnu\nrustup home:  /h\n', stderr: '' };
+      if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: listed, stderr: '' };
+      if (args[0] === 'component') return { code: 1, stdout: '', stderr: 'toolchain not installed' };
+      return { code: 0, stdout: '', stderr: '' };
+    };
+    const r = await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
+    assert.equal(r.code, 0);
+    assert.ok(calls.some((c) => c.startsWith('toolchain install 1.80.0')), calls.join('|'));
+    assert.ok(!calls.some((c) => c.startsWith('component')), calls.join('|'));
+  }
+});
+test('#506: the default-host toolchain is present (no install) when a foreign build also exists', async () => {
+  const calls = [];
+  const run = async (cmd, args) => {
+    calls.push(args.join(' '));
+    if (args[0] === 'show') return { code: 0, stdout: 'Default host: x86_64-unknown-linux-gnu\n', stderr: '' };
+    if (args[0] === 'toolchain' && args[1] === 'list') return { code: 0, stdout: '1.80.0-aarch64-unknown-linux-gnu\n1.80.0-x86_64-unknown-linux-gnu\n', stderr: '' };
+    if (args[0] === 'component') return { code: 0, stdout: 'clippy-x86_64-unknown-linux-gnu\n', stderr: '' };
+    return { code: 0, stdout: '', stderr: '' };
+  };
+  const r = await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
+  assert.equal(r.code, 0);
+  assert.ok(!calls.some((c) => c.startsWith('toolchain install')), calls.join('|'));
+});

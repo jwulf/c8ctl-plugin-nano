@@ -296,6 +296,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
 - a configured remote named like the destination URL
 - a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set
 - repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)
+- a forced update (`--force`, `--force-with-lease`, `+refspec`, `--mirror`) or deletion of a protected/base branch (the job's base, `branch.base`, `repository.baseRef`, `main`, `master`); force-pushing the job's own work branch is allowed; `--no-verify` and a `remote.<name>.mirror` destination are refused because they would bypass the host pre-push guard that checks git's resolved ref updates
 <!-- push-deny-list:end -->
 
   The allowed push runs on the host via `brokeredAgentPush` → `runPushAsync(pushWithAuthRecovery)`
@@ -311,6 +312,18 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
   `NANO_GH_BROKER=off` disables it; not on Windows or containers.  **Shim-side conveniences (issue #443):** `shimPrepare` (pure) runs in the sandbox before the request is sent: `-q/--jq` and `-t/--template` (not the `-t` title of `pr|issue create|edit`) are stripped and applied LOCALLY to the brokered stdout (`applyShimFilter`: sandbox `jq -r`, or the `renderGoTemplate` subset), `api -F k=@path` is read in the sandbox and sent as `-f k=<contents>`, a missing `-R` on `issue`/`pr`/`run` is inferred from the cwd's git remote (`cwdGitRepo`, still scope-checked), and `gh auth …` (except `auth status`, which reaches the broker) is answered locally; the command path is resolved (`-R` hoisted) before any shim rewrite, and `release create -F`, `secret|variable set -f/--env-file` files are inlined like `--body-file`. The broker policy is unchanged and still denies the raw forms. `withGhBrokerNote` appends a "gh through the broker" note to the job prompt when the broker is active. Tests: `gh-broker.test.mjs`.
+- **Secret masking (issue #509, `lib/secret-mask.mjs`).** Every sink that leaves the worker or
+  outlives the job is masked with one function (`createSecretMasker`): the transcript relay
+  (`relayTap` chunks via `maskChunk`), the durable AgentInstance transcript (`maskDeep` of each ACP
+  update), captured harness stdout/stderr (`maskAgentResult`), the job outcome/fail envelope
+  (`maskSettleJob`, which adds `secretRedactions: { kind: n }` when anything was masked), the
+  supervisor/worker log ring (`createLogRing`, process masker) and WIP checkpoints (skip on the
+  masker's known values incl. encoded forms). Detectors: known values (resolved secretRefs, repo/gh
+  token, secret-named worker env: engine password, agentic secret, LLM keys) with base64/base64url/
+  URL-encoded forms; token shapes (GitHub, AWS, Slack, Stripe, `sk-`, JWT, PEM); secret-named keys
+  (`token`, `password`, `Authorization`, `user:pass@`, `*_KEY`; only literal values with >= 2
+  character classes, never `${…}` refs or code). Output is `[redacted:<kind>]`. Tests:
+  `secret-mask.test.mjs` (per sink + false positives).
 - **Partial clones + `git fetch` broker (issue #505, `lib/partial-clone.mjs`).** A blob-filtered
   (`repository.filter`) workspace is hydrated on the host before the harness starts: `origin/<base>`
   is fetched when the single-branch clone lacks it, and every missing blob of HEAD, `origin/<base>`
@@ -1104,7 +1117,9 @@ After checkout and before the sandboxed harness starts, a HOST job reads the rep
 toolchain pin files (`TOOLCHAIN_PROVIDERS`; Rust: `rust-toolchain.toml` / legacy
 `rust-toolchain` — `channel`, `components`, `targets`) and installs the pin in the
 worker, unsandboxed: `rustup toolchain install <channel> --profile minimal` with the
-declared components/targets plus `clippy` and `rustfmt`. A present toolchain is skipped
+declared components/targets plus `clippy` and `rustfmt`. A present toolchain is skipped; an installed toolchain missing
+some components/targets is SHARED, so it is never updated or reinstalled — only the missing
+parts are added (`rustup component|target add --toolchain`, `rustInstall`, issue #506).
 (`rustup toolchain list` / `component list --installed`); installs are serialised by a
 host-wide mkdir lock under `<stateHome>/toolchains/<provider>.lock`. Every value reaching
 argv is validated first (`RUST_CHANNEL_RE`: `1.x[.y]`, `stable`, `beta`, `nightly[-YYYY-MM-DD]`).

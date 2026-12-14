@@ -61,6 +61,17 @@ Rules (guarded by `module-structure.test.mjs`):
   directories; `packaging.test.mjs` checks every module the entry reaches is
   published.
 
+**How to move code:** use `scripts/split-entry.mjs` rather than cutting by hand.
+`node scripts/split-entry.mjs deps <start:end> …` reports what a range of the
+entry needs from the rest of it (it can move when that is empty, or lists only
+code you move along with it), what the entry uses from it, and any `let` assigned
+from outside. `node scripts/split-entry.mjs move <spec.json>` then moves the
+ranges into new modules unchanged, adds `export` to the moved declarations,
+generates every import, and makes the entry import and re-export what it needs.
+It refuses a move that would leave a module depending on the entry, cut a
+statement, or move a `let` that code left behind assigns. See the header of the
+script for the spec format and the steps after a move.
+
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)
 
 `nano tls init|issue|status` wraps the bundled server's `cluster-tls init|issue`

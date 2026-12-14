@@ -234,6 +234,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   file positionals — the shim inlines sandbox files as stdin), caller `-q/--jq` and `-t/--template`
   (gh's evaluators can read the credentialed env), and foreign hosts (`--hostname`, `GH_HOST`, a
   host-qualified `-R`, `gh api` URLs) — every deny names the reason and says "credential isolation".
+  Since issue #510 it also denies commands that create **lasting credentials or reach secrets**
+  (`ssh-key`/`gpg-key`/`repo deploy-key` add|delete, `secret`/`variable` set|delete, and `gh api`
+  writes — any method but GET/HEAD, after `normalizeApiPath` — to `/user/*`, `/authorizations`,
+  `/applications/*`, `repos/*/keys`, Actions/Dependabot/Codespaces/environment secrets+variables,
+  repo/org hooks, collaborators/invitations, org members; GraphQL mutations by name,
+  `DENIED_GRAPHQL_MUTATIONS`, incl. a `--input -` body) with "the operator must do this".
   The real `gh` runs from a neutral cwd (`BROKER_EXEC_CWD`) with `brokerExecEnv` (`GH_HOST` pinned
   to github.com, prompts off, git config neutralized); the agent's repo reaches it as `GH_REPO`
   (the shim's `GH_REPO`, else the cwd's github.com `origin`), and a selector-less `gh pr <x>` /

@@ -11,7 +11,7 @@ import {
   forceRemoveTree, assertNoSymlinkAncestors, parsePsEtime, goModCacheRwEnv, parseNamespaceName, ownerlessNamespaceLiveness,
   reclaimOrphanNamespaces, reapOwnedNamespace, allocateWorkerNamespace, writeJobMarker, RECOVERY_HOLD, namespaceHasLiveHarness,
 } from './c8ctl-plugin.js';
-import { processCwdInsideDir } from './lib/worker-namespace.mjs';
+import { processCwdInsideDir, cwdSnapshotHasDir } from './lib/worker-namespace.mjs';
 
 const HOUR = 3_600_000;
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -335,4 +335,36 @@ test('processCwdInsideDir on darwin: truncated lsof output (timeout/maxBuffer/ki
     assert.equal(run(() => { throw Object.assign(new Error('x'), { stdout: '' }); }), null);
     assert.equal(run(() => 'p1\nn/elsewhere\n'), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a reclaim sweep enumerates process cwds at most once, however many aged empty-marker namespaces it checks', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    for (const i of [1, 2, 3]) {
+      const { nsDir } = allocateWorkerNamespace({ incarnation: `9-s-${i}`, pid: 999990 + i, root });
+      writeJobMarker(nsDir, { jobKey: `j${i}` });
+    }
+    let calls = 0;
+    const snapshotCwds = () => { calls++; return { cwds: [], complete: true }; };
+    const r = reclaimOrphanNamespaces({ root, minAgeMs: HOUR, now: Date.now() + 2 * HOUR, liveness: () => 'dead', harnessAlive: () => false, snapshotCwds });
+    assert.equal(r.reclaimed.length, 3, JSON.stringify(r));
+    assert.equal(calls, 1);
+    let calls2 = 0;
+    const fail = () => { calls2++; return null; };
+    const r2 = (() => { for (const i of [4, 5]) { const { nsDir } = allocateWorkerNamespace({ incarnation: `9-s-${i}`, pid: 999990 + i, root }); writeJobMarker(nsDir, { jobKey: 'x' }); } return reclaimOrphanNamespaces({ root, minAgeMs: HOUR, now: Date.now() + 2 * HOUR, liveness: () => 'dead', harnessAlive: () => false, snapshotCwds: fail }); })();
+    assert.equal(r2.reclaimed.length, 0, 'unknown snapshot keeps every namespace pinned');
+    assert.equal(calls2, 1);
+  } finally { cleanup(); }
+});
+
+test('cwdSnapshotHasDir: match ⇒ true, incomplete without match ⇒ null, no snapshot ⇒ null', () => {
+  const { root, cleanup } = freshRoot();
+  try {
+    const real = realpathSync(root);
+    assert.equal(cwdSnapshotHasDir({ cwds: [real + '/x'], complete: false }, root), true);
+    assert.equal(cwdSnapshotHasDir({ cwds: ['/elsewhere'], complete: true }, root), false);
+    assert.equal(cwdSnapshotHasDir({ cwds: ['/elsewhere'], complete: false }, root), null);
+    assert.equal(cwdSnapshotHasDir(null, root), null);
+    assert.equal(cwdSnapshotHasDir({ cwds: [real + 'suffix'], complete: true }, root), false);
+  } finally { cleanup(); }
 });

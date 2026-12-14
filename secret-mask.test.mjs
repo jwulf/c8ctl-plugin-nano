@@ -1,0 +1,111 @@
+// Issue #509: secret masking at every sink that leaves the worker.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createSecretMasker, secretValuesFromEnv, maskSettleJob, maskAgentResult, maskChunk, maskSecrets } from './lib/secret-mask.mjs';
+import { createLogRing } from './supervisor-log-ring.mjs';
+
+const GH = ['ghp', 'a1B2'.repeat(9)].join('_');
+
+test('known values and their base64 / URL-encoded forms are masked', () => {
+  const v = 'p@ss/w0rd+secret!';
+  const m = createSecretMasker({ values: [v] });
+  const b64 = Buffer.from(v).toString('base64');
+  const out = m.mask(`raw=${v} b64 ${b64} url ${encodeURIComponent(v)}`);
+  assert.ok(!out.includes(v) && !out.includes(b64) && !out.includes(encodeURIComponent(v)), out);
+  assert.equal(m.counts().known, 3);
+});
+
+test('token shapes are masked with their kind', () => {
+  const cases = {
+    github: GH,
+    aws: 'AKIA' + 'Q3EGRT5YHNXK2W4Z',
+    slack: 'xox' + 'b-123456789012-abcdefABCDEF',
+    stripe: 'sk_' + 'live_' + 'Zz9Yy8Xx7Ww6Vv5Uu4Tt',
+    sk: 'sk-proj-abcdefghijklmnopqrstuvwx1234',
+    jwt: ['eyJhbGciOiJIUzI1NiJ9', 'eyJzdWIiOiJ0ZXN0In0', 'c2lnbmF0dXJlLWZha2U'].join('.'),
+    pem: ['-----BEGIN', 'RSA PRIVATE KEY-----\nZmFrZQ\n-----END RSA PRIVATE KEY-----'].join(' '),
+  };
+  for (const [kind, value] of Object.entries(cases)) {
+    const out = maskSecrets(`before ${value} after`);
+    assert.equal(out, `before [redacted:${kind}] after`, kind);
+  }
+});
+
+test('secret-named keys, Authorization and userinfo are masked; the key stays', () => {
+  assert.equal(maskSecrets('password=Hunter2Hunter2'), 'password=[redacted:keyed]');
+  assert.equal(maskSecrets('{"token": "abcDEF123456"}'), '{"token": "[redacted:keyed]"}');
+  assert.equal(maskSecrets('OPENAI_API_KEY=zz9Xy8Wv7Ut6'), 'OPENAI_API_KEY=[redacted:keyed]');
+  assert.equal(maskSecrets('Authorization: Bearer abc.def.ghi123'), 'Authorization: Bearer [redacted:authorization]');
+  assert.equal(maskSecrets('https://user:s3cretpw@example.com/x'), 'https://user:[redacted:userinfo]@example.com/x');
+});
+
+test('false positives: package.json, compose and workflow files are unchanged', () => {
+  const pkg = JSON.stringify({ name: 'x', version: '1.2.3', keywords: ['c8ctl'], dependencies: { tokenizer: '^1.0.0', 'secret-sauce': '2.0.0' }, scripts: { test: 'node --test' } }, null, 2);
+  const compose = 'services:\n  db:\n    image: postgres:16\n    environment:\n      POSTGRES_PASSWORD: postgres\n      API_KEY: ${API_KEY}\n';
+  const wf = 'permissions:\n  id-token: write\njobs:\n  x:\n    secrets: inherit\n    steps:\n      - uses: actions/checkout@v4\n        with:\n          token: ${{ secrets.GITHUB_TOKEN }}\n      - uses: actions/cache@v4\n        with:\n          key: npm-${{ hashFiles(\'**/package-lock.json\') }}\n';
+  const code = 'const token = getToken();\nconst password = process.env.PASSWORD;\n';
+  for (const t of [pkg, compose, wf, code]) assert.equal(maskSecrets(t), t);
+});
+
+test('secretValuesFromEnv picks secret-named variables only', () => {
+  const vals = secretValuesFromEnv({ GITHUB_TOKEN: 'tok123456', CAMUNDA_CLIENT_SECRET: 'cs1234567', ANTHROPIC_API_KEY: 'k1234567', NANO_AGENTIC_SECRET: 'agentic123', PATH: '/usr/bin:/bin', HOME: '/home/x', GH_TOKEN_TTL_MS: '300000' });
+  assert.deepEqual(vals.sort(), ['agentic123', 'cs1234567', 'k1234567', 'tok123456']);
+});
+
+test('sink: job outcome — complete/fail are masked and counted by kind', async () => {
+  const m = createSecretMasker({ values: ['myResolvedSecret'] });
+  const calls = [];
+  const s = maskSettleJob({ complete: (v) => calls.push(['c', v]), fail: (o) => calls.push(['f', o]) }, m);
+  await s.complete({ output: `leaked myResolvedSecret and ${GH}`, nested: { a: ['myResolvedSecret'] } });
+  const [, v] = calls[0];
+  assert.equal(v.output, 'leaked [redacted:known] and [redacted:github]');
+  assert.deepEqual(v.nested.a, ['[redacted:known]']);
+  assert.deepEqual(v.secretRedactions, { known: 2, github: 1 });
+  await s.fail({ errorMessage: `boom ${GH}`, retries: 1 });
+  assert.equal(calls[1][1].errorMessage, 'boom [redacted:github]');
+  assert.equal(calls[1][1].retries, 1);
+  assert.ok(!JSON.stringify(calls).includes('myResolvedSecret'));
+});
+
+test('sink: no redactions → outcome variables carry no secretRedactions', async () => {
+  const m = createSecretMasker();
+  let got;
+  await maskSettleJob({ complete: (v) => { got = v; }, fail() {} }, m).complete({ output: 'hello' });
+  assert.deepEqual(got, { output: 'hello' });
+});
+
+test('sink: captured harness stdout/stderr/error', () => {
+  const m = createSecretMasker({ values: ['abcdefSECRET'] });
+  const r = maskAgentResult({ ok: true, stdout: 'x abcdefSECRET', stderr: `e ${GH}`, error: null }, m);
+  assert.equal(r.stdout, 'x [redacted:known]');
+  assert.equal(r.stderr, 'e [redacted:github]');
+});
+
+test('sink: transcript relay chunks (Buffer and encoded string) and ACP updates', () => {
+  const m = createSecretMasker({ values: ['abcdefSECRET'] });
+  const buf = maskChunk(m, Buffer.from('out abcdefSECRET'));
+  assert.ok(Buffer.isBuffer(buf));
+  assert.equal(buf.toString(), 'out [redacted:known]');
+  const chunk = JSON.stringify({ nwfTranscriptEvent: 1, kind: 'message', text: `t ${GH}` });
+  assert.equal(JSON.parse(maskChunk(m, chunk)).text, 't [redacted:github]');
+  const untouched = Buffer.from('plain');
+  assert.equal(maskChunk(m, untouched), untouched);
+  const update = { sessionUpdate: 'tool_call', rawInput: { command: 'echo abcdefSECRET' }, content: [{ type: 'text', text: 'thought abcdefSECRET' }] };
+  const masked = m.maskDeep(update);
+  assert.equal(masked.rawInput.command, 'echo [redacted:known]');
+  assert.equal(masked.content[0].text, 'thought [redacted:known]');
+  assert.equal(update.rawInput.command, 'echo abcdefSECRET', 'input not mutated');
+});
+
+test('sink: supervisor log ring masks before writing to disk', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'mask-ring-'));
+  const file = join(dir, 'w.log');
+  const ring = createLogRing(file, 0);
+  ring.write(`token leaked ${GH}\n`);
+  ring.write(Buffer.from('plain line\n'));
+  ring.close();
+  assert.equal(readFileSync(file, 'utf8'), 'token leaked [redacted:github]\nplain line\n');
+});

@@ -89,6 +89,7 @@ import { sessionAcp as agenticSessionAcp } from './agentic.mjs';
 // deltas into coherent blocks and keeps distinct same-speaker messages apart —
 // falling back to byte-identical bridge output when the provider omits identity.
 import { acpUpdateToDisplayChunk } from './acp-transcript-producer.mjs';
+import { createJobSecretMasker, maskSettleJob, maskAgentResult, maskChunk } from './lib/secret-mask.mjs';
 // Engine-native AgentInstance / AgentHistory durable-transcript producer (issue
 // #194): mints an AgentInstance for an `external` agent job and appends each ACP
 // turn to the engine's append-only AgentHistory via the host SDK client.
@@ -5000,7 +5001,6 @@ function reapAgentContainers(engine, { maxAgeMs = 0, liveRunIds = new Set() } = 
 // run dir, check out / create the working branch, run the harness with the
 // workspace as CWD, then push the branch + reconcile the agent-opened PR.
 // Container-side provisioning (strong isolation) is a later increment.
-
 
 // Redact a token that may have been embedded in a URL or surfaced in git output,
 // plus any https userinfo (x-access-token:secret@host), before it hits a log or
@@ -10562,7 +10562,6 @@ export function raceTeardown(promise, ms, signal) {
   });
 }
 
-
 /**
  * Flush every given checkpointer in parallel ('pre-abort'), each bounded by
  * `timeoutMs`. Never throws. Returns the per-checkpointer results (#351).
@@ -10785,7 +10784,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 function runAgentJob(profile, job, opts = {}) {
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -10836,7 +10835,7 @@ function runAgentJob(profile, job, opts = {}) {
   // tap is inert when there is no session, preserving legacy behaviour exactly.
   const relayTap = relaySession
     ? {
-        onData: (buf) => relaySession.relay(buf),
+        onData: (buf) => relaySession.relay(maskChunk(secretMasker, buf)),
         // #110 / nanobpm/nano-ide#534: canonical transcript-chunk publish seam. The
         // ACP producer maps each session/update to the exact `{ nwfTranscriptEvent:
         // 1, kind, … }` chunk bytes via `acpUpdateToTranscriptChunk` and hands them
@@ -10848,7 +10847,7 @@ function runAgentJob(profile, job, opts = {}) {
         // minimal-mode floor). Best-effort: a relay-transport failure must never
         // crash the worker, so swallow here.
         relayTranscriptChunk: (chunk) => {
-          try { relaySession.relay(`${chunk}\n`); } catch { /* relay best-effort */ }
+          try { relaySession.relay(`${maskChunk(secretMasker, chunk)}\n`); } catch { /* relay best-effort */ }
         },
         attachSteer: (write) => relaySession.attachSteer(write),
       }
@@ -13775,7 +13774,8 @@ async function workAgent(req, flags, ctx) {
       // is still unwinding, so a map lookup could fence the completion with the
       // WRONG (newer) token and clobber the new activation — the very lease bypass
       // this fence exists to prevent. `job.leaseToken` in the closure cannot drift.
-      const settleJob = composeFencedSettleJob(settle, job, recordSettlementPending);
+      const jobMasker = createJobSecretMasker(); // #509: every outcome leaving the worker is secret-masked (and counted).
+      const settleJob = maskSettleJob(composeFencedSettleJob(settle, job, recordSettlementPending), jobMasker);
       try {
         logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)}`);
 
@@ -13884,6 +13884,7 @@ async function workAgent(req, flags, ctx) {
         // Only the GitHub credential names + authRef: other secretRefs (e.g. a
         // model API key) must survive the scrub.
         for (const v of [primedGhAuthTokenValue(), ...activationSecretCredValues(resolved, envelope)]) if (typeof v === 'string' && v) activationCredValues.push(v);
+        jobMasker.addValues([...Object.values(resolved || {}), ...activationCredValues]);
         // #222: recheck after the awaited secret resolution (stage: secrets) —
         // resolveJobSecrets AWAITS the gh-cache-miss forced refresh, so a
         // force-stop / lease loss can win DURING that await. Gate BEFORE the
@@ -14211,7 +14212,7 @@ async function workAgent(req, flags, ctx) {
           // custom authRef; Copilot review on #293).
           const cred = githubCloneTokenWithSource({ provider, authRef, secretResolver: jobSecretResolver });
           repoToken = cred.token; // absent → anonymous clone
-          if (typeof repoToken === 'string' && repoToken) activationCredValues.push(repoToken);
+          if (typeof repoToken === 'string' && repoToken) { activationCredValues.push(repoToken); jobMasker.addValues([repoToken]); }
           repoCredentialSource = cred.source;
           try {
             mkdirSync(workerNsDir, { recursive: true });
@@ -14385,7 +14386,7 @@ async function workAgent(req, flags, ctx) {
         // #431: live env shared with the checkpoint git runners (read at each spawn), so
         // the private C8CTL_DATA_DIR prepared below reaches checkpoint `git add -A`.
         const checkpointGitEnv = {};
-        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: Object.values(resolved || {}), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
+        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: jobMasker.values(), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
         // #264 cancellation contract: setup does cancellable git work (fetch/restore)
         // and may start a background GC + live checkpointer. If a lock-loss/force-stop
         // won during that await, stop here before opening the relay/harness so a
@@ -14733,10 +14734,10 @@ async function workAgent(req, flags, ctx) {
             // #264: the same updates pace WIP checkpoints (a completed tool call or a
             // plan change is a natural snapshot boundary; rate-limited inside).
             onAcpUpdate: (agentInstanceProducer || checkpointer)
-              ? (u) => { agentInstanceProducer?.ingest(u); checkpointer?.notify(u); }
+              ? (u) => { agentInstanceProducer?.ingest(jobMasker.maskDeep(u)); checkpointer?.notify(u); }
               : undefined,
           };
-          result = await runAgentJob(profile, job, runOpts);
+          result = maskAgentResult(await runAgentJob(profile, job, { ...runOpts, secretMasker: jobMasker }), jobMasker);
 
           // #202: a `stop --force`/abort killed the harness mid-run. Do NOT settle
           // here — the worker's force-stop handler yields the job (settle.fail with
@@ -20347,7 +20348,6 @@ async function startSupervisorDaemon({ adoptOnly = false } = {}) {
   child.unref();
   if (typeof fd === 'number') { try { closeSync(fd); } catch { /* ignore */ } }
   if (typeof child.pid !== 'number') throw new Error('failed to spawn supervisor daemon');
-
 
   const deadline = Date.now() + SUPERVISOR_CONNECT_TIMEOUT_MS;
   while (Date.now() < deadline) {

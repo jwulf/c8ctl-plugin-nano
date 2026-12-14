@@ -27,6 +27,7 @@ import {
   renameSync as fsRenameSync,
   statSync as fsStatSync,
 } from 'node:fs';
+import { processSecretMasker } from './lib/secret-mask.mjs';
 
 /** Default per-worker log cap: 10 MB. */
 export const DEFAULT_LOG_MAX_BYTES = 10 * 1024 * 1024;
@@ -104,6 +105,7 @@ export function createLogRing(logFile, maxBytes, io = {}) {
   const fstatSync = io.fstatSync || fsFstatSync;
   const renameSync = io.renameSync || fsRenameSync;
   const statSync = io.statSync || (io.openSync ? null : fsStatSync);
+  const maskText = typeof io.mask === 'function' ? io.mask : (t) => processSecretMasker().mask(t);
 
   const cap = Number.isFinite(maxBytes) && maxBytes > 0 ? Math.floor(maxBytes) : 0;
   const rotatedFile = `${logFile}${ROTATED_SUFFIX}`;
@@ -164,8 +166,15 @@ export function createLogRing(logFile, maxBytes, io = {}) {
   return {
     write(chunk) {
       if (closed) return;
-      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      let buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
       if (buf.length === 0) return;
+      // #509: mask secrets (token shapes, secret-named keys, env-known values)
+      // before they reach disk. Unchanged chunks are written byte-for-byte.
+      try {
+        const text = buf.toString('utf8');
+        const masked = maskText(text);
+        if (masked !== text) buf = Buffer.from(masked, 'utf8');
+      } catch { /* masking is best-effort; never drop a log chunk */ }
       followPath();
       // Rotate BEFORE writing when the primary already holds bytes and this
       // chunk would tip it over the cap — this bounds each file at <= cap + the

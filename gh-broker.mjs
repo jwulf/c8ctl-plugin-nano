@@ -1506,6 +1506,16 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch;
     if (d && !d.startsWith('refs/tags/') && (d.startsWith('refs/heads/') || !d.startsWith('refs/'))) heads.push(d.replace(/^refs\/heads\//, ''));
   }
+  // Issue #523: a forced update or deletion of a protected/base branch is refused (the job's own
+  // work branch may be force-pushed, e.g. `--force-with-lease` after an amend).
+  const protectedSet = new Set(Array.isArray(scope.protectedBranches) ? scope.protectedBranches : []);
+  if (protectedSet.size) {
+    const allForced = del || flags.some((f) => /^--(force|force-with-lease|mirror)(=|$)/.test(f) || /^-[^-]*f/.test(f));
+    const plusDest = (raw) => { const sp = raw.slice(1); let d = sp.includes(':') ? sp.slice(sp.indexOf(':') + 1) : sp; if ((d === 'HEAD' || d === '@') && ctx.cwdBranch) d = ctx.cwdBranch; return d.replace(/^refs\/heads\//, ''); };
+    const forcedHeads = allForced ? heads : pos.filter((r) => r.startsWith('+')).map(plusDest);
+    const hit = (allForced && flags.some((f) => /^--(mirror|all|branches)$/.test(f))) ? [...protectedSet] : forcedHeads.filter((h) => protectedSet.has(h));
+    if (hit.length) return deny(`forced update or deletion of protected branch '${hit[0]}' is not allowed; force-push only the job's own work branch`);
+  }
   // The agent's own argv after `push` (harmless `-c` overrides dropped; the host pins its config).
   return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: argv.slice(i0 + 1), remote, branches: heads, repo, trackingRemote };
 }
@@ -1627,7 +1637,9 @@ export const PUSH_DENY_DOCS = [
   ['refspec-cap', `more than ${MAX_PUSH_REFSPECS} refspecs in one push`],
   ['url-rewrite', 'repository config with a `url.*.insteadOf`/`pushInsteadOf` rule equal to a URL the broker pins'],
   ['remote-named-like-url', 'a configured remote named like the destination URL'],
-  ['remote-helper', 'a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set'],  ['client-cert', 'repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)'],
+  ['remote-helper', 'a destination remote with `remote.<name>.vcs` (remote helper) or `remote.<name>.receivepack` set'],
+  ['client-cert', 'repository config that sets a client certificate or key (`http.sslCert`, `http.sslKey` or their type/password settings)'],
+  ['protected-force', 'a forced update (`--force`, `--force-with-lease`, `+refspec`, `--mirror`) or deletion of a protected/base branch (the job\'s base, `branch.base`, `repository.baseRef`, `main`, `master`); force-pushing the job\'s own work branch is allowed'],
 ];
 
 /** Find the real `git` on PATH (never inside `excludeDir`, so the shim can't recurse). */

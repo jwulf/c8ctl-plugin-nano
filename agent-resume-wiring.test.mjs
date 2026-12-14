@@ -283,7 +283,7 @@ test('resume wiring: a read that yields no prior work cold-runs even for an elig
 // the exact regression class the integration tests are blind to (the repo has no ESLint,
 // so a source guard is the established pattern; cf. supervisor-engine-sdk-preference.test.mjs).
 test('workAgent resume wiring is pinned at the source (producer←original, harness←effective)', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
 
   // The AgentInstance producer is minted from the ORIGINAL envelope — its options object
   // names `envelope`, never the seeded `effectiveEnvelope`.

@@ -2,6 +2,7 @@
 // local bare remote with no credentials in the job env, and the single shared push path.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { workSource } from './test-support/work-source.mjs';
 import { mkdtempSync, writeFileSync, rmSync, readFileSync, mkdirSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -290,12 +291,14 @@ test('broker without a gitPush handler refuses pushes with a reason', { skip: pr
 // ── one push implementation ────────────────────────────────────────────────
 
 test('finalizeGit and the broker share ONE push implementation (pushWithAuthRecovery)', async () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = workSource();
   // The only `git push` invocations in the plugin are inside the shared generator.
-  const pushSites = [...src.matchAll(/credArgs\(\w*\), 'push'/g)].length;
-  assert.equal(pushSites, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');
+  // (#505: the generator's `verb` is 'push' by default; the brokered fetch reuses it with 'fetch'.)
+  assert.equal([...src.matchAll(/credArgs\(\w*\), 'push'/g)].length, 0, 'no git push outside pushWithAuthRecovery');
+  assert.equal([...src.matchAll(/credArgs\(\w*\), verb/g)].length, 2, 'initial push + the single fresh-token retry, both in pushWithAuthRecovery');
   const gen = src.slice(src.indexOf('function* pushWithAuthRecovery'), src.indexOf('function runPushSync'));
-  assert.equal([...gen.matchAll(/credArgs\(\w*\), 'push'/g)].length, 2);
+  assert.equal([...gen.matchAll(/credArgs\(\w*\), verb/g)].length, 2);
+  assert.match(gen, /verb = 'push'/);
   assert.match(src.slice(src.indexOf('function finalizeGit(')), /runPushSync\(pushWithAuthRecovery\(/);
   assert.match(src.slice(src.indexOf('async function brokeredAgentPush')), /runPushAsync\(pushWithAuthRecovery\(/);
 
@@ -490,7 +493,7 @@ test('brokeredAgentPush refuses a remote named exactly like the ssh push URL', {
 });
 
 test('finalization drains the push broker first (finalizeGit is the last writer)', () => {
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   const i = src.indexOf('gitResult = finalizeGit({');
   const pre = src.slice(i - 1200, i);
   assert.match(pre, /await ghBroker\.close\(\)/);
@@ -742,4 +745,13 @@ test('brokerPushUrlConfig pins http.emptyAuth=true so git 2.56 keeps the nonce u
   const pins = brokerPushUrlConfig(U, {});
   assert.deepEqual(pins.find(([k]) => k === 'http.emptyAuth'), ['http.emptyAuth', 'true']);
   assert.deepEqual(pins.find(([k]) => k === `http.${U}.emptyAuth`), [`http.${U}.emptyAuth`, 'true']);
+});
+
+test('#505 review: the ssh gate is operation-aware (fetch allows upload-pack, push keeps receive-pack only)', async () => {
+  const { sshPushGateAllows, sshPushGateScript } = await import('./gh-broker.mjs');
+  assert.equal(sshPushGateAllows(['git@github.com', "git-upload-pack 'acme/app.git'"], 'acme/app', 'git-upload-pack'), true);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app', 'git-upload-pack'), false);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-upload-pack 'evil/app.git'"], 'acme/app', 'git-upload-pack'), false);
+  assert.equal(sshPushGateAllows(['git@github.com', "git-receive-pack 'acme/app.git'"], 'acme/app', 'bogus'), false);
+  assert.match(sshPushGateScript(), /NANO_SSH_GATE_SERVICE/);
 });

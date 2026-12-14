@@ -141,7 +141,7 @@ _test('#509 r1: maskDeep uses property names', () => {
 });
 _test('#509 r1: runOpts carries the masker; stream tee + producer prompt + short checkpoint secrets masked', async () => {
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   _assert.match(src, /secretMasker: jobMasker,/);
   _assert.match(src, /runAgentJob\(profile, job, runOpts\)/);
   _assert.match(src, /logger\.info\(jobMasker\.mask\(line\)\)/);

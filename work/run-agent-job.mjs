@@ -1,0 +1,384 @@
+// Run one activated job through the profile's harness (`runAgentJob`, `runDecideJob`). Moved from c8ctl-plugin.js.
+
+import { spawnSync } from 'node:child_process';
+import { basename, dirname } from 'node:path';
+import { buildDecideRequest, decideArgs, interpretDecideRun } from '../decide.mjs';
+import { brokerTokenStripNames, collectCredentialValues, credentialSentinel, ghBrokerEnabled, scrubCredentialEnv } from '../gh-broker.mjs';
+import { CONTAINER_SANDBOXES, normalizeArgList, normalizeEnvMap } from '../lib/hires.mjs';
+import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
+import { buildAgentCommandLine } from './agent-command.mjs';
+import { killTree } from './liveness.mjs';
+import { AGENT_RESULT_FILE_ENV, EDITOR_NOOP_ENV } from './agent-result.mjs';
+import { CONTAINER_LABEL } from './sandbox-hygiene.mjs';
+import { ghCredentialEnvName } from './git-identity.mjs';
+import { ptyAvailable } from './harness-shell.mjs';
+import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
+import { withIpv4FirstNodeOptions } from './engine-network.mjs';
+import { credentialValuesFor } from './job-secrets.mjs';
+import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
+import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
+import { createSecretMasker, maskChunk, maskTranscriptChunk, secretValuesFromEnv } from '../lib/secret-mask.mjs';
+
+// Issue #172 retired `createSingleFlight` (the process-wide capacity-1 mutex the
+// per-type SDK pollers shared) and `startLockExtender` (the per-job broker-lock
+// heartbeat). Both are now owned by the single-owner supervisor runtime: race-free
+// per-type slot accounting lives in `supervisor/src/registry.ts` (this worker
+// registers with capacity 1), and the lock lifecycle — extend-winner-before-start
+// plus a `Schedule`-driven heartbeat — lives in `supervisor/src/dispatch.ts`.
+
+/**
+ * Run a single activated job through the profile's CLI command (one-shot),
+ * dispatching on the profile's sandbox:
+ *   - none            → spawn the command on the host (legacy behaviour).
+ *   - docker | podman → `run --rm` a labelled, log-capped container, piping the
+ *                       task envelope on stdin; a run that outlives the timeout
+ *                       is force-removed so it never leaks a slot or disk.
+ * Both paths resolve to the same result contract.
+ */
+
+
+/**
+ * Flush every given checkpointer in parallel ('pre-abort'), each bounded by
+ * `timeoutMs`. Never throws. Returns the per-checkpointer results (#351).
+ */
+
+/**
+ * Answer a job with one `nano-coder --decide -` run (`protocol: decide`,
+ * decide.mjs): the task prompt is the decision document, the job's variables
+ * supply its state, and the answers become one process variable. Returns how
+ * to settle: `{kind: 'complete', variables}`, `{kind: 'fail', fail: {errorMessage,
+ * retries, retryBackOff?}}` (retries 0 for input that can never validate), or
+ * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
+ */
+export async function runDecideJob(profile, job, opts = {}) {
+  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
+  const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
+  if (!req.ok) {
+    logger?.warn(`${logPrefix} decision input invalid — ${req.error}`);
+    return { kind: 'fail', fail: { errorMessage: req.error.slice(0, 2000), retries: 0 } };
+  }
+  // #470: decide harnesses are host harnesses too — strip credential env and
+  // refuse to spawn if a credential value still leaks.
+  const decideEnv = { ...process.env, ...env, ...baseAgentEnv(profile, job) };
+  const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
+  // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
+  const credValues = stripNames.length
+    ? collectCredentialValues(stripNames, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames, { secretsFile, fileSnapshot, extraValues: activationCredValues }))
+    : [];
+  scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
+  const leak = credentialSentinel(decideEnv, credValues);
+  if (leak) {
+    logger?.warn(`${logPrefix} ${leak}`);
+    return { kind: 'fail', fail: { errorMessage: leak, retries: 0 } };
+  }
+  const started = Date.now();
+  const run = await spawnCaptureOneShot({
+    command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
+    shell: true,
+    detached: process.platform !== 'win32',
+    env: decideEnv,
+    stdinData: req.input,
+    timeoutMs,
+    idleTimeoutMs,
+    recoveryWindowMs,
+    onTimeout: (child) => killTree(child),
+    abortSignal,
+  });
+  if (run.aborted) {
+    logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
+    return { kind: 'aborted' };
+  }
+  const masker = opts.secretMasker || createSecretMasker(); masker.addValues(secretValuesFromEnv(decideEnv)); // #509
+  const outcome = interpretDecideRun(run, req.resultVariable, { masker });
+  const ms = Date.now() - started;
+  if (outcome.kind === 'complete') {
+    logger?.info(`${logPrefix} decided in ${ms}ms → ${req.resultVariable} = ${JSON.stringify(masker.maskDeep(outcome.variables[req.resultVariable])).slice(0, 500)}`);
+    return { kind: 'complete', variables: outcome.variables };
+  }
+  const retries = outcome.retryable ? retriesLeft : 0;
+  logger?.warn(`${logPrefix} decision failed after ${ms}ms — ${outcome.message}; retries left ${retries}`);
+  return { kind: 'fail', fail: { errorMessage: outcome.message.slice(0, 2000), retries, ...(outcome.retryable ? { retryBackOff: 15_000 } : {}) } };
+}
+
+export function runAgentJob(profile, job, opts = {}) {
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null } = opts;
+  // #110: `protocol`/`permission` drive the ACP executor branch below. The
+  // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
+  // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
+  // bounded second turn in the SAME workspace; everything else (env, cwd, command,
+  // result file) is identical to the main run. ACP delivers stdin as the prompt
+  // text so it takes the raw nudge; every non-ACP harness reads the JSON envelope
+  // off stdin, so there we keep the envelope and override its prompt fields
+  // (buildAgentStdin). Container sandboxes ignore `protocol` (pipe-only today).
+  const acpStdin = protocol === 'acp' && !CONTAINER_SANDBOXES.has(sandbox);
+  const payload = buildAgentStdin(profile, job, envelope, { nudgePayload, acp: acpStdin });
+  const agentEnv = baseAgentEnv(profile, job);
+  // The harness command line: the profile command plus its structured switches
+  // (persisted `--arg`s, possibly extended at work time via opts.args), each
+  // shell-quoted. Spawned through a shell so `command` still resolves on PATH.
+  const commandLine = buildAgentCommandLine(profile.command, commandArgs ?? profile.args);
+  // Static, non-secret env for the harness: the worker/profile's env (e.g. a
+  // harness's permission toggles) plus the per-job envelope's setup.env
+  // (job-specific tuning wins over the profile default). Reserved AGENT_* and
+  // resolved secrets are layered on top so user env can never shadow them.
+  const staticEnv = { ...providerTimeoutEnv(idleTimeoutMs), ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env) };
+  // #283: the provisioning git env (non-interactive editor no-ops,
+  // GIT_TERMINAL_PROMPT=0, GIT_CONFIG_NOSYSTEM=1, …) is the harness env's
+  // BOTTOM layer above process.env — a headless agent's own `git commit` (no
+  // -m) / `git rebase -i` must never open a real editor and hang until the
+  // idle timeout. It sits UNDER staticEnv so an operator's profile/setup.env
+  // override still wins, and under secretEnv/agentEnv/extraEnv so reserved
+  // AGENT_* + the pinned commit identity can never be shadowed by it. The
+  // credential keys are stripped: GIT_ASKPASS/GIT_TOKEN name a worker-private
+  // helper file (and the clone token) that must not leak into the harness,
+  // and GIT_CONFIG_GLOBAL stays provisioning-scoped (the harness keeps the
+  // host's real global git config).
+  const gitBaseEnv = {
+    // #283: editor no-ops apply to EVERY agent harness, unconditionally. For a
+    // repo-provisioned job `gitEnv` already carries them (identical values), but
+    // `provisioned` is null for repo-less host jobs AND all container jobs, so
+    // those agents can still run their own `git init`/`clone` then `commit`/
+    // `rebase -i` and hang on an inherited editor — hence the boundary default
+    // here rather than relying solely on provisioning's copy.
+    ...EDITOR_NOOP_ENV,
+    ...Object.fromEntries(
+      Object.entries(gitEnv || {})
+        .filter(([k]) => k !== 'GIT_ASKPASS' && k !== 'GIT_TOKEN' && k !== 'GIT_CONFIG_GLOBAL'),
+    ),
+  };
+
+  // C3 (#42): when a relay session is present, tap the harness terminal onto the
+  // relay lane (framed + tagged with this job's jobKey) and accept steer-in. The
+  // tap is inert when there is no session, preserving legacy behaviour exactly.
+  const relayTap = relaySession
+    ? {
+        onData: (buf) => relaySession.relay(maskChunk(secretMasker, buf)),
+        // #110 / nanobpm/nano-ide#534: canonical transcript-chunk publish seam. The
+        // ACP producer maps each session/update to the exact `{ nwfTranscriptEvent:
+        // 1, kind, … }` chunk bytes via `acpUpdateToTranscriptChunk` and hands them
+        // here PRE-ENCODED; we relay them verbatim (newline-framed) onto the SAME
+        // relay lane — the raw relay TRANSPORT (ring/QoS/offsets/jobKey routing) is
+        // unchanged, still `relaySession.relay(text)`. Consumers (cockpit
+        // parseTranscriptEvent + deriveView) decode the chunk; unmapped updates fall
+        // back to the `onData` text path so nothing is dropped (no regression vs the
+        // minimal-mode floor). Best-effort: a relay-transport failure must never
+        // crash the worker, so swallow here.
+        relayTranscriptChunk: (chunk) => {
+          try { relaySession.relay(`${maskTranscriptChunk(secretMasker, chunk)}\n`); } catch { /* relay best-effort */ }
+        },
+        attachSteer: (write) => relaySession.attachSteer(write),
+      }
+    : null;
+
+  if (!CONTAINER_SANDBOXES.has(sandbox)) {
+    // Host: hand the agent the result file by its real path.
+    // Defense in depth: --arg tokens are POSIX single-quoted, which cmd.exe on
+    // a Windows host does not honour, so args would be mis-parsed under the
+    // shell:true spawn. workAgent already rejects this at startup, but guard the
+    // spawn site too so the invariant holds for any direct caller of runAgentJob.
+    if (commandLine !== profile.command && process.platform === 'win32') {
+      return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: 'command-line args (--arg) are not supported for host execution on Windows; use a container sandbox or bake switches into the command', truncated: false, stderrTruncated: false });
+    }
+    // #320: the lease fence (NANO_FENCE + fence-check socket) rides with the result file.
+    const resultEnv = resultFile ? { ...(fenceEnv || {}), [AGENT_RESULT_FILE_ENV]: resultFile } : { ...(fenceEnv || {}) };
+    // Propagate IPv4-first DNS ordering into the forked agent via NODE_OPTIONS
+    // (jwulf/c8ctl-plugin-nano#151): the parent's process-wide setDefaultResultOrder
+    // can't reach the child, so its own Node runtime must read the flag at startup.
+    // Merges (never clobbers) any inherited/operator NODE_OPTIONS.
+    const harnessEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...(lockedEnv || {}), ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+    // #433: the gh broker is only a boundary if the harness can't hold the token itself.
+    // #470: also drop any variable carrying a stripped credential VALUE, then refuse
+    // to spawn if one still leaks (spawn-time sentinel).
+    // Collect stripped-name values from EVERY input layer, including ones a later
+    // layer overrides (a profile GITHUB_PAT aliased as COPY must not survive).
+    const stripList = Array.isArray(stripEnv) ? stripEnv : [];
+    const allCredentialValues = stripList.length
+      ? collectCredentialValues(stripList, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), process.env, gitBaseEnv, normalizeEnvMap(profileEnv), normalizeEnvMap(envelope?.setup?.env), staticEnv, lockedEnv, secretEnv, agentEnv, extraEnv], credentialValues)
+      : (credentialValues || []);
+    scrubCredentialEnv(harnessEnv, { stripNames: stripList, secretValues: allCredentialValues });
+    const credentialLeak = credentialSentinel(harnessEnv, allCredentialValues);
+    if (credentialLeak) {
+      return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: credentialLeak, truncated: false, stderrTruncated: false });
+    }
+
+    // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
+    // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe
+    // or a PTY. Checked BEFORE the PTY branch: ACP owns the process when selected
+    // and needs no node-pty at all (steer/cancel ride JSON-RPC, not terminal
+    // writes). The ACP switch is appended to the assembled command line only when
+    // it isn't already present. `permission` selects the request_permission
+    // policy (yolo enforced; escalate/filter warned interim, pending #559).
+    if (protocol === 'acp') {
+      return spawnCaptureAcp({
+        // Route the assembled line through the platform shell (cmd.exe on
+        // Windows, /bin/sh elsewhere) exactly like the pipe path, rather than
+        // hard-coding `sh -c` which does not exist on Windows hosts. The
+        // Windows `--arg` restriction is already enforced by the guard above.
+        command: ensureAcpFlag(commandLine),
+        shell: true,
+        cwd,
+        env: harnessEnv,
+        stdinData: payload,
+        timeoutMs,
+        idleTimeoutMs,
+        recoveryWindowMs,
+        relayTap,
+        stream,
+        streamPrefix,
+        onStreamOut,
+        onStreamErr,
+        permission,
+        onAcpUpdate,
+        abortSignal,
+        onSpawn,
+        resumePlan,
+      });
+    }
+
+    // A role opted into a full PTY (`terminal: pty`) runs the harness on a real
+    // terminal when one can be allocated — so its live output streams as a true
+    // terminal and cockpit steer-in reaches it. Falls back to a pipe (still
+    // relayed) when node-pty is unavailable or on Windows.
+    if (terminal === 'pty' && ptyAvailable(ptyFactory)) {
+      return spawnCapturePty({
+        command: 'sh',
+        args: ['-c', commandLine],
+        cwd,
+        env: harnessEnv,
+        stdinData: payload,
+        timeoutMs,
+        idleTimeoutMs,
+        recoveryWindowMs,
+        ptyFactory,
+        relayTap,
+        stream,
+        streamPrefix,
+        onStreamOut,
+        abortSignal,
+        onSpawn,
+      });
+    }
+
+    return spawnCaptureOneShot({
+      command: commandLine,
+      shell: true,
+      // Own process group so the timeout handler can kill the whole tree.
+      detached: process.platform !== 'win32',
+      // When a repository was provisioned, run the harness IN the workspace.
+      cwd,
+      // Reserved harness env (AGENT_* + the result-file path) is layered AFTER
+      // resolved secrets so a task-supplied secret NAME can never shadow it.
+      env: harnessEnv,
+      stdinData: payload,
+      timeoutMs,
+      idleTimeoutMs,
+      recoveryWindowMs,
+      onTimeout: (child) => killTree(child),
+      stream,
+      streamPrefix,
+      onStreamOut,
+      onStreamErr,
+      relayTap,
+      abortSignal,
+      onSpawn,
+    });
+  }
+
+  const engine = sandbox;
+  const containerName = `nano-${runId}`;
+  // #110: ACP-in-container is deferred for this slice — a container sandbox runs
+  // the harness over the pipe path below regardless of `protocol`, so container
+  // pipe mode is never regressed. Host ACP (above) is the minimal-mode surface.
+  void protocol;
+  // Container: bind-mount the result file's directory read-write at a fixed
+  // in-container path and point AGENT_RESULT_FILE at the mounted file, so the
+  // agent writes it inside the sandbox and the harness reads it back on the host.
+  let resultEnv = {};
+  const mountArgs = [];
+  if (resultFile) {
+    const hostDir = dirname(resultFile);
+    const containerPath = `/nano-agent/${basename(resultFile)}`;
+    mountArgs.push('-v', `${hostDir}:/nano-agent`);
+    resultEnv = { [AGENT_RESULT_FILE_ENV]: containerPath };
+    // #320: inside a container only the fence FILE is reachable (via the same
+    // mount); the host-local fence-check socket is not, so it is not forwarded.
+    if (fenceEnv && fenceEnv.NANO_FENCE && dirname(fenceEnv.NANO_FENCE) === hostDir) {
+      resultEnv.NANO_FENCE = `/nano-agent/${basename(fenceEnv.NANO_FENCE)}`;
+    }
+  }
+  // Forward env by NAME only (`-e NAME`) so secret VALUES stay out of argv and
+  // `docker inspect`; docker reads the value from our child's environment.
+  const envArgs = [];
+  for (const k of Object.keys(agentEnv)) envArgs.push('-e', k);
+  for (const k of Object.keys(extraEnv)) envArgs.push('-e', k);
+  for (const k of Object.keys(resultEnv)) envArgs.push('-e', k);
+  for (const n of passThroughSecretNames) envArgs.push('-e', n);
+  for (const k of Object.keys(staticEnv)) envArgs.push('-e', k);
+  // #283: forward the editor no-ops by NAME so docker actually sets them inside
+  // the container (merely having them in `containerEnv` is inert — docker only
+  // sets vars whose names appear in `-e`). Skipped when an operator already put
+  // the same name in agent/extra/static env (it is forwarded above, with the
+  // operator's overriding value) to avoid a duplicate `-e` flag.
+  for (const k of Object.keys(EDITOR_NOOP_ENV)) {
+    if (!Object.prototype.hasOwnProperty.call(staticEnv, k)
+      && !Object.prototype.hasOwnProperty.call(agentEnv, k)
+      && !Object.prototype.hasOwnProperty.call(extraEnv, k)) {
+      envArgs.push('-e', k);
+    }
+  }
+
+  // Propagate IPv4-first DNS ordering into the containerised agent's Node runtime
+  // via NODE_OPTIONS (jwulf/c8ctl-plugin-nano#151), merged (never clobbered) with
+  // any inherited/operator value. Forwarded by NAME like every other env so the
+  // value stays out of argv/`docker inspect`; `-e NODE_OPTIONS` is added only when
+  // it wasn't already forwarded via the static env above (avoid a duplicate flag).
+  const containerEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...staticEnv, ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+  if (!Object.prototype.hasOwnProperty.call(staticEnv, 'NODE_OPTIONS')) {
+    envArgs.push('-e', 'NODE_OPTIONS');
+  }
+
+  const args = [
+    'run', '--rm', '-i',
+    '--name', containerName,
+    '--label', CONTAINER_LABEL,
+    '--label', `nano.worker=${profile.name}`,
+    '--label', `nano.jobKey=${job.jobKey}`,
+    '--label', `nano.run=${runId}`,
+    '--log-opt', 'max-size=10m',
+    '--log-opt', 'max-file=3',
+    ...mountArgs,
+    ...envArgs,
+    image,
+    'sh', '-c', commandLine,
+  ];
+
+  return spawnCaptureOneShot({
+    command: engine,
+    args,
+    shell: false,
+    // Reserved harness env (AGENT_* + the result-file path) is layered AFTER
+    // resolved secrets so a task-supplied secret NAME can never shadow it. In
+    // container mode docker reads these values from our child env by NAME.
+    env: containerEnv,
+    stdinData: payload,
+    timeoutMs,
+    idleTimeoutMs,
+    recoveryWindowMs,
+    stream,
+    streamPrefix,
+    onStreamOut,
+    onStreamErr,
+    relayTap,
+    // #205: thread the harness-PID callback through the container path too, so a
+    // crashed worker's in-flight job marker records the spawned client PID and
+    // orphan reclamation can tell a possibly-surviving harness from an abandoned
+    // namespace (an empty `harnessPids` otherwise forces indefinite retention).
+    onSpawn,
+    onTimeout: (child) => {
+      try { spawnSync(engine, ['rm', '-f', containerName], { timeout: 15_000 }); } catch { /* best effort */ }
+      try { killTree(child); } catch { /* best effort */ }
+    },
+    abortSignal,
+  });
+}

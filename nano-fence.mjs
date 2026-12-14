@@ -16,7 +16,7 @@
 // 75 (EX_TEMPFAIL) = unknown — transient engine/network error or the worker is
 // unreachable; retry briefly, then decide.
 import { createServer, connect } from 'node:net';
-import { openSync, readSync, fstatSync, closeSync, writeFileSync, readFileSync, rmSync, constants as fsc } from 'node:fs';
+import { openSync, readSync, fstatSync, closeSync, writeFileSync, readFileSync, rmSync, mkdirSync, statSync, constants as fsc } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -59,6 +59,35 @@ export function installFenceCheckCopy(dir, source = fenceCheckSource) {
     }
     return FENCE_CHECK_SCRIPT;
   }
+}
+
+/**
+ * Issue #530: the directory for the fence-check copy INSIDE the job workspace, the
+ * tree nano-coder's `--sandbox workspace` read policy always allows (it denies `/`
+ * and allow-lists roots; a sibling `res-*` run dir is not guaranteed to be one).
+ * A clone gets `<cwd>/.git/nano-fence` (inside the workspace, never in the
+ * worktree, like the #335 result file), a repo-less run dir `<cwd>/.nano-fence`.
+ */
+export function fenceCheckDirFor(cwd) {
+  if (!cwd) return null;
+  try {
+    if (statSync(join(cwd, '.git')).isDirectory()) return join(cwd, '.git', 'nano-fence');
+  } catch { /* not a clone */ }
+  return join(cwd, '.nano-fence');
+}
+
+/**
+ * Issue #530: point `NANO_FENCE_CHECK` at a copy inside the job workspace. Returns
+ * a new env (input not mutated); unchanged when the copy can't be written there
+ * (the run-dir copy / installed script stays the fallback).
+ */
+export function withWorkspaceFenceCheck(env, cwd, source = fenceCheckSource) {
+  if (!env || !env[FENCE_CHECK_ENV]) return env;
+  const dir = fenceCheckDirFor(cwd);
+  if (!dir || typeof source !== 'string') return env;
+  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { return env; }
+  const dest = installFenceCheckCopy(dir, source);
+  return dest === join(dir, FENCE_CHECK_COPY_NAME) ? { ...env, [FENCE_CHECK_ENV]: dest } : env;
 }
 
 /** Write the fence file (best effort, never throws). First reason wins. */

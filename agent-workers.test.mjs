@@ -2,6 +2,7 @@
 // task-envelope normalization, secret resolution, result envelope, profile
 // normalization, and (Docker-gated) container execution + disk hygiene.
 import './test-support/hermetic-service.mjs'; // issue #325: no real LaunchAgents/units
+import './test-support/hermetic-state-home.mjs'; // issue #499: no real config.json
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
@@ -330,6 +331,26 @@ test('resolveBrokerRestConfig: agentic token only forwarded when same-origin as 
       if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
     }
   }
+});
+
+test('resolveBrokerRestConfig: config-file vs env token precedence and same-origin gate (issue #499)', () => {
+  const env = (o) => ({ ...o });
+  const cfg = { agenticToken: 'cfg-tok', agenticSecret: 'cfg-secret', agenticUrl: 'http://hub:8080', nanoUrl: 'http://cfg-nano:1' };
+  // Config-file base URL is used when no env URL is set.
+  assert.equal(resolveBrokerRestConfig(env({}), { config: { nanoUrl: 'http://cfg-nano:1' } }).baseUrl, 'http://cfg-nano:1');
+  // A config-file agentic secret is gated by same-origin too: different origin -> no token.
+  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://broker:9999' }), { config: cfg }).token, '');
+  // Same origin (config agenticUrl == REST URL) -> config secret forwarded, outranking config token.
+  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080' }), { config: cfg }).token, 'cfg-secret');
+  // Env NANO_AGENTIC_SECRET outranks the config-file secret.
+  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_SECRET: 'env-secret' }), { config: cfg }).token, 'env-secret');
+  // Config-file secret outranks the legacy env NANO_AGENTIC_TOKEN; legacy env token outranks config token.
+  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_TOKEN: 'env-legacy' }), { config: cfg }).token, 'cfg-secret');
+  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_TOKEN: 'env-legacy' }), { config: { agenticToken: 'cfg-tok', agenticUrl: 'http://hub:8080' } }).token, 'env-legacy');
+  // Env NANO_AGENTIC_URL overrides the config agenticUrl for the gate.
+  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_URL: 'http://other:1' }), { config: cfg }).token, '');
+  // An explicit env REST token always wins.
+  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://broker:9999', NANO_REST_TOKEN: 'rest-tok' }), { config: cfg }).token, 'rest-tok');
 });
 
 test('resolveBrokerRestConfig: NANO_AGENTIC_SECRET honours same-origin gate and outranks legacy token', () => {

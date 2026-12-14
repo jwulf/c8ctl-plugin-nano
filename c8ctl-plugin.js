@@ -18859,8 +18859,8 @@ async function runSupervisorDaemon() {
     if (old.activityFile && old.activityFile !== w.activityFile) {
       try { rmSync(old.activityFile, { force: true }); } catch { /* best effort */ }
     }
-    dlog(`worker '${w.id}' old-code child pid ${old.pid} exited (drained)`); try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
-    finishDrainRemove(w);
+    dlog(`worker '${w.id}' old-code child pid ${old.pid} exited (drained)`);
+    finishDrainRemove(w); try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
     persist();
     if (!shuttingDown) { try { broadcast(statusFrame(false)); } catch { /* best effort */ } }
   };

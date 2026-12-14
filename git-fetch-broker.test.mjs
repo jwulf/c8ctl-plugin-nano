@@ -230,6 +230,41 @@ test('#505 review r5: host fetch never writes through a FETCH_HEAD symlink and r
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('#505 review r6: re-enabled FETCH_HEAD write is isolated, --append keeps entries, failed publish fails the fetch', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const { symlinkSync, writeFileSync, readFileSync, lstatSync, mkdirSync } = await import('node:fs');
+  const root = mkdtempSync(join(process.env.TMPDIR || '/tmp', 'r6-'));
+  try {
+    const bare = join(root, 'b.git'); const ws = join(root, 'ws'); const victim = join(root, 'victim');
+    execFileSync('git', ['init', '-q', '--bare', bare]);
+    execFileSync('git', ['init', '-q', ws]);
+    execFileSync('git', ['-C', ws, '-c', 'user.name=a', '-c', 'user.email=a@b', 'commit', '-q', '--allow-empty', '-m', 'x']);
+    execFileSync('git', ['-C', ws, 'push', '-q', bare, 'HEAD:refs/heads/main', 'HEAD:refs/heads/dev']);
+    execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', `file://${bare}`]);
+    writeFileSync(victim, 'worker secret\n');
+    const fh = join(ws, '.git', 'FETCH_HEAD');
+    symlinkSync(victim, fh);
+    const go = (args) => brokeredAgentPush({ verb: 'fetch', pushArgs: args, trackingRemote: 'origin', workspaceDir: ws, _remoteUrl: `file://${bare}`, _hostCa: {}, gitEnv: process.env, token: null, credentialSource: null });
+    for (const args of [['--no-write-fetch-head', '--write-fetch-head', 'origin', 'main'], ['--dry-run', '--no-dry-run', 'origin', 'main']]) {
+      const r = await go(args);
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(readFileSync(victim, 'utf8'), 'worker secret\n', args.join(' '));
+      assert.ok(!lstatSync(fh).isSymbolicLink());
+    }
+    assert.equal((await go(['origin', 'main'])).status, 0);
+    for (const flag of ['--append', '-a']) {
+      assert.equal((await go(['origin', 'main'])).status, 0);
+      assert.equal((await go([flag, 'origin', 'dev'])).status, 0, flag);
+      const text = readFileSync(fh, 'utf8');
+      assert.match(text, /branch 'main'/, flag); assert.match(text, /branch 'dev'/, flag);
+    }
+    rmSync(fh); mkdirSync(join(fh, 'x'), { recursive: true });
+    const bad = await go(['origin', 'main']);
+    assert.notEqual(bad.status, 0);
+    assert.match(bad.stderr, /could not publish FETCH_HEAD/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('#505 r5: readRegularFileNoFollow refuses a FIFO / non-regular file without blocking', { skip: process.platform === 'win32' }, async () => {
   const { readRegularFileNoFollow } = await import('./lib/fetch-head-isolation.mjs');
   const { symlinkSync } = await import('node:fs');

@@ -127,7 +127,7 @@ export { compareStartTokens } from './lib/process-identity.mjs';
 import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile, updateSecretsFile, writeSecretsFile } from './lib/secrets-file.mjs';
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, SUPERVISOR_SERVICE_LABEL_PREFIX, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorBlockedLines, supervisorBlockedStatusLines, supervisorConnect, supervisorRequest, writeSupervisorState } from './lib/supervisor-client.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
-import { hostGitHttp } from './lib/host-git-http.mjs'; import { prepareIsolatedFetch, publishFetchHead, cleanupIsolatedFetch } from './lib/fetch-head-isolation.mjs';
+import { hostGitHttp } from './lib/host-git-http.mjs'; import { prepareIsolatedFetch, publishFetchResult, cleanupIsolatedFetch } from './lib/fetch-head-isolation.mjs';
 import { isSshRemoteUrl } from './lib/ssh-remote-url.mjs';
 import { brokerProtectedBranches } from './lib/broker-protected-branches.mjs';
 
@@ -8131,7 +8131,7 @@ async function brokeredAgentPushOnce({ verb = 'push', pushArgs, signal, tracking
       if (outcome.pushFailureToken == null) outcome.pushFailureToken = first.pushFailureToken;
     }
     if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.token, outcome.pushFailureToken])}`);
-    return (fetchIso?.privDir && outcome.push.status === 0 && publishFetchHead(fetchIso), outcome.push);
+    return fetchIso?.privDir ? publishFetchResult(fetchIso, outcome.push, (m) => logger?.warn?.(`${label}: ${m}`)) : outcome.push;
   } finally {
     cleanupIsolatedFetch(fetchIso); // FIRST: never leaves the private git dir behind
     if (gateDir) try { rmSync(gateDir, { recursive: true, force: true }); } catch { /* best effort */ }

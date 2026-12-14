@@ -14035,7 +14035,7 @@ async function workAgent(req, flags, ctx) {
             if (isContainer) liveRunIds.delete(runId);
             return;
           }
-          agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope, logger, runtimeVersion: pluginVersion, agentCliVersion });
+          agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep(envelope), logger, runtimeVersion: pluginVersion, agentCliVersion });
           try {
             // `createAgentInstanceProducer` always returns an object — including a
             // DISABLED facade when the host SDK lacks createAgentInstance/
@@ -14386,7 +14386,7 @@ async function workAgent(req, flags, ctx) {
         // #431: live env shared with the checkpoint git runners (read at each spawn), so
         // the private C8CTL_DATA_DIR prepared below reaches checkpoint `git add -A`.
         const checkpointGitEnv = {};
-        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: jobMasker.values(), job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
+        const checkpointing = await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], job, jobType, runId, camunda, logger, corr: aiCorr, abortSignal, liveEnv: checkpointGitEnv });
         // #264 cancellation contract: setup does cancellable git work (fetch/restore)
         // and may start a background GC + live checkpointer. If a lock-loss/force-stop
         // won during that await, stop here before opening the relay/harness so a
@@ -14723,10 +14723,10 @@ async function workAgent(req, flags, ctx) {
             protocol: roleProtocol,
             permission: rolePermission,
             relaySession,
-            // Route the --stream tee through c8ctl's output-mode-aware logger so
-            // spying never corrupts a structured/JSON output mode.
-            onStreamOut: stream ? (line) => logger.info(line) : undefined,
-            onStreamErr: stream ? (line) => logger.warn(line) : undefined,
+            // --stream tee via the output-mode-aware logger (never corrupts JSON mode).
+            onStreamOut: stream ? (line) => logger.info(jobMasker.mask(line)) : undefined, // #509: tee masked too
+            onStreamErr: stream ? (line) => logger.warn(jobMasker.mask(line)) : undefined,
+            secretMasker: jobMasker, // #509: in runOpts so result-nudge reruns keep masking the relay
             // #194: feed each raw ACP `session/update` to the durable AgentInstance
             // producer so its turn is appended to the engine's AgentHistory. Inert
             // when no producer was minted (non-external job / off / mint failed) and
@@ -14737,7 +14737,7 @@ async function workAgent(req, flags, ctx) {
               ? (u) => { agentInstanceProducer?.ingest(jobMasker.maskDeep(u)); checkpointer?.notify(u); }
               : undefined,
           };
-          result = maskAgentResult(await runAgentJob(profile, job, { ...runOpts, secretMasker: jobMasker }), jobMasker);
+          result = maskAgentResult(await runAgentJob(profile, job, runOpts), jobMasker);
 
           // #202: a `stop --force`/abort killed the harness mid-run. Do NOT settle
           // here — the worker's force-stop handler yields the job (settle.fail with

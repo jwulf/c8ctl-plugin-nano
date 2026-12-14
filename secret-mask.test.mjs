@@ -109,3 +109,42 @@ test('sink: supervisor log ring masks before writing to disk', () => {
   ring.close();
   assert.equal(readFileSync(file, 'utf8'), 'token leaked [redacted:github]\nplain line\n');
 });
+
+// #509 review round 1: class sweep — quoted literals, JSON-escaped known values, key-aware maskDeep.
+import { createSecretMasker as _csm } from './lib/secret-mask.mjs';
+import _test from 'node:test';
+import _assert from 'node:assert/strict';
+_test('#509 r1: quoted password literals with punctuation/spaces are masked', () => {
+  const m = _csm();
+  _assert.equal(m.mask('{"password":"Very.Strong123"}'), '{"password":"[redacted:keyed]"}');
+  _assert.equal(m.mask("password = 'two words Here1'"), "password = '[redacted:keyed]'");
+  _assert.equal(m.mask('password: "changeme"'), 'password: "changeme"');
+  _assert.equal(m.mask('token = "${GH_TOKEN}"'), 'token = "${GH_TOKEN}"');
+});
+_test('#509 r1: JSON-escaped known values are masked in encoded chunks', () => {
+  const secret = 'ab"c\\d\nefgh';
+  const m = _csm({ values: [secret] });
+  const out = m.mask(JSON.stringify({ text: `x ${secret} y` }));
+  _assert.ok(!out.includes(JSON.stringify(secret).slice(1, -1)), out);
+  _assert.match(out, /\[redacted:known\]/);
+});
+_test('#509 r1: maskDeep uses property names', () => {
+  const m = _csm();
+  const out = m.maskDeep({ password: 'Hunter2Hunter2', nested: { api_key: 'abc123XYZ789' }, Authorization: 'Bearer abcdefgh1234', name: 'Hunter2Hunter2', pw2: { token: '${X}' } });
+  _assert.equal(out.password, '[redacted:keyed]');
+  _assert.equal(out.nested.api_key, '[redacted:keyed]');
+  _assert.equal(out.Authorization, 'Bearer [redacted:authorization]');
+  _assert.equal(out.name, 'Hunter2Hunter2');
+  _assert.equal(out.pw2.token, '${X}');
+  _assert.ok(m.counts().keyed >= 2);
+});
+_test('#509 r1: runOpts carries the masker; stream tee + producer prompt + short checkpoint secrets masked', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
+  _assert.match(src, /secretMasker: jobMasker,/);
+  _assert.match(src, /runAgentJob\(profile, job, runOpts\)/);
+  _assert.match(src, /logger\.info\(jobMasker\.mask\(line\)\)/);
+  _assert.match(src, /logger\.warn\(jobMasker\.mask\(line\)\)/);
+  _assert.match(src, /envelope: jobMasker\.maskDeep\(envelope\)/);
+  _assert.match(src, /secretValues: \[\.\.\.Object\.values\(resolved/);
+});

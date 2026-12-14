@@ -1963,7 +1963,7 @@ test('createGitRunner suppresses configured credential helpers so the token is n
 test('job handler wires checkpoints: notify on ACP updates, flush on abort/failure, stop before finalize, discard after the complete ack', () => {
   const src = readFileSync(new URL('./c8ctl-plugin.js', import.meta.url), 'utf8');
   const i = (s) => { const at = src.indexOf(s); assert.ok(at >= 0, `missing: ${s}`); return at; };
-  const setup = i('await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: jobMasker.values()');
+  const setup = i('await setupWorkspaceCheckpoints({ provisioned, envelope, token: repoToken, secretValues: [...Object.values(resolved');
   // #264 (review thread 4100... previously-missed): setup does cancellable git work
   // and may start GC + a checkpointer, so it takes the runner's abortSignal and is
   // followed by an abort gate before the relay/harness opens.

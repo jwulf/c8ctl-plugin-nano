@@ -17,7 +17,7 @@ function staleLock(holder) {
   const t = (Date.now() - 2 * HOUR) / 1000; utimesSync(lock, t, t);
   return { ns, lock, done: () => rmSync(ns, { recursive: true, force: true }) };
 }
-const opts = (o = {}) => ({ minAgeMs: HOUR, isAlive: () => false, startToken: () => 'T', ...o });
+const opts = (o = {}) => ({ minAgeMs: HOUR, isAlive: () => false, startToken: () => 'lx:T', ...o });
 
 test('fresh lock is acquired and records its holder', () => {
   const ns = mkdtempSync(join(tmpdir(), 'nano-482-lock-'));
@@ -28,21 +28,22 @@ test('fresh lock is acquired and records its holder', () => {
 });
 
 test('stale lock of a dead holder is broken', () => {
-  const s = staleLock({ pid: 999999, start: 'A' });
+  const s = staleLock({ pid: 999999, start: 'lx:A' });
   assert.equal(acquireReclaimLock(s.ns, opts()), true);
   assert.equal(JSON.parse(readFileSync(join(s.lock, 'holder.json'), 'utf8')).pid, process.pid);
   s.done();
 });
 
 test('stale lock of a reused pid (start token differs) is broken', () => {
-  const s = staleLock({ pid: 999999, start: 'A' });
-  assert.equal(acquireReclaimLock(s.ns, opts({ isAlive: () => true, startToken: () => 'B' })), true);
+  const s = staleLock({ pid: 999999, start: 'lx:A' });
+  assert.equal(acquireReclaimLock(s.ns, opts({ isAlive: () => true, startToken: () => 'lx:B' })), true);
   s.done();
 });
 
 for (const [label, holder, o] of [
-  ['live holder', { pid: 999999, start: 'T' }, { isAlive: () => true }],
-  ['unknown start token', { pid: 999999, start: 'A' }, { isAlive: () => true, startToken: () => null }],
+  ['live holder', { pid: 999999, start: 'lx:T' }, { isAlive: () => true }],
+  ['unknown start token', { pid: 999999, start: 'lx:A' }, { isAlive: () => true, startToken: () => null }],
+  ['incomparable token schemes (lx vs psu)', { pid: 999999, start: 'lx:A' }, { isAlive: () => true, startToken: () => 'psu:Mon' }],
   ['missing holder record', undefined, {}],
   ['malformed holder record', '{nope', {}],
 ]) {
@@ -55,17 +56,30 @@ for (const [label, holder, o] of [
 }
 
 test('young lock of a dead holder is preserved', () => {
-  const s = staleLock({ pid: 999999, start: 'A' });
+  const s = staleLock({ pid: 999999, start: 'lx:A' });
   assert.equal(acquireReclaimLock(s.ns, opts({ now: Date.now() - 2 * HOUR + 1000 })), false);
   s.done();
 });
 
-test('break-stale race: a lock re-claimed by another sweep after our holder read is put back, not stolen', () => {
-  const { ns, lock, done } = staleLock({ pid: 999999, start: 'old', at: 1 });
-  const live = { pid: 4242, start: 'L', at: 2 };
-  // While we judge the dead holder, another sweep breaks the stale lock and re-claims it.
-  const isAlive = () => { rmSync(lock, { recursive: true, force: true }); mkdirSync(lock); writeFileSync(join(lock, 'holder.json'), JSON.stringify(live)); return false; };
+test('break-stale race: three sweeps on one dead holder yield exactly one owner and no vacancy', () => {
+  const { ns, lock, done } = staleLock({ pid: 999999, start: 'lx:old', at: 1 });
+  let inner = null;
+  // A judges the holder dead; meanwhile B takes it over, then C tries too.
+  const isAlive = (pid) => {
+    if (pid === 999999 && inner === null) {
+      inner = acquireReclaimLock(ns, opts({ isAlive: () => false }));
+      assert.ok(existsSync(lock), 'lock never vacated');
+      inner = [inner, acquireReclaimLock(ns, opts({ isAlive: () => false }))];
+    }
+    return false;
+  };
   assert.equal(acquireReclaimLock(ns, opts({ isAlive })), false);
-  assert.deepEqual(JSON.parse(readFileSync(join(lock, 'holder.json'), 'utf8')), live);
+  assert.deepEqual(inner, [true, false]);
   done();
+});
+
+test('a stale lock of a previous incarnation with our reused pid is broken', () => {
+  const s = staleLock({ pid: process.pid, start: 'lx:prev' });
+  assert.equal(acquireReclaimLock(s.ns, opts({ isAlive: () => true, startToken: () => 'lx:now' })), true);
+  s.done();
 });

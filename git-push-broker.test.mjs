@@ -924,3 +924,14 @@ test('#523: real pushes — tag from main and fast-forward beside a lease pass; 
     assert.equal(remote('refs/heads/main'), ff, 'remote main untouched');
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('#523 r9: qualified protected names and push-option values', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  const q = { ...scope, protectedBranches: ['refs/heads/develop'] };
+  assert.equal(evaluatePushPolicy(['push', 'origin', ':develop'], q, c).allow, false);
+  assert.equal(evaluatePushPolicy(['push', '--force', 'origin', 'HEAD:refs/heads/develop'], q, c).allow, false);
+  assert.equal(protectedRefUpdateViolation(['refs/heads/x 0000000000000000000000000000000000000000 refs/heads/develop aaaa'], ['refs/heads/develop'], () => true), 'develop');
+  for (const argv of [['push', '-o', '--force', 'origin', 'HEAD:main'], ['push', '--push-option', '--no-verify', 'origin', 'feat/x'], ['push', '-o', '--mirror', 'origin', 'feat/x'], ['push', '--push-option', '-f', 'origin', 'HEAD:main']]) {
+    assert.equal(evaluatePushPolicy(argv, scope, c).allow, true, argv.join(' '));
+  }
+});

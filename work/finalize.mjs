@@ -146,6 +146,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
   const pins = [...brokerPushUrlConfig(url, ca), ...(verb === 'fetch' ? [['fetch.all', 'false']] : [])]; // #505 r4: no fan-out to other remotes
   for (const raw of raws) if (raw !== url) pins.push([`url.${url}.insteadOf`, raw], [`url.${url}.pushInsteadOf`, raw]);
   if (trackingRemote) pins.push([`remote.${trackingRemote}.proxy`, ca.hostProxy || '']);
+  if (trackingRemote && protectedBranches?.length) pins.push([`remote.${trackingRemote}.mirror`, 'false']); // #523: pin the audited mirror=false so a later config change can't enable it
   // Issue #472: hand the token out through a credential helper scoped to the validated repo path
   // (protocol + host + path), never through a URL-username-gated askpass: git 2.56 drops the
   // nonce user from the URL it passes send-pack, so the receive-pack POST asks a bare

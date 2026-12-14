@@ -1470,14 +1470,14 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if (name === '--recurse-submodules' && !/=no$/.test(a)) return deny('pushing submodules is not available through the broker (it would push other repositories); use --recurse-submodules=no');
     if (name === '--repo') { repoOpt = a.includes('=') ? a.slice(a.indexOf('=') + 1) : argv[++i]; if (repoOpt == null) return deny('--repo needs a value'); continue; }
     if (name === '-d' || name === '--delete') { del = true; continue; }
-    if (PUSH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); flags.push(a, argv[++i]); continue; }
+    if (PUSH_VALUE_OPTS.has(name) && !a.includes('=')) { if (argv[i + 1] == null) return deny(`${name} needs a value`); flags.push(a); i++; continue; } // #523: the value is data, never a flag
     if (!a.startsWith('--')) {
       // short cluster: -d is turned into delete refspecs; -o takes a value; the rest pass through
       let rest = '';
       for (let j = 1; j < a.length; j++) {
         const ch = a[j];
         if (ch === 'd') { del = true; continue; }
-        if (ch === 'o') { const v = a.slice(j + 1) || argv[++i]; if (v == null) return deny('-o needs a value'); flags.push('-o', v); break; }
+        if (ch === 'o') { const v = a.slice(j + 1) || argv[++i]; if (v == null) return deny('-o needs a value'); flags.push('-o'); break; } // #523: the value is data, never a flag
         rest += ch;
       }
       if (rest) flags.push(`-${rest}`);
@@ -1512,7 +1512,7 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   }
   // Issue #523: a forced update or deletion of a protected/base branch is refused (the job's own
   // work branch may be force-pushed, e.g. `--force-with-lease` after an amend).
-  const protectedSet = new Set(Array.isArray(scope.protectedBranches) ? scope.protectedBranches : []);
+  const protectedSet = new Set((Array.isArray(scope.protectedBranches) ? scope.protectedBranches : []).map((b) => String(b).replace(/^refs\/heads\//, ''))); // a qualified base (refs/heads/x) protects x
   if (protectedSet.size) {
     // git accepts unambiguous abbreviations of long options (`--forc`, `--force-with=`, `--mir`), so
     // match any prefix of the full name; an ambiguous prefix is rejected by git anyway (fail closed).
@@ -1907,7 +1907,7 @@ export function sshPushGateScript() {
  * refused branch, or null. A creation is allowed; a deletion or non-fast-forward is refused. Pure.
  */
 export function protectedRefUpdateViolation(lines, protectedBranches, isAncestor) {
-  const prot = new Set(Array.isArray(protectedBranches) ? protectedBranches : []);
+  const prot = new Set((Array.isArray(protectedBranches) ? protectedBranches : []).map((b) => String(b).replace(/^refs\/heads\//, ''))); // a qualified base (refs/heads/x) protects x
   const zero = (s) => /^0+$/.test(s);
   for (const line of lines) {
     const [, lsha, rref, rsha] = String(line).trim().split(/\s+/);

@@ -372,7 +372,7 @@ test('job marker lifecycle: write → record harness pid → remove clears the s
     recordHarnessPid(nsDir, 'j1', 12345);
     assert.equal(readJobMarkers(nsDir).length, 1);
     assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: (pid) => pid === 12345 }), true);
-    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => false }), false, 'a dead recorded harness ⇒ no live harness');
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => false, dirInUse: () => false }), false, 'a dead recorded harness ⇒ no live harness');
     removeJobMarker(nsDir, 'j1');
     assert.equal(readJobMarkers(nsDir).length, 0);
     assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true }), false, 'no markers ⇒ no surviving harness');

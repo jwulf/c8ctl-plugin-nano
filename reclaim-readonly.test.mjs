@@ -11,7 +11,7 @@ import {
   forceRemoveTree, assertNoSymlinkAncestors, parsePsEtime, goModCacheRwEnv, parseNamespaceName, ownerlessNamespaceLiveness,
   reclaimOrphanNamespaces, reapOwnedNamespace, allocateWorkerNamespace, writeJobMarker, RECOVERY_HOLD, namespaceHasLiveHarness,
 } from './c8ctl-plugin.js';
-import { processCwdInsideDir, cwdSnapshotHasDir } from './lib/worker-namespace.mjs';
+import { processCwdInsideDir, recordHarnessPid, cwdSnapshotHasDir } from './lib/worker-namespace.mjs';
 
 const HOUR = 3_600_000;
 const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
@@ -225,7 +225,7 @@ test('a reused harness pid (start token differs) is not a live harness', () => {
     const { nsDir } = allocateWorkerNamespace({ incarnation: '9-a-c', pid: 999999, root });
     const p = join(nsDir, 'live', 'j.json');
     writeFileSync(p, JSON.stringify({ jobKey: 'j', harnessPids: [4242], harnessStarts: { 4242: 'lx:100' }, startedAt: new Date().toISOString() }));
-    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => 'lx:999' }), false);
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => 'lx:999', dirInUse: () => false }), false);
     assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => 'lx:100' }), true);
     assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => null }), true);
   } finally { cleanup(); }
@@ -367,4 +367,19 @@ test('cwdSnapshotHasDir: match ⇒ true, incomplete without match ⇒ null, no s
     assert.equal(cwdSnapshotHasDir(null, root), null);
     assert.equal(cwdSnapshotHasDir({ cwds: [real + 'suffix'], complete: true }, root), false);
   } finally { cleanup(); }
+});
+
+test('#515 review: all-dead recorded pids still retain while a process runs inside the namespace', () => {
+  const root = mkdtempSync(join(tmpdir(), 'ns-dead-pids-'));
+  try {
+    const { nsDir } = allocateWorkerNamespace({ incarnation: 'inc-deadpids', root });
+    writeJobMarker(nsDir, { jobKey: 'j1' });
+    recordHarnessPid(nsDir, 'j1', 424242);
+    const dead = () => false;
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: dead, dirInUse: () => true }), true, 'unrecorded live child inside ⇒ live');
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: dead, dirInUse: () => null }), true, 'unknown ⇒ live');
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: dead, dirInUse: () => { throw new Error('x'); } }), true, 'probe error ⇒ live');
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: dead, dirInUse: () => false }), false, 'proven empty ⇒ reclaimable');
+    assert.equal(namespaceHasLiveHarness(nsDir, { isAlive: () => true, startToken: () => 'lx:1', dirInUse: () => true }), true, 'reused pid + process inside ⇒ live');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

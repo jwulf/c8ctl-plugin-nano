@@ -452,9 +452,25 @@ _t('sandbox command unsets credential aliases from env and harness layers (#515)
   const d = _mk(_j(_td(), 'jsd-alias-'));
   try {
     _wf(_j(d, 'package.json'), '{"name":"x"}'); _wf(_j(d, 'package-lock.json'), '{"lockfileVersion":3}');
-    const rows = await _ejd(d, { conf: { enabled: true, dirs: ['.'], timeoutMs: 1000 }, env: { GITHUB_TOKEN: tok, COPY: tok, PATH: '/usr/bin' }, harnessEnv: { PROF: `a${tok}`, SEC: 'sekret-value-xyz' }, secretValues: ['sekret-value-xyz'] });
+    const rows = await _ejd(d, { conf: { enabled: true, dirs: ['.'], timeoutMs: 1000 }, env: { GITHUB_TOKEN: tok, COPY: tok, PATH: '/usr/bin' }, harnessEnv: { PROF: `a${tok}`, SEC: 'sekret-value-xyz' }, secretValues: ['sekret-value-xyz'], platform: INSTALL_PLATFORM });
     const cmd = rows.find((r) => r.source === 'sandbox')?.command || '';
     for (const n of ['COPY', 'PROF', 'SEC', 'GITHUB_TOKEN']) _assert.match(cmd, new RegExp(`-u ${n} `));
     _assert.ok(!cmd.includes(tok));
   } finally { _rm(d, { recursive: true, force: true }); }
+});
+
+// #515 review: sandbox-mode cache key includes the harness env overrides.
+_t('sandbox cache lookup honours harnessEnv install overrides (#515)', async () => {
+  const d = _mk(_j(_td(), 'jsd-henv-'));
+  const cacheRoot = _mk(_j(_td(), 'jsd-henv-cache-'));
+  try {
+    _wf(_j(d, 'package.json'), '{"name":"x"}'); _wf(_j(d, 'package-lock.json'), '{"lockfileVersion":3}');
+    const conf = { enabled: true, dirs: ['.'], timeoutMs: 1000 };
+    const { jsInstallHash: _h, detectJsInstall: _dj } = await import('./js-deps.mjs');
+    const prodHash = _h(_dj(d), conf, { env: { NODE_ENV: 'production' } });
+    const { mkdirSync: _md } = await import('node:fs');
+    _md(_j(cacheRoot, prodHash, 'node_modules'), { recursive: true });
+    const rows = await _ejd(d, { conf, cacheRoot, env: { NODE_ENV: 'production', PATH: '/usr/bin' }, harnessEnv: { NODE_ENV: 'development' }, platform: INSTALL_PLATFORM });
+    _assert.ok(rows.some((r) => r.source === 'sandbox'), JSON.stringify(rows));
+  } finally { _rm(d, { recursive: true, force: true }); _rm(cacheRoot, { recursive: true, force: true }); }
 });

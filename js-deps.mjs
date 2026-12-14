@@ -406,7 +406,7 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     // keyed), Yarn PnP (.pnp.js lives outside node_modules) and enabled lifecycle scripts (their outputs live outside node_modules).
     // Only the checkout root is cached: a configured subdirectory can belong to an enclosing
     // workspace (npm then installs into the ancestor), even without a `workspaces` field of its own.
-    try { if (!scriptsOn && rel === '.' && !usesConfigInterpolation(need.dir) && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir) && !installsOutsideNodeModules(need.dir)) hash = jsInstallHash(need, conf, { env: installEnv }); } catch { /* no cache */ }
+    try { if (!scriptsOn && rel === '.' && !usesConfigInterpolation(need.dir) && !hasJsWorkspaces(need.dir) && !hasLocalJsDeps(need.dir) && !usesYarnPnp(need.dir) && !installsOutsideNodeModules(need.dir)) hash = jsInstallHash(need, conf, { env: host ? installEnv : { ...installEnv, ...(harnessEnv || {}) } }); } catch { /* no cache */ }
     const cached = hash && cacheRoot ? join(cacheRoot, hash, 'node_modules') : null;
     if (cached && existsSync(cached)) {
       try {

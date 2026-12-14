@@ -124,3 +124,17 @@ test('a failed takeover removes its marker so a later sweep can retry', () => {
   assert.equal(acquireReclaimLock(s.ns, opts()), true);
   s.done();
 });
+
+test('two sweeps recovering the same dead takeover marker: exactly one acquires (no claim removed)', () => {
+  const s = leftoverTakeover({ pid: 888888, start: 'lx:X' });
+  const dead = readFileSync(s.p, 'utf8');
+  const alive = (p) => p === process.pid;
+  let calls = 0, a = null;
+  // B's 1st me() = failed link-1 attempt, 2nd = its link-2 claim, 3rd = holder rewrite: before B rewrites holder.json, A runs a whole sweep.
+  const bToken = () => { if (++calls === 3) a = acquireReclaimLock(s.ns, opts({ isAlive: alive })); return 'lx:T'; };
+  const b = acquireReclaimLock(s.ns, opts({ isAlive: alive, startToken: bToken }));
+  assert.equal(b, true);
+  assert.equal(a, false, 'A must not remove B\'s live claim and also acquire');
+  assert.equal(readFileSync(s.p, 'utf8'), dead, 'a marker is never deleted/recreated by another sweep');
+  s.done();
+});

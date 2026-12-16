@@ -51,6 +51,44 @@ export function hostToolchainDir(settingsText, env = process.env, home = homedir
   return join(env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share'), 'alire', 'toolchains');
 }
 
+/** Does an Alire settings text set `key` (dotted `a.b = ` or `[a]` table `b = `)? (pure) */
+export function settingsSetKey(text, key) {
+  if (typeof text !== 'string') return false;
+  const esc = (x) => x.replace(/[.]/g, '\\.');
+  if (new RegExp(`^\\s*["']?${esc(key)}["']?\\s*=`, 'm').test(text)) return true;
+  const i = key.lastIndexOf('.');
+  if (i < 0) return false;
+  const table = key.slice(0, i); const leaf = key.slice(i + 1);
+  for (const m of text.matchAll(/^\s*\[\s*([^\]\n]+?)\s*\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/gm)) {
+    const t = m[1].replace(/["']/g, '');
+    if (t === table && new RegExp(`^\\s*["']?${esc(leaf)}["']?\\s*=`, 'm').test(m[2])) return true;
+    // `[dependencies]` + `shared.x`-style deeper prefixes: `[a]` with `b.c =`.
+    if (key.startsWith(`${t}.`) && new RegExp(`^\\s*${esc(key.slice(t.length + 1))}\\s*=`, 'm').test(m[2])) return true;
+  }
+  return false;
+}
+
+/** Settings a workspace-local Alire config may not override (local beats --global). */
+export const LOCAL_ALIRE_FORBIDDEN = ['dependencies.shared', 'cache.dir', 'toolchain.dir'];
+
+/**
+ * Workspace-local Alire settings that would override the job's global pins (Alire gives local
+ * definitions precedence): returns `[{ file, key }]`. A symlinked/unreadable local settings file
+ * counts as an override (fail closed).
+ */
+export function localAlireOverrides(workspaceDir) {
+  const out = [];
+  if (!workspaceDir) return out;
+  for (const f of ['settings.toml', 'config.toml']) {
+    const p = join(workspaceDir, 'alire', f);
+    let st; try { st = lstatSync(p); } catch { continue; }
+    if (!st.isFile() || st.isSymbolicLink()) { out.push({ file: `alire/${f}`, key: '(not a regular file)' }); continue; }
+    let text; try { text = readFileSync(p, 'utf8'); } catch { out.push({ file: `alire/${f}`, key: '(unreadable)' }); continue; }
+    for (const key of LOCAL_ALIRE_FORBIDDEN) if (settingsSetKey(text, key)) out.push({ file: `alire/${f}`, key });
+  }
+  return out;
+}
+
 /** Per-job dirs, under the job TMPDIR (reaped with it). */
 export function alireJobDirs(jobTmpDir) {
   if (!jobTmpDir) return null;
@@ -159,6 +197,14 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
     logger.info?.(`[alire] ${deferred}`);
   }
   const jobEnv = alireJobEnv(dirs);
+  // Local settings outrank the global pins below, so a workspace override of the dependency
+  // sharing or the cache/toolchain store would silently defeat them: refuse to provision.
+  const overrides = localAlireOverrides(workspaceDir);
+  if (overrides.length) {
+    const error = `workspace-local Alire settings override the job settings (${overrides.map((o) => `${o.file}: ${o.key}`).join(', ')}); remove them so dependencies stay in ./alire/cache and the host toolchain store is used`;
+    logger.warn?.(`[alire] ${error}`);
+    return { status: 'failed', env: jobEnv, devShm, error };
+  }
   try {
     mkdirSync(dirs.settingsDir, { recursive: true, mode: 0o700 });
     mkdirSync(dirs.runtimeDir, { recursive: true, mode: 0o700 });

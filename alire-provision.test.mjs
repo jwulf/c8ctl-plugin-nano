@@ -155,3 +155,24 @@ test('per-job settings keep the host toolchain store (#545 review)', async () =>
   assert.deepEqual(steps.map((s) => s.name), ['settings', 'toolchain-dir']);
   assert.deepEqual(steps[1].args, ['-n', 'settings', '--global', '--set', 'toolchain.dir', '/s/toolchains']);
 });
+
+test('#545: workspace-local Alire overrides of dependencies.shared / cache.dir / toolchain.dir refuse provisioning', async () => {
+  const { mkdtempSync, writeFileSync, mkdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { localAlireOverrides } = await import('./alire-provision.mjs');
+  for (const [body, key] of [['dependencies.shared = true\n', 'dependencies.shared'], ['[cache]\ndir = "/c"\n', 'cache.dir'], ['[toolchain]\ndir = "/t"\n', 'toolchain.dir']]) {
+    const ws = mkdtempSync(join(tmpdir(), 'al-ov-'));
+    try {
+      writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n');
+      mkdirSync(join(ws, 'alire'));
+      writeFileSync(join(ws, 'alire', 'settings.toml'), body);
+      assert.deepEqual(localAlireOverrides(ws).map((o) => o.key), [key]);
+      let ran = 0;
+      const r = await provisionAlire(ws, { jobTmpDir: join(ws, 't'), run: async () => { ran++; return { code: 0 }; }, logger: {}, env: {}, hostSettingsDir: join(ws, 'none'), shm: () => null });
+      assert.equal(r.status, 'failed'); assert.match(r.error, new RegExp(key.replace('.', '\\.'))); assert.equal(ran, 0);
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  }
+  const ws = mkdtempSync(join(tmpdir(), 'al-ov-'));
+  try { mkdirSync(join(ws, 'alire')); writeFileSync(join(ws, 'alire', 'settings.toml'), '[build]\nprofile = "x"\n'); assert.deepEqual(localAlireOverrides(ws), []); } finally { rmSync(ws, { recursive: true, force: true }); }
+});

@@ -31,6 +31,22 @@ export function hostAlireSettingsDir(env = process.env, home = homedir()) {
   return v || join(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'alire');
 }
 
+/**
+ * The host's default toolchain store, to pin in the per-job settings (pure). ALIRE_SETTINGS_DIR
+ * relocates the cache (and with it `<cache>/toolchains`) unless `cache.dir` / `toolchain.dir` are
+ * set, so a copied selection would otherwise point at an empty disposable store. Returns null
+ * when the host settings already set either key (the copy carries it over).
+ */
+export function hostToolchainDir(settingsText, env = process.env, home = homedir()) {
+  const t = typeof settingsText === 'string' ? settingsText : '';
+  if (/^\s*(cache\.dir|toolchain\.dir)\s*=/m.test(t)) return null;
+  if (/^\s*\[\s*(cache|toolchain)\s*\]\s*$[\s\S]*?^\s*dir\s*=/m.test(t)) {
+    // A `dir =` key inside a [cache]/[toolchain] table (before the next header).
+    for (const m of t.matchAll(/^\s*\[\s*(cache|toolchain)\s*\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/gm)) if (/^\s*dir\s*=/m.test(m[2])) return null;
+  }
+  return join(env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share'), 'alire', 'toolchains');
+}
+
 /** Per-job dirs, under the job TMPDIR (reaped with it). */
 export function alireJobDirs(jobTmpDir) {
   if (!jobTmpDir) return null;
@@ -47,8 +63,10 @@ export function alireJobEnv(dirs) {
  * The provisioning plan (pure): the `alr` invocations to run on the host, in order.
  * `toolchainSelected` false → add `toolchain --select` (non-interactive picks the defaults).
  */
-export function planAlireProvision({ toolchainSelected = false, dependencies = true } = {}) {
+export function planAlireProvision({ toolchainSelected = false, dependencies = true, toolchainDir = null } = {}) {
   const steps = [{ name: 'settings', args: ['-n', 'settings', '--global', '--set', 'dependencies.shared', 'false'] }];
+  // Keep the HOST toolchain store: the per-job settings dir would otherwise relocate it.
+  if (toolchainDir) steps.push({ name: 'toolchain-dir', args: ['-n', 'settings', '--global', '--set', 'toolchain.dir', toolchainDir] });
   if (!toolchainSelected) steps.push({ name: 'toolchain', args: ['-n', 'toolchain', '--select'] });
   // `update` / `build --stop-after=post-fetch` run post-fetch actions of EVERY release in the
   // solution (dependencies included), so they are host steps only with the host opt-in.
@@ -141,14 +159,15 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
     mkdirSync(dirs.settingsDir, { recursive: true, mode: 0o700 });
     mkdirSync(dirs.runtimeDir, { recursive: true, mode: 0o700 });
     const hostSettings = join(hostSettingsDir, 'settings.toml');
-    let toolchainSelected = false;
+    let toolchainSelected = false; let text = '';
     if (existsSync(hostSettings)) {
       copyFileSync(hostSettings, join(dirs.settingsDir, 'settings.toml'));
-      let text = ''; try { text = readFileSync(hostSettings, 'utf8'); } catch { /* unreadable → select */ }
+      try { text = readFileSync(hostSettings, 'utf8'); } catch { /* unreadable → select */ }
       toolchainSelected = settingsSelectToolchain(text); // only a real host selection skips `toolchain --select`
     }
+    const toolchainDir = hostToolchainDir(text, env);
     const runEnv = { ...alrHostEnv(env), ...jobEnv, TMPDIR: dirs.runtimeDir };
-    for (const step of planAlireProvision({ toolchainSelected, dependencies })) {
+    for (const step of planAlireProvision({ toolchainSelected, dependencies, toolchainDir })) {
       if (signal?.aborted) return { status: 'failed', env: jobEnv, devShm, error: 'aborted' };
       const r = await run('alr', step.args, { env: runEnv, signal, cwd: workspaceDir });
       if (r.code !== 0) {

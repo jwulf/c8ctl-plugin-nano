@@ -132,9 +132,13 @@ export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, 
     // child: a grandchild (alr -> git/gprbuild, rustup -> curl) must not outlive cancellation.
     const group = process.platform !== 'win32';
     try { child = spawn(cmd, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: group }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
-    let killed = false;
+    let killed = false; let exited = null;
+    const drain = () => { child.stdout?.destroy(); child.stderr?.destroy(); finish({ code: exited ?? -1, stdout, stderr }); };
     const kill = () => {
       killed = true;
+      // The direct child already exited but a descendant still holds the pipes: 'exit' will not
+      // fire again, so close the pipes and settle now (after still killing the group).
+      if (exited !== null) { if (group && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } } drain(); return; }
       if (group && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* fall back */ } }
       try { child.kill('SIGKILL'); } catch { /* gone */ }
     };
@@ -149,7 +153,7 @@ export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, 
     child.on('close', (code) => finish({ code: code ?? -1, stdout, stderr }));
     // After a kill, settle on the direct child's exit: a descendant that escaped the group
     // (setsid) and still holds the pipes must not keep the job pending.
-    child.on('exit', (code) => { if (killed) { child.stdout?.destroy(); child.stderr?.destroy(); finish({ code: code ?? -1, stdout, stderr }); } });
+    child.on('exit', (code) => { exited = code ?? -1; if (killed) drain(); });
   });
 }
 

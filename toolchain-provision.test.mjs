@@ -1,3 +1,4 @@
+import { existsSync as existsSyncTc } from 'node:fs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, existsSync, symlinkSync, rmSync, mkdirSync, utimesSync } from 'node:fs';
@@ -388,4 +389,21 @@ test('#506: the default-host toolchain is present (no install) when a foreign bu
   const r = await rustInstall({ channel: '1.80.0', components: ['clippy'], targets: [] }, run);
   assert.equal(r.code, 0);
   assert.ok(!calls.some((c) => c.startsWith('toolchain install')), calls.join('|'));
+});
+
+test('runCommand settles on abort when the direct child exited but a detached descendant holds the pipes (#545 review)', { skip: process.platform === 'win32' || !existsSyncTc('/usr/bin/setsid') && !existsSyncTc('/bin/setsid') }, async () => {
+  const ac = new AbortController();
+  // The descendant escapes the process group (setsid) and keeps stdout/stderr open; sh exits at once.
+  const p = runCommand('sh', ['-c', 'setsid sleep 30 & exit 0'], { signal: ac.signal, timeoutMs: 60_000 });
+  await new Promise((r) => setTimeout(r, 300));
+  ac.abort();
+  const r = await Promise.race([p, new Promise((r2) => setTimeout(() => r2('hung'), 3000))]);
+  assert.notEqual(r, 'hung');
+  assert.equal(r.aborted, true);
+});
+
+test('runCommand settles on timeout when the direct child exited but a detached descendant holds the pipes (#545 review)', { skip: process.platform === 'win32' || !existsSyncTc('/usr/bin/setsid') && !existsSyncTc('/bin/setsid') }, async () => {
+  const p = runCommand('sh', ['-c', 'setsid sleep 30 & exit 0'], { timeoutMs: 400 });
+  const r = await Promise.race([p, new Promise((r2) => setTimeout(() => r2('hung'), 3000))]);
+  assert.notEqual(r, 'hung');
 });

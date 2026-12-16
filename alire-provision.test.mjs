@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, symlinkSync, existsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { tmpdir, homedir } from 'node:os';
 import { join } from 'node:path';
 import { alireEnv, alireJobDirs, alireJobEnv, alireProvisionEnabled, detectAlireCrate, devShmAvailable, hostAlireSettingsDir, planAlireProvision, provisionAlire, withAlireNote, alireTomlRisk, alrHostEnv, settingsSelectToolchain } from './alire-provision.mjs';
 
@@ -48,7 +48,8 @@ test('provision: runs the plan on the host with the job env and seeds host setti
   const run = async (cmd, args, o) => { calls.push({ cmd, args, o }); return { code: 0, stdout: '', stderr: '' }; };
   const r = await provisionAlire(ws, { jobTmpDir: jt, run, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: hs, shm: () => true });
   assert.equal(r.status, 'provisioned');
-  assert.deepEqual(calls.map((c) => c.args[1]), ['settings', 'update', 'build']);
+  assert.deepEqual(calls.map((c) => c.args[1]), ['settings', 'settings', 'update', 'build']);
+  assert.deepEqual(calls[1].args.slice(4, 6), ['toolchain.dir', join(homedir(), '.local', 'share', 'alire', 'toolchains')]);
   for (const c of calls) { assert.equal(c.cmd, 'alr'); assert.equal(c.o.cwd, ws); assert.equal(c.o.env.ALIRE_SETTINGS_DIR, join(jt, 'alire-settings')); assert.equal(c.o.env.XDG_RUNTIME_DIR, join(jt, 'xdg-runtime')); }
   assert.equal(readFileSync(join(jt, 'alire-settings', 'settings.toml'), 'utf8'), '[toolchain]\nuse.gnat = "gnat_native=14"\n');
   assert.deepEqual(alireEnv(r), { ALIRE_SETTINGS_DIR: join(jt, 'alire-settings'), XDG_RUNTIME_DIR: join(jt, 'xdg-runtime') });
@@ -106,7 +107,7 @@ test('toolchain is selected unless host settings really select one', async () =>
   const hs = tmp(); writeFileSync(join(hs, 'settings.toml'), '[editor]\ncmd = "vi"\n');
   const calls = [];
   await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: hs, shm: () => true });
-  assert.deepEqual(calls, ['settings', 'toolchain', 'update', 'build']);
+  assert.deepEqual(calls, ['settings', 'settings', 'toolchain', 'update', 'build']);
 });
 
 test('alireTomlRisk: quoted and escaped keys fail closed (#545 review)', () => {
@@ -132,8 +133,22 @@ test('dependency actions: update/fetch never run on the host without NANO_ALIRE_
   const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n[[depends-on]]\nevil = "*"\n');
   const calls = []; const jt = tmp();
   const r = await provisionAlire(ws, { jobTmpDir: jt, run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: {}, hostSettingsDir: tmp(), shm: () => true });
-  assert.deepEqual(calls, ['settings', 'toolchain']);
+  assert.deepEqual(calls, ['settings', 'settings', 'toolchain']);
   assert.equal(r.status, 'provisioned'); assert.ok(r.deferred);
   assert.ok(existsSync(join(jt, 'alire-settings')) && existsSync(join(jt, 'xdg-runtime')));
   assert.match(withAlireNote({ task: { prompt: 'p' } }, r).task.prompt, /alr -n update/);
+});
+
+test('per-job settings keep the host toolchain store (#545 review)', async () => {
+  const { hostToolchainDir } = await import('./alire-provision.mjs');
+  assert.equal(hostToolchainDir('', { XDG_DATA_HOME: '/d' }, '/h'), join('/d', 'alire', 'toolchains'));
+  assert.equal(hostToolchainDir('[toolchain]\nuse.gnat = "x"\n', {}, '/h'), join('/h', '.local', 'share', 'alire', 'toolchains'));
+  assert.equal(hostToolchainDir('cache.dir = "/c"\n', {}, '/h'), null);
+  assert.equal(hostToolchainDir('toolchain.dir = "/t"\n', {}, '/h'), null);
+  assert.equal(hostToolchainDir('[cache]\ndir = "/c"\n', {}, '/h'), null);
+  assert.equal(hostToolchainDir('[toolchain]\ndir = "/t"\n', {}, '/h'), null);
+  assert.equal(hostToolchainDir('[cache]\nx = 1\n[other]\ndir = "/c"\n', {}, '/h'), join('/h', '.local', 'share', 'alire', 'toolchains'));
+  const steps = planAlireProvision({ toolchainSelected: true, dependencies: false, toolchainDir: '/s/toolchains' });
+  assert.deepEqual(steps.map((s) => s.name), ['settings', 'toolchain-dir']);
+  assert.deepEqual(steps[1].args, ['-n', 'settings', '--global', '--set', 'toolchain.dir', '/s/toolchains']);
 });

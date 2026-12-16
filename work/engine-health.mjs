@@ -129,6 +129,16 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       lastFailureAt = now();
       if (streakStartAt == null) streakStartAt = lastFailureAt;
       lastError = errMessage(err);
+      // Already unreachable (flipped by the time threshold or a stall) and the
+      // streak now reaches N: re-notify once so the recovery hook, which needs
+      // N consecutive failures, gets its chance during this outage.
+      if (status === 'unreachable' && consecutiveFailures === failures) {
+        const cur = snapshot();
+        for (const fn of listeners) {
+          try { fn(cur, cur, { thresholdCrossed: true }); } catch { /* never break the poll loop */ }
+        }
+        return;
+      }
       check();
     },
     /** Mark an engine request as started; returns a token for endAttempt. */

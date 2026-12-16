@@ -316,7 +316,33 @@ test('#543 answer: failure, success, failure triggers no recovery', () => {
   assert.equal(h.state().state, 'unreachable');
   assert.equal(fired.length, 0);
   h.recordFailure(new Error('z'));
-  assert.equal(fired.length, 0, 'hook fires only on the transition');
+  assert.equal(fired.length, 1, 'streak reaching N while already unreachable runs recovery once');
+  h.recordFailure(new Error('w'));
+  assert.equal(fired.length, 1, 'later failures do not re-fire');
+});
+
+test('#543 adversarial: stall flips first, then N failures run the hook exactly once', () => {
+  let t = 0;
+  const fired = [];
+  const calls = [];
+  const hook = createUnreachableHook({ command: 'true', minIntervalMs: 0, spawnImpl: () => { fired.push(1); const c = new EventEmitter(); setImmediate(() => c.emit('exit', 0)); return c; }, now: () => t });
+  const h = createEngineHealth({ failures: 3, afterMs: 1000, requestTimeoutMs: 10, now: () => t, onTransition: (cur, prev, info) => { calls.push(info?.thresholdCrossed ? 'crossed' : cur.state); hook.fire(cur); } });
+  const id = h.beginAttempt();
+  t += 60_000; h.check(); h.check();
+  assert.equal(h.state().state, 'unreachable');
+  assert.equal(fired.length, 0);
+  h.endAttempt(id);
+  h.recordFailure(new Error('a')); h.recordFailure(new Error('b'));
+  assert.equal(fired.length, 0);
+  h.recordFailure(new Error('c'));
+  assert.equal(fired.length, 1);
+  h.recordFailure(new Error('d'));
+  assert.equal(fired.length, 1);
+  assert.deepEqual(calls, ['unreachable', 'crossed']);
+  // after recovery, a new outage is eligible again
+  h.recordSuccess();
+  for (const e of ['x', 'y', 'z']) h.recordFailure(new Error(e));
+  assert.equal(h.state().state, 'unreachable');
 });
 
 test('#543 answer: a discovery success resets the streak even after activations', () => {

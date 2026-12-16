@@ -994,7 +994,12 @@ export async function workAgent(req, flags, ctx) {
     failures: engineHealthCfg.failures,
     afterMs: engineHealthCfg.afterMs,
     requestTimeoutMs: pollTimeoutMs,
-    onTransition: (cur) => {
+    onTransition: (cur, _prev, info) => {
+      // Streak reached N while already unreachable: no new transition, only the hook.
+      if (info?.thresholdCrossed) {
+        if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
+        return;
+      }
       const line = engineHealthTransitionLine(cur, { engine: workerEngine });
       if (cur.state === 'unreachable') logger.warn(line); else logger.info(line);
       try { writeActivityRef?.(); } catch { /* best effort */ }

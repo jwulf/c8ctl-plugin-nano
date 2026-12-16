@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, symlinkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { alireEnv, alireJobDirs, alireJobEnv, alireProvisionEnabled, detectAlireCrate, devShmAvailable, hostAlireSettingsDir, planAlireProvision, provisionAlire, withAlireNote, alireTomlRisk, alrHostEnv, settingsSelectToolchain } from './alire-provision.mjs';
@@ -46,7 +46,7 @@ test('provision: runs the plan on the host with the job env and seeds host setti
   const jt = tmp(); const hs = tmp(); writeFileSync(join(hs, 'settings.toml'), '[toolchain]\nuse.gnat = "gnat_native=14"\n');
   const calls = [];
   const run = async (cmd, args, o) => { calls.push({ cmd, args, o }); return { code: 0, stdout: '', stderr: '' }; };
-  const r = await provisionAlire(ws, { jobTmpDir: jt, run, logger: quiet, env: {}, hostSettingsDir: hs, shm: () => true });
+  const r = await provisionAlire(ws, { jobTmpDir: jt, run, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: hs, shm: () => true });
   assert.equal(r.status, 'provisioned');
   assert.deepEqual(calls.map((c) => c.args[1]), ['settings', 'update', 'build']);
   for (const c of calls) { assert.equal(c.cmd, 'alr'); assert.equal(c.o.cwd, ws); assert.equal(c.o.env.ALIRE_SETTINGS_DIR, join(jt, 'alire-settings')); assert.equal(c.o.env.XDG_RUNTIME_DIR, join(jt, 'xdg-runtime')); }
@@ -84,8 +84,11 @@ test('repo-declared actions/pins are refused on the host unless NANO_ALIRE_ACTIO
   for (const toml of ['[[actions]]\ntype = "post-fetch"\ncommand = ["sh", "-c", "id"]\n', '[[pins]]\nfoo = { path = "/etc" }\n', '[[pins]]\nbar = { url = "https://evil/x.git" }\n', 'pins = [{ a = { path = "." } }]\n', '[pins]\nx = { path = "../y" }\n']) {
     assert.ok(alireTomlRisk(toml).length, toml);
     const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), `name = "x"\n${toml}`);
-    const r = await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => assert.fail('alr must not run'), logger: quiet, env: {}, hostSettingsDir: tmp(), shm: () => true });
-    assert.equal(r.status, 'failed'); assert.match(r.error, /NANO_ALIRE_ACTIONS=on/);
+    const jt = tmp(); const steps = [];
+    const r = await provisionAlire(ws, { jobTmpDir: jt, run: async (c, a) => { steps.push(a[1]); return { code: 0 }; }, logger: quiet, env: {}, hostSettingsDir: tmp(), shm: () => true });
+    assert.equal(r.status, 'provisioned'); assert.match(r.deferred, /NANO_ALIRE_ACTIONS=on/);
+    assert.ok(!steps.includes('update') && !steps.includes('build'), steps.join());
+    assert.deepEqual(alireEnv(r), { ALIRE_SETTINGS_DIR: join(jt, 'alire-settings'), XDG_RUNTIME_DIR: join(jt, 'xdg-runtime') });
     let n = 0;
     const ok = await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => { n++; return { code: 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: tmp(), shm: () => true });
     assert.equal(ok.status, 'provisioned'); assert.ok(n > 0);
@@ -102,7 +105,7 @@ test('toolchain is selected unless host settings really select one', async () =>
   const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n');
   const hs = tmp(); writeFileSync(join(hs, 'settings.toml'), '[editor]\ncmd = "vi"\n');
   const calls = [];
-  await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: {}, hostSettingsDir: hs, shm: () => true });
+  await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: hs, shm: () => true });
   assert.deepEqual(calls, ['settings', 'toolchain', 'update', 'build']);
 });
 
@@ -122,4 +125,15 @@ test('runCommand kills the whole process tree on abort (#545 review)', { skip: p
   const r = await p;
   assert.ok(r.aborted);
   assert.ok(Date.now() - t0 < 5000);
+});
+
+test('dependency actions: update/fetch never run on the host without NANO_ALIRE_ACTIONS=on, even for a clean root (#545 review)', async () => {
+  assert.deepEqual(planAlireProvision({ toolchainSelected: true, dependencies: false }).map((s) => s.name), ['settings']);
+  const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n[[depends-on]]\nevil = "*"\n');
+  const calls = []; const jt = tmp();
+  const r = await provisionAlire(ws, { jobTmpDir: jt, run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: {}, hostSettingsDir: tmp(), shm: () => true });
+  assert.deepEqual(calls, ['settings', 'toolchain']);
+  assert.equal(r.status, 'provisioned'); assert.ok(r.deferred);
+  assert.ok(existsSync(join(jt, 'alire-settings')) && existsSync(join(jt, 'xdg-runtime')));
+  assert.match(withAlireNote({ task: { prompt: 'p' } }, r).task.prompt, /alr -n update/);
 });

@@ -6,8 +6,8 @@
 // HOST, before the harness starts,
 //   alr -n settings --global --set dependencies.shared false
 //   alr -n toolchain --select          (only when no toolchain is selected yet)
-//   alr -n update
-//   alr -n build --stop-after=post-fetch
+//   alr -n update                      (only with NANO_ALIRE_ACTIONS=on: it runs the post-fetch
+//   alr -n build --stop-after=post-fetch actions of the crate AND every dependency on the host)
 // all with a PER-JOB settings dir (`ALIRE_SETTINGS_DIR`, seeded from the host settings so the
 // host toolchain selection carries over) whose dependencies are local to the workspace
 // (`./alire/cache`), so the sandboxed agent only writes inside its workspace and job TMPDIR.
@@ -47,9 +47,12 @@ export function alireJobEnv(dirs) {
  * The provisioning plan (pure): the `alr` invocations to run on the host, in order.
  * `toolchainSelected` false → add `toolchain --select` (non-interactive picks the defaults).
  */
-export function planAlireProvision({ toolchainSelected = false } = {}) {
+export function planAlireProvision({ toolchainSelected = false, dependencies = true } = {}) {
   const steps = [{ name: 'settings', args: ['-n', 'settings', '--global', '--set', 'dependencies.shared', 'false'] }];
   if (!toolchainSelected) steps.push({ name: 'toolchain', args: ['-n', 'toolchain', '--select'] });
+  // `update` / `build --stop-after=post-fetch` run post-fetch actions of EVERY release in the
+  // solution (dependencies included), so they are host steps only with the host opt-in.
+  if (!dependencies) return steps;
   steps.push({ name: 'update', args: ['-n', 'update'] });
   steps.push({ name: 'fetch', args: ['-n', 'build', '--stop-after=post-fetch'] });
   return steps;
@@ -119,16 +122,20 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
   if (!detectAlireCrate(workspaceDir)) return { status: 'none', env: {} };
   const devShm = shm();
   if (devShm === false) logger.warn?.('[alire] /dev/shm is not available on this host: gnatprove may fail with "failed to create semaphore: Permission denied" inside the sandbox (no private /dev/shm)');
-  let manifest;
-  try { manifest = readFileSync(join(workspaceDir, 'alire.toml'), 'utf8'); } catch { manifest = null; }
-  const risk = alireTomlRisk(manifest);
-  if (risk.length && !alireActionsAllowed(env)) {
-    const error = `alire.toml ${risk.join(' and ')}: not run on the host (it would execute repository-controlled code outside the sandbox); the host can opt in with NANO_ALIRE_ACTIONS=on`;
-    logger.warn?.(`[alire] ${error}`);
-    return { status: 'failed', env: {}, devShm, error };
-  }
   const dirs = alireJobDirs(jobTmpDir);
   if (!dirs) return { status: 'failed', env: {}, devShm, error: 'no job TMPDIR for the Alire settings/runtime dirs' };
+  // Fetching dependencies runs crate actions (root AND every dependency) on the host, so it
+  // needs the host opt-in; otherwise only the private settings/runtime env is prepared and the
+  // agent runs `alr update` inside its sandbox (dependencies stay in ./alire/cache).
+  const dependencies = alireActionsAllowed(env);
+  let deferred;
+  if (!dependencies) {
+    let manifest;
+    try { manifest = readFileSync(join(workspaceDir, 'alire.toml'), 'utf8'); } catch { manifest = null; }
+    const risk = alireTomlRisk(manifest);
+    deferred = `dependencies were not fetched on the host (\`alr update\` runs crate and dependency actions outside the sandbox${risk.length ? `; alire.toml ${risk.join(' and ')}` : ''}); the host can opt in with NANO_ALIRE_ACTIONS=on`;
+    logger.info?.(`[alire] ${deferred}`);
+  }
   const jobEnv = alireJobEnv(dirs);
   try {
     mkdirSync(dirs.settingsDir, { recursive: true, mode: 0o700 });
@@ -141,7 +148,7 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
       toolchainSelected = settingsSelectToolchain(text); // only a real host selection skips `toolchain --select`
     }
     const runEnv = { ...alrHostEnv(env), ...jobEnv, TMPDIR: dirs.runtimeDir };
-    for (const step of planAlireProvision({ toolchainSelected })) {
+    for (const step of planAlireProvision({ toolchainSelected, dependencies })) {
       if (signal?.aborted) return { status: 'failed', env: jobEnv, devShm, error: 'aborted' };
       const r = await run('alr', step.args, { env: runEnv, signal, cwd: workspaceDir });
       if (r.code !== 0) {
@@ -150,6 +157,7 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
         return { status: 'failed', env: jobEnv, devShm, error };
       }
     }
+    if (deferred) return { status: 'provisioned', env: jobEnv, devShm, deferred };
     logger.info?.('[alire] crate dependencies provisioned outside the sandbox');
     return { status: 'provisioned', env: jobEnv, devShm };
   } catch (e) {
@@ -170,6 +178,7 @@ export function withAlireNote(envelope, result) {
   if (!result || result.status === 'none' || !envelope?.task || typeof envelope.task.prompt !== 'string') return envelope;
   const lines = [];
   if (result.status === 'failed') lines.push(`- Alire dependency provisioning failed on the host: ${result.error}. Report it in your result (\`friction\`, \`summary\`).`);
+  if (result.deferred) lines.push(`- Alire ${result.deferred}. Run \`alr -n update\` in the workspace yourself (settings and runtime dirs are private and writable; dependencies stay in ./alire/cache).`);
   if (result.devShm === false) lines.push('- This host has no private /dev/shm: a gnatprove "failed to create semaphore" error is an environment limit, report it rather than working around it.');
   if (!lines.length || envelope.task.prompt.includes('## Alire environment')) return envelope;
   return { ...envelope, task: { ...envelope.task, prompt: `${envelope.task.prompt}\n\n## Alire environment\n${lines.join('\n')}` } };

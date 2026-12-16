@@ -989,6 +989,7 @@ export async function workAgent(req, flags, ctx) {
   const engineUnreachableHook = engineHealthCfg.hook
     ? createUnreachableHook({ command: engineHealthCfg.hook, minIntervalMs: engineHealthCfg.hookMinIntervalMs, logger })
     : null;
+  let engineHealthStopped = false;
   const engineHealth = createEngineHealth({
     failures: engineHealthCfg.failures,
     afterMs: engineHealthCfg.afterMs,
@@ -997,11 +998,19 @@ export async function workAgent(req, flags, ctx) {
       const line = engineHealthTransitionLine(cur, { engine: workerEngine });
       if (cur.state === 'unreachable') logger.warn(line); else logger.info(line);
       try { writeActivityRef?.(); } catch { /* best effort */ }
-      if (engineUnreachableHook) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
+      // Never run recovery on a stopping worker (a late probe result after shutdown).
+      if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
     },
   });
   const engineHealthTimer = setInterval(() => engineHealth.check(), Math.max(1000, Math.min(30_000, Math.floor(engineHealthCfg.afterMs / 6))));
   engineHealthTimer.unref?.();
+  // Shutdown (drain or teardown): stop the timer, drop late outcomes, kill a running hook.
+  const stopEngineHealth = () => {
+    engineHealthStopped = true;
+    clearInterval(engineHealthTimer);
+    try { engineHealth.dispose(); } catch { /* best effort */ }
+    try { engineUnreachableHook?.dispose(); } catch { /* best effort */ }
+  };
   // Base URL for the per-job linked-prompt fetch (issue #63). This follows
   // resolveLinkedPromptBase — the polling engine (profile restAddress the SDK
   // activates jobs against), since the linked resourceKey is BROKER-LOCAL and must
@@ -3471,6 +3480,7 @@ export async function workAgent(req, flags, ctx) {
         // The refresh timer is ref'd and there may be NO in-flight job during a
         // drain — clear it so it can't keep the process alive after the drain.
         if (ghRefreshTimer) clearInterval(ghRefreshTimer);
+        stopEngineHealth();
       },
       onDrainIdle: () => { try { writeActivity(); } catch { /* best effort */ } },
       onTeardownStart: (signal) => {
@@ -3479,7 +3489,7 @@ export async function workAgent(req, flags, ctx) {
         if (reaperTimer) clearInterval(reaperTimer);
         if (runDirTimer) clearInterval(runDirTimer);
         if (buildEnvTimer) clearInterval(buildEnvTimer);
-        clearInterval(engineHealthTimer);
+        stopEngineHealth();
         if (agenticPlane) {
           try { agenticPlane.deregister(`worker stopped (${signal})`); } catch { /* best effort */ }
         }

@@ -73,10 +73,16 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   const isDiscovery = (opts) => opts?.source === 'discovery';
   const listeners = [];
   if (typeof onTransition === 'function') listeners.push(onTransition);
+  // Lifecycle: once disposed (worker shutdown), every late outcome is ignored and
+  // no listener (hence no recovery hook) ever fires again.
+  let disposed = false;
+  // Debounce: a stalled request only flips the state when it is seen stalled on
+  // two consecutive check() ticks, so one slow probe cannot trigger recovery.
+  let stallStreak = 0;
 
   const snapshot = () => ({ state: status, sinceMs, consecutiveFailures, lastSuccessAt, lastError, failures, afterMs });
   const set = (next) => {
-    if (next === status) return;
+    if (disposed || next === status) return;
     const prev = snapshot();
     status = next;
     sinceMs = now();
@@ -86,19 +92,22 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     }
   };
   const check = () => {
-    if (status === 'unreachable') return snapshot();
+    if (disposed || status === 'unreachable') return snapshot();
     // Time threshold applies only while failures are actually observed: a worker
     // that is merely idle (successful empty long polls) is never flagged.
     const base = lastSuccessAt ?? startedAt;
     const t = now();
     let stalled = false;
     for (const at of pending.values()) if (t - at >= stallMs) { stalled = true; break; }
-    if (stalled && !lastError) lastError = `engine request pending for over ${Math.round(stallMs / 1000)}s`;
-    if (consecutiveFailures >= failures || (consecutiveFailures > 0 && t - base >= afterMs) || stalled) set('unreachable');
+    stallStreak = stalled ? stallStreak + 1 : 0;
+    const stallConfirmed = stallStreak >= 2;
+    if (stallConfirmed && !lastError) lastError = `engine request pending for over ${Math.round(stallMs / 1000)}s`;
+    if (consecutiveFailures >= failures || (consecutiveFailures > 0 && t - base >= afterMs) || stallConfirmed) set('unreachable');
     return snapshot();
   };
   return {
     recordSuccess(opts) {
+      if (disposed) return;
       if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
       consecutiveFailures = 0;
       lastSuccessAt = now();
@@ -106,6 +115,7 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       set('reachable');
     },
     recordFailure(err, opts) {
+      if (disposed) return;
       if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
       consecutiveFailures += 1;
       lastFailureAt = now();
@@ -114,16 +124,26 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     },
     /** Mark an engine request as started; returns a token for endAttempt. */
     beginAttempt(opts) {
+      if (disposed) return null;
       if (isDiscovery(opts) && activationSeen) return null;
       if (!isDiscovery(opts)) activationSeen = true;
       const id = ++nextAttempt; pending.set(id, now()); return id;
     },
-    endAttempt(id) { pending.delete(id); },
+    endAttempt(id) { pending.delete(id); if (pending.size === 0) stallStreak = 0; },
     check,
     state: snapshot,
     isUnreachable: () => status === 'unreachable',
     lastFailureAt: () => lastFailureAt,
-    onTransition(fn) { if (typeof fn === 'function') listeners.push(fn); },
+    /** Subscribe (idempotent per function); returns an unsubscribe. */
+    onTransition(fn) {
+      if (typeof fn !== 'function' || disposed) return () => {};
+      if (!listeners.includes(fn)) listeners.push(fn);
+      return () => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); };
+    },
+    listenerCount: () => listeners.length,
+    /** Worker shutdown: drop listeners, ignore every later outcome. Idempotent. */
+    dispose() { disposed = true; listeners.length = 0; pending.clear(); },
+    isDisposed: () => disposed,
   };
 }
 
@@ -234,10 +254,26 @@ export function engineHealthTransitionLine(cur, { engine } = {}) {
  */
 export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEFAULT_MIN_INTERVAL_MS, timeoutMs = ENGINE_HOOK_TIMEOUT_MS, spawnImpl = nodeSpawn, now = Date.now, logger = null, env = process.env } = {}) {
   let lastRunAt = null;
+  let disposed = false;
+  let running = null; // { child, detached, timer }
+  const killRunning = () => {
+    if (!running) return;
+    const { child, detached, timer } = running;
+    running = null;
+    clearTimeout(timer);
+    if (detached && typeof child.pid === 'number') {
+      try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* fall through */ }
+    }
+    try { child.kill?.('SIGKILL'); } catch { /* gone */ }
+  };
   return {
     /** @returns {boolean} whether the hook was started */
     fire(cur, { engine, worker } = {}) {
-      if (!command || !cur || cur.state !== 'unreachable') return false;
+      if (disposed || !command || !cur || cur.state !== 'unreachable') return false;
+      if (running) {
+        logger?.info?.('engine-unreachable hook skipped (previous run still active)');
+        return false;
+      }
       const t = now();
       if (lastRunAt != null && t - lastRunAt < minIntervalMs) {
         logger?.info?.(`engine-unreachable hook skipped (rate limit: last run ${Math.round((t - lastRunAt) / 1000)}s ago, min ${Math.round(minIntervalMs / 1000)}s)`);
@@ -256,16 +292,14 @@ export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEF
         });
         // Kill the whole process group (detached => own group) so a compound
         // hook's subprocesses cannot outlive the timeout and overlap later runs.
-        const timer = setTimeout(() => {
-          if (detached && typeof child.pid === 'number') {
-            try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* fall through */ }
-          }
-          try { child.kill?.('SIGKILL'); } catch { /* gone */ }
-        }, timeoutMs);
-        timer.unref?.();
-        child.on?.('error', (err) => { clearTimeout(timer); logger?.warn?.(`engine-unreachable hook failed to start: ${err?.message || err}`); });
+        const entry = { child, detached, timer: null };
+        entry.timer = setTimeout(() => { if (running === entry) killRunning(); }, timeoutMs);
+        entry.timer.unref?.();
+        running = entry;
+        const done = () => { clearTimeout(entry.timer); if (running === entry) running = null; };
+        child.on?.('error', (err) => { done(); logger?.warn?.(`engine-unreachable hook failed to start: ${err?.message || err}`); });
         child.on?.('exit', (code, sig) => {
-          clearTimeout(timer);
+          done();
           if (code === 0) logger?.info?.('engine-unreachable hook exited 0');
           else logger?.warn?.(`engine-unreachable hook exited ${code ?? sig}`);
         });
@@ -275,6 +309,9 @@ export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEF
       return true;
     },
     lastRunAt: () => lastRunAt,
+    isRunning: () => running != null,
+    /** Worker shutdown/reload: never fire again and kill a still-running hook. */
+    dispose() { disposed = true; killRunning(); },
   };
 }
 

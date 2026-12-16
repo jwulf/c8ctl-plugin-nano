@@ -85,7 +85,7 @@ export function alireTomlRisk(text) {
   // Normalise quoted keys (`"actions"`, `'pins'`, `"pins".x`) to bare ones; a quoted key with
   // an escape (`"\u0061ctions"`) cannot be checked cheaply, so it fails closed.
   const reasons = [];
-  if (/(^|[\[.,{]\s*)"[^"\n]*\\[^"\n]*"\s*(?=[.=\]])/m.test(text)) reasons.push('uses an escaped quoted key');
+  if (/(^\s*|[\[.,{]\s*)"[^"\n]*\\[^"\n]*"\s*(?=[.=\]])/m.test(text)) reasons.push('uses an escaped quoted key');
   const src = text.replace(/#[^\n"']*$/gm, '').replace(/(["'])([A-Za-z0-9_-]*)\1(?=\s*[.=\]])/g, '$2');
   if (/^\s*\[\[\s*actions\b/m.test(src) || /^\s*actions\s*=/m.test(src) || /^\s*\[\s*actions\b/m.test(src)) reasons.push('declares [[actions]]');
   if (/^\s*\[\[?\s*pins\b/m.test(src) || /^\s*pins\s*=/m.test(src) || /\bpins\s*\.[^=\n]*=/m.test(src) || /[{,]\s*(actions|pins)\s*[.=]/m.test(src)) reasons.push('declares [[pins]]');

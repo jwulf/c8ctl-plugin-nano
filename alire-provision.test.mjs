@@ -107,7 +107,7 @@ test('toolchain is selected unless host settings really select one', async () =>
 });
 
 test('alireTomlRisk: quoted and escaped keys fail closed (#545 review)', () => {
-  for (const toml of ['["actions"]\ncommand = ["x"]\n', "[['actions']]\ncommand = [\"x\"]\n", '[["actions"]]\ntype = "post-fetch"\n', '"actions" = []\n', '"pins".foo = { path = "/x" }\n', '[["pins"]]\nfoo = { url = "u" }\n', 'x = { "actions" = 1 }\n', '[["\\u0061ctions"]]\ncommand = ["x"]\n']) {
+  for (const toml of ['["actions"]\ncommand = ["x"]\n', "[['actions']]\ncommand = [\"x\"]\n", '[["actions"]]\ntype = "post-fetch"\n', '"actions" = []\n', '"pins".foo = { path = "/x" }\n', '[["pins"]]\nfoo = { url = "u" }\n', 'x = { "actions" = 1 }\n', '[["\\u0061ctions"]]\ncommand = ["x"]\n', '  "\\u0061ctions" = []\n', '\t"\\u0070ins".x = { path = "/x" }\n']) {
     assert.ok(alireTomlRisk(toml).length, toml);
   }
   assert.deepEqual(alireTomlRisk('name = "x"\n"description" = "pins and actions"\n'), []);

@@ -123,13 +123,25 @@ export function parseRustToolchain(text, { legacy = false } = {}) {
 }
 
 /** Run a command; resolves { code, stdout, stderr } (code -1 on spawn error). An abort kills the child and resolves only once it has exited. */
-export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, signal } = {}) {
+export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, signal, cwd } = {}) {
   return new Promise((resolve) => {
     let stdout = ''; let stderr = ''; let done = false;
     if (signal?.aborted) { resolve({ code: -1, stdout, stderr: 'aborted', aborted: true }); return; }
     let child;
-    try { child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
-    const kill = () => { try { child.kill('SIGKILL'); } catch { /* gone */ } };
+    // Own process group (POSIX) so a timeout/abort kills the whole tree, not only the direct
+    // child: a grandchild (alr -> git/gprbuild, rustup -> curl) must not outlive cancellation.
+    const group = process.platform !== 'win32';
+    try { child = spawn(cmd, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: group }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
+    let killed = false; let exited = null;
+    const drain = () => { child.stdout?.destroy(); child.stderr?.destroy(); finish({ code: -1, stdout, stderr: stderr || 'killed (timeout/abort)', killed: true }); }; // a kill is never success, even after the child exited 0
+    const kill = () => {
+      killed = true;
+      // The direct child already exited but a descendant still holds the pipes: 'exit' will not
+      // fire again, so close the pipes and settle now (after still killing the group).
+      if (exited !== null) { if (group && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } } drain(); return; }
+      if (group && child.pid) { try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* fall back */ } }
+      try { child.kill('SIGKILL'); } catch { /* gone */ }
+    };
     const timer = setTimeout(kill, timeoutMs);
     const onAbort = () => kill();
     signal?.addEventListener?.('abort', onAbort, { once: true });
@@ -139,6 +151,9 @@ export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, 
     // A spawn failure (no pid) never emits 'close'; a running child is drained via 'close'.
     child.on('error', (e) => { if (child.pid === undefined) finish({ code: -1, stdout, stderr: stderr || e?.message || String(e) }); });
     child.on('close', (code) => finish({ code: code ?? -1, stdout, stderr }));
+    // After a kill, settle on the direct child's exit: a descendant that escaped the group
+    // (setsid) and still holds the pipes must not keep the job pending.
+    child.on('exit', (code) => { exited = code ?? -1; if (killed) drain(); });
   });
 }
 

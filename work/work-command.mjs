@@ -17,6 +17,7 @@ import { c8ctlTamperMessage, checkC8ctlTamper, fingerprintC8ctlState, hostC8ctlD
 import { createSecretPreflight, requiredPreflightSecrets, secretPreflightEnabled } from '../secret-preflight.mjs';
 import { ensureJsDeps, resolveJsDepsConfig, withJsDepsNote } from '../js-deps.mjs';
 import { buildJobEnv, checkSharedDirs, effectiveCacheDirs, jobBuildDirFor, killSccacheServersFor, liveJobsSince, readRecordedCaches, recordEffectiveCaches, recordLiveHarnessPid, resolveBuildEnvConfig, unrecordLiveHarnessPid, sccacheBinary, sccacheCleanupSupported, sccacheLifecycleEnv, sccacheStopTimeoutMs, stopJobSccache, sweepSharedCaches, sweepTargets, waitSccacheServersExit } from '../build-env.mjs';
+import { alireEnv, alireProvisionEnabled, provisionAlire, withAlireNote } from '../alire-provision.mjs';
 import { provisionPinnedToolchains, toolchainEnv, toolchainProvisionEnabled, toolchainStoreLock, withToolchainNote } from '../toolchain-provision.mjs';
 import { withCheckpointNote } from '../agent-checkpoint.mjs';
 import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.mjs';
@@ -2320,8 +2321,15 @@ export async function workAgent(req, flags, ctx) {
                 ghStripEnv = ghFailClosedStrip();
               }
             }
+            // #545: register the live-job marker BEFORE host toolchain/Alire provisioning, so the
+            // shared-cache sweep never evicts a store this job is installing into or using.
+            if (buildEnvConf.enabled && !jobLiveMarker) {
+              try { mkdirSync(buildEnvLiveDir, { recursive: true }); const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`); writeFileSync(m, ''); jobLiveMarker = m; } catch { jobLiveMarker = null; }
+            }
             // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
             if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
+            // #545: Alire crate deps fetched on the host; alr gets private settings + XDG_RUNTIME_DIR (locked: profile/setup env can't diverge them from provisioning).
+            if (provisioned?.workspaceDir && alireProvisionEnabled() && !abortSignal?.aborted) { const al = await provisionAlire(provisioned.workspaceDir, { jobTmpDir: jobTmpPath, signal: abortSignal, logger }); effectiveEnvelope = withAlireNote(effectiveEnvelope, al); jobToolchainLockedEnv = { ...jobToolchainLockedEnv, ...alireEnv(al) }; }
             // #413: per-job build environment (class-1 dirs under the run dir, shared
             // class-2 cache paths, class-3 daemons disabled or per-run). Host only.
             if (buildEnvConf.enabled) {
@@ -2338,7 +2346,8 @@ export async function workAgent(req, flags, ctx) {
                 try {
                   mkdirSync(buildEnvLiveDir, { recursive: true });
                   const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`);
-                  writeFileSync(m, ''); jobLiveMarker = m;
+                  // Keep the early marker (and its timestamp) when provisioning already registered it.
+                  if (jobLiveMarker !== m) { writeFileSync(m, ''); jobLiveMarker = m; }
                   // Record the cache dirs this job will really use (its final env:
                   // inherited + build + profile/setup), so the sweep caps exactly those.
                   const finalEnv = { ...process.env, ...jobBuildEnv, ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env), ...sccacheLifecycleEnv(jobBuildEnv) };
@@ -2347,7 +2356,7 @@ export async function workAgent(req, flags, ctx) {
                 } catch (e) {
                   // Fail closed: without a live marker the shared caches are not
                   // protected from eviction, so run this job WITHOUT the build env.
-                  jobLiveMarker = null; jobBuildEnv = {}; jobSccacheSocket = null;
+                  if (jobLiveMarker) { try { rmSync(jobLiveMarker, { force: true }); } catch { /* best effort */ } } jobLiveMarker = null; jobBuildEnv = {}; jobSccacheSocket = null;
                   logger.warn?.(`[nano work] ${jobType} job ${job.jobKey}: build-env live marker failed (${e?.code || e?.message}); running without the per-job build environment`);
                 }
               }

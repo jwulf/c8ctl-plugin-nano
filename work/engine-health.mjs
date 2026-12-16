@@ -49,7 +49,12 @@ const errMessage = (err) => String(err?.message ?? err ?? 'unknown error').repla
  * (call it from a timer: a hung poll produces no outcome to react to).
  * `onTransition(state, previous)` fires once per change.
  */
-export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILURES, afterMs = ENGINE_UNREACHABLE_DEFAULT_MS, now = Date.now, onTransition = null } = {}) {
+export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILURES, afterMs = ENGINE_UNREACHABLE_DEFAULT_MS, now = Date.now, onTransition = null, requestTimeoutMs = 0 } = {}) {
+  // A pending request is only "stalled" once it outlives BOTH afterMs and its own
+  // long-poll request timeout (plus slack): a healthy idle long poll may legitimately
+  // stay pending for the whole --poll-timeout.
+  const rt = Number(requestTimeoutMs);
+  const stallMs = Math.max(afterMs, Number.isFinite(rt) && rt > 0 ? rt + Math.max(30_000, Math.floor(rt / 2)) : 0);
   const startedAt = now();
   let status = 'reachable';
   let sinceMs = startedAt;
@@ -82,8 +87,8 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     const base = lastSuccessAt ?? startedAt;
     const t = now();
     let stalled = false;
-    for (const at of pending.values()) if (t - at >= afterMs) { stalled = true; break; }
-    if (stalled && !lastError) lastError = `engine request pending for over ${Math.round(afterMs / 1000)}s`;
+    for (const at of pending.values()) if (t - at >= stallMs) { stalled = true; break; }
+    if (stalled && !lastError) lastError = `engine request pending for over ${Math.round(stallMs / 1000)}s`;
     if (consecutiveFailures >= failures || (consecutiveFailures > 0 && t - base >= afterMs) || stalled) set('unreachable');
     return snapshot();
   };

@@ -992,6 +992,7 @@ export async function workAgent(req, flags, ctx) {
   const engineHealth = createEngineHealth({
     failures: engineHealthCfg.failures,
     afterMs: engineHealthCfg.afterMs,
+    requestTimeoutMs: pollTimeoutMs,
     onTransition: (cur) => {
       const line = engineHealthTransitionLine(cur, { engine: workerEngine });
       if (cur.state === 'unreachable') logger.warn(line); else logger.info(line);

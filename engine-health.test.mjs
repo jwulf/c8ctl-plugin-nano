@@ -197,3 +197,18 @@ test('the hook runs in its own process group and the group is killed on timeout'
   assert.equal(opts.detached, true);
   assert.deepEqual(killed, [[-424242, 'SIGKILL']]);
 });
+
+test('a long poll pending past afterMs but within its request timeout is not a stall (#543)', () => {
+  let t = 0;
+  const h = createEngineHealth({ afterMs: 20_000, requestTimeoutMs: 300_000, now: () => t });
+  const a = h.beginAttempt();
+  t = 299_000;
+  assert.equal(h.check().state, 'reachable');
+  t = 300_000 + 150_000 + 1;
+  assert.equal(h.check().state, 'unreachable');
+  h.endAttempt(a);
+  t = 0;
+  const d = createEngineHealth({ afterMs: 20_000, now: () => t });
+  d.beginAttempt(); t = 20_000;
+  assert.equal(d.check().state, 'unreachable');
+});

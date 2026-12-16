@@ -212,3 +212,26 @@ test('a long poll pending past afterMs but within its request timeout is not a s
   d.beginAttempt(); t = 20_000;
   assert.equal(d.check().state, 'unreachable');
 });
+
+test('discovery success does not mask failing activations once activation targets exist (#543)', async () => {
+  const h = createEngineHealth({ failures: 2, afterMs: 1e9 });
+  const raw = wrapRawEngineForHealth({ activate: async () => { throw new Error('ECONNREFUSED'); } }, h);
+  const r = wrapReaderForHealth({ searchProcessDefinitionKeys: async () => [] }, h);
+  await assert.rejects(raw.activate({}));
+  await r.searchProcessDefinitionKeys();
+  await assert.rejects(raw.activate({}));
+  assert.equal(h.state().state, 'unreachable');
+  await r.searchProcessDefinitionKeys();
+  assert.equal(h.state().state, 'unreachable');
+});
+
+test('caller-aborted discovery reads are not engine failures (#543)', async () => {
+  const h = createEngineHealth({ failures: 1, afterMs: 1e9 });
+  const ac = new AbortController(); ac.abort();
+  const abortErr = async () => { throw new Error('aborted'); };
+  const r = wrapReaderForHealth({ searchProcessDefinitionKeys: abortErr, getProcessDefinitionXml: abortErr }, h);
+  await assert.rejects(r.searchProcessDefinitionKeys(ac.signal));
+  await assert.rejects(r.getProcessDefinitionXml('k', ac.signal));
+  assert.equal(h.state().state, 'reachable');
+  assert.equal(h.state().consecutiveFailures, 0);
+});

@@ -66,6 +66,11 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   // calls recordFailure, so check() also flags an attempt pending > afterMs.
   const pending = new Map();
   let nextAttempt = 0;
+  // Discovery (reconcile reader) outcomes only stand in for activation health
+  // until the worker has activation targets: once an activation has been
+  // attempted, a healthy discovery endpoint must not mask failing activations.
+  let activationSeen = false;
+  const isDiscovery = (opts) => opts?.source === 'discovery';
   const listeners = [];
   if (typeof onTransition === 'function') listeners.push(onTransition);
 
@@ -93,20 +98,26 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     return snapshot();
   };
   return {
-    recordSuccess() {
+    recordSuccess(opts) {
+      if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
       consecutiveFailures = 0;
       lastSuccessAt = now();
       lastError = null;
       set('reachable');
     },
-    recordFailure(err) {
+    recordFailure(err, opts) {
+      if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
       consecutiveFailures += 1;
       lastFailureAt = now();
       lastError = errMessage(err);
       check();
     },
     /** Mark an engine request as started; returns a token for endAttempt. */
-    beginAttempt() { const id = ++nextAttempt; pending.set(id, now()); return id; },
+    beginAttempt(opts) {
+      if (isDiscovery(opts) && activationSeen) return null;
+      if (!isDiscovery(opts)) activationSeen = true;
+      const id = ++nextAttempt; pending.set(id, now()); return id;
+    },
     endAttempt(id) { pending.delete(id); },
     check,
     state: snapshot,
@@ -154,19 +165,24 @@ export function wrapRawEngineForHealth(raw, health) {
  * `health`: an auto worker with no poll targets yet never calls `activate`, so
  * without this a dead engine would stay `reachable` forever.
  */
+const DISCOVERY = Object.freeze({ source: 'discovery' });
+
 export function wrapReaderForHealth(reader, health) {
   if (!reader || !health) return reader;
   const wrapped = Object.create(reader);
   for (const name of ['searchProcessDefinitionKeys', 'getProcessDefinitionXml']) {
     if (typeof reader[name] !== 'function') continue;
     wrapped[name] = async (...args) => {
-      const attempt = health.beginAttempt?.();
+      const attempt = health.beginAttempt?.(DISCOVERY);
+      // The caller's AbortSignal is the last argument (xml-cache / auto-job-types).
+      const signal = args.length ? args[args.length - 1] : undefined;
       try {
         const out = await reader[name](...args);
-        health.recordSuccess();
+        health.recordSuccess(DISCOVERY);
         return out;
       } catch (err) {
-        health.recordFailure(err);
+        // A read cancelled by our own teardown/reload is not an engine failure.
+        if (!signal?.aborted) health.recordFailure(err, DISCOVERY);
         throw err;
       } finally {
         health.endAttempt?.(attempt);

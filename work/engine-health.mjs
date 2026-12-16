@@ -62,6 +62,7 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   let lastSuccessAt = null;
   let lastError = null;
   let lastFailureAt = null;
+  let streakStartAt = null;
   // In-flight attempts (start times): a poll that hangs before it fails never
   // calls recordFailure, so check() also flags an attempt pending > afterMs.
   const pending = new Map();
@@ -95,7 +96,9 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     if (disposed || status === 'unreachable') return snapshot();
     // Time threshold applies only while failures are actually observed: a worker
     // that is merely idle (successful empty long polls) is never flagged.
-    const base = lastSuccessAt ?? startedAt;
+    // Measured from the first failure of the CURRENT streak (no success since),
+    // so a fail → success → fail sequence never inherits the earlier failure's age.
+    const base = streakStartAt ?? lastSuccessAt ?? startedAt;
     const t = now();
     let stalled = false;
     for (const at of pending.values()) if (t - at >= stallMs) { stalled = true; break; }
@@ -108,8 +111,13 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   return {
     recordSuccess(opts) {
       if (disposed) return;
-      if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
+      // ANY successful probe (activation or discovery) proves the engine answers:
+      // it resets the failure streak and the stall debounce, so recovery can only
+      // fire after N consecutive failures with no success in between.
+      if (!isDiscovery(opts)) activationSeen = true;
       consecutiveFailures = 0;
+      streakStartAt = null;
+      stallStreak = 0;
       lastSuccessAt = now();
       lastError = null;
       set('reachable');
@@ -119,6 +127,7 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
       consecutiveFailures += 1;
       lastFailureAt = now();
+      if (streakStartAt == null) streakStartAt = lastFailureAt;
       lastError = errMessage(err);
       check();
     },
@@ -129,7 +138,7 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       if (!isDiscovery(opts)) activationSeen = true;
       const id = ++nextAttempt; pending.set(id, now()); return id;
     },
-    endAttempt(id) { pending.delete(id); if (pending.size === 0) stallStreak = 0; },
+    endAttempt(id) { pending.delete(id); if (pending.size === 0) stallStreak = 0; check(); },
     check,
     state: snapshot,
     isUnreachable: () => status === 'unreachable',
@@ -270,6 +279,13 @@ export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEF
     /** @returns {boolean} whether the hook was started */
     fire(cur, { engine, worker } = {}) {
       if (disposed || !command || !cur || cur.state !== 'unreachable') return false;
+      // Recovery only after N consecutive failed probes (no success in between):
+      // a time/stall-only flip marks the worker unreachable but never recovers it.
+      // (A bare `{ state }` without a threshold is a direct/manual fire: allowed.)
+      if (Number.isInteger(cur.failures) && cur.failures > 0 && !(Number(cur.consecutiveFailures) >= cur.failures)) {
+        logger?.info?.(`engine-unreachable hook skipped (${Number(cur.consecutiveFailures) || 0} of ${cur.failures} consecutive failed probes)`);
+        return false;
+      }
       if (running) {
         logger?.info?.('engine-unreachable hook skipped (previous run still active)');
         return false;
@@ -310,6 +326,8 @@ export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEF
     },
     lastRunAt: () => lastRunAt,
     isRunning: () => running != null,
+    /** The engine answered again: kill a still-running recovery (it is no longer wanted). */
+    cancel() { killRunning(); },
     /** Worker shutdown/reload: never fire again and kill a still-running hook. */
     dispose() { disposed = true; killRunning(); },
   };

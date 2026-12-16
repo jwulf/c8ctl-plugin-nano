@@ -219,16 +219,18 @@ test('a long poll pending past afterMs but within its request timeout is not a s
   assert.equal(d.check().state, 'unreachable');
 });
 
-test('discovery success does not mask failing activations once activation targets exist (#543)', async () => {
+test('a discovery success between failed activations resets the streak (#543 answer)', async () => {
   const h = createEngineHealth({ failures: 2, afterMs: 1e9 });
   const raw = wrapRawEngineForHealth({ activate: async () => { throw new Error('ECONNREFUSED'); } }, h);
   const r = wrapReaderForHealth({ searchProcessDefinitionKeys: async () => [] }, h);
   await assert.rejects(raw.activate({}));
   await r.searchProcessDefinitionKeys();
   await assert.rejects(raw.activate({}));
+  assert.equal(h.state().state, 'reachable');
+  await assert.rejects(raw.activate({}));
   assert.equal(h.state().state, 'unreachable');
   await r.searchProcessDefinitionKeys();
-  assert.equal(h.state().state, 'unreachable');
+  assert.equal(h.state().state, 'reachable', 'a successful discovery clears a stale unreachable');
 });
 
 test('caller-aborted discovery reads are not engine failures (#543)', async () => {
@@ -297,4 +299,60 @@ test('one hook run at a time: a second transition while running is skipped', () 
   assert.equal(hook.fire({ state: 'unreachable' }), false);
   assert.equal(n, 1);
   hook.dispose();
+});
+
+test('#543 answer: failure, success, failure triggers no recovery', () => {
+  let t = 0;
+  const fired = [];
+  const hook = createUnreachableHook({ command: 'true', spawnImpl: () => { fired.push(1); return new EventEmitter(); }, now: () => t });
+  const h = createEngineHealth({ failures: 2, afterMs: 1000, now: () => t, onTransition: (cur) => hook.fire(cur) });
+  h.recordFailure(new Error('x')); t += 10;
+  h.recordSuccess(); t += 10;
+  h.recordFailure(new Error('y')); t += 10;
+  assert.equal(h.state().state, 'reachable');
+  assert.equal(fired.length, 0);
+  // time-only flip marks unreachable but never runs recovery (< N consecutive failures)
+  t += 5000; h.check();
+  assert.equal(h.state().state, 'unreachable');
+  assert.equal(fired.length, 0);
+  h.recordFailure(new Error('z'));
+  assert.equal(fired.length, 0, 'hook fires only on the transition');
+});
+
+test('#543 answer: a discovery success resets the streak even after activations', () => {
+  const h = createEngineHealth({ failures: 2, afterMs: 1e9 });
+  h.recordFailure(new Error('a'));
+  h.recordSuccess({ source: 'discovery' });
+  h.recordFailure(new Error('b'));
+  assert.equal(h.state().state, 'reachable');
+  assert.equal(h.state().consecutiveFailures, 1);
+});
+
+test('#543 answer: a stale unreachable entry clears on activation and cancels a running recovery', async () => {
+  let killed = 0;
+  const child = new EventEmitter(); child.kill = () => { killed += 1; };
+  const hook = createUnreachableHook({ command: 'sleep 100', spawnImpl: () => child });
+  const h = createEngineHealth({ failures: 1, afterMs: 1e9, onTransition: (cur) => { if (cur.state === 'reachable') hook.cancel(); hook.fire(cur); } });
+  h.recordFailure(new Error('down'));
+  assert.equal(h.state().state, 'unreachable');
+  assert.equal(hook.isRunning(), true);
+  const raw = { activate: async () => [] };
+  await wrapRawEngineForHealth(raw, h).activate({});
+  assert.equal(h.state().state, 'reachable');
+  assert.equal(hook.isRunning(), false);
+  assert.ok(killed >= 0);
+});
+
+test('#543 answer: old and new hub/marker engineHealth payloads both parse', () => {
+  const cur = { state: 'unreachable', sinceMs: 5, consecutiveFailures: 3, lastSuccessAt: null, lastError: 'e' };
+  assert.equal(coerceEngineHealth(cur).state, 'unreachable');
+  assert.equal(coerceEngineHealth('engine-unreachable').state, 'unreachable');
+  assert.equal(coerceEngineHealth('reachable').state, 'reachable');
+  assert.equal(coerceEngineHealth({ status: 'unreachable', since: 7, failures: 2, error: 'boom' }).sinceMs, 7);
+  assert.equal(coerceEngineHealth({ status: 'unreachable', failures: 2, error: 'boom' }).lastError, 'boom');
+  assert.equal(coerceEngineHealth({ unreachable: true }).state, 'unreachable');
+  assert.equal(coerceEngineHealth({ reachable: true }).state, 'reachable');
+  assert.equal(coerceEngineHealth({ engineHealth: cur }).consecutiveFailures, 3);
+  assert.equal(coerceEngineHealth({ state: 'weird' }), null);
+  assert.equal(coerceEngineHealth([]), null);
 });

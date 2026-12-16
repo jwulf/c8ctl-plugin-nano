@@ -343,7 +343,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
   `engine.unreachableFailures`, default 5) or failures with no successful poll for
   `NANO_ENGINE_UNREACHABLE_MS` / `engine.unreachableAfterMs` (default 180000) flip the worker to
-  `engine-unreachable`; the next success flips it back. A worker that is merely idle is never flagged.
+  `engine-unreachable`; the next success (activation OR discovery) flips it back, resets the failure streak and cancels a running recovery hook; the time threshold counts from the first failure of the current streak, and the hook runs only once N consecutive probes failed with no success between. Readers (`coerceEngineHealth`) accept old and new payload shapes. A worker that is merely idle is never flagged.
   Each transition logs ONE line, rides the activity marker (`engineHealth`), `supervisor status`
   (STATE `engine-unreachable`, ENGINE `host (unreachable)`, plus a `⚠` line also shown by `nano status`)
   and the agentic presence capability (`engineHealth`, re-registered on transition). While down the

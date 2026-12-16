@@ -999,6 +999,7 @@ export async function workAgent(req, flags, ctx) {
       if (cur.state === 'unreachable') logger.warn(line); else logger.info(line);
       try { writeActivityRef?.(); } catch { /* best effort */ }
       // Never run recovery on a stopping worker (a late probe result after shutdown).
+      if (engineUnreachableHook && cur.state === 'reachable') engineUnreachableHook.cancel();
       if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
     },
   });

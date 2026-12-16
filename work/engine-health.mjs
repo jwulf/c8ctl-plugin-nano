@@ -1,0 +1,371 @@
+// Engine reachability as a first-class worker health state (issue #543).
+//
+// A worker whose engine endpoint is unreachable used to stay `running … idle`
+// forever, logging one `activation error … retrying` line per job type every 30s.
+// This module tracks activation outcomes and flips the worker to
+// `engine-unreachable` after N consecutive failed activations OR no successful
+// poll for a set time, back to `reachable` on the next success. It owns:
+//
+//   - `createEngineHealth`         the pure state machine (injectable clock);
+//   - `wrapRawEngineForHealth`     feeds it from the raw engine client's `activate`;
+//   - `filterActivationNoise`      collapses the per-type activation errors while down;
+//   - `createUnreachableHook`      the optional, rate-limited recovery command;
+//   - `decorateConnectWithHealth`  carries the state on the agentic presence capability.
+//
+// Raw JS, no imports from the entry (lib/work layering).
+
+import { spawn as nodeSpawn } from 'node:child_process';
+
+export const ENGINE_UNREACHABLE_DEFAULT_FAILURES = 5;
+export const ENGINE_UNREACHABLE_DEFAULT_MS = 180_000;
+export const ENGINE_HOOK_DEFAULT_MIN_INTERVAL_MS = 300_000;
+export const ENGINE_HOOK_TIMEOUT_MS = 120_000;
+
+const posInt = (v) => {
+  const n = Number(v);
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null;
+};
+
+/**
+ * Resolve the thresholds + hook from (in precedence order) the `nano work` flag,
+ * the env, then the profile's `engine` block.
+ * @returns {{ failures: number, afterMs: number, hook: string|null, hookMinIntervalMs: number }}
+ */
+export function resolveEngineHealthConfig({ profile = {}, flags = {}, env = process.env } = {}) {
+  const pe = profile && typeof profile.engine === 'object' && profile.engine ? profile.engine : {};
+  const str = (v) => (typeof v === 'string' && v.trim() ? v.trim() : null);
+  return {
+    failures: posInt(env.NANO_ENGINE_UNREACHABLE_FAILURES) ?? posInt(pe.unreachableFailures) ?? ENGINE_UNREACHABLE_DEFAULT_FAILURES,
+    afterMs: posInt(env.NANO_ENGINE_UNREACHABLE_MS) ?? posInt(pe.unreachableAfterMs) ?? ENGINE_UNREACHABLE_DEFAULT_MS,
+    hook: str(flags?.['on-engine-unreachable']) ?? str(env.NANO_ENGINE_UNREACHABLE_HOOK) ?? str(pe.unreachableHook),
+    hookMinIntervalMs: posInt(env.NANO_ENGINE_UNREACHABLE_HOOK_INTERVAL_MS) ?? posInt(pe.unreachableHookIntervalMs) ?? ENGINE_HOOK_DEFAULT_MIN_INTERVAL_MS,
+  };
+}
+
+const errMessage = (err) => String(err?.message ?? err ?? 'unknown error').replace(/[<>]/g, '').slice(0, 300);
+
+/**
+ * The reachability state machine. `check()` re-evaluates the time threshold
+ * (call it from a timer: a hung poll produces no outcome to react to).
+ * `onTransition(state, previous)` fires once per change.
+ */
+export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILURES, afterMs = ENGINE_UNREACHABLE_DEFAULT_MS, now = Date.now, onTransition = null, requestTimeoutMs = 0 } = {}) {
+  // A pending request is only "stalled" once it outlives BOTH afterMs and its own
+  // long-poll request timeout (plus slack): a healthy idle long poll may legitimately
+  // stay pending for the whole --poll-timeout.
+  const rt = Number(requestTimeoutMs);
+  const stallMs = Math.max(afterMs, Number.isFinite(rt) && rt > 0 ? rt + Math.max(30_000, Math.floor(rt / 2)) : 0);
+  const startedAt = now();
+  let status = 'reachable';
+  let sinceMs = startedAt;
+  let consecutiveFailures = 0;
+  let lastSuccessAt = null;
+  let lastError = null;
+  let lastFailureAt = null;
+  let streakStartAt = null;
+  // In-flight attempts (start times): a poll that hangs before it fails never
+  // calls recordFailure, so check() also flags an attempt pending > afterMs.
+  const pending = new Map();
+  let nextAttempt = 0;
+  // Discovery (reconcile reader) outcomes only stand in for activation health
+  // until the worker has activation targets: once an activation has been
+  // attempted, a healthy discovery endpoint must not mask failing activations.
+  let activationSeen = false;
+  const isDiscovery = (opts) => opts?.source === 'discovery';
+  const listeners = [];
+  if (typeof onTransition === 'function') listeners.push(onTransition);
+  // Lifecycle: once disposed (worker shutdown), every late outcome is ignored and
+  // no listener (hence no recovery hook) ever fires again.
+  let disposed = false;
+  // Debounce: a stalled request only flips the state when it is seen stalled on
+  // two consecutive check() ticks, so one slow probe cannot trigger recovery.
+  let stallStreak = 0;
+
+  const snapshot = () => ({ state: status, sinceMs, consecutiveFailures, lastSuccessAt, lastError, failures, afterMs });
+  const set = (next) => {
+    if (disposed || next === status) return;
+    const prev = snapshot();
+    status = next;
+    sinceMs = now();
+    const cur = snapshot();
+    for (const fn of listeners) {
+      try { fn(cur, prev); } catch { /* a listener never breaks the poll loop */ }
+    }
+  };
+  const check = () => {
+    if (disposed || status === 'unreachable') return snapshot();
+    // Time threshold applies only while failures are actually observed: a worker
+    // that is merely idle (successful empty long polls) is never flagged.
+    // Measured from the first failure of the CURRENT streak (no success since),
+    // so a fail → success → fail sequence never inherits the earlier failure's age.
+    const base = streakStartAt ?? lastSuccessAt ?? startedAt;
+    const t = now();
+    let stalled = false;
+    for (const at of pending.values()) if (t - at >= stallMs) { stalled = true; break; }
+    stallStreak = stalled ? stallStreak + 1 : 0;
+    const stallConfirmed = stallStreak >= 2;
+    if (stallConfirmed && !lastError) lastError = `engine request pending for over ${Math.round(stallMs / 1000)}s`;
+    if (consecutiveFailures >= failures || (consecutiveFailures > 0 && t - base >= afterMs) || stallConfirmed) set('unreachable');
+    return snapshot();
+  };
+  return {
+    recordSuccess(opts) {
+      if (disposed) return;
+      // ANY successful probe (activation or discovery) proves the engine answers:
+      // it resets the failure streak and the stall debounce, so recovery can only
+      // fire after N consecutive failures with no success in between.
+      if (!isDiscovery(opts)) activationSeen = true;
+      consecutiveFailures = 0;
+      streakStartAt = null;
+      stallStreak = 0;
+      lastSuccessAt = now();
+      lastError = null;
+      set('reachable');
+    },
+    recordFailure(err, opts) {
+      if (disposed) return;
+      if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
+      consecutiveFailures += 1;
+      lastFailureAt = now();
+      if (streakStartAt == null) streakStartAt = lastFailureAt;
+      lastError = errMessage(err);
+      // Already unreachable (flipped by the time threshold or a stall) and the
+      // streak now reaches N: re-notify once so the recovery hook, which needs
+      // N consecutive failures, gets its chance during this outage.
+      if (status === 'unreachable' && consecutiveFailures === failures) {
+        const cur = snapshot();
+        for (const fn of listeners) {
+          try { fn(cur, cur, { thresholdCrossed: true }); } catch { /* never break the poll loop */ }
+        }
+        return;
+      }
+      check();
+    },
+    /** Mark an engine request as started; returns a token for endAttempt. */
+    beginAttempt(opts) {
+      if (disposed) return null;
+      if (isDiscovery(opts) && activationSeen) return null;
+      if (!isDiscovery(opts)) activationSeen = true;
+      const id = ++nextAttempt; pending.set(id, now()); return id;
+    },
+    endAttempt(id) { pending.delete(id); if (pending.size === 0) stallStreak = 0; check(); },
+    check,
+    state: snapshot,
+    isUnreachable: () => status === 'unreachable',
+    lastFailureAt: () => lastFailureAt,
+    /** Subscribe (idempotent per function); returns an unsubscribe. */
+    onTransition(fn) {
+      if (typeof fn !== 'function' || disposed) return () => {};
+      if (!listeners.includes(fn)) listeners.push(fn);
+      return () => { const i = listeners.indexOf(fn); if (i >= 0) listeners.splice(i, 1); };
+    },
+    listenerCount: () => listeners.length,
+    /** Worker shutdown: drop listeners, ignore every later outcome. Idempotent. */
+    dispose() { disposed = true; listeners.length = 0; pending.clear(); },
+    isDisposed: () => disposed,
+  };
+}
+
+/** Activity-marker / status shape (null-safe for readers of older markers). */
+export function engineHealthPayload(health) {
+  if (!health) return null;
+  const s = health.state();
+  return { state: s.state, sinceMs: s.sinceMs, consecutiveFailures: s.consecutiveFailures, lastSuccessAt: s.lastSuccessAt, lastError: s.lastError };
+}
+
+export { coerceEngineHealth } from '../lib/engine-health-state.mjs';
+
+/**
+ * Wrap the raw engine client so every `activate` outcome feeds `health`. An
+ * activation aborted by our own shutdown (signal aborted) is not a failure.
+ */
+export function wrapRawEngineForHealth(raw, health) {
+  if (!raw || !health || typeof raw.activate !== 'function') return raw;
+  return {
+    ...raw,
+    activate: async (req, signal) => {
+      const attempt = health.beginAttempt?.();
+      try {
+        const out = await raw.activate(req, signal);
+        health.recordSuccess();
+        return out;
+      } catch (err) {
+        if (!signal?.aborted) health.recordFailure(err);
+        throw err;
+      } finally {
+        health.endAttempt?.(attempt);
+      }
+    },
+  };
+}
+
+/**
+ * Wrap the raw reconcile reader (`--auto` discovery) so its outcomes also feed
+ * `health`: an auto worker with no poll targets yet never calls `activate`, so
+ * without this a dead engine would stay `reachable` forever.
+ */
+const DISCOVERY = Object.freeze({ source: 'discovery' });
+
+export function wrapReaderForHealth(reader, health) {
+  if (!reader || !health) return reader;
+  const wrapped = Object.create(reader);
+  for (const name of ['searchProcessDefinitionKeys', 'getProcessDefinitionXml']) {
+    if (typeof reader[name] !== 'function') continue;
+    wrapped[name] = async (...args) => {
+      const attempt = health.beginAttempt?.(DISCOVERY);
+      // The caller's AbortSignal is the last argument (xml-cache / auto-job-types).
+      const signal = args.length ? args[args.length - 1] : undefined;
+      try {
+        const out = await reader[name](...args);
+        health.recordSuccess(DISCOVERY);
+        return out;
+      } catch (err) {
+        // A read cancelled by our own teardown/reload is not an engine failure.
+        if (!signal?.aborted) health.recordFailure(err, DISCOVERY);
+        throw err;
+      } finally {
+        health.endAttempt?.(attempt);
+      }
+    };
+  }
+  return wrapped;
+}
+
+/**
+ * Logger wrapper: while the engine is unreachable, drop the runtime's per-type
+ * `activation error …` warns and emit at most ONE summary line per poll cycle
+ * window (`cycleMs`) instead. Every other line passes through.
+ */
+export function filterActivationNoise(logger, health, { cycleMs = 30_000, now = Date.now } = {}) {
+  if (!logger || !health) return logger;
+  let lastSummaryAt = 0;
+  let suppressed = 0;
+  const warn = (msg, ...rest) => {
+    if (health.isUnreachable() && typeof msg === 'string' && msg.startsWith('activation error')) {
+      suppressed += 1;
+      const t = now();
+      if (t - lastSummaryAt >= cycleMs) {
+        lastSummaryAt = t;
+        const s = health.state();
+        logger.warn(`engine unreachable — activation still failing (${s.consecutiveFailures} consecutive, ${suppressed} per-type error line(s) collapsed): ${s.lastError ?? 'unknown error'}`);
+        suppressed = 0;
+      }
+      return;
+    }
+    return logger.warn(msg, ...rest);
+  };
+  return new Proxy(logger, { get: (t, k) => (k === 'warn' ? warn : typeof t[k] === 'function' ? t[k].bind(t) : t[k]) });
+}
+
+/** The one WARN/INFO line written per transition. */
+export function engineHealthTransitionLine(cur, { engine } = {}) {
+  const where = engine ? ` (${engine})` : '';
+  if (cur.state === 'unreachable') {
+    return `ENGINE UNREACHABLE${where} — ${cur.consecutiveFailures} consecutive failed activation(s), last success ${cur.lastSuccessAt ? new Date(cur.lastSuccessAt).toISOString() : 'never'}: ${cur.lastError ?? 'unknown error'}`;
+  }
+  return `engine reachable again${where} — activations succeeding`;
+}
+
+/**
+ * The optional recovery hook: runs `command` through the shell on each transition
+ * INTO `engine-unreachable`, at most once per `minIntervalMs`. Never on every poll.
+ * The command gets NANO_ENGINE_STATE / NANO_ENGINE_URL / NANO_WORKER in its env.
+ */
+export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEFAULT_MIN_INTERVAL_MS, timeoutMs = ENGINE_HOOK_TIMEOUT_MS, spawnImpl = nodeSpawn, now = Date.now, logger = null, env = process.env } = {}) {
+  let lastRunAt = null;
+  let disposed = false;
+  let running = null; // { child, detached, timer }
+  const killRunning = () => {
+    if (!running) return;
+    const { child, detached, timer } = running;
+    running = null;
+    clearTimeout(timer);
+    if (detached && typeof child.pid === 'number') {
+      try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* fall through */ }
+    }
+    try { child.kill?.('SIGKILL'); } catch { /* gone */ }
+  };
+  return {
+    /** @returns {boolean} whether the hook was started */
+    fire(cur, { engine, worker } = {}) {
+      if (disposed || !command || !cur || cur.state !== 'unreachable') return false;
+      // Recovery only after N consecutive failed probes (no success in between):
+      // a time/stall-only flip marks the worker unreachable but never recovers it.
+      // (A bare `{ state }` without a threshold is a direct/manual fire: allowed.)
+      if (Number.isInteger(cur.failures) && cur.failures > 0 && !(Number(cur.consecutiveFailures) >= cur.failures)) {
+        logger?.info?.(`engine-unreachable hook skipped (${Number(cur.consecutiveFailures) || 0} of ${cur.failures} consecutive failed probes)`);
+        return false;
+      }
+      if (running) {
+        logger?.info?.('engine-unreachable hook skipped (previous run still active)');
+        return false;
+      }
+      const t = now();
+      if (lastRunAt != null && t - lastRunAt < minIntervalMs) {
+        logger?.info?.(`engine-unreachable hook skipped (rate limit: last run ${Math.round((t - lastRunAt) / 1000)}s ago, min ${Math.round(minIntervalMs / 1000)}s)`);
+        return false;
+      }
+      lastRunAt = t;
+      logger?.warn?.(`engine-unreachable hook: running ${JSON.stringify(command)}`);
+      try {
+        const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
+        const args = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command];
+        const detached = process.platform !== 'win32';
+        const child = spawnImpl(shell, args, {
+          stdio: 'ignore',
+          detached,
+          env: { ...env, NANO_ENGINE_STATE: 'unreachable', NANO_ENGINE_URL: engine || '', NANO_WORKER: worker || '' },
+        });
+        // Kill the whole process group (detached => own group) so a compound
+        // hook's subprocesses cannot outlive the timeout and overlap later runs.
+        const entry = { child, detached, timer: null };
+        entry.timer = setTimeout(() => { if (running === entry) killRunning(); }, timeoutMs);
+        entry.timer.unref?.();
+        running = entry;
+        const done = () => { clearTimeout(entry.timer); if (running === entry) running = null; };
+        child.on?.('error', (err) => { done(); logger?.warn?.(`engine-unreachable hook failed to start: ${err?.message || err}`); });
+        child.on?.('exit', (code, sig) => {
+          done();
+          if (code === 0) logger?.info?.('engine-unreachable hook exited 0');
+          else logger?.warn?.(`engine-unreachable hook exited ${code ?? sig}`);
+        });
+      } catch (err) {
+        logger?.warn?.(`engine-unreachable hook failed to start: ${err?.message || err}`);
+      }
+      return true;
+    },
+    lastRunAt: () => lastRunAt,
+    isRunning: () => running != null,
+    /** The engine answered again: kill a still-running recovery (it is no longer wanted). */
+    cancel() { killRunning(); },
+    /** Worker shutdown/reload: never fire again and kill a still-running hook. */
+    dispose() { disposed = true; killRunning(); },
+  };
+}
+
+/**
+ * Wrap a raw agentic connect factory (`() => rawClient`) so every presence
+ * `register` carries `engineHealth` in its capability, and a transition
+ * re-registers the known instances on the live client — the fleet-wide signal
+ * the app's cockpit can show ("N workers on host X can't reach the engine").
+ */
+export function decorateConnectWithHealth(connect, health) {
+  if (typeof connect !== 'function' || !health) return connect;
+  let current = null;
+  const registered = new Map();
+  const cap = (c) => ({ ...(c || {}), engineHealth: engineHealthPayload(health) });
+  health.onTransition(() => {
+    if (!current) return;
+    for (const [instance, c] of registered) {
+      try { current.register(instance, cap(c)); } catch { /* best effort — the next reconnect resyncs */ }
+    }
+  });
+  return () => {
+    const raw = connect();
+    const wrapped = Object.create(raw);
+    wrapped.register = (instance, c) => { registered.set(instance, c); return raw.register(instance, cap(c)); };
+    wrapped.deregister = (instance, reason) => { registered.delete(instance); return raw.deregister(instance, reason); };
+    current = wrapped;
+    return wrapped;
+  };
+}

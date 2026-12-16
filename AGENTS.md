@@ -339,6 +339,18 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   and re-hydrates afterwards (`brokeredFetchAndHydrate`). `git pull` is not brokered (git runs its
   internal fetch from the exec path, bypassing the shim). Tests: `partial-clone.test.mjs`,
   `git-fetch-broker.test.mjs`.
+- **Engine reachability (issue #543, `work/engine-health.mjs`).** Every raw `activate` outcome
+  feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
+  `engine.unreachableFailures`, default 5) or failures with no successful poll for
+  `NANO_ENGINE_UNREACHABLE_MS` / `engine.unreachableAfterMs` (default 180000) flip the worker to
+  `engine-unreachable`; the next success (activation OR discovery) flips it back, resets the failure streak and cancels a running recovery hook; the time threshold counts from the first failure of the current streak, and the hook runs only once N consecutive probes failed with no success between. Readers (`coerceEngineHealth`) accept old and new payload shapes. A worker that is merely idle is never flagged.
+  Each transition logs ONE line, rides the activity marker (`engineHealth`), `supervisor status`
+  (STATE `engine-unreachable`, ENGINE `host (unreachable)`, plus a `⚠` line also shown by `nano status`)
+  and the agentic presence capability (`engineHealth`, re-registered on transition). While down the
+  per-type `activation error` lines collapse to one per 30s. Optional recovery hook
+  (`--on-engine-unreachable <cmd>` > `NANO_ENGINE_UNREACHABLE_HOOK` > profile `engine.unreachableHook`)
+  runs via the shell once per transition into unreachable, rate-limited
+  (`engine.unreachableHookIntervalMs`, default 5 min). Tests: `engine-health.test.mjs`.
 - **Secret preflight (issue #467, `secret-preflight.mjs`).** A host, non-decide worker
   checks GITHUB_TOKEN (resolver, then a forced async `gh auth token`) BEFORE its activation
   loop starts; while it (or a secret a job reported missing) is unresolvable the registry is

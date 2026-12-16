@@ -3,6 +3,7 @@
 import { getLogger } from '../lib/paths.mjs';
 import { createEngineAuthResolver, defaultXmlCacheRoot, resolveBrokerRestConfig, resolveWorkerEngineBase } from './engine-fetch.mjs';
 import { bindJobSettle, loadSupervisorRuntime, withSettlementPendingMarker } from './job-settle.mjs';
+import { filterActivationNoise, wrapRawEngineForHealth, wrapReaderForHealth } from './engine-health.mjs';
 import { defaultC8RestReader, scanAgentTaskLeaves } from './auto-job-types.mjs';
 
 // #256 review: the SINGLE composition the runner hot path uses to build a job's
@@ -43,6 +44,9 @@ export async function createSupervisorDeps(opts = {}) {
     // #467: plain JS `() => boolean` admission check run before every activation
     // poll/retry (the secret preflight); lifted into the runtime's `admitPoll`.
     admitPoll,
+    // #543: optional engine-reachability tracker (`work/engine-health.mjs`) fed by
+    // every activation outcome; it also collapses the per-type activation errors.
+    engineHealth,
   } = opts;
   if (!runner || typeof runner.run !== 'function') {
     throw new TypeError('createSupervisorDeps: `runner` must be a raw job runner `{ run(job): Promise<void> }`');
@@ -75,14 +79,14 @@ export async function createSupervisorDeps(opts = {}) {
   const resolvedAuthHeaders = createEngineAuthResolver({ camunda, token: rc.token, authHeaders, targetUrl: rc.baseUrl });
 
   const rawEngine = createRawEngineClient({ baseUrl: rc.baseUrl, token: rc.token, authHeaders: resolvedAuthHeaders, worker, fetchImpl, camunda });
-  const engine = rt.makeEngineClient(rawEngine);
+  const engine = rt.makeEngineClient(engineHealth ? wrapRawEngineForHealth(rawEngine, engineHealth) : rawEngine);
   // `reconcileReader` (a raw `{ searchProcessDefinitionKeys, getProcessDefinitionXml }`)
   // may be injected to override the default keep-alive `httpC8RestReader` — the
   // caller may already hold one, and a test drives the crawl without a socket.
   const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl, xmlCacheRoot: opts.xmlCacheRoot === undefined ? defaultXmlCacheRoot() : opts.xmlCacheRoot }));
-  const reconcileReader = rt.makeReconcileReader(rawReader);
+  const reconcileReader = rt.makeReconcileReader(engineHealth ? wrapReaderForHealth(rawReader, engineHealth) : rawReader);
   const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol: autoProtocol });
-  const logger = rt.asLogger(getLogger());
+  const logger = rt.asLogger(engineHealth ? filterActivationNoise(getLogger(), engineHealth) : getLogger());
 
   const registry = await rt.Effect.runPromise(rt.makeRegistry());
   for (const w of workers) {

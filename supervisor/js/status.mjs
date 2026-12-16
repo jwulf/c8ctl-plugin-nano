@@ -8,6 +8,7 @@ import { formatDuration } from '../../lib/format.mjs';
 import { coerceBool } from '../../lib/hires.mjs';
 import { SETTLEMENT_PENDING_GHOST_TTL_MS, supervisorBlockedLines } from '../../lib/supervisor-client.mjs';
 import { resolveConnectionProfile } from '../../lib/worker-names.mjs';
+import { coerceEngineHealth } from '../../lib/engine-health-state.mjs';
 
 // ---------------------------------------------------------------------------
 // supervisor — run & manage a fleet of `nano work` children from one terminal.
@@ -59,6 +60,7 @@ export const WORK_FORWARD_FLAGS = {
   'reap-interval': 'value',
   'min-free-mb': 'value',
   'clone-timeout': 'value',
+  'on-engine-unreachable': 'value',
   'keep-runs': 'boolean',
   stream: 'boolean',
   auto: 'boolean',
@@ -275,6 +277,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
   let version = null; // #340: plugin code version this worker process loaded
   let drainStartedAtMs = null; // #340: when the worker began draining
   let ghAuth = null; // #293: { present, fingerprint, scopes, since, ageMs, lastCheckAgoMs } — never the token
+  let engineHealth = null; // #543: { state: 'reachable'|'unreachable', sinceMs, consecutiveFailures, lastSuccessAt, lastError }
   let blocked = null; // #467: { reason, sinceMs } while the worker's secret preflight blocks leasing
   if (alive) {
     const act = readActivity(w.id, w.activityFile);
@@ -315,6 +318,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
         ? { reason: act.blocked.reason.replace(/[<>]/g, '').slice(0, 300), sinceMs: Number.isFinite(act.blocked.sinceMs) ? act.blocked.sinceMs : null }
         : null;
       agentic = act.agentic && typeof act.agentic === 'object' ? act.agentic : null;
+      engineHealth = coerceEngineHealth(act.engineHealth);
       // #293: the gh token identity rides the same marker. Re-age the ticking
       // durations from the stamped `since`/marker `updatedAt` so a console that
       // re-ages locally (and a status snapshot read seconds later) shows a
@@ -359,6 +363,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
     agentic,
     ghAuth,
     blocked,
+    engineHealth,
     // #340: code version + drain visibility. `drainingMs` is how long this
     // worker has been draining; `stoppingIdleMs` how long it has sat in
     // `stopping` with NO job (the #339 wedge clock) — flagged by the renderer.
@@ -428,6 +433,8 @@ export function supervisorStatusSignature(workers) {
       // #467: the secret-preflight block (stable reason + sinceMs) — a block or
       // recovery on an otherwise-idle worker must repaint attached consoles.
       w.blocked ? `${w.blocked.reason ?? ''}\u0000${w.blocked.sinceMs ?? ''}` : null,
+      // #543: an engine-reachability transition repaints attached consoles.
+      w.engineHealth ? `${w.engineHealth.state}\u0000${w.engineHealth.sinceMs ?? ''}` : null,
       // #293: the gh credential IDENTITY — presence, fingerprint, scopes, and the
       // token's `since` epoch. A token rotation / scope change / logout on an
       // otherwise-idle worker is a real transition the attached console must
@@ -494,9 +501,9 @@ export function supervisorEngineCell(w) {
   if (!w.activity) return '?'; // alive but not reporting
   if (!w.engine) return '?'; // reporting, but marker predates the engine field
   try {
-    const host = new URL(w.engine).host;
-    return host || String(w.engine); // a scheme-less string parses host-empty
-  } catch { return String(w.engine); }
+    const host = new URL(w.engine).host || String(w.engine); // a scheme-less string parses host-empty
+    return w.engineHealth?.state === 'unreachable' ? `${host} (unreachable)` : host;
+  } catch { return w.engineHealth?.state === 'unreachable' ? `${w.engine} (unreachable)` : String(w.engine); }
 }
 
 /**
@@ -820,7 +827,7 @@ export function formatSupervisorStatus(status) {
     // visibly distinguishable from an ordinary down/crashed worker the daemon is
     // still restart-backing-off — thread 4118745101. The latch is cleared on any
     // fresh (re)start, so this only shows while the worker is genuinely down.
-    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state) === 'running' && w.blocked && w.blocked.reason ? 'blocked' : String(w.state),
+    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state) === 'running' && w.blocked && w.blocked.reason ? 'blocked' : String(w.state) === 'running' && w.engineHealth?.state === 'unreachable' ? 'engine-unreachable' : String(w.state),
     engine: supervisorEngineCell(w),
     agentic: supervisorAgenticCell(w),
     ghAuth: supervisorGhAuthCell(w),

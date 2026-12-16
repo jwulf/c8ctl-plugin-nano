@@ -32,6 +32,7 @@ import { resolveLivenessOverrides } from './liveness.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
 import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
+import { createEngineHealth, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
@@ -980,6 +981,42 @@ export async function workAgent(req, flags, ctx) {
   // ignores. Falls back to the canonical resolver only when the client exposes no
   // usable profile base.
   const workerEngine = resolveWorkerPollEngineBase(camunda);
+  // #543: engine reachability as a worker health state. Fed by every activation
+  // outcome (supervisor-deps wraps the raw engine); a transition writes ONE log
+  // line, republishes the activity marker + agentic presence, and fires the
+  // optional rate-limited recovery hook. The timer catches a hung poll.
+  const engineHealthCfg = resolveEngineHealthConfig({ profile, flags, env: process.env });
+  const engineUnreachableHook = engineHealthCfg.hook
+    ? createUnreachableHook({ command: engineHealthCfg.hook, minIntervalMs: engineHealthCfg.hookMinIntervalMs, logger })
+    : null;
+  let engineHealthStopped = false;
+  const engineHealth = createEngineHealth({
+    failures: engineHealthCfg.failures,
+    afterMs: engineHealthCfg.afterMs,
+    requestTimeoutMs: pollTimeoutMs,
+    onTransition: (cur, _prev, info) => {
+      // Streak reached N while already unreachable: no new transition, only the hook.
+      if (info?.thresholdCrossed) {
+        if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
+        return;
+      }
+      const line = engineHealthTransitionLine(cur, { engine: workerEngine });
+      if (cur.state === 'unreachable') logger.warn(line); else logger.info(line);
+      try { writeActivityRef?.(); } catch { /* best effort */ }
+      // Never run recovery on a stopping worker (a late probe result after shutdown).
+      if (engineUnreachableHook && cur.state === 'reachable') engineUnreachableHook.cancel();
+      if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
+    },
+  });
+  const engineHealthTimer = setInterval(() => engineHealth.check(), Math.max(1000, Math.min(30_000, Math.floor(engineHealthCfg.afterMs / 6))));
+  engineHealthTimer.unref?.();
+  // Shutdown (drain or teardown): stop the timer, drop late outcomes, kill a running hook.
+  const stopEngineHealth = () => {
+    engineHealthStopped = true;
+    clearInterval(engineHealthTimer);
+    try { engineHealth.dispose(); } catch { /* best effort */ }
+    try { engineUnreachableHook?.dispose(); } catch { /* best effort */ }
+  };
   // Base URL for the per-job linked-prompt fetch (issue #63). This follows
   // resolveLinkedPromptBase — the polling engine (profile restAddress the SDK
   // activates jobs against), since the linked resourceKey is BROKER-LOCAL and must
@@ -1048,7 +1085,7 @@ export async function workAgent(req, flags, ctx) {
     // #293: publish the cached gh token's identity (fingerprint/scopes/age —
     // never the value) so `supervisor status` can answer "is this worker holding
     // a stale token?" in one line.
-    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null });
+    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth) });
     const tmp = `${activityFile}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(activityFile), { recursive: true });
@@ -1311,6 +1348,8 @@ export async function workAgent(req, flags, ctx) {
         ...(agenticCfg
           ? { url: agenticCfg.url, token: agenticCfg.token, credential: agenticCfg.credential }
           : { resolveConfig: resolveAgenticConnectConfig }),
+        // #543: carry engine reachability on every presence registration.
+        wrapConnect: (connect) => decorateConnectWithHealth(connect, engineHealth),
         // Issue #365: send the engine auth (profile Basic / OAuth) on the channel
         // upgrade, re-resolved on every (re)connect so OAuth tokens refresh;
         // same-origin gated (no creds to a foreign host).
@@ -3217,6 +3256,7 @@ export async function workAgent(req, flags, ctx) {
     onFirstActivation: () => { readyAt = Date.now(); writeActivity(); },
     // #467: the secret preflight's pre-activation check (before EVERY poll).
     admitPoll: () => (secretPreflight ? secretPreflight.admit() : true),
+    engineHealth,
     config: {
       activation: { requestTimeoutMs: pollTimeoutMs },
       dispatch: { recoveryWindowMs, extendIntervalMs: lockExtendIntervalMs },
@@ -3446,6 +3486,7 @@ export async function workAgent(req, flags, ctx) {
         // The refresh timer is ref'd and there may be NO in-flight job during a
         // drain — clear it so it can't keep the process alive after the drain.
         if (ghRefreshTimer) clearInterval(ghRefreshTimer);
+        stopEngineHealth();
       },
       onDrainIdle: () => { try { writeActivity(); } catch { /* best effort */ } },
       onTeardownStart: (signal) => {
@@ -3454,6 +3495,7 @@ export async function workAgent(req, flags, ctx) {
         if (reaperTimer) clearInterval(reaperTimer);
         if (runDirTimer) clearInterval(runDirTimer);
         if (buildEnvTimer) clearInterval(buildEnvTimer);
+        stopEngineHealth();
         if (agenticPlane) {
           try { agenticPlane.deregister(`worker stopped (${signal})`); } catch { /* best effort */ }
         }

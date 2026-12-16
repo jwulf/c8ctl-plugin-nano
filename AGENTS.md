@@ -1145,3 +1145,16 @@ host cannot read (`store-unreadable`). `CARGO_HOME` is not locked (build-env red
 rustup's proxies resolve the toolchain through `RUSTUP_HOME`. The store must stay readable by
 the sandbox (nano-coder confines reads of credential dirs, not `~/.rustup`).
 `NANO_TOOLCHAIN_PROVISION=off` disables it. Tests: `toolchain-provision.test.mjs`.
+
+## Alire crates (issue #545, `alire-provision.mjs`)
+
+For a HOST job whose workspace has an `alire.toml`, the worker runs `alr` on the host before
+the sandboxed harness starts (`planAlireProvision`: `settings --global --set dependencies.shared
+false`, `toolchain --select` only when the host has no settings to copy, `update`,
+`build --stop-after=post-fetch`), with a PER-JOB `ALIRE_SETTINGS_DIR` (seeded from the host
+settings, so the toolchain selection carries over) and `XDG_RUNTIME_DIR`/`TMPDIR` under the job
+TMPDIR. Dependencies therefore land in the workspace (`./alire/cache`), never the shared
+`~/.local/share/alire` store; the harness gets the same `ALIRE_SETTINGS_DIR`/`XDG_RUNTIME_DIR`.
+A missing/unwritable `/dev/shm` on Linux is logged once per job (gnatprove semaphore failures)
+and noted in the prompt. Failures never block: prompt note + `NANO_ALIRE_UNAVAILABLE`.
+`NANO_ALIRE_PROVISION=off` disables it. Tests: `alire-provision.test.mjs`.

@@ -123,12 +123,12 @@ export function parseRustToolchain(text, { legacy = false } = {}) {
 }
 
 /** Run a command; resolves { code, stdout, stderr } (code -1 on spawn error). An abort kills the child and resolves only once it has exited. */
-export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, signal } = {}) {
+export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, signal, cwd } = {}) {
   return new Promise((resolve) => {
     let stdout = ''; let stderr = ''; let done = false;
     if (signal?.aborted) { resolve({ code: -1, stdout, stderr: 'aborted', aborted: true }); return; }
     let child;
-    try { child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
+    try { child = spawn(cmd, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
     const kill = () => { try { child.kill('SIGKILL'); } catch { /* gone */ } };
     const timer = setTimeout(kill, timeoutMs);
     const onAbort = () => kill();

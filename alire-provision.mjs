@@ -44,6 +44,10 @@ export function hostToolchainDir(settingsText, env = process.env, home = homedir
     // A `dir =` key inside a [cache]/[toolchain] table (before the next header).
     for (const m of t.matchAll(/^\s*\[\s*(cache|toolchain)\s*\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/gm)) if (/^\s*dir\s*=/m.test(m[2])) return null;
   }
+  // Alire puts the cache under a NON-default settings dir (alire-cache.adb), else the XDG store.
+  const settings = hostAlireSettingsDir(env, home);
+  const defaultSettings = hostAlireSettingsDir({ ...env, ALIRE_SETTINGS_DIR: '' }, home);
+  if (settings !== defaultSettings) return join(settings, 'cache', 'toolchains');
   return join(env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share'), 'alire', 'toolchains');
 }
 

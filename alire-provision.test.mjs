@@ -148,6 +148,9 @@ test('per-job settings keep the host toolchain store (#545 review)', async () =>
   assert.equal(hostToolchainDir('[cache]\ndir = "/c"\n', {}, '/h'), null);
   assert.equal(hostToolchainDir('[toolchain]\ndir = "/t"\n', {}, '/h'), null);
   assert.equal(hostToolchainDir('[cache]\nx = 1\n[other]\ndir = "/c"\n', {}, '/h'), join('/h', '.local', 'share', 'alire', 'toolchains'));
+  assert.equal(hostToolchainDir('', { ALIRE_SETTINGS_DIR: '/custom' }, '/h'), join('/custom', 'cache', 'toolchains'));
+  assert.equal(hostToolchainDir('', { ALIRE_SETTINGS_DIR: join('/h', '.config', 'alire') }, '/h'), join('/h', '.local', 'share', 'alire', 'toolchains'));
+  assert.equal(hostToolchainDir('cache.dir = "/c"\n', { ALIRE_SETTINGS_DIR: '/custom' }, '/h'), null);
   const steps = planAlireProvision({ toolchainSelected: true, dependencies: false, toolchainDir: '/s/toolchains' });
   assert.deepEqual(steps.map((s) => s.name), ['settings', 'toolchain-dir']);
   assert.deepEqual(steps[1].args, ['-n', 'settings', '--global', '--set', 'toolchain.dir', '/s/toolchains']);

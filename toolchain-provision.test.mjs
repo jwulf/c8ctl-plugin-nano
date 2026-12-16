@@ -407,3 +407,9 @@ test('runCommand settles on timeout when the direct child exited but a detached 
   const r = await Promise.race([p, new Promise((r2) => setTimeout(() => r2('hung'), 3000))]);
   assert.notEqual(r, 'hung');
 });
+
+test('runCommand returns a failure code when a timeout drains pipes after the child exited 0 (#545 review)', { skip: process.platform === 'win32' }, async () => {
+  const r = await runCommand('sh', ['-c', 'sleep 2 & exit 0'], { timeoutMs: 150 });
+  assert.notEqual(r.code, 0);
+  assert.equal(r.killed, true);
+});

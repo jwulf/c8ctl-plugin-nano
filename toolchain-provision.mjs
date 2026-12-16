@@ -133,7 +133,7 @@ export function runCommand(cmd, args, { env = process.env, timeoutMs = 600_000, 
     const group = process.platform !== 'win32';
     try { child = spawn(cmd, args, { env, cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: group }); } catch (e) { resolve({ code: -1, stdout, stderr: e?.message || String(e) }); return; }
     let killed = false; let exited = null;
-    const drain = () => { child.stdout?.destroy(); child.stderr?.destroy(); finish({ code: exited ?? -1, stdout, stderr }); };
+    const drain = () => { child.stdout?.destroy(); child.stderr?.destroy(); finish({ code: -1, stdout, stderr: stderr || 'killed (timeout/abort)', killed: true }); }; // a kill is never success, even after the child exited 0
     const kill = () => {
       killed = true;
       // The direct child already exited but a descendant still holds the pipes: 'exit' will not

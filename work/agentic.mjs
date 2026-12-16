@@ -370,13 +370,16 @@ export function agenticStateForTarget(target, safeUrl = (u) => u) {
   }
 }
 
-export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked }) {
+export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked, engineHealth }) {
   const jobList = Array.isArray(jobs) ? jobs : [];
   return {
     pid,
     // #467: { reason, sinceMs } while the secret preflight holds the activation
     // loop shut (a required secret is unresolvable); null otherwise.
     blocked: blocked && blocked.blocked ? { reason: String(blocked.reason || ''), sinceMs: Number.isFinite(blocked.sinceMs) ? blocked.sinceMs : null } : null,
+    // #543: engine reachability { state: 'reachable'|'unreachable', sinceMs,
+    // consecutiveFailures, lastSuccessAt, lastError }; null when not tracked.
+    engineHealth: engineHealth && typeof engineHealth === 'object' ? engineHealth : null,
     updatedAt,
     busy: jobList.some((j) => j && !j.settlementPending),
     jobs: jobList,

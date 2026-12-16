@@ -1784,6 +1784,27 @@ an orphaned temp-home daemon).
 > - **Run the daemon as root** — root retains LAN access, but running agent
 >   harnesses as root is a poor trade; prefer the options above.
 
+### Engine-unreachable workers
+
+A worker that cannot reach its engine (for example a stalled ssh tunnel) is shown as
+`engine-unreachable` in `supervisor status` (STATE column, and `host (unreachable)` in
+ENGINE) and in its activity file (`engineHealth`), after 5 consecutive failed
+activations or 3 minutes of failures with no successful poll. It returns to normal on
+the next successful poll. Each change writes one log line, and while the engine is down
+the per-job-type `activation error` lines are collapsed into one line every 30s.
+
+To run a recovery command when it happens, use `--on-engine-unreachable <cmd>` on
+`nano work`, `NANO_ENGINE_UNREACHABLE_HOOK`, or `engine.unreachableHook` in the hire
+profile. It runs once for each change to unreachable, at most every 5 minutes:
+
+```sh
+c8ctl nano work coder --on-engine-unreachable 'launchctl kickstart -k gui/$UID/io.jwulf.agents-vm-tunnel'
+```
+
+Thresholds: `NANO_ENGINE_UNREACHABLE_FAILURES`, `NANO_ENGINE_UNREACHABLE_MS`,
+`NANO_ENGINE_UNREACHABLE_HOOK_INTERVAL_MS` (or profile `engine.unreachableFailures`,
+`engine.unreachableAfterMs`, `engine.unreachableHookIntervalMs`).
+
 ## Composing a workforce: `workforce`
 
 `supervisor` is imperative — you compose a fleet with a `start --worker …` plus a

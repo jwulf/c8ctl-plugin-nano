@@ -731,6 +731,7 @@ export const commands = {
       'reap-interval': { type: 'string', description: 'work: how often to sweep finished agent containers and job workspaces in ms (default 300000)' },
       'min-free-mb': { type: 'string', description: 'work: shed jobs when the engine data root (container) or the host temp/agent-runs filesystem (host) has less than this many MB free (default 1024)' },
       'clone-timeout': { type: 'string', description: 'work: max time in ms for cloning a task repository on the host (default 120000)' },
+      'on-engine-unreachable': { type: 'string', description: 'work: shell command run (rate-limited) when this worker turns engine-unreachable, e.g. a tunnel restart (or profile engine.unreachableHook)' },
       'keep-runs': { type: 'boolean', description: 'work: keep per-job workspaces under <state>/agent-runs instead of deleting them after each job (debug)' },
       stream: { type: 'boolean', description: 'work: tee each agent job\'s live stdout/stderr to this console, prefixed with the job type + key (spy/debug)' },
       list: { type: 'boolean', description: 'hire: list existing agent profiles instead of creating one' },
@@ -753,12 +754,10 @@ export const commands = {
     handler: async (args, flags, ctx) => {
       const logger = getLogger();
       const req = parseRequest(args, flags);
-
       if (!req.subcommand || !VALID_SUBCOMMANDS.includes(req.subcommand)) {
         printUsage();
         return;
       }
-
       let failed = false;
       try {
         switch (req.subcommand) {
@@ -981,6 +980,7 @@ function printUsage() {
   console.log('  --reap-interval <ms> work: how often to sweep finished agent containers/workspaces (default 300000)');
   console.log('  --min-free-mb <n>    work: shed jobs when the engine data root / host temp dir has < this many MB free (default 1024)');
   console.log('  --clone-timeout <ms> work: max time to clone a task repository on the host (default 120000)');
+  console.log('  --on-engine-unreachable <cmd> work: run <cmd> once (rate-limited) when the worker cannot reach its engine');
   console.log('  --keep-runs          work: keep per-job workspaces instead of deleting them (debug)');
   console.log('');
   console.log('Persistent assets:');

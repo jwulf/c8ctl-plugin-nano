@@ -48,7 +48,8 @@ export async function createAgenticEndpoint(opts) {
   const { makeAgenticEndpoint } = await loadSupervisorRuntime();
   const { createRawEmitConnect } = await import('../agentic-endpoint.mjs');
   const connect = await createRawEmitConnect(opts);
-  return makeAgenticEndpoint(connect);
+  // #543: an optional `wrapConnect` decorates the raw client (engine health on presence).
+  return makeAgenticEndpoint(typeof opts?.wrapConnect === 'function' ? opts.wrapConnect(connect) : connect);
 }
 
 // Compose the monolith's real edges into the single-owner supervisor runtime's

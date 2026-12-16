@@ -14,7 +14,7 @@
 // The job env gets ALIRE_SETTINGS_DIR + XDG_RUNTIME_DIR pointing at those private dirs.
 // Never blocks the job: a failure becomes a prompt note + NANO_ALIRE_UNAVAILABLE.
 
-import { copyFileSync, existsSync, lstatSync, mkdirSync, accessSync, constants as fsConstants } from 'node:fs';
+import { readFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, accessSync, constants as fsConstants } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { runCommand } from './toolchain-provision.mjs';
@@ -63,6 +63,46 @@ export function devShmAvailable({ platform = process.platform, exists = existsSy
 
 function defaultCanWrite(p) { try { accessSync(p, fsConstants.W_OK); return true; } catch { return false; } }
 
+/**
+ * The env `alr` runs with on the host: an ALLOWLIST of the worker env (fail closed), so no
+ * credential (GITHUB_TOKEN, LLM keys, agentic secret, ...) ever reaches crate actions or pins.
+ */
+const ALR_ENV_ALLOW = /^(PATH|HOME|USER|LOGNAME|SHELL|TERM|TZ|LANG|LANGUAGE|LC_[A-Z_]+|XDG_(CONFIG|CACHE|DATA|STATE)_HOME|(HTTP|HTTPS|NO|ALL)_PROXY|(http|https|no|all)_proxy|SystemRoot|SYSTEMROOT|ComSpec|COMSPEC|PATHEXT|WINDIR|windir|USERPROFILE|APPDATA|LOCALAPPDATA)$/;
+export function alrHostEnv(env = {}) {
+  const out = {};
+  for (const [k, v] of Object.entries(env || {})) if (typeof v === 'string' && ALR_ENV_ALLOW.test(k)) out[k] = v;
+  return out;
+}
+
+/**
+ * Repo-controlled host code execution risk in an alire.toml (pure): `[[actions]]` (run by alr
+ * on the HOST at post-fetch/pre-build) and `[[pins]]` / `[pins]` / inline pins with a `path` or
+ * `url` (fetches an arbitrary repo or host path, whose own actions then run). Returns the
+ * reasons, empty when none. Unparseable/odd shapes that mention these keys count as risky.
+ */
+export function alireTomlRisk(text) {
+  if (typeof text !== 'string') return ['unreadable alire.toml'];
+  const src = text.replace(/#[^\n"']*$/gm, '');
+  const reasons = [];
+  if (/^\s*\[\[\s*actions\b/m.test(src) || /^\s*actions\s*=/m.test(src) || /^\s*\[\s*actions\b/m.test(src)) reasons.push('declares [[actions]]');
+  if (/^\s*\[\[?\s*pins\b/m.test(src) || /^\s*pins\s*=/m.test(src) || /\bpins\.[^=\n]*=/m.test(src)) reasons.push('declares [[pins]]');
+  return reasons;
+}
+
+/** Host opt-in to run repo-declared actions/pins anyway: NANO_ALIRE_ACTIONS=on. */
+export function alireActionsAllowed(env = process.env) {
+  return String(env.NANO_ALIRE_ACTIONS ?? '').toLowerCase() === 'on';
+}
+
+/** Does an Alire settings.toml select a toolchain (`toolchain.use.*` / `[toolchain.use]`)? */
+export function settingsSelectToolchain(text) {
+  if (typeof text !== 'string') return false;
+  if (/^\s*\[\s*toolchain\.use\s*\]/m.test(text) || /^\s*toolchain\.use\.[\w-]+\s*=/m.test(text)) return true;
+  // `[toolchain]` table with a `use.<x> = ...` key before the next table header.
+  const m = /^\s*\[\s*toolchain\s*\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/m.exec(text);
+  return !!m && /^\s*use\.[\w-]+\s*=/m.test(m[1]);
+}
+
 /** Off switch: NANO_ALIRE_PROVISION=off. */
 export function alireProvisionEnabled(env = process.env) {
   return String(env.NANO_ALIRE_PROVISION ?? '').toLowerCase() !== 'off';
@@ -76,6 +116,14 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
   if (!detectAlireCrate(workspaceDir)) return { status: 'none', env: {} };
   const devShm = shm();
   if (devShm === false) logger.warn?.('[alire] /dev/shm is not available on this host: gnatprove may fail with "failed to create semaphore: Permission denied" inside the sandbox (no private /dev/shm)');
+  let manifest;
+  try { manifest = readFileSync(join(workspaceDir, 'alire.toml'), 'utf8'); } catch { manifest = null; }
+  const risk = alireTomlRisk(manifest);
+  if (risk.length && !alireActionsAllowed(env)) {
+    const error = `alire.toml ${risk.join(' and ')}: not run on the host (it would execute repository-controlled code outside the sandbox); the host can opt in with NANO_ALIRE_ACTIONS=on`;
+    logger.warn?.(`[alire] ${error}`);
+    return { status: 'failed', env: {}, devShm, error };
+  }
   const dirs = alireJobDirs(jobTmpDir);
   if (!dirs) return { status: 'failed', env: {}, devShm, error: 'no job TMPDIR for the Alire settings/runtime dirs' };
   const jobEnv = alireJobEnv(dirs);
@@ -86,9 +134,10 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
     let toolchainSelected = false;
     if (existsSync(hostSettings)) {
       copyFileSync(hostSettings, join(dirs.settingsDir, 'settings.toml'));
-      toolchainSelected = true; // the host's selection (if any) carries over; alr selects defaults otherwise
+      let text = ''; try { text = readFileSync(hostSettings, 'utf8'); } catch { /* unreadable → select */ }
+      toolchainSelected = settingsSelectToolchain(text); // only a real host selection skips `toolchain --select`
     }
-    const runEnv = { ...env, ...jobEnv, TMPDIR: dirs.runtimeDir };
+    const runEnv = { ...alrHostEnv(env), ...jobEnv, TMPDIR: dirs.runtimeDir };
     for (const step of planAlireProvision({ toolchainSelected })) {
       if (signal?.aborted) return { status: 'failed', env: jobEnv, devShm, error: 'aborted' };
       const r = await run('alr', step.args, { env: runEnv, signal, cwd: workspaceDir });

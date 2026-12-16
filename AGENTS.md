@@ -1157,4 +1157,4 @@ TMPDIR. Dependencies therefore land in the workspace (`./alire/cache`), never th
 `~/.local/share/alire` store; the harness gets the same `ALIRE_SETTINGS_DIR`/`XDG_RUNTIME_DIR`.
 A missing/unwritable `/dev/shm` on Linux is logged once per job (gnatprove semaphore failures)
 and noted in the prompt. Failures never block: prompt note + `NANO_ALIRE_UNAVAILABLE`.
-`NANO_ALIRE_PROVISION=off` disables it. Tests: `alire-provision.test.mjs`.
+`alr` gets an allowlisted env (`alrHostEnv`: PATH/HOME/locale/proxy, never credentials). An `alire.toml` declaring `[[actions]]` or `[[pins]]` (`alireTomlRisk`) is not provisioned on the host (repo code would run outside the sandbox) unless the host sets `NANO_ALIRE_ACTIONS=on`; `toolchain --select` is skipped only when the host settings really select a toolchain (`settingsSelectToolchain`). `NANO_ALIRE_PROVISION=off` disables it. Tests: `alire-provision.test.mjs`.

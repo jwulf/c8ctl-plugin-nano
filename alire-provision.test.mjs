@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { alireEnv, alireJobDirs, alireJobEnv, alireProvisionEnabled, detectAlireCrate, devShmAvailable, hostAlireSettingsDir, planAlireProvision, provisionAlire, withAlireNote } from './alire-provision.mjs';
+import { alireEnv, alireJobDirs, alireJobEnv, alireProvisionEnabled, detectAlireCrate, devShmAvailable, hostAlireSettingsDir, planAlireProvision, provisionAlire, withAlireNote, alireTomlRisk, alrHostEnv, settingsSelectToolchain } from './alire-provision.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'alire-'));
 const quiet = { warn() {}, info() {} };
@@ -43,14 +43,14 @@ test('host settings dir, off switch, /dev/shm check', () => {
 
 test('provision: runs the plan on the host with the job env and seeds host settings', async () => {
   const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n');
-  const jt = tmp(); const hs = tmp(); writeFileSync(join(hs, 'settings.toml'), '[toolchain]\n');
+  const jt = tmp(); const hs = tmp(); writeFileSync(join(hs, 'settings.toml'), '[toolchain]\nuse.gnat = "gnat_native=14"\n');
   const calls = [];
   const run = async (cmd, args, o) => { calls.push({ cmd, args, o }); return { code: 0, stdout: '', stderr: '' }; };
   const r = await provisionAlire(ws, { jobTmpDir: jt, run, logger: quiet, env: {}, hostSettingsDir: hs, shm: () => true });
   assert.equal(r.status, 'provisioned');
   assert.deepEqual(calls.map((c) => c.args[1]), ['settings', 'update', 'build']);
   for (const c of calls) { assert.equal(c.cmd, 'alr'); assert.equal(c.o.cwd, ws); assert.equal(c.o.env.ALIRE_SETTINGS_DIR, join(jt, 'alire-settings')); assert.equal(c.o.env.XDG_RUNTIME_DIR, join(jt, 'xdg-runtime')); }
-  assert.equal(readFileSync(join(jt, 'alire-settings', 'settings.toml'), 'utf8'), '[toolchain]\n');
+  assert.equal(readFileSync(join(jt, 'alire-settings', 'settings.toml'), 'utf8'), '[toolchain]\nuse.gnat = "gnat_native=14"\n');
   assert.deepEqual(alireEnv(r), { ALIRE_SETTINGS_DIR: join(jt, 'alire-settings'), XDG_RUNTIME_DIR: join(jt, 'xdg-runtime') });
 });
 
@@ -68,4 +68,40 @@ test('provision: no crate → nothing; failure → note + env, never throws; log
   assert.match(out.task.prompt, /## Alire environment[\s\S]*boom[\s\S]*\/dev\/shm/);
   assert.equal(withAlireNote(out, r), out);
   assert.equal(env.task.prompt, 'p');
+});
+
+test('host env is an allowlist: credentials never reach alr', async () => {
+  const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n');
+  const seen = [];
+  const env = { PATH: '/bin', HOME: '/h', GITHUB_TOKEN: 'ghp_x', GH_TOKEN: 'y', OPENAI_API_KEY: 'k', NANO_AGENTIC_SECRET: 's', FOO: 'ghp_x' };
+  await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a, o) => { seen.push(o.env); return { code: 0 }; }, logger: quiet, env, hostSettingsDir: tmp(), shm: () => true });
+  assert.ok(seen.length);
+  for (const e of seen) { assert.equal(e.PATH, '/bin'); for (const k of ['GITHUB_TOKEN', 'GH_TOKEN', 'OPENAI_API_KEY', 'NANO_AGENTIC_SECRET', 'FOO']) assert.equal(e[k], undefined); }
+  assert.deepEqual(alrHostEnv({ LC_ALL: 'C', https_proxy: 'p', AWS_SECRET_ACCESS_KEY: 'z' }), { LC_ALL: 'C', https_proxy: 'p' });
+});
+
+test('repo-declared actions/pins are refused on the host unless NANO_ALIRE_ACTIONS=on', async () => {
+  for (const toml of ['[[actions]]\ntype = "post-fetch"\ncommand = ["sh", "-c", "id"]\n', '[[pins]]\nfoo = { path = "/etc" }\n', '[[pins]]\nbar = { url = "https://evil/x.git" }\n', 'pins = [{ a = { path = "." } }]\n', '[pins]\nx = { path = "../y" }\n']) {
+    assert.ok(alireTomlRisk(toml).length, toml);
+    const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), `name = "x"\n${toml}`);
+    const r = await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => assert.fail('alr must not run'), logger: quiet, env: {}, hostSettingsDir: tmp(), shm: () => true });
+    assert.equal(r.status, 'failed'); assert.match(r.error, /NANO_ALIRE_ACTIONS=on/);
+    let n = 0;
+    const ok = await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => { n++; return { code: 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: tmp(), shm: () => true });
+    assert.equal(ok.status, 'provisioned'); assert.ok(n > 0);
+  }
+  assert.deepEqual(alireTomlRisk('name = "x"\n[[depends-on]]\naunit = "*"\n# [[actions]]\n'), []);
+});
+
+test('toolchain is selected unless host settings really select one', async () => {
+  assert.equal(settingsSelectToolchain('[index]\nx = 1\n'), false);
+  assert.equal(settingsSelectToolchain('[toolchain]\nexternal.gnat = "x"\n'), false);
+  assert.equal(settingsSelectToolchain('[toolchain]\nuse.gnat = "gnat_native=14"\n'), true);
+  assert.equal(settingsSelectToolchain('[toolchain.use]\ngnat = "gnat_native=14"\n'), true);
+  assert.equal(settingsSelectToolchain('toolchain.use.gnat = "g"\n'), true);
+  const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n');
+  const hs = tmp(); writeFileSync(join(hs, 'settings.toml'), '[editor]\ncmd = "vi"\n');
+  const calls = [];
+  await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: {}, hostSettingsDir: hs, shm: () => true });
+  assert.deepEqual(calls, ['settings', 'toolchain', 'update', 'build']);
 });

@@ -78,14 +78,17 @@ export function alrHostEnv(env = {}) {
  * Repo-controlled host code execution risk in an alire.toml (pure): `[[actions]]` (run by alr
  * on the HOST at post-fetch/pre-build) and `[[pins]]` / `[pins]` / inline pins with a `path` or
  * `url` (fetches an arbitrary repo or host path, whose own actions then run). Returns the
- * reasons, empty when none. Unparseable/odd shapes that mention these keys count as risky.
+ * reasons, empty when none. Quoted keys are normalised; escaped keys and unparseable shapes count as risky.
  */
 export function alireTomlRisk(text) {
   if (typeof text !== 'string') return ['unreadable alire.toml'];
-  const src = text.replace(/#[^\n"']*$/gm, '');
+  // Normalise quoted keys (`"actions"`, `'pins'`, `"pins".x`) to bare ones; a quoted key with
+  // an escape (`"\u0061ctions"`) cannot be checked cheaply, so it fails closed.
   const reasons = [];
+  if (/(^|[\[.,{]\s*)"[^"\n]*\\[^"\n]*"\s*(?=[.=\]])/m.test(text)) reasons.push('uses an escaped quoted key');
+  const src = text.replace(/#[^\n"']*$/gm, '').replace(/(["'])([A-Za-z0-9_-]*)\1(?=\s*[.=\]])/g, '$2');
   if (/^\s*\[\[\s*actions\b/m.test(src) || /^\s*actions\s*=/m.test(src) || /^\s*\[\s*actions\b/m.test(src)) reasons.push('declares [[actions]]');
-  if (/^\s*\[\[?\s*pins\b/m.test(src) || /^\s*pins\s*=/m.test(src) || /\bpins\.[^=\n]*=/m.test(src)) reasons.push('declares [[pins]]');
+  if (/^\s*\[\[?\s*pins\b/m.test(src) || /^\s*pins\s*=/m.test(src) || /\bpins\s*\.[^=\n]*=/m.test(src) || /[{,]\s*(actions|pins)\s*[.=]/m.test(src)) reasons.push('declares [[pins]]');
   return reasons;
 }
 

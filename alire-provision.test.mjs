@@ -105,3 +105,21 @@ test('toolchain is selected unless host settings really select one', async () =>
   await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: {}, hostSettingsDir: hs, shm: () => true });
   assert.deepEqual(calls, ['settings', 'toolchain', 'update', 'build']);
 });
+
+test('alireTomlRisk: quoted and escaped keys fail closed (#545 review)', () => {
+  for (const toml of ['["actions"]\ncommand = ["x"]\n', "[['actions']]\ncommand = [\"x\"]\n", '[["actions"]]\ntype = "post-fetch"\n', '"actions" = []\n', '"pins".foo = { path = "/x" }\n', '[["pins"]]\nfoo = { url = "u" }\n', 'x = { "actions" = 1 }\n', '[["\\u0061ctions"]]\ncommand = ["x"]\n']) {
+    assert.ok(alireTomlRisk(toml).length, toml);
+  }
+  assert.deepEqual(alireTomlRisk('name = "x"\n"description" = "pins and actions"\n'), []);
+});
+
+test('runCommand kills the whole process tree on abort (#545 review)', { skip: process.platform === 'win32' }, async () => {
+  const { runCommand } = await import('./toolchain-provision.mjs');
+  const ac = new AbortController();
+  const t0 = Date.now();
+  const p = runCommand('sh', ['-c', 'sleep 30 & sleep 30; wait'], { signal: ac.signal });
+  setTimeout(() => ac.abort(), 200);
+  const r = await p;
+  assert.ok(r.aborted);
+  assert.ok(Date.now() - t0 < 5000);
+});

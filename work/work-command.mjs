@@ -2284,8 +2284,8 @@ export async function workAgent(req, flags, ctx) {
             }
             // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
             if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
-            // #545: Alire crate deps fetched on the host; alr gets private settings + XDG_RUNTIME_DIR.
-            if (provisioned?.workspaceDir && alireProvisionEnabled() && !abortSignal?.aborted) { const al = await provisionAlire(provisioned.workspaceDir, { jobTmpDir: jobTmpPath, signal: abortSignal, logger }); effectiveEnvelope = withAlireNote(effectiveEnvelope, al); jobToolchainEnv = { ...jobToolchainEnv, ...alireEnv(al) }; }
+            // #545: Alire crate deps fetched on the host; alr gets private settings + XDG_RUNTIME_DIR (locked: profile/setup env can't diverge them from provisioning).
+            if (provisioned?.workspaceDir && alireProvisionEnabled() && !abortSignal?.aborted) { const al = await provisionAlire(provisioned.workspaceDir, { jobTmpDir: jobTmpPath, signal: abortSignal, logger }); effectiveEnvelope = withAlireNote(effectiveEnvelope, al); jobToolchainLockedEnv = { ...jobToolchainLockedEnv, ...alireEnv(al) }; }
             // #413: per-job build environment (class-1 dirs under the run dir, shared
             // class-2 cache paths, class-3 daemons disabled or per-run). Host only.
             if (buildEnvConf.enabled) {

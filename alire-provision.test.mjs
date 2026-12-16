@@ -176,3 +176,12 @@ test('#545: workspace-local Alire overrides of dependencies.shared / cache.dir /
   const ws = mkdtempSync(join(tmpdir(), 'al-ov-'));
   try { mkdirSync(join(ws, 'alire')); writeFileSync(join(ws, 'alire', 'settings.toml'), '[build]\nprofile = "x"\n'); assert.deepEqual(localAlireOverrides(ws), []); } finally { rmSync(ws, { recursive: true, force: true }); }
 });
+
+test('mentionsTopLevel catches inline tables, quoted/spaced keys, sub-tables (fail closed)', async () => {
+  const { mentionsTopLevel } = await import('./alire-provision.mjs');
+  for (const [t, top] of [['dependencies = { shared = true }', 'dependencies'], ['cache = { dir = "/x" }', 'cache'],
+    ['"dependencies"."shared" = true', 'dependencies'], ['dependencies . shared = true', 'dependencies'],
+    ['[dependencies.shared]\nx = 1', 'dependencies'], ["['toolchain']\ndir='/y'", 'toolchain']]) assert.equal(mentionsTopLevel(t, top), true, t);
+  assert.equal(mentionsTopLevel('[build]\ncache_x = 1\ndependencies_x = 2', 'cache'), false);
+  assert.equal(mentionsTopLevel('[build]\ndependencies_x = 2', 'dependencies'), false);
+});

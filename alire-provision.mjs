@@ -68,6 +68,17 @@ export function settingsSetKey(text, key) {
   return false;
 }
 
+/**
+ * Fail-closed check for local files (pure): does any key or table header START with the
+ * top-level name `top` in any TOML spelling (bare, quoted, spaced dots, inline table,
+ * sub-table)? Any such line counts as an override.
+ */
+export function mentionsTopLevel(text, top) {
+  if (typeof text !== 'string') return false;
+  const re = new RegExp(`^\\s*\\[{0,2}\\s*(["']?)${top}\\1\\s*(\\.|=|\\])`, 'm');
+  return re.test(text);
+}
+
 /** Settings a workspace-local Alire config may not override (local beats --global). */
 export const LOCAL_ALIRE_FORBIDDEN = ['dependencies.shared', 'cache.dir', 'toolchain.dir'];
 
@@ -84,7 +95,7 @@ export function localAlireOverrides(workspaceDir) {
     let st; try { st = lstatSync(p); } catch { continue; }
     if (!st.isFile() || st.isSymbolicLink()) { out.push({ file: `alire/${f}`, key: '(not a regular file)' }); continue; }
     let text; try { text = readFileSync(p, 'utf8'); } catch { out.push({ file: `alire/${f}`, key: '(unreadable)' }); continue; }
-    for (const key of LOCAL_ALIRE_FORBIDDEN) if (settingsSetKey(text, key)) out.push({ file: `alire/${f}`, key });
+    for (const key of LOCAL_ALIRE_FORBIDDEN) if (settingsSetKey(text, key) || mentionsTopLevel(text, key.split('.')[0])) out.push({ file: `alire/${f}`, key });
   }
   return out;
 }

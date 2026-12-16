@@ -3,7 +3,7 @@
 import { getLogger } from '../lib/paths.mjs';
 import { createEngineAuthResolver, defaultXmlCacheRoot, resolveBrokerRestConfig, resolveWorkerEngineBase } from './engine-fetch.mjs';
 import { bindJobSettle, loadSupervisorRuntime, withSettlementPendingMarker } from './job-settle.mjs';
-import { filterActivationNoise, wrapRawEngineForHealth } from './engine-health.mjs';
+import { filterActivationNoise, wrapRawEngineForHealth, wrapReaderForHealth } from './engine-health.mjs';
 import { defaultC8RestReader, scanAgentTaskLeaves } from './auto-job-types.mjs';
 
 // #256 review: the SINGLE composition the runner hot path uses to build a job's
@@ -84,7 +84,7 @@ export async function createSupervisorDeps(opts = {}) {
   // may be injected to override the default keep-alive `httpC8RestReader` — the
   // caller may already hold one, and a test drives the crawl without a socket.
   const rawReader = opts.reconcileReader || (await defaultC8RestReader(rc, { camunda, authHeaders: resolvedAuthHeaders, fetchImpl, xmlCacheRoot: opts.xmlCacheRoot === undefined ? defaultXmlCacheRoot() : opts.xmlCacheRoot }));
-  const reconcileReader = rt.makeReconcileReader(rawReader);
+  const reconcileReader = rt.makeReconcileReader(engineHealth ? wrapReaderForHealth(rawReader, engineHealth) : rawReader);
   const scan = (xml) => scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol: autoProtocol });
   const logger = rt.asLogger(engineHealth ? filterActivationNoise(getLogger(), engineHealth) : getLogger());
 

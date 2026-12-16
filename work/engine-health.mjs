@@ -57,6 +57,10 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   let lastSuccessAt = null;
   let lastError = null;
   let lastFailureAt = null;
+  // In-flight attempts (start times): a poll that hangs before it fails never
+  // calls recordFailure, so check() also flags an attempt pending > afterMs.
+  const pending = new Map();
+  let nextAttempt = 0;
   const listeners = [];
   if (typeof onTransition === 'function') listeners.push(onTransition);
 
@@ -76,7 +80,11 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     // Time threshold applies only while failures are actually observed: a worker
     // that is merely idle (successful empty long polls) is never flagged.
     const base = lastSuccessAt ?? startedAt;
-    if (consecutiveFailures >= failures || (consecutiveFailures > 0 && now() - base >= afterMs)) set('unreachable');
+    const t = now();
+    let stalled = false;
+    for (const at of pending.values()) if (t - at >= afterMs) { stalled = true; break; }
+    if (stalled && !lastError) lastError = `engine request pending for over ${Math.round(afterMs / 1000)}s`;
+    if (consecutiveFailures >= failures || (consecutiveFailures > 0 && t - base >= afterMs) || stalled) set('unreachable');
     return snapshot();
   };
   return {
@@ -92,6 +100,9 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       lastError = errMessage(err);
       check();
     },
+    /** Mark an engine request as started; returns a token for endAttempt. */
+    beginAttempt() { const id = ++nextAttempt; pending.set(id, now()); return id; },
+    endAttempt(id) { pending.delete(id); },
     check,
     state: snapshot,
     isUnreachable: () => status === 'unreachable',
@@ -118,6 +129,7 @@ export function wrapRawEngineForHealth(raw, health) {
   return {
     ...raw,
     activate: async (req, signal) => {
+      const attempt = health.beginAttempt?.();
       try {
         const out = await raw.activate(req, signal);
         health.recordSuccess();
@@ -125,9 +137,38 @@ export function wrapRawEngineForHealth(raw, health) {
       } catch (err) {
         if (!signal?.aborted) health.recordFailure(err);
         throw err;
+      } finally {
+        health.endAttempt?.(attempt);
       }
     },
   };
+}
+
+/**
+ * Wrap the raw reconcile reader (`--auto` discovery) so its outcomes also feed
+ * `health`: an auto worker with no poll targets yet never calls `activate`, so
+ * without this a dead engine would stay `reachable` forever.
+ */
+export function wrapReaderForHealth(reader, health) {
+  if (!reader || !health) return reader;
+  const wrapped = Object.create(reader);
+  for (const name of ['searchProcessDefinitionKeys', 'getProcessDefinitionXml']) {
+    if (typeof reader[name] !== 'function') continue;
+    wrapped[name] = async (...args) => {
+      const attempt = health.beginAttempt?.();
+      try {
+        const out = await reader[name](...args);
+        health.recordSuccess();
+        return out;
+      } catch (err) {
+        health.recordFailure(err);
+        throw err;
+      } finally {
+        health.endAttempt?.(attempt);
+      }
+    };
+  }
+  return wrapped;
 }
 
 /**
@@ -186,11 +227,20 @@ export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEF
       try {
         const shell = process.platform === 'win32' ? 'cmd.exe' : '/bin/sh';
         const args = process.platform === 'win32' ? ['/d', '/s', '/c', command] : ['-c', command];
+        const detached = process.platform !== 'win32';
         const child = spawnImpl(shell, args, {
           stdio: 'ignore',
+          detached,
           env: { ...env, NANO_ENGINE_STATE: 'unreachable', NANO_ENGINE_URL: engine || '', NANO_WORKER: worker || '' },
         });
-        const timer = setTimeout(() => { try { child.kill?.('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
+        // Kill the whole process group (detached => own group) so a compound
+        // hook's subprocesses cannot outlive the timeout and overlap later runs.
+        const timer = setTimeout(() => {
+          if (detached && typeof child.pid === 'number') {
+            try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* fall through */ }
+          }
+          try { child.kill?.('SIGKILL'); } catch { /* gone */ }
+        }, timeoutMs);
         timer.unref?.();
         child.on?.('error', (err) => { clearTimeout(timer); logger?.warn?.(`engine-unreachable hook failed to start: ${err?.message || err}`); });
         child.on?.('exit', (code, sig) => {

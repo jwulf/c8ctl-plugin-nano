@@ -11,11 +11,12 @@ import {
   filterActivationNoise,
   resolveEngineHealthConfig,
   wrapRawEngineForHealth,
+  wrapReaderForHealth,
 } from './work/engine-health.mjs';
 import { coerceEngineHealth } from './lib/engine-health-state.mjs';
 import { buildActivityPayload } from './work/agentic.mjs';
 import { supervisorBlockedLines } from './lib/supervisor-client.mjs';
-import { formatSupervisorStatus, supervisorEngineCell } from './supervisor/js/status.mjs';
+import { formatSupervisorStatus, supervisorEngineCell, reconstructWorkArgs } from './supervisor/js/status.mjs';
 
 const clock = (t = 1_000_000) => ({ now: () => t, advance: (ms) => { t += ms; } });
 
@@ -155,4 +156,44 @@ test('config precedence: flag > env > profile > defaults', () => {
   assert.equal(resolveEngineHealthConfig({ profile, env: {} }).failures, 7);
   assert.equal(resolveEngineHealthConfig({ profile, env: { NANO_ENGINE_UNREACHABLE_HOOK: 'e' } }).hook, 'e');
   assert.equal(resolveEngineHealthConfig({ profile, flags: { 'on-engine-unreachable': 'f' }, env: { NANO_ENGINE_UNREACHABLE_HOOK: 'e' } }).hook, 'f');
+});
+
+test('a poll that hangs (never fails) is flagged after afterMs, even after a success', async () => {
+  const c = clock();
+  const h = createEngineHealth({ failures: 5, afterMs: 1000, now: c.now });
+  let release;
+  const raw = { activate: () => new Promise((r) => { release = r; }) };
+  const p = wrapRawEngineForHealth(raw, h).activate({});
+  c.advance(999); assert.equal(h.check().state, 'reachable');
+  c.advance(1); assert.equal(h.check().state, 'unreachable');
+  release([]); await p;
+  assert.equal(h.state().state, 'reachable');
+});
+
+test('reconcile reader failures (auto worker, no poll targets) feed health', async () => {
+  const c = clock();
+  const h = createEngineHealth({ failures: 2, afterMs: 1e9, now: c.now });
+  const r = wrapReaderForHealth({ searchProcessDefinitionKeys: async () => { throw new Error('ECONNREFUSED'); } }, h);
+  await assert.rejects(r.searchProcessDefinitionKeys());
+  await assert.rejects(r.searchProcessDefinitionKeys());
+  assert.equal(h.state().state, 'unreachable');
+});
+
+test('supervisor add forwards --on-engine-unreachable', () => {
+  assert.deepEqual(reconstructWorkArgs({ 'on-engine-unreachable': 'systemctl restart x' }), ['--on-engine-unreachable', 'systemctl restart x']);
+});
+
+test('the hook runs in its own process group and the group is killed on timeout', { skip: process.platform === 'win32' }, async () => {
+  let opts;
+  const child = new EventEmitter(); child.pid = 424242; child.kill = () => {};
+  const killed = [];
+  const orig = process.kill;
+  process.kill = (pid, sig) => { killed.push([pid, sig]); };
+  try {
+    const hook = createUnreachableHook({ command: 'sleep 100 & wait', timeoutMs: 5, spawnImpl: (_s, _a, o) => { opts = o; return child; } });
+    hook.fire({ state: 'unreachable' });
+    await new Promise((r) => setTimeout(r, 30));
+  } finally { process.kill = orig; }
+  assert.equal(opts.detached, true);
+  assert.deepEqual(killed, [[-424242, 'SIGKILL']]);
 });

@@ -60,6 +60,7 @@ export const WORK_FORWARD_FLAGS = {
   'reap-interval': 'value',
   'min-free-mb': 'value',
   'clone-timeout': 'value',
+  'on-engine-unreachable': 'value',
   'keep-runs': 'boolean',
   stream: 'boolean',
   auto: 'boolean',

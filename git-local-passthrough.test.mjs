@@ -151,7 +151,9 @@ test('gitDestinationIsLocal: review round 2 — option values, remote groups, fe
   // pins: fetch.all disabled, and placed after the caller's global options so they win
   assert.ok(GIT_LOCAL_PASSTHROUGH_CONFIG.includes('fetch.all=false'));
   assert.deepEqual(withLocalPassthroughPins(['-c', 'fetch.recurseSubmodules=true', '-C', 'd', 'fetch', 'loc']),
-    ['-c', 'fetch.recurseSubmodules=true', '-C', 'd', ...GIT_LOCAL_PASSTHROUGH_CONFIG, 'fetch', 'loc']);
+    ['-c', 'fetch.recurseSubmodules=true', '-C', 'd', ...GIT_LOCAL_PASSTHROUGH_CONFIG, 'fetch', '--recurse-submodules=no', 'loc']);
+  assert.deepEqual(withLocalPassthroughPins(['push', 'loc']), [...GIT_LOCAL_PASSTHROUGH_CONFIG, 'push', '--recurse-submodules=no', 'loc']);
+  assert.deepEqual(withLocalPassthroughPins(['status']), [...GIT_LOCAL_PASSTHROUGH_CONFIG, 'status']);
 });
 
 test('gitDestinationIsLocal: review rounds 5-6 — fetch -u stays brokered, bundle URIs stay brokered, --porcelain is a flag', () => {

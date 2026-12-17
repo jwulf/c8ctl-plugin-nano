@@ -1921,7 +1921,11 @@ export const GIT_LOCAL_PASSTHROUGH_CONFIG = ['-c', 'submodule.recurse=false', '-
 export function withLocalPassthroughPins(argv) {
   let i = 0;
   while (i < argv.length && /^-/.test(argv[i])) i += (argv[i] === '-c' || argv[i] === '-C') ? 2 : 1;
-  return [...argv.slice(0, i), ...GIT_LOCAL_PASSTHROUGH_CONFIG, ...argv.slice(i)];
+  const sub = argv[i];
+  // `submodule.<name>.fetchRecurseSubmodules` (incl. `.gitmodules`) overrides `fetch.recurseSubmodules`;
+  // only the command-line flag beats every per-submodule setting, so fetch/push also get it.
+  const flag = (sub === 'fetch' || sub === 'push') ? ['--recurse-submodules=no'] : [];
+  return [...argv.slice(0, i), ...GIT_LOCAL_PASSTHROUGH_CONFIG, ...argv.slice(i, i + 1), ...flag, ...argv.slice(i + 1)];
 }
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at

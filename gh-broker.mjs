@@ -1867,7 +1867,15 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
     const head = String(g(['symbolic-ref', '--quiet', 'HEAD']) ?? '').trim();
     const branch = head.startsWith('refs/heads/') ? head.slice('refs/heads/'.length) : '';
     dest = (sub === 'push' && ((branch && val(`branch.${branch}.pushRemote`)) || val('remote.pushDefault')))
-      || (branch && val(`branch.${branch}.remote`)) || 'origin';
+      || (branch && val(`branch.${branch}.remote`)) || '';
+    if (!dest) {
+      // No configured default: git uses the SOLE configured remote before falling back to `origin`.
+      // Enumeration failure fails closed (brokered).
+      const out = g(['remote']);
+      if (out == null) return false;
+      const remotes = String(out).split('\n').map((r) => r.trim()).filter(Boolean);
+      dest = remotes.length === 1 ? remotes[0] : 'origin';
+    }
   }
   if (!dest || dest.startsWith('-')) return false;
   if (has(`remotes.${dest}`)) return false; // a remote group fetches several remotes

@@ -2,7 +2,7 @@
 // shim, whatever the cwd; a network remote outside the workspace is still brokered and refused.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync, realpathSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync, realpathSync, existsSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -317,6 +317,7 @@ test('gitDestinationIsLocal: review round 7 — a tag named like the branch does
     if (a[0] === 'config') return cfg[a[2]] ?? null;
     // `--short` would answer `heads/main` here; the full ref must be read and stripped.
     if (a[0] === 'symbolic-ref') return a.includes('--short') ? 'heads/main\n' : 'refs/heads/main\n';
+    if (a[0] === 'remote' && a.length === 1) return 'origin\nnet\n';
     if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
     if (a[0] === 'ls-remote') return a.at(-1);
     return null;
@@ -326,4 +327,24 @@ test('gitDestinationIsLocal: review round 7 — a tag named like the branch does
   // Detached HEAD (symbolic-ref fails): default origin.
   const detached = (a) => (a[0] === 'symbolic-ref' ? null : git(a));
   assert.equal(gitDestinationIsLocal(['fetch'], detached), true);
+});
+
+test('gitDestinationIsLocal: review round 12 — a bare fetch/push honours git\'s sole-remote fallback (real git)', { skip: process.platform === 'win32' }, () => {
+  const d = mkdtempSync(join(tmpdir(), 'nano-sole-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', d]);
+    mkdirSync(join(d, 'origin'));
+    const git = (a) => { try { return execFileSync('git', ['-C', d, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+    const exists = (p) => existsSync(join(d, p));
+    // A sole HTTPS remote: git uses it, not the local directory named `origin`.
+    execFileSync('git', ['-C', d, 'remote', 'add', 'net', 'https://github.com/a/b.git']);
+    assert.equal(gitDestinationIsLocal(['fetch'], git, exists), false);
+    assert.equal(gitDestinationIsLocal(['push'], git, exists), false);
+    // A sole LOCAL remote is passed through.
+    execFileSync('git', ['-C', d, 'remote', 'set-url', 'net', '/srv/up.git']);
+    assert.equal(gitDestinationIsLocal(['fetch'], git, exists), true);
+    // Remote enumeration failing fails closed.
+    const broken = (a) => (a[0] === 'remote' && a.length === 1 ? null : git(a));
+    assert.equal(gitDestinationIsLocal(['fetch'], broken, exists), false);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

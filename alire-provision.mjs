@@ -14,15 +14,50 @@
 // The job env gets ALIRE_SETTINGS_DIR + XDG_RUNTIME_DIR pointing at those private dirs.
 // Never blocks the job: a failure becomes a prompt note + NANO_ALIRE_UNAVAILABLE.
 
-import { readFileSync, copyFileSync, existsSync, lstatSync, mkdirSync, accessSync, constants as fsConstants } from 'node:fs';
+import { readFileSync, readdirSync, copyFileSync, existsSync, lstatSync, mkdirSync, accessSync, constants as fsConstants } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, delimiter } from 'node:path';
 import { runCommand } from './toolchain-provision.mjs';
 
 /** Does `dir` hold an Alire crate (a regular, non-symlink `alire.toml`)? */
 export function detectAlireCrate(dir) {
   if (!dir) return false;
   try { const st = lstatSync(join(dir, 'alire.toml')); return st.isFile() && !st.isSymbolicLink(); } catch { return false; }
+}
+
+/** Directory names never searched for nested crates (#618). */
+export const ALIRE_SKIP_DIRS = new Set(['node_modules', '.git', 'target', 'obj', 'alire']);
+
+/**
+ * Find Alire crates in `root` and its subdirectories up to `maxDepth` levels (#618): returns the
+ * relative dirs ('' = root) holding a regular, non-symlink `alire.toml`. Skips ALIRE_SKIP_DIRS,
+ * hidden dirs and symlinked dirs. Sorted, root first.
+ */
+export function findAlireCrates(root, { maxDepth = 3 } = {}) {
+  const out = [];
+  if (!root) return out;
+  const walk = (rel, depth) => {
+    const abs = rel ? join(root, rel) : root;
+    if (detectAlireCrate(abs)) out.push(rel);
+    if (depth >= maxDepth) return;
+    let entries; try { entries = readdirSync(abs, { withFileTypes: true }); } catch { return; }
+    for (const e of entries.sort((a, b) => a.name.localeCompare(b.name))) {
+      if (!e.isDirectory() || e.isSymbolicLink() || ALIRE_SKIP_DIRS.has(e.name) || e.name.startsWith('.')) continue;
+      walk(rel ? join(rel, e.name) : e.name, depth + 1);
+    }
+  };
+  walk('', 0);
+  return out;
+}
+
+/** Is `alr` on PATH (an executable file in some PATH dir)? */
+export function alrOnPath(env = process.env) {
+  const exts = process.platform === 'win32' ? ['.exe', '.cmd', ''] : [''];
+  for (const d of String(env.PATH || '').split(delimiter)) {
+    if (!d) continue;
+    for (const x of exts) { try { accessSync(join(d, `alr${x}`), fsConstants.X_OK); return true; } catch { /* next */ } }
+  }
+  return false;
 }
 
 /** The host's Alire settings dir (ALIRE_SETTINGS_DIR, else ~/.config/alire). */
@@ -129,11 +164,27 @@ export function planAlireProvision({ toolchainSelected = false, dependencies = t
   return steps;
 }
 
-/** Is a private /dev/shm usable on this host? null = not applicable (non-Linux). */
+/**
+ * Is a private /dev/shm usable on this host? null = not applicable (non-Linux). nano-coder
+ * mounts its per-command /dev/shm in a user namespace, so an AppArmor userns restriction
+ * (`kernel.apparmor_restrict_unprivileged_userns=1`, Ubuntu 24.04) also makes it unavailable
+ * unless the nano-coder AppArmor profile is installed (#618) — we cannot see the profile, so
+ * the restriction is reported as `usernsRestricted` alongside.
+ */
 export function devShmAvailable({ platform = process.platform, exists = existsSync, canWrite = defaultCanWrite } = {}) {
   if (platform !== 'linux') return null;
   return exists('/dev/shm') && canWrite('/dev/shm');
 }
+
+/** Is unprivileged userns restricted by AppArmor? null when unknown / not Linux. (#618) */
+export function usernsRestricted({ platform = process.platform, read = (p) => readFileSync(p, 'utf8') } = {}) {
+  if (platform !== 'linux') return null;
+  try { return read('/proc/sys/kernel/apparmor_restrict_unprivileged_userns').trim() === '1'; } catch { return null; }
+}
+
+let devShmLogged = false;
+/** Test hook: re-arm the one-time devShmAvailable log line. */
+export function resetDevShmLog() { devShmLogged = false; }
 
 function defaultCanWrite(p) { try { accessSync(p, fsConstants.W_OK); return true; } catch { return false; } }
 
@@ -186,35 +237,47 @@ export function alireProvisionEnabled(env = process.env) {
 }
 
 /**
- * Provision an Alire crate in `workspaceDir`. Never throws.
- * Returns { status: 'none'|'provisioned'|'failed', env, error?, devShm }.
+ * Provision the Alire crates in `workspaceDir` (root and subdirectories, #618). Never throws.
+ * With no crate but `alr` on PATH, only the private settings/runtime env is prepared.
+ * Returns { status: 'none'|'provisioned'|'failed', env, error?, devShm, crates }.
  */
-export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = runCommand, logger = console, env = process.env, hostSettingsDir = hostAlireSettingsDir(env), shm = devShmAvailable } = {}) {
-  if (!detectAlireCrate(workspaceDir)) return { status: 'none', env: {} };
+export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = runCommand, logger = console, env = process.env, hostSettingsDir = hostAlireSettingsDir(env), shm = devShmAvailable, userns = usernsRestricted, onPath = alrOnPath, maxDepth = 3 } = {}) {
+  const crates = findAlireCrates(workspaceDir, { maxDepth });
+  if (!crates.length && !(workspaceDir && onPath(env))) return { status: 'none', env: {} };
   const devShm = shm();
+  if (!devShmLogged) {
+    devShmLogged = true;
+    const restricted = userns();
+    logger.info?.(`[alire] devShmAvailable=${devShm} usernsRestricted=${restricted}${restricted ? ' (nano-coder needs its AppArmor profile for the private /dev/shm; see nano-coder docs/permissions-sandbox.md)' : ''}`);
+  }
   if (devShm === false) logger.warn?.('[alire] /dev/shm is not available on this host: gnatprove may fail with "failed to create semaphore: Permission denied" inside the sandbox (no private /dev/shm)');
   const dirs = alireJobDirs(jobTmpDir);
-  if (!dirs) return { status: 'failed', env: {}, devShm, error: 'no job TMPDIR for the Alire settings/runtime dirs' };
+  if (!dirs) return { status: 'failed', env: {}, devShm, crates, error: 'no job TMPDIR for the Alire settings/runtime dirs' };
+  const label = (rel) => (rel ? `${rel}/alire.toml` : 'alire.toml');
   // Fetching dependencies runs crate actions (root AND every dependency) on the host, so it
   // needs the host opt-in; otherwise only the private settings/runtime env is prepared and the
   // agent runs `alr update` inside its sandbox (dependencies stay in ./alire/cache).
-  const dependencies = alireActionsAllowed(env);
+  const dependencies = alireActionsAllowed(env) && crates.length > 0;
   let deferred;
-  if (!dependencies) {
-    let manifest;
-    try { manifest = readFileSync(join(workspaceDir, 'alire.toml'), 'utf8'); } catch { manifest = null; }
-    const risk = alireTomlRisk(manifest);
-    deferred = `dependencies were not fetched on the host (\`alr update\` runs crate and dependency actions outside the sandbox${risk.length ? `; alire.toml ${risk.join(' and ')}` : ''}); the host can opt in with NANO_ALIRE_ACTIONS=on`;
+  if (!alireActionsAllowed(env) && crates.length) {
+    const risks = [];
+    for (const rel of crates) {
+      let manifest;
+      try { manifest = readFileSync(join(workspaceDir, rel, 'alire.toml'), 'utf8'); } catch { manifest = null; }
+      const risk = alireTomlRisk(manifest);
+      if (risk.length) risks.push(`${label(rel)} ${risk.join(' and ')}`);
+    }
+    deferred = `dependencies were not fetched on the host (\`alr update\` runs crate and dependency actions outside the sandbox${risks.length ? `; ${risks.join('; ')}` : ''}); the host can opt in with NANO_ALIRE_ACTIONS=on`;
     logger.info?.(`[alire] ${deferred}`);
   }
   const jobEnv = alireJobEnv(dirs);
   // Local settings outrank the global pins below, so a workspace override of the dependency
   // sharing or the cache/toolchain store would silently defeat them: refuse to provision.
-  const overrides = localAlireOverrides(workspaceDir);
+  const overrides = crates.flatMap((rel) => localAlireOverrides(rel ? join(workspaceDir, rel) : workspaceDir).map((o) => ({ ...o, file: rel ? `${rel}/${o.file}` : o.file })));
   if (overrides.length) {
     const error = `workspace-local Alire settings override the job settings (${overrides.map((o) => `${o.file}: ${o.key}`).join(', ')}); remove them so dependencies stay in ./alire/cache and the host toolchain store is used`;
     logger.warn?.(`[alire] ${error}`);
-    return { status: 'failed', env: jobEnv, devShm, error };
+    return { status: 'failed', env: jobEnv, devShm, crates, error };
   }
   try {
     mkdirSync(dirs.settingsDir, { recursive: true, mode: 0o700 });
@@ -228,22 +291,34 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
     }
     const toolchainDir = hostToolchainDir(text, env);
     const runEnv = { ...alrHostEnv(env), ...jobEnv, TMPDIR: dirs.runtimeDir };
-    for (const step of planAlireProvision({ toolchainSelected, dependencies, toolchainDir })) {
-      if (signal?.aborted) return { status: 'failed', env: jobEnv, devShm, error: 'aborted' };
-      const r = await run('alr', step.args, { env: runEnv, signal, cwd: workspaceDir });
+    const plan = planAlireProvision({ toolchainSelected, dependencies: false, toolchainDir });
+    // Global steps once (workspace root), then the per-crate dependency steps in each crate dir.
+    const steps = plan.map((step) => ({ step, cwd: workspaceDir }));
+    if (dependencies) {
+      const depSteps = planAlireProvision({ toolchainSelected: true, dependencies: true }).slice(1);
+      for (const rel of crates) for (const step of depSteps) steps.push({ step, cwd: rel ? join(workspaceDir, rel) : workspaceDir, rel });
+    }
+    for (const { step, cwd, rel } of steps) {
+      if (signal?.aborted) return { status: 'failed', env: jobEnv, devShm, crates, error: 'aborted' };
+      const r = await run('alr', step.args, { env: runEnv, signal, cwd });
       if (r.code !== 0) {
-        const error = `alr ${step.args.join(' ')} failed: ${(r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n').slice(-3).join(' ').slice(0, 300)}`;
+        const where = rel ? ` (in ${rel})` : '';
+        const error = `alr ${step.args.join(' ')}${where} failed: ${(r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n').slice(-3).join(' ').slice(0, 300)}`;
         logger.warn?.(`[alire] ${error}`);
-        return { status: 'failed', env: jobEnv, devShm, error };
+        return { status: 'failed', env: jobEnv, devShm, crates, error };
       }
     }
-    if (deferred) return { status: 'provisioned', env: jobEnv, devShm, deferred };
-    logger.info?.('[alire] crate dependencies provisioned outside the sandbox');
-    return { status: 'provisioned', env: jobEnv, devShm };
+    if (!crates.length) {
+      logger.info?.('[alire] alr is on PATH: prepared private Alire settings and runtime dirs');
+      return { status: 'provisioned', env: jobEnv, devShm, crates };
+    }
+    if (deferred) return { status: 'provisioned', env: jobEnv, devShm, crates, deferred };
+    logger.info?.(`[alire] crate dependencies provisioned outside the sandbox (${crates.map(label).join(', ')})`);
+    return { status: 'provisioned', env: jobEnv, devShm, crates };
   } catch (e) {
     const error = e?.message || String(e);
     logger.warn?.(`[alire] provisioning failed: ${error}`);
-    return { status: 'failed', env: jobEnv, devShm, error };
+    return { status: 'failed', env: jobEnv, devShm, crates, error };
   }
 }
 
@@ -258,7 +333,7 @@ export function withAlireNote(envelope, result) {
   if (!result || result.status === 'none' || !envelope?.task || typeof envelope.task.prompt !== 'string') return envelope;
   const lines = [];
   if (result.status === 'failed') lines.push(`- Alire dependency provisioning failed on the host: ${result.error}. Report it in your result (\`friction\`, \`summary\`).`);
-  if (result.deferred) lines.push(`- Alire ${result.deferred}. Run \`alr -n update\` in the workspace yourself (settings and runtime dirs are private and writable; dependencies stay in ./alire/cache).`);
+  if (result.deferred) lines.push(`- Alire ${result.deferred}. Run \`alr -n update\` in ${(result.crates || []).some(Boolean) ? `each crate dir (${result.crates.map((c) => c || '.').join(', ')})` : 'the workspace'} yourself (settings and runtime dirs are private and writable; dependencies stay in ./alire/cache).`);
   if (result.devShm === false) lines.push('- This host has no private /dev/shm: a gnatprove "failed to create semaphore" error is an environment limit, report it rather than working around it.');
   if (!lines.length || envelope.task.prompt.includes('## Alire environment')) return envelope;
   return { ...envelope, task: { ...envelope.task, prompt: `${envelope.task.prompt}\n\n## Alire environment\n${lines.join('\n')}` } };

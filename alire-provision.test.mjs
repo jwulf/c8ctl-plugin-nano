@@ -56,7 +56,7 @@ test('provision: runs the plan on the host with the job env and seeds host setti
 });
 
 test('provision: no crate → nothing; failure → note + env, never throws; logs missing /dev/shm', async () => {
-  assert.equal((await provisionAlire(tmp(), { jobTmpDir: tmp(), run: async () => assert.fail() })).status, 'none');
+  assert.equal((await provisionAlire(tmp(), { jobTmpDir: tmp(), run: async () => assert.fail(), onPath: () => false })).status, 'none');
   const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), '');
   const warns = [];
   const r = await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => ({ code: 1, stdout: '', stderr: 'boom' }), logger: { warn: (m) => warns.push(m), info() {} }, env: {}, hostSettingsDir: tmp(), shm: () => false });
@@ -184,4 +184,50 @@ test('mentionsTopLevel catches inline tables, quoted/spaced keys, sub-tables (fa
     ['[dependencies.shared]\nx = 1', 'dependencies'], ["['toolchain']\ndir='/y'", 'toolchain']]) assert.equal(mentionsTopLevel(t, top), true, t);
   assert.equal(mentionsTopLevel('[build]\ncache_x = 1\ndependencies_x = 2', 'cache'), false);
   assert.equal(mentionsTopLevel('[build]\ndependencies_x = 2', 'dependencies'), false);
+});
+
+test('#618: findAlireCrates — depth, skip list, symlink rejection, multiple crates', async () => {
+  const { findAlireCrates } = await import('./alire-provision.mjs');
+  const ws = tmp();
+  const crate = (rel) => { mkdirSync(join(ws, rel), { recursive: true }); writeFileSync(join(ws, rel, 'alire.toml'), 'name = "x"\n'); };
+  crate('adapters/ada'); crate('a/b/c'); crate('a/b/c/d'); crate('other');
+  for (const skip of ['node_modules/x', '.git/x', 'target', 'obj', 'alire/cache/dep', '.hidden']) crate(skip);
+  const real = tmp(); writeFileSync(join(real, 'alire.toml'), 'name = "x"\n');
+  symlinkSync(real, join(ws, 'linked'));
+  mkdirSync(join(ws, 'lf')); writeFileSync(join(ws, 'lf', 'real.toml'), ''); symlinkSync(join(ws, 'lf', 'real.toml'), join(ws, 'lf', 'alire.toml'));
+  assert.deepEqual(findAlireCrates(ws), [join('a', 'b', 'c'), join('adapters', 'ada'), 'other']);
+  assert.deepEqual(findAlireCrates(ws, { maxDepth: 1 }), ['other']);
+  crate('');
+  assert.equal(findAlireCrates(ws)[0], '');
+});
+
+test('#618: crate only in a subdir gets the env; deps fetched per crate dir', async () => {
+  const ws = tmp(); mkdirSync(join(ws, 'adapters', 'ada'), { recursive: true });
+  writeFileSync(join(ws, 'adapters', 'ada', 'alire.toml'), 'name = "x"\n');
+  const jt = tmp(); const calls = [];
+  const r = await provisionAlire(ws, { jobTmpDir: jt, run: async (c, a, o) => { calls.push([a[1], o.cwd]); return { code: 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: tmp(), shm: () => true, onPath: () => false });
+  assert.equal(r.status, 'provisioned');
+  assert.deepEqual(alireEnv(r), { ALIRE_SETTINGS_DIR: join(jt, 'alire-settings'), XDG_RUNTIME_DIR: join(jt, 'xdg-runtime') });
+  assert.deepEqual(calls.filter(([s]) => s === 'update' || s === 'build').map(([, cwd]) => cwd), [join(ws, 'adapters', 'ada'), join(ws, 'adapters', 'ada')]);
+  const d = await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => ({ code: 0 }), logger: quiet, env: {}, hostSettingsDir: tmp(), shm: () => true, onPath: () => false });
+  assert.match(withAlireNote({ task: { prompt: 'p' } }, d).task.prompt, /each crate dir \(adapters\/ada\)/);
+});
+
+test('#618: no crate but alr on PATH → env exported, no dependency steps', async () => {
+  const calls = []; const jt = tmp();
+  const r = await provisionAlire(tmp(), { jobTmpDir: jt, run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: tmp(), shm: () => true, onPath: () => true });
+  assert.equal(r.status, 'provisioned'); assert.ok(alireEnv(r).XDG_RUNTIME_DIR);
+  assert.ok(!calls.includes('update') && !calls.includes('build'));
+});
+
+test('#618: devShmAvailable is logged once per process, with the userns restriction', async () => {
+  const { resetDevShmLog, usernsRestricted } = await import('./alire-provision.mjs');
+  resetDevShmLog();
+  const infos = []; const logger = { warn() {}, info: (m) => infos.push(m) };
+  const ws = tmp(); writeFileSync(join(ws, 'alire.toml'), 'name = "x"\n');
+  for (let i = 0; i < 2; i++) await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => ({ code: 0 }), logger, env: {}, hostSettingsDir: tmp(), shm: () => true, userns: () => true });
+  assert.equal(infos.filter((m) => m.includes('devShmAvailable=true usernsRestricted=true')).length, 1);
+  assert.equal(usernsRestricted({ platform: 'linux', read: () => '1\n' }), true);
+  assert.equal(usernsRestricted({ platform: 'linux', read: () => { throw new Error('x'); } }), null);
+  assert.equal(usernsRestricted({ platform: 'darwin' }), null);
 });

@@ -1415,6 +1415,8 @@ tools escape the harness's process group). For **host** jobs the worker:
 - **Cancels gracefully.** A timeout, idle kill or force-stop sends `SIGTERM` to
   the harness's process group, waits a grace period, then sends `SIGKILL` to
   whatever is left. A harness that exits on `SIGTERM` is never sent `SIGKILL`.
+  This applies to the pipe and ACP runners; a `terminal: pty` harness is
+  killed through its PTY at once, without the grace period.
   The grace period is `NANO_KILL_GRACE_MS` (milliseconds, default `10000`, max
   `300000`; `0` kills at once).
 - **Tags every job.** The harness gets `NANO_JOB_RUN=<run id>` and

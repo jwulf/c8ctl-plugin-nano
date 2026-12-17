@@ -57,7 +57,7 @@ export function killGraceFor(abortSignal, env = process.env) {
   return abortSignal?.aborted ? Math.min(grace, ABORT_KILL_GRACE_MAX_MS) : grace;
 }
 
-export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = null, kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000, pollMs = 100 } = {}) {
+export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = null, kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000, pollMs = 100, groupHasLive = (g) => groupHasLiveMember(g, { platform }) } = {}) {
   // Returns a promise that settles once the harness's whole process GROUP is
   // gone (a `shell: true` runner's shell can exit on SIGTERM while the harness
   // it started keeps running), or — as a backstop — `settleMs` after the final
@@ -95,7 +95,12 @@ export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = 
     return done;
   }
   const groupGone = () => {
-    try { kill(-pid, 0); return false; } catch (err) { return err?.code !== 'EPERM'; }
+    try { kill(-pid, 0); } catch (err) { return err?.code !== 'EPERM'; }
+    // kill(-pgid, 0) also succeeds for a ZOMBIE-only group (unreaped members,
+    // e.g. under a non-reaping PID 1): nothing is left to kill, so it is gone.
+    let live = null;
+    try { live = groupHasLive(pid); } catch { live = null; }
+    return live === false;
   };
   let group = true;
   try { kill(-pid, 'SIGTERM'); } catch {
@@ -142,6 +147,30 @@ export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = 
     done.then(() => { try { abortSignal.removeEventListener('abort', onAbort); } catch { /* best effort */ } });
   }
   return done;
+}
+
+/**
+ * Whether process group `pgid` has a member that is not a zombie: true/false
+ * on Linux (from /proc), null (unknown) elsewhere or when /proc is unreadable.
+ */
+export function groupHasLiveMember(pgid, { platform = process.platform, procRoot = '/proc' } = {}) {
+  if (platform !== 'linux') return null;
+  let entries;
+  try { entries = readdirSync(procRoot); } catch { return null; }
+  let sawMember = false;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try { stat = readFileSync(`${procRoot}/${name}/stat`, 'utf8'); } catch { continue; }
+    const close = stat.lastIndexOf(')');
+    if (close < 0) continue;
+    const f = stat.slice(close + 2).split(' ');
+    if (Number(f[2]) !== pgid) continue;
+    sawMember = true;
+    if (f[0] !== 'Z' && f[0] !== 'X') return true;
+  }
+  // No member listed at all: leave it to kill(-pgid, 0) (e.g. a hidden pid namespace).
+  return sawMember ? false : null;
 }
 
 export function parsePsTime(token) {

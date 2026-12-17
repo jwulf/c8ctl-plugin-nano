@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { killTree, killGraceFor, resolveKillGraceMs, DEFAULT_KILL_GRACE_MS, ABORT_KILL_GRACE_MAX_MS } from './work/liveness.mjs';
@@ -514,4 +514,36 @@ await killTree(child, { graceMs: 50, settleMs: 50, pollMs: 10, kill: () => {} })
 console.log('settled');`;
   const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10_000 });
   assert.match(r.stdout, /settled/);
+});
+
+test('selectStaleProcesses matches the PHYSICAL cwd of a symlinked runs root', async () => {
+  const { selectStaleProcesses } = await import('./work/job-sweep.mjs');
+  const realpath = (p) => (p === '/home/link/agent-runs' ? '/data/real/agent-runs' : p);
+  const stale = selectStaleProcesses([
+    { pid: 4242, ppid: 1, cwd: '/data/real/agent-runs/ns/run-gone/sub' },
+  ], { runsRoot: '/home/link/agent-runs', selfPid: 99, exists: () => false, realpath });
+  assert.deepEqual(stale.map((p) => [p.pid, p.reason]), [[4242, 'deleted-workspace']]);
+});
+
+test('groupHasLiveMember: zombie-only group is not live; unknown elsewhere', async () => {
+  const { groupHasLiveMember } = await import('./work/liveness.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'proc-'));
+  try {
+    const mk = (pid, state, pgrp) => { mkdirSync(join(root, String(pid))); writeFileSync(join(root, String(pid), 'stat'), `${pid} (a b) ${state} 1 ${pgrp} ${pgrp} 0`); };
+    mk(10, 'Z', 7); mk(11, 'Z', 7); mk(12, 'S', 9);
+    assert.equal(groupHasLiveMember(7, { platform: 'linux', procRoot: root }), false);
+    assert.equal(groupHasLiveMember(9, { platform: 'linux', procRoot: root }), true);
+    assert.equal(groupHasLiveMember(5, { platform: 'linux', procRoot: root }), null);
+    assert.equal(groupHasLiveMember(7, { platform: 'darwin', procRoot: root }), null);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('killTree settles a zombie-only group without waiting for the grace', async () => {
+  const sent = [];
+  const kill = (pid, sig) => { sent.push(sig); };
+  const child = { pid: 777, exitCode: null, signalCode: null, once() {}, kill() {} };
+  const t0 = Date.now();
+  await killTree(child, { graceMs: 5000, settleMs: 5000, pollMs: 10, kill, platform: 'linux', groupHasLive: () => false });
+  assert.ok(Date.now() - t0 < 1000);
+  assert.ok(!sent.includes('SIGKILL'));
 });

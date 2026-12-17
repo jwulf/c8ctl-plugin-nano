@@ -280,11 +280,14 @@ function pidAlive(pid, kill) {
  * owning worker is dead (or is this process, under a run id that is not active),
  * and processes whose cwd is a run workspace under `runsRoot` that no longer exists.
  */
-export function selectStaleProcesses(procs, { runsRoot, activeRunIds = new Set(), selfPid = process.pid, kill = (p, s) => process.kill(p, s), exists = existsSync } = {}) {
+export function selectStaleProcesses(procs, { runsRoot, activeRunIds = new Set(), selfPid = process.pid, kill = (p, s) => process.kill(p, s), exists = existsSync, realpath } = {}) {
   if (!Array.isArray(procs)) return [];
   const mine = descendantsOf(procs, selfPid);
   const ancestors = ancestorsOf(procs, selfPid);
-  const rootPrefix = runsRoot ? (runsRoot.endsWith(sep) ? runsRoot : runsRoot + sep) : null;
+  // Both the configured and the physical runs root: /proc and lsof report the
+  // PHYSICAL cwd, so a symlinked C8CTL_NANO_HOME must still match.
+  const rootPrefixes = (runsRoot ? workspaceRoots(runsRoot, realpath) : []).map((r) => (r.endsWith(sep) ? r : r + sep));
+  const prefixOf = (cwd) => (typeof cwd === 'string' ? rootPrefixes.find((r) => cwd.startsWith(r)) ?? null : null);
   const out = [];
   for (const p of procs) {
     if (p.pid === selfPid || p.pid <= 1 || ancestors.has(p.pid)) continue;
@@ -300,11 +303,12 @@ export function selectStaleProcesses(procs, { runsRoot, activeRunIds = new Set()
         // false) may be tag-like text inside another variable's value, so on
         // its own it never marks a process stale: it also needs a cwd inside
         // the run workspaces (independent membership evidence).
-        const corroborated = p.tagExact !== false || (rootPrefix && typeof p.cwd === 'string' && p.cwd.startsWith(rootPrefix));
+        const corroborated = p.tagExact !== false || prefixOf(p.cwd) !== null;
         if (ownerGone && corroborated) { out.push({ ...p, reason: 'stale-run' }); continue; }
       }
     }
-    if (rootPrefix && typeof p.cwd === 'string' && p.cwd.startsWith(rootPrefix) && !mine.has(p.pid)) {
+    const rootPrefix = prefixOf(p.cwd);
+    if (rootPrefix && !mine.has(p.pid)) {
       // agent-runs/<worker-ns>/run-*/… : stale when the run dir itself is gone.
       const rel = p.cwd.slice(rootPrefix.length).split(sep);
       const runIdx = rel.findIndex((seg) => seg.startsWith('run-'));

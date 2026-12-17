@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   createGitRunner, snapshotWorktree, fetchCheckpoint, pushCheckpoint, restoreCheckpoint,
-  checkpointRestoredNote, isScratchPath, checkpointContainedIn, isPriorFallbackBranch,
+  checkpointRestoredNote, restoreManifest, isScratchPath, checkpointContainedIn, isPriorFallbackBranch,
 } from './agent-checkpoint.mjs';
 
 const ENV = {
@@ -113,6 +113,8 @@ test('a checkpoint already contained in the remote branch is not restored', asyn
     assert.equal(r.alreadyDelivered, true);
     assert.equal(sh(b.dir, 'status', '--porcelain'), '');
     assert.match(checkpointRestoredNote(r), /ALREADY DELIVERED/);
+    assert.equal(r.deliveredIsHead, true);
+    assert.match(checkpointRestoredNote(r), /Continue from the current branch state/);
   } finally { f.cleanup(); }
 });
 
@@ -135,6 +137,11 @@ test('a checkpoint contained in an open PR head (deliveredShas) is not restored'
     const r = await restoreCheckpoint({ git: b.git, checkpoint: cp, deliveredShas: [prHead] });
     assert.equal(r.alreadyDelivered, true);
     assert.equal(r.deliveredIn, prHead);
+    assert.equal(r.deliveredIsHead, false);
+    const note = checkpointRestoredNote(r);
+    assert.ok(note.includes(prHead), 'note names the delivered SHA');
+    assert.match(note, /NOT checked out/);
+    assert.doesNotMatch(note, /Continue from the current branch state/);
   } finally { f.cleanup(); }
 });
 
@@ -201,4 +208,22 @@ test('isPriorFallbackBranch validates the prior fallback identity across run ids
   assert.equal(isPriorFallbackBranch({ checkpoint: { ...cp, runId: 'other' }, expectedBranch, expectedBranchEphemeral: true, expectedBaseRef: 'main' }), false);
   assert.equal(isPriorFallbackBranch({ checkpoint: { ...cp, baseRef: 'dev' }, expectedBranch, expectedBranchEphemeral: true, expectedBaseRef: 'main' }), false);
   assert.equal(isPriorFallbackBranch({ checkpoint: { ...cp, branch: 'feature/x' }, expectedBranch, expectedBranchEphemeral: true, expectedBaseRef: 'main' }), false);
+});
+
+test('manifest labels prior-run commits replayed into the worktree (not on the branch)', async () => {
+  const f = fixture();
+  try {
+    const a = f.clone('a');
+    const tip = sh(a.dir, 'rev-parse', 'HEAD');
+    sh(a.dir, 'checkout', '-qb', 'side');
+    writeFileSync(join(a.dir, 'r.txt'), 'x\n'); sh(a.dir, 'add', 'r.txt'); sh(a.dir, 'commit', '-qm', 'prior local work');
+    const parent = sh(a.dir, 'rev-parse', 'HEAD');
+    sh(a.dir, 'checkout', '-q', tip);
+    const m = await restoreManifest({ git: a.git, remoteTip: tip, checkpointParent: parent });
+    assert.equal(m.replayedCommits.length, 1);
+    assert.equal(m.replayedCommits[0].sha, parent);
+    assert.match(checkpointRestoredNote({ restored: true, manifest: m }), /REPLAYED[\s\S]*prior local work/);
+    const m2 = await restoreManifest({ git: a.git, remoteTip: tip, checkpointParent: tip });
+    assert.equal(m2.replayedCommits.length, 0);
+  } finally { f.cleanup(); }
 });

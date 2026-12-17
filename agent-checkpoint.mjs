@@ -835,11 +835,19 @@ export async function checkpointContainedIn({ git, checkpoint, candidate }) {
 // What a resumed agent is looking at after a restore (issue #623): commits that are
 // on the branch but not on the remote tip it was cloned from, uncommitted paths, and
 // every path that differs from that tip. `remoteTip` '' = nothing on the remote.
-export async function restoreManifest({ git, remoteTip = '', limit = 30 }) {
+// `checkpointParent` (the snapshot's parent commit) adds `replayedCommits`: commits the
+// prior run made that are NOT on the current branch (patch-mode restores after a fallback
+// re-cut or an advanced base) — their changes are in the worktree, not recovered as commits.
+export async function restoreManifest({ git, remoteTip = '', checkpointParent = '', limit = 30 }) {
   const lines = (r) => (ok(r) ? r.stdout.split('\n').map((l) => l.trimEnd()).filter(Boolean) : []);
+  const parseLog = (r) => lines(r).map((l) => { const [sha, ...rest] = l.split('\t'); return { sha, subject: rest.join('\t') }; });
   const hasHead = Boolean(out(await git(['rev-parse', '--verify', '-q', 'HEAD'])));
-  const unpushed = !hasHead ? [] : lines(await git(['log', '--format=%H%x09%s', `-n${limit + 1}`, remoteTip ? `${remoteTip}..HEAD` : 'HEAD']))
-    .map((l) => { const [sha, ...rest] = l.split('\t'); return { sha, subject: rest.join('\t') }; });
+  const unpushed = !hasHead ? [] : parseLog(await git(['log', '--format=%H%x09%s', `-n${limit + 1}`, remoteTip ? `${remoteTip}..HEAD` : 'HEAD']));
+  let replayed = [];
+  if (checkpointParent && out(await git(['rev-parse', '--verify', '-q', `${checkpointParent}^{commit}`]))) {
+    const excl = [hasHead ? '^HEAD' : null, remoteTip ? `^${remoteTip}` : null].filter(Boolean);
+    replayed = parseLog(await git(['log', '--format=%H%x09%s', `-n${limit + 1}`, checkpointParent, ...excl]));
+  }
   const uncommitted = lines(await git(['status', '--porcelain', '--untracked-files=all'])).map((l) => l.slice(3));
   let differs;
   if (remoteTip) {
@@ -849,7 +857,7 @@ export async function restoreManifest({ git, remoteTip = '', limit = 30 }) {
   } else {
     differs = [...new Set([...lines(await git(['ls-files'])), ...lines(await git(['ls-files', '--others', '--exclude-standard']))])];
   }
-  return { remoteTip, unpushedCommits: unpushed, uncommitted, differsFromRemote: differs, limit };
+  return { remoteTip, unpushedCommits: unpushed, replayedCommits: replayed, uncommitted, differsFromRemote: differs, limit };
 }
 
 // `remoteTip` is the fetched remote working-branch tip (the manifest baseline); the
@@ -857,7 +865,7 @@ export async function restoreManifest({ git, remoteTip = '', limit = 30 }) {
 export async function restoreCheckpoint({ git, checkpoint, expectedBranch = null, expectedBranchEphemeral = false, expectedBaseRef = '', deliveredShas = [], remoteTip = '' }) {
   const r0 = await restoreCheckpointInner({ git, checkpoint, expectedBranch, expectedBranchEphemeral, expectedBaseRef, deliveredShas });
   if (r0?.restored) {
-    try { r0.manifest = await restoreManifest({ git, remoteTip: remoteTip || r0.priorHead || '' }); } catch { /* best effort */ }
+    try { r0.manifest = await restoreManifest({ git, remoteTip: remoteTip || r0.priorHead || '', checkpointParent: checkpoint?.parent || '' }); } catch { /* best effort */ }
   }
   return r0;
 }
@@ -874,7 +882,7 @@ async function restoreCheckpointInner({ git, checkpoint, expectedBranch, expecte
   // point the agent at stale, already-delivered work.
   for (const candidate of [head, ...deliveredShas].filter(Boolean)) {
     if (await checkpointContainedIn({ git, checkpoint, candidate })) {
-      return { restored: false, reason: `already delivered (contained in ${String(candidate).slice(0, 12)})`, alreadyDelivered: true, deliveredIn: candidate };
+      return { restored: false, reason: `already delivered (contained in ${String(candidate).slice(0, 12)})`, alreadyDelivered: true, deliveredIn: candidate, deliveredIsHead: candidate === head };
     }
   }
 
@@ -1429,6 +1437,10 @@ function manifestLines(m) {
     ...cap(m.unpushedCommits || [], (c) => `  ${String(c.sha).slice(0, 12)} ${c.subject}`),
     '- Uncommitted working-tree changes:',
     ...cap(m.uncommitted || [], (p) => `  ${p}`),
+    ...((m.replayedCommits || []).length ? [
+      '- Prior-run commits NOT on this branch (their changes were REPLAYED into the working tree above as uncommitted edits, not recovered as commits):',
+      ...cap(m.replayedCommits, (c) => `  ${String(c.sha).slice(0, 12)} ${c.subject}`),
+    ] : []),
     '- Files that differ from the remote branch tip:',
     ...cap(m.differsFromRemote || [], (p) => `  ${p}`),
     'The committed-but-unpushed commits may exist ONLY here: keep them (push them) unless they are wrong.',
@@ -1437,13 +1449,23 @@ function manifestLines(m) {
 
 export function checkpointRestoredNote(info) {
   if (info?.alreadyDelivered) {
-    return [
+    const at = info.deliveredIn ? String(info.deliveredIn) : '';
+    const base = [
       '',
       '---',
       'A WIP checkpoint from a previous attempt was found, but its work is ALREADY DELIVERED',
-      '(already on the remote branch or an open PR head), so it was NOT restored. Continue from the',
-      'current branch state; do not redo or re-restore that work.',
-    ].join('\n');
+      `(already on the remote branch or an open PR head${at ? `, commit ${at}` : ''}), so it was NOT restored.`,
+    ];
+    if (info.deliveredIsHead === false && at) {
+      base.push(
+        `That commit is NOT checked out in this workspace: the current branch does not contain the delivered work.`,
+        `Continue from commit ${at} (e.g. \`git fetch origin ${at}\` then reset or rebase onto it) before editing or`,
+        'testing; do not redo that work on top of the pre-work code.',
+      );
+    } else {
+      base.push('Continue from the current branch state; do not redo or re-restore that work.');
+    }
+    return base.join('\n');
   }
   if (!info?.restored) return '';
   const lines = [

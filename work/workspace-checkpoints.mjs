@@ -3,7 +3,7 @@
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpointer, createGitRunner, createWorkspaceCheckpoint, credentialsFromUrl, deleteCheckpointRef, fetchCheckpoint, makeOrphanProbe, normalizeSecretValues, observeRemoteRefSha, predecessorCheckpointRef, pushNamedRef, recoveredCheckpointRef, restoreCheckpoint, resumeRefIsExplicit, shouldSweep, sweepStaleAgentWorkBranches, sweepStaleCheckpoints } from '../agent-checkpoint.mjs';
+import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpointer, createGitRunner, createWorkspaceCheckpoint, credentialsFromUrl, deleteCheckpointRef, fetchCheckpoint, isPriorFallbackBranch, makeOrphanProbe, normalizeSecretValues, observeRemoteRefSha, predecessorCheckpointRef, pushNamedRef, recoveredCheckpointRef, restoreCheckpoint, resumeRefIsExplicit, shouldSweep, sweepStaleAgentWorkBranches, sweepStaleCheckpoints } from '../agent-checkpoint.mjs';
 import { ghHasOpenPr } from './agent-pr.mjs';
 import { oneLineLog, redactToken, writeAskpass } from './git-exec.mjs';
 
@@ -205,9 +205,41 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
         }
       }
     }
+    let delivered = null;
     if (prior) {
-      const r = await restoreCp({ git: startupGit, checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '' });
-      if (r?.restored) {
+      // #623: also treat the remote working branch tip (the head of any open PR
+      // from it) as a delivery target; a single-branch clone may not have it.
+      const deliveredShas = [];
+      let remoteTip = '';
+      const fetchTip = async (branchName, i) => {
+        const tmpRef = `refs/nano/tmp/delivered-${String(job?.elementInstanceKey ?? 'x')}-${i}`;
+        let s = '';
+        try {
+          const f = await startupGit(['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${branchName}:${tmpRef}`]);
+          if (f?.status === 0) s = String((await startupGit(['rev-parse', '--verify', '-q', tmpRef]))?.stdout || '').trim();
+        } catch { /* best effort */ }
+        try { await startupGit(['update-ref', '-d', tmpRef]); } catch { /* best effort */ }
+        return s;
+      };
+      if (provisioned.workingBranch) {
+        remoteTip = await fetchTip(provisioned.workingBranch, 0);
+        if (remoteTip) deliveredShas.push(remoteTip);
+      }
+      // A fallback-branch retry re-cuts its branch under a new run id, so the PRIOR
+      // run's pushed branch (validated fallback/run/base identity) is a delivery target too.
+      if (isPriorFallbackBranch({ checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '' })) {
+        const s = await fetchTip(prior.branch, 1);
+        if (s) deliveredShas.push(s);
+        // The re-cut working branch usually has no remote ref yet: use the prior
+        // branch's pushed tip as the manifest baseline so already-pushed commits are
+        // not reported as replayed work / remote differences.
+        remoteTip = manifestBaselineTip(remoteTip, s);
+      }
+      const r = await restoreCp({ git: startupGit, checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '', deliveredShas, remoteTip });
+      if (r?.alreadyDelivered) {
+        delivered = r;
+        logger.info?.(`${prefix} (${corr}): WIP checkpoint ${ref}@${prior.sha.slice(0, 12)} is already delivered (${r.reason}); not restoring it.`);
+      } else if (r?.restored) {
         restored = r;
         logger.info?.(`${prefix} (${corr}): restored WIP checkpoint ${ref}@${prior.sha.slice(0, 12)} (${r.mode}${r.commitsRecovered ? ', local commits recovered' : ''}) as uncommitted changes.`);
       } else {
@@ -228,7 +260,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     // The ref held a prior checkpoint we could NOT lay into the workspace (restore
     // skipped): its content lives ONLY on the ref, so discarding it on ack would be
     // the same data loss as discarding uncommitted content. Keep the ref in that case.
-    const priorNotRestored = Boolean(prior) && !restored;
+    const priorNotRestored = Boolean(prior) && !restored && !delivered;
 
     // Orphan GC for this remote, throttled per worker process, in the background.
     let gc = Promise.resolve();
@@ -485,6 +517,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
       mode: cfg.mode,
       checkpointer,
       restored,
+      delivered,
       priorNotRestored,
       flushTimeoutMs: cfg.flushTimeoutMs,
       // #296 (review): the git SIGKILL grace window, surfaced so the force-stop path
@@ -740,4 +773,10 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     log.warn(`WIP checkpoint setup failed — ${oneLineLog(err?.message || err)}; continuing without checkpoints.`);
     return null;
   }
+}
+
+/** #623: the restore manifest baseline — the working branch's remote tip, else the
+ * prior fallback branch's pushed tip (a re-cut fallback branch has no remote ref). */
+export function manifestBaselineTip(workingTip, priorBranchTip) {
+  return workingTip || priorBranchTip || '';
 }

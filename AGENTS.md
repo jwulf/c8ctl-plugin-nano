@@ -590,6 +590,15 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   leased delete; archives are purged past `NANO_AGENT_WORK_ARCHIVE_TTL_MS` (90d). `agentCheckpoint` is written via
   `camunda.createElementInstanceVariables` (`local:true`), best-effort, warning once.
   Tests: `agent-checkpoint.test.mjs` (real temp repos + bare remote).
+- **Checkpoint resume hygiene (issue #623, `agent-checkpoint.mjs`).** Snapshots also leave out NEW
+  paths under `.scratch/` (`SCRATCH_PATTERNS`, excluded `scratch`) and changed paths the repo marks
+  `linguist-generated` in `.gitattributes` (`generatedPaths`, excluded `generated`); `.gitignore`d
+  paths were already skipped by `add -A`. `restoreCheckpoint` skips a snapshot whose changes are already
+  in the fresh HEAD or in `deliveredShas` (setup fetches the remote working branch tip = an open PR's
+  head) via `checkpointContainedIn` → `alreadyDelivered` (ref not retained; the note says "already
+  delivered"). A real restore returns `manifest` (`restoreManifest`: unpushed commits, uncommitted paths,
+  paths differing from the remote tip), printed by `checkpointRestoredNote` with a debug/partial-edit
+  warning. Tests: `checkpoint-resume-hygiene.test.mjs`.
 - **SLA-cancel-safe checkpoints (issue #295, `agent-checkpoint.mjs`).** The #264 GC
   treated an element-terminal WIP ref as an orphan, but an SLA **boundary timer**
   cancels the *element* (→ TERMINATED) while its *process* keeps waiting for a human

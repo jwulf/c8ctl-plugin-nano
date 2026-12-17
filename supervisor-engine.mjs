@@ -245,7 +245,9 @@ export function createRawEngineClient(opts = {}) {
    * long-poll) also aborts the in-flight fetch, so a losing `raceAll` fiber stops
    * its poll immediately instead of leaking it until the budget timer fires.
    */
-  async function call(url, init, abortAfterMs, extSignal) {
+  // `consume(res)`, when given, reads the body INSIDE the abort budget: a response
+  // whose body stalls after the headers must still be aborted (issue #551).
+  async function call(url, init, abortAfterMs, extSignal, consume) {
     const controller = new AbortController();
     const timer = abortAfterMs > 0 ? setTimeout(() => controller.abort(), abortAfterMs) : null;
     const onExtAbort = () => controller.abort();
@@ -255,7 +257,8 @@ export function createRawEngineClient(opts = {}) {
     }
     try {
       const headers = await resolveHeaders();
-      return await fetchImpl(url, { ...init, headers, signal: controller.signal });
+      const res = await fetchImpl(url, { ...init, headers, signal: controller.signal });
+      return consume ? await consume(res) : res;
     } finally {
       if (timer) clearTimeout(timer);
       if (extSignal) extSignal.removeEventListener("abort", onExtAbort);
@@ -329,12 +332,13 @@ export function createRawEngineClient(opts = {}) {
           }
         }
         const body = JSON.stringify(input);
-        const res = await call(`${base}/jobs/activation`, { method: "POST", body }, abortAfterMs, signal);
-        if (!res || !res.ok) {
-          const status = res ? res.status : "?";
-          throw new Error(`activate ${req.type}: HTTP ${status} from ${base}/jobs/activation${res ? await readErrorBody(res) : ""}`);
-        }
-        const json = await res.json();
+        const json = await call(`${base}/jobs/activation`, { method: "POST", body }, abortAfterMs, signal, async (res) => {
+          if (!res || !res.ok) {
+            const status = res ? res.status : "?";
+            throw new Error(`activate ${req.type}: HTTP ${status} from ${base}/jobs/activation${res ? await readErrorBody(res) : ""}`);
+          }
+          return res.json();
+        });
         const jobs = Array.isArray(json?.jobs) ? json.jobs : Array.isArray(json) ? json : [];
         return jobs.map(mapJob);
       },

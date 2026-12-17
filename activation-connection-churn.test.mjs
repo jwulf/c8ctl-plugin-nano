@@ -189,3 +189,65 @@ test("activation pool: a detached batch is stashed for the next poll, and droppe
   release([]);
   assert.deepEqual(await next, []);
 });
+
+test("activation pool: an already-aborted caller is rejected and leaves the stash for a live poll", async () => {
+  let release;
+  const pool = createActivationPool({ issue: () => new Promise((r) => (release = r)) });
+  const ac = new AbortController();
+  const p = pool.activate({ type: "t", lockMs: 10_000 }, ac.signal);
+  ac.abort();
+  await assert.rejects(p);
+  release([{ jobKey: "1" }]);
+  await new Promise((r) => setImmediate(r));
+  await assert.rejects(pool.activate({ type: "t", lockMs: 10_000 }, AbortSignal.abort()), { name: "AbortError" });
+  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000 }), [{ jobKey: "1" }]);
+});
+
+test("activation pool: race losers that took a stashed batch give it back when interrupted", async () => {
+  const releases = {};
+  const pool = createActivationPool({ issue: (req) => new Promise((r) => (releases[req.type] = r)) });
+  for (const type of ["a", "b"]) {
+    const ac = new AbortController();
+    const p = pool.activate({ type, lockMs: 10_000 }, ac.signal);
+    ac.abort();
+    await assert.rejects(p);
+    releases[type]([{ jobKey: type }]);
+  }
+  await new Promise((r) => setImmediate(r));
+  // One round: both types resolve from the stash; the race keeps "a" and interrupts "b".
+  const acA = new AbortController();
+  const acB = new AbortController();
+  const [a, b] = await Promise.all([pool.activate({ type: "a", lockMs: 10_000 }, acA.signal), pool.activate({ type: "b", lockMs: 10_000 }, acB.signal)]);
+  assert.deepEqual(a, [{ jobKey: "a" }]);
+  assert.deepEqual(b, [{ jobKey: "b" }]);
+  acB.abort();
+  assert.equal(pool.stats().restored, 1);
+  assert.deepEqual(await pool.activate({ type: "b", lockMs: 10_000 }), [{ jobKey: "b" }]);
+});
+
+test("activation pool: an expired batch is evicted even if its type is never polled again", async () => {
+  let t = 0;
+  let release;
+  const pool = createActivationPool({ now: () => t, issue: () => new Promise((r) => (release = r)) });
+  const ac = new AbortController();
+  const p = pool.activate({ type: "gone", lockMs: 20 }, ac.signal);
+  ac.abort();
+  await assert.rejects(p);
+  release([{ jobKey: "1" }]);
+  await new Promise((r) => setImmediate(r));
+  t = 50;
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(pool.stats().droppedStale, 1);
+});
+
+test("raw activation: a response body that stalls after the headers is aborted by the budget", async () => {
+  const { createRawEngineClient: createSupervisorEngineClient } = await import("./supervisor-engine.mjs");
+  const fetchImpl = async (_url, init) => ({
+    ok: true,
+    status: 200,
+    json: () =>
+      new Promise((_r, reject) => init.signal.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })))),
+  });
+  const engine = createSupervisorEngineClient({ baseUrl: "http://x/v2", fetchImpl, requestTimeoutSlackMs: 10, reuseActivations: false });
+  await assert.rejects(engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 10, lockMs: 1000 }), /abort/i);
+});

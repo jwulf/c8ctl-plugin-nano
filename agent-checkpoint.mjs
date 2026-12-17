@@ -671,7 +671,13 @@ export async function snapshotWorktree({ git, baseSha = '', baseRefName = '', ru
     // New (untracked-at-base) paths, for the scratch rule.
     const added = await git(['diff', '--cached', '--name-only', '--no-renames', '-z', '--diff-filter=A', baseRef], { env });
     const addedSet = new Set(ok(added) ? added.stdout.split('\0').filter(Boolean) : []);
-    const generated = await generatedPaths(git, changedPaths, env);
+    // Deleted tracked paths (D) never reach the blob/secret scan (nothing to read),
+    // but a deleted GENERATED file must be reverted too, or resume deletes it again.
+    const deleted = await git(['diff', '--cached', '--name-only', '--no-renames', '-z', '--diff-filter=D', baseRef], { env });
+    if (!ok(deleted)) return { skipped: `diff failed: ${errText(deleted)}` };
+    const deletedPaths = deleted.stdout.split('\0').filter(Boolean);
+    const generated = await generatedPaths(git, [...changedPaths, ...deletedPaths], env);
+    for (const path of deletedPaths) if (generated.has(path)) excluded.push({ path, why: 'generated' });
     for (const path of changedPaths) {
       let why = isDeniedPath(path) ? 'denied' : null;
       if (!why && addedSet.has(path) && isScratchPath(path)) why = 'scratch';
@@ -790,13 +796,29 @@ export async function fetchCheckpoint({ git, ref, remote = 'origin' }) {
 // `expectedBranchEphemeral` marks the run's working branch as a per-run fallback
 // branch (`nano/agent-work/…-<runId>`), whose name necessarily differs from the
 // snapshot's every activation — a benign rename that must still recover WIP.
+// Is the snapshot's branch a PRIOR run's per-run fallback branch for the same base
+// as this run's (validated fallback/run/base identity)? Then that branch, which a
+// retry re-cuts under a new name, is also a delivery target / recovery source.
+export function isPriorFallbackBranch({ checkpoint, expectedBranch, expectedBranchEphemeral = false, expectedBaseRef = '' }) {
+  const { branch = '', runId = '', baseRef = '' } = checkpoint || {};
+  if (expectedBranchEphemeral !== true || !branch || branch === expectedBranch) return false;
+  const snapParts = fallbackBranchParts(branch);
+  const expParts = fallbackBranchParts(expectedBranch);
+  return snapParts !== null && expParts !== null
+    && snapParts.base === expParts.base
+    && baseRef === expectedBaseRef
+    && snapParts.token === sanitizeBranchSegment(runId);
+}
+
 // Is the snapshot's work already in `candidate` (issue #623)? True when every path
 // the snapshot changed (vs its recorded base, else its parent, else the empty tree)
 // has the snapshot's content in `candidate`. A tree with no changes is trivially in.
 export async function checkpointContainedIn({ git, checkpoint, candidate }) {
   const { sha, parent, base } = checkpoint || {};
   if (!sha || !candidate) return false;
-  let from = base || parent;
+  // No recorded base (a run cloned from an empty remote): the parent may carry the
+  // run's own unpushed local commits, so diff against the empty tree, not the parent.
+  let from = base;
   if (!from) {
     const mk = await git(['mktree'], { input: '' });
     if (!ok(mk)) return false;
@@ -830,10 +852,12 @@ export async function restoreManifest({ git, remoteTip = '', limit = 30 }) {
   return { remoteTip, unpushedCommits: unpushed, uncommitted, differsFromRemote: differs, limit };
 }
 
-export async function restoreCheckpoint({ git, checkpoint, expectedBranch = null, expectedBranchEphemeral = false, expectedBaseRef = '', deliveredShas = [] }) {
+// `remoteTip` is the fetched remote working-branch tip (the manifest baseline); the
+// clone's HEAD before the restore is only a fallback when it is unknown.
+export async function restoreCheckpoint({ git, checkpoint, expectedBranch = null, expectedBranchEphemeral = false, expectedBaseRef = '', deliveredShas = [], remoteTip = '' }) {
   const r0 = await restoreCheckpointInner({ git, checkpoint, expectedBranch, expectedBranchEphemeral, expectedBaseRef, deliveredShas });
   if (r0?.restored) {
-    try { r0.manifest = await restoreManifest({ git, remoteTip: r0.priorHead || '' }); } catch { /* best effort */ }
+    try { r0.manifest = await restoreManifest({ git, remoteTip: remoteTip || r0.priorHead || '' }); } catch { /* best effort */ }
   }
   return r0;
 }
@@ -887,11 +911,7 @@ async function restoreCheckpointInner({ git, checkpoint, expectedBranch, expecte
   // refused rather than restored across a base boundary.
   const snapParts = fallbackBranchParts(branch);
   const expParts = fallbackBranchParts(expectedBranch);
-  const fallbackRename = branchMismatch && expectedBranchEphemeral === true
-    && snapParts !== null && expParts !== null
-    && snapParts.base === expParts.base
-    && snapshotBaseRef === expectedBaseRef
-    && snapParts.token === sanitizeBranchSegment(snapshotRunId);
+  const fallbackRename = branchMismatch && isPriorFallbackBranch({ checkpoint, expectedBranch, expectedBranchEphemeral, expectedBaseRef });
   const branchGuardRefused = branchMismatch && !fallbackRename;
 
   // A PARENTLESS snapshot was taken on an UNBORN HEAD (pre-first-commit WIP). It can

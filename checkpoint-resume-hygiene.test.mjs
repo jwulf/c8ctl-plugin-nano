@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   createGitRunner, snapshotWorktree, fetchCheckpoint, pushCheckpoint, restoreCheckpoint,
-  checkpointRestoredNote, isScratchPath,
+  checkpointRestoredNote, isScratchPath, checkpointContainedIn, isPriorFallbackBranch,
 } from './agent-checkpoint.mjs';
 
 const ENV = {
@@ -136,4 +136,69 @@ test('a checkpoint contained in an open PR head (deliveredShas) is not restored'
     assert.equal(r.alreadyDelivered, true);
     assert.equal(r.deliveredIn, prHead);
   } finally { f.cleanup(); }
+});
+
+test('snapshot reverts deletions of tracked generated files', async () => {
+  const f = fixture();
+  try {
+    const { dir, git } = f.clone('w');
+    const base = sh(dir, 'rev-parse', 'HEAD');
+    rmSync(join(dir, 'gen', 'out.js'));
+    writeFileSync(join(dir, 'a.txt'), 'two\n');
+    const snap = await snapshotWorktree({ git, baseSha: base });
+    assert.equal(sh(dir, 'show', `${snap.sha}:gen/out.js`), 'v1');
+    assert.deepEqual(snap.excluded, [{ path: 'gen/out.js', why: 'generated' }]);
+  } finally { f.cleanup(); }
+});
+
+test('an empty-base checkpoint compares local commits against the empty tree', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ckpt623e-'));
+  try {
+    const dir = join(root, 'w');
+    sh(root, 'init', '-q', '-b', 'main', dir);
+    const git = createGitRunner({ cwd: dir, env: ENV });
+    writeFileSync(join(dir, 'x.txt'), 'local\n');
+    sh(dir, 'add', '-A'); sh(dir, 'commit', '-q', '-m', 'first local');
+    const snap = await snapshotWorktree({ git, baseSha: '' });
+    assert.ok(snap.sha);
+    const parent = sh(dir, 'rev-parse', `${snap.sha}^1`);
+    // A later, unrelated non-empty head does not contain the committed-only work.
+    sh(dir, 'checkout', '-q', '--orphan', 'other'); sh(dir, 'rm', '-rqf', '.');
+    writeFileSync(join(dir, 'y.txt'), 'y\n'); sh(dir, 'add', '-A'); sh(dir, 'commit', '-q', '-m', 'other');
+    const other = sh(dir, 'rev-parse', 'HEAD');
+    assert.equal(await checkpointContainedIn({ git, checkpoint: { sha: snap.sha, parent, base: '' }, candidate: other }), false);
+    assert.equal(await checkpointContainedIn({ git, checkpoint: { sha: snap.sha, parent, base: '' }, candidate: parent }), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('manifest baseline is the explicit remote working-branch tip, not the clone HEAD', async () => {
+  const f = fixture();
+  try {
+    const a = f.clone('a');
+    const base = sh(a.dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(a.dir, 'b.txt'), 'pushed\n');
+    sh(a.dir, 'add', 'b.txt'); sh(a.dir, 'commit', '-q', '-m', 'pushed commit');
+    sh(a.dir, 'push', '-q', 'origin', 'HEAD:refs/heads/feat/x');
+    const tip = sh(a.dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(a.dir, 'a.txt'), 'wip\n');
+    const snap = await snapshotWorktree({ git: a.git, baseSha: base });
+    await pushCheckpoint({ git: a.git, ref: 'refs/nano/wip/9', sha: snap.sha });
+    const b = f.clone('b'); // cloned at main, not feat/x
+    sh(b.dir, 'fetch', '-q', 'origin', 'feat/x');
+    const cp = await fetchCheckpoint({ git: b.git, ref: 'refs/nano/wip/9' });
+    const r = await restoreCheckpoint({ git: b.git, checkpoint: cp, remoteTip: tip });
+    assert.equal(r.restored, true);
+    assert.deepEqual(r.manifest.unpushedCommits, []);
+    assert.deepEqual(r.manifest.differsFromRemote, ['a.txt']);
+  } finally { f.cleanup(); }
+});
+
+test('isPriorFallbackBranch validates the prior fallback identity across run ids', () => {
+  const cp = { branch: 'nano/agent-work/main-run-1', runId: 'run-1', baseRef: 'main' };
+  const expectedBranch = 'nano/agent-work/main-run-2';
+  assert.equal(isPriorFallbackBranch({ checkpoint: cp, expectedBranch, expectedBranchEphemeral: true, expectedBaseRef: 'main' }), true);
+  assert.equal(isPriorFallbackBranch({ checkpoint: cp, expectedBranch, expectedBranchEphemeral: false, expectedBaseRef: 'main' }), false);
+  assert.equal(isPriorFallbackBranch({ checkpoint: { ...cp, runId: 'other' }, expectedBranch, expectedBranchEphemeral: true, expectedBaseRef: 'main' }), false);
+  assert.equal(isPriorFallbackBranch({ checkpoint: { ...cp, baseRef: 'dev' }, expectedBranch, expectedBranchEphemeral: true, expectedBaseRef: 'main' }), false);
+  assert.equal(isPriorFallbackBranch({ checkpoint: { ...cp, branch: 'feature/x' }, expectedBranch, expectedBranchEphemeral: true, expectedBaseRef: 'main' }), false);
 });

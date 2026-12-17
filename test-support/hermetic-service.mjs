@@ -107,7 +107,10 @@ export function scanDaemons({ ps = runPs } = {}) {
     pids.push(m[1]);
   }
   if (!pids.length) return [];
-  const e = ps(['-eww', '-o', 'pid=,stat=,command=', '-p', pids.join(',')]);
+  // `-e` on Linux procps selects ALL processes and shows no environment; the
+  // BSD-style `e` (Linux) / `-E` (macOS) prints environments for just `-p`.
+  const envFlag = platform() === 'darwin' ? '-Eww' : 'eww';
+  const e = ps([envFlag, '-o', 'pid=,stat=,command=', '-p', pids.join(',')]);
   if (!e.stdout) return [];
   const out = [];
   for (const line of e.stdout.split('\n')) {

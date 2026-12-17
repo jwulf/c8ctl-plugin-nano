@@ -80,15 +80,26 @@ test('a zombie (exited, unreaped) pid is not alive', () => {
   assert.equal(pidAlive(process.pid, { stateOf: () => null }), true);
 });
 
+test('the env read uses a per-pid environment flag, not -e (all processes)', () => {
+  const calls = [];
+  const ps = (args) => { calls.push(args); return args[0] === '-axww' ? { status: 0, stdout: '  9 S node supervisor __daemon\n' } : { status: 0, stdout: '' }; };
+  scanDaemons({ ps });
+  if (platform() === 'win32') return;
+  assert.equal(calls[1][0], platform() === 'darwin' ? '-Eww' : 'eww');
+});
+
 test('unrelated processes with huge environments do not hide a daemon', { skip }, async (t) => {
   const big = 'x'.repeat(100_000);
   const kids = [];
+  t.after(async () => { for (const k of kids) { try { k.c.kill('SIGKILL'); } catch { /* ignore */ } await k.closed; } });
   for (let i = 0; i < 12; i++) {
     const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { env: { ...process.env, NANO_BIG: big }, stdio: 'ignore' });
     const closed = new Promise((r) => c.once('close', r));
-    kids.push({ c, closed });
+    const spawned = new Promise((res, rej) => { c.once('spawn', res); c.once('error', rej); });
+    c.on('error', () => { /* surfaced via spawned */ });
+    kids.push({ c, closed: Promise.race([closed, spawned.then(() => closed, () => undefined)]) });
+    await spawned;
   }
-  t.after(async () => { for (const k of kids) { try { k.c.kill('SIGKILL'); } catch { /* ignore */ } await k.closed; } });
   const d = await fakeDaemon(t, { lifeMs: 60_000 });
   assert.ok(listOrphanTempDaemons().some((x) => x.pid === d.pid));
 });

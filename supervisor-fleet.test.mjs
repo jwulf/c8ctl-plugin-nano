@@ -2,6 +2,7 @@
 // SIGTERM (host shutdown) keeps the desired-fleet record (fleet.json) and the
 // next plain daemon start restores it; an explicit `stop` erases it.
 import { daemonPidsForHome, pidAlive } from './test-support/hermetic-service.mjs';
+import { pidStartToken, compareStartTokens } from './lib/process-identity.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
@@ -47,19 +48,28 @@ function setup(t) {
   t.after(async () => {
     const mod = await import(pluginUrl);
     const before = mod.runningSupervisor();
+    // Record start tokens at discovery so a reused PID is never signalled.
+    const tokens = new Map();
+    const note = (p) => { p = Number(p); if (p && !tokens.has(p)) tokens.set(p, pidStartToken(p)); };
+    note(before?.pid);
+    for (const p of daemonPidsForHome(HOME)) note(p);
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
     const st = mod.runningSupervisor();
     const survivors = [];
-    if (st) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
+    note(st?.pid);
+    const same = (pid) => compareStartTokens(tokens.get(pid), pidStartToken(pid)) === 'same';
+    if (st && same(Number(st.pid))) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
     // #465: `stop` returns before the daemon exits; wait for every daemon this
     // test started to be gone before deleting its home.
     // A daemon that has not written supervisor.json yet is invisible to
     // runningSupervisor(); find it by its C8CTL_NANO_HOME as well.
     const pids = new Set([before?.pid, st?.pid].filter(Boolean).map(Number));
-    for (const p of daemonPidsForHome(HOME)) pids.add(Number(p));
+    for (const p of daemonPidsForHome(HOME)) { note(p); pids.add(Number(p)); }
     for (const pid of pids) {
-      const alive = () => pidAlive(pid);
+      // A changed token means the daemon exited and the PID was reused.
+      const alive = () => pidAlive(pid) && compareStartTokens(tokens.get(pid), pidStartToken(pid)) !== 'different';
       for (let i = 0; i < 200 && alive(); i++) await sleep(50);
+      if (alive() && !same(pid)) { survivors.push(pid); continue; } // identity unknown: never signal
       if (alive()) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
       // A signal is not an exit: wait again, and keep HOME for diagnosis if it survives.
       for (let i = 0; i < 100 && alive(); i++) await sleep(50);

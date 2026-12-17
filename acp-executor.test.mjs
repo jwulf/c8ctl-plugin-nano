@@ -1190,8 +1190,8 @@ test('canonical transcript publishing leaves the captured result stdout (human t
 });
 
 // ---------------------------------------------------------------------------
-// #137: the transcript FLOOR. Some ACP agents (e.g. copilot 1.0.82 on omarchy/
-// macbook) complete a turn without ever emitting a mappable `session/update`, so
+// #137: the transcript FLOOR. Some ACP agents (e.g. copilot 1.0.82 on two
+// worker hosts) complete a turn without ever emitting a mappable `session/update`, so
 // the canonical bridge never fires and the cockpit drill-in would show an empty
 // session (only the lifecycle open marker from #136). When a resolved turn
 // published zero canonical chunks, the executor synthesises ONE structured floor

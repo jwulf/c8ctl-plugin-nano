@@ -974,14 +974,14 @@ test('summarizeSupervisorWorker surfaces engine + agentic status from the marker
     pid: process.pid,
     busy: false,
     jobs: [],
-    engine: 'http://merlin.local:8080',
-    agentic: { status: 'connected', mode: 'local', url: 'ws://merlin.local:3000/agentic', discovered: { project: 'Workforce', port: 3000, host: 'merlin.local' } },
+    engine: 'http://engine.local:8080',
+    agentic: { status: 'connected', mode: 'local', url: 'ws://engine.local:3000/agentic', discovered: { project: 'Workforce', port: 3000, host: 'engine.local' } },
   }));
   const row = summarizeSupervisorWorker({ id: 'reviewer', profile: 'reviewer', pid: process.pid });
-  assert.equal(row.engine, 'http://merlin.local:8080');
+  assert.equal(row.engine, 'http://engine.local:8080');
   assert.equal(row.agentic.status, 'connected');
   assert.equal(row.agentic.mode, 'local');
-  assert.equal(row.agentic.discovered.host, 'merlin.local');
+  assert.equal(row.agentic.discovered.host, 'engine.local');
 
   // A stale-pid marker is ignored for engine/agentic too (not just jobs).
   writeFileSync(file, JSON.stringify({ pid: 999999999, engine: 'http://stale:8080', agentic: { status: 'connected' } }));
@@ -997,7 +997,7 @@ test('summarizeSupervisorWorker leaves engine/agentic null for a down worker', (
 });
 
 test('supervisorEngineCell shows the engine authority (host:port), — when down, ? when not reporting', () => {
-  assert.equal(supervisorEngineCell({ state: 'running', activity: { state: 'idle', jobs: [] }, engine: 'http://merlin.local:8080' }), 'merlin.local:8080');
+  assert.equal(supervisorEngineCell({ state: 'running', activity: { state: 'idle', jobs: [] }, engine: 'http://engine.local:8080' }), 'engine.local:8080');
   assert.equal(supervisorEngineCell({ state: 'down', activity: null, engine: null }), '-');
   assert.equal(supervisorEngineCell({ state: 'running', activity: null, engine: null }), '?');
   // A reporting worker on an older build (marker without engine) → ?
@@ -1025,13 +1025,13 @@ test('formatSupervisorStatus renders ENGINE and AGENTIC columns with values', ()
     id: 'rev', profile: 'rev', pid: process.pid, state: 'running', restarts: 0,
     uptimeMs: 1000, lastExit: null, args: [],
     activity: { state: 'idle', jobs: [] },
-    engine: 'http://merlin.local:8080',
+    engine: 'http://engine.local:8080',
     agentic: { status: 'connected', mode: 'local' },
   };
   const text = formatSupervisorStatus({ daemon: { pid: process.pid }, workers: [worker] });
   assert.match(text, /ENGINE/);
   assert.match(text, /AGENTIC/);
-  assert.match(text, /merlin\.local:8080/);
+  assert.match(text, /engine\.local:8080/);
   assert.match(text, /connected/);
 });
 
@@ -1652,8 +1652,8 @@ test('countSupervisorInFlight excludes settlement-pending ghosts', () => {
 });
 
 test('supervisorStatusSignature changes when the polled engine changes', () => {
-  const a = pub({ engine: 'http://merlin.local:8080' });
-  const b = pub({ engine: 'http://omarchy.local:8080' });
+  const a = pub({ engine: 'http://engine.local:8080' });
+  const b = pub({ engine: 'http://worker-a.local:8080' });
   assert.notEqual(supervisorStatusSignature([a]), supervisorStatusSignature([b]));
 });
 

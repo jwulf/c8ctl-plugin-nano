@@ -263,7 +263,7 @@ test('buildProvenanceContent packs identity + diagnostics into a marked OBJECT c
     profile: { name: 'copilot' },
     runtimeVersion: '0.1.7',
     agentCliVersion: '1.2.3',
-    host: 'merlin',
+    host: 'engine-host',
     pid: 4242,
   });
   assert.equal(c.contentType, 'OBJECT');
@@ -272,7 +272,7 @@ test('buildProvenanceContent packs identity + diagnostics into a marked OBJECT c
     agentName: 'copilot',
     runtimeVersion: '0.1.7',
     agentCliVersion: '1.2.3',
-    host: 'merlin',
+    host: 'engine-host',
     pid: 4242,
   });
 });
@@ -282,14 +282,14 @@ test('buildProvenanceContent omits blank fields and returns null when no identit
   const c = buildProvenanceContent({ profile: { name: 'copilot' }, runtimeVersion: '', agentCliVersion: '' });
   assert.deepEqual(Object.keys(c.object).sort(), ['agentName', 'kind']);
   // host/pid alone (no agent/runtime/cli identity) is diagnostics-only → no block.
-  assert.equal(buildProvenanceContent({ host: 'merlin', pid: 4242 }), null);
+  assert.equal(buildProvenanceContent({ host: 'engine-host', pid: 4242 }), null);
   assert.equal(buildProvenanceContent({ profile: {} }), null);
   assert.equal(buildProvenanceContent(), null);
 });
 
 test('the opening CONFIGURATION turn carries the provenance OBJECT content (parity-safe carrier)', async () => {
   const client = fakeClient();
-  const p = makeProducer(client, { runtimeVersion: '0.1.7', agentCliVersion: '9.9.9', host: 'merlin', pid: 4242 });
+  const p = makeProducer(client, { runtimeVersion: '0.1.7', agentCliVersion: '9.9.9', host: 'engine-host', pid: 4242 });
   await p.activate();
   const cfg = client.calls.create[0].history[0];
   assert.equal(cfg.role, 'CONFIGURATION');
@@ -304,7 +304,7 @@ test('the opening CONFIGURATION turn carries the provenance OBJECT content (pari
     agentName: 'copilot',
     runtimeVersion: '0.1.7',
     agentCliVersion: '9.9.9',
-    host: 'merlin',
+    host: 'engine-host',
     pid: 4242,
   });
 });

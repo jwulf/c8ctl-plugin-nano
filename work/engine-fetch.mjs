@@ -162,7 +162,7 @@ export function createEngineAuthResolver({ camunda, token, authHeaders, targetUr
 
 // ── Transient engine-fetch retry (issue #323) ──────────────────────────────
 // Hand-rolled (non-activation) engine REST fetches open a fresh TLS connection
-// after an idle gap; a relay ingress (e.g. Tailscale Funnel) intermittently
+// after an idle gap; a relay ingress (e.g. a public relay of an overlay network) intermittently
 // resets new handshakes. Retry those transient connection errors and
 // 429/502/503/504 with jittered exponential backoff. 4xx (incl. 401/403) is
 // never retried. The caller's `signal` (its whole-read timeout) stays the outer

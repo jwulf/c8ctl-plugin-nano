@@ -66,12 +66,12 @@ async function runningIds(mod) {
 test('normalizeFleetRecords keeps only well-formed unique records', async () => {
   const mod = await import(pluginUrl);
   assert.deepEqual(mod.normalizeFleetRecords([
-    { id: 'a', profile: 'p', args: ['--auto', '--profile', 'merlin', 3] },
+    { id: 'a', profile: 'p', args: ['--auto', '--profile', 'engine-host', 3] },
     { id: 'a', profile: 'p' },
     { id: 'bad id', profile: 'p' },
     { id: 'b' },
     null,
-  ]), [{ id: 'a', profile: 'p', args: ['--auto', '--profile', 'merlin'] }]);
+  ]), [{ id: 'a', profile: 'p', args: ['--auto', '--profile', 'engine-host'] }]);
   assert.deepEqual(mod.normalizeFleetRecords('nope'), []);
 });
 
@@ -80,7 +80,7 @@ test('#351: SIGTERM keeps the fleet; a fresh daemon start restores the same work
   const mod = await import(pluginUrl);
   const st = await mod.startSupervisorDaemon();
   for (const name of ['w1', 'w2']) {
-    const r = await mod.supervisorRequest({ op: 'add', profile: 'faker', name, args: ['--auto', '--profile', 'merlin'] });
+    const r = await mod.supervisorRequest({ op: 'add', profile: 'faker', name, args: ['--auto', '--profile', 'engine-host'] });
     assert.equal(r.ok, true, r.error);
   }
   assert.deepEqual(await waitFor(async () => { const ids = await runningIds(mod); return ids.length === 2 ? ids : null; }), ['w1', 'w2']);
@@ -99,7 +99,7 @@ test('#351: SIGTERM keeps the fleet; a fresh daemon start restores the same work
     assert.equal(w.profile, 'faker');
   }
   const restored = mod.readFleetState();
-  for (const w of restored) assert.deepEqual(w.args, ['--auto', '--profile', 'merlin']);
+  for (const w of restored) assert.deepEqual(w.args, ['--auto', '--profile', 'engine-host']);
   assert.match(readFileSync(mod.supervisorDaemonLogFile(), 'utf8'), /restoring 2 worker\(s\) from fleet\.json/);
 });
 

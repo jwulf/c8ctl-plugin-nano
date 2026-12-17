@@ -156,7 +156,7 @@ test('discoverAgenticHubs fails open to [] when the fetch throws (network/timeou
 test('discoverAgenticHubs discovers a remote (LAN) engine against the engine host', async () => {
   let fetchedUrl;
   let probedHost;
-  const hubs = await discoverAgenticHubs('http://merlin.local:8080', {
+  const hubs = await discoverAgenticHubs('http://engine.local:8080', {
     fetchImpl: async (url) => { fetchedUrl = url; return { ok: true, json: async () => NANO_WORKFORCE }; },
     // Deterministic resolver (fix B, #133): the engine host resolves to a single
     // routable address, so the probe/hub carry that address, never the worker's.
@@ -168,9 +168,9 @@ test('discoverAgenticHubs discovers a remote (LAN) engine against the engine hos
   // engine host discovered by the resolver.
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'merlin.local',
+    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'engine.local',
   }]);
-  assert.equal(fetchedUrl, 'http://merlin.local:8080/console/api/projects', 'reads the remote engine projects API');
+  assert.equal(fetchedUrl, 'http://engine.local:8080/console/api/projects', 'reads the remote engine projects API');
   assert.equal(probedHost, '192.168.0.21', 'probes the engine host address, not the worker loopback');
 });
 
@@ -256,7 +256,7 @@ function probeUpgradesPath(wantPrefix, ...ports) {
 }
 
 test('discoverAgenticHubs prefers the console app-view WS tunnel on the engine port (#97)', async () => {
-  const hubs = await discoverAgenticHubs('http://merlin.local:8080', {
+  const hubs = await discoverAgenticHubs('http://engine.local:8080', {
     fetchImpl: fetchReturning(NANO_WORKFORCE),
     lookupImpl: async () => ([{ address: '192.168.0.21', family: 4 }]),
     // Only the tunnel path upgrades; the app's direct port is NOT LAN-open.
@@ -264,12 +264,12 @@ test('discoverAgenticHubs prefers the console app-view WS tunnel on the engine p
   });
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'merlin.local',
+    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'engine.local',
   }]);
 });
 
 test('resolveAgenticTarget builds the console app-view tunnel URL for a tunnel hub (#97)', async () => {
-  const res = await withEnv({}, { nanoUrl: 'http://merlin.local:8080' }, () =>
+  const res = await withEnv({}, { nanoUrl: 'http://engine.local:8080' }, () =>
     resolveAgenticTarget({
       fetchImpl: fetchReturning(NANO_WORKFORCE),
       lookupImpl: async () => ([{ address: '192.168.0.21', family: 4 }]),
@@ -282,7 +282,7 @@ test('resolveAgenticTarget builds the console app-view tunnel URL for a tunnel h
 });
 
 test('discoverAgenticHubs falls back to the direct app port when the tunnel is refused (pre-#1054)', async () => {
-  const hubs = await discoverAgenticHubs('http://merlin.local:8080', {
+  const hubs = await discoverAgenticHubs('http://engine.local:8080', {
     fetchImpl: fetchReturning(NANO_WORKFORCE),
     lookupImpl: async () => ([{ address: '192.168.0.21', family: 4 }]),
     // The engine predates #1054 and 501s the tunnel upgrade; only the direct
@@ -295,7 +295,7 @@ test('discoverAgenticHubs falls back to the direct app port when the tunnel is r
 });
 
 test('resolveAgenticTarget keeps the direct #96 URL when discovery falls back to direct', async () => {
-  const res = await withEnv({}, { nanoUrl: 'http://merlin.local:8080' }, () =>
+  const res = await withEnv({}, { nanoUrl: 'http://engine.local:8080' }, () =>
     resolveAgenticTarget({
       fetchImpl: fetchReturning(NANO_WORKFORCE),
       lookupImpl: async () => ([{ address: '192.168.0.21', family: 4 }]),
@@ -307,7 +307,7 @@ test('resolveAgenticTarget keeps the direct #96 URL when discovery falls back to
 
 test('discoverAgenticHubs probes the tunnel leg with wss:// for an https engine base', async () => {
   const probes = [];
-  const hubs = await discoverAgenticHubs('https://merlin.local:8443', {
+  const hubs = await discoverAgenticHubs('https://engine.local:8443', {
     fetchImpl: fetchReturning(NANO_WORKFORCE),
     lookupImpl: async () => ([{ address: '192.168.0.21', family: 4 }]),
     wsProbe: async (_port, { pathPrefix = '', secure = false } = {}) => {
@@ -318,7 +318,7 @@ test('discoverAgenticHubs probes the tunnel leg with wss:// for an https engine 
   });
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8443', scheme: 'https:', engineHost: 'merlin.local',
+    via: 'tunnel', enginePort: '8443', scheme: 'https:', engineHost: 'engine.local',
   }]);
   const tunnelProbe = probes.find((p) => p.pathPrefix === '/console/app-view/Nano_Workforce');
   assert.equal(tunnelProbe.secure, true, 'tunnel leg must probe over wss:// for an https engine');
@@ -365,10 +365,10 @@ test('probeAgenticChannel uses ws:// by default and wss:// when secure', async (
     constructor(url) { seen.push(url); queueMicrotask(() => this.onopen && this.onopen()); }
     close() {}
   }
-  await probeAgenticChannel(8080, { WebSocketImpl: CapturingWS, host: 'merlin.local' });
-  await probeAgenticChannel(8080, { WebSocketImpl: CapturingWS, host: 'merlin.local', secure: true });
-  assert.ok(seen[0].startsWith('ws://merlin.local:8080/agentic?'), seen[0]);
-  assert.ok(seen[1].startsWith('wss://merlin.local:8080/agentic?'), seen[1]);
+  await probeAgenticChannel(8080, { WebSocketImpl: CapturingWS, host: 'engine.local' });
+  await probeAgenticChannel(8080, { WebSocketImpl: CapturingWS, host: 'engine.local', secure: true });
+  assert.ok(seen[0].startsWith('ws://engine.local:8080/agentic?'), seen[0]);
+  assert.ok(seen[1].startsWith('wss://engine.local:8080/agentic?'), seen[1]);
 });
 
 // ---------------------------------------------------------------------------
@@ -412,7 +412,7 @@ test('single-match discovery connects to the direct loopback port with the local
 });
 
 test('single-match discovery against a remote LAN engine connects to the engine host (#96)', async () => {
-  const res = await withEnv({}, { nanoUrl: 'http://merlin.local:8080' }, () =>
+  const res = await withEnv({}, { nanoUrl: 'http://engine.local:8080' }, () =>
     resolveAgenticTarget({
       fetchImpl: fetchReturning(NANO_WORKFORCE),
       lookupImpl: async () => ([{ address: '192.168.0.21', family: 4 }]),
@@ -500,13 +500,13 @@ test('resolveProbeCandidates resolves a hostname routable-first, bracketing IPv6
     { address: 'fe80::f412:e2aa:759f:761b', family: 6 }, // link-local first, as Node returns
     { address: '192.168.0.21', family: 4 },
   ]);
-  const hosts = await resolveProbeCandidates('merlin.local', { lookupImpl });
+  const hosts = await resolveProbeCandidates('engine.local', { lookupImpl });
   assert.deepEqual(hosts, ['192.168.0.21', '[fe80::f412:e2aa:759f:761b]']);
 });
 
 test('resolveProbeCandidates falls back to [host] when the resolver throws', async () => {
   const lookupImpl = async () => { throw new Error('ENOTFOUND'); };
-  assert.deepEqual(await resolveProbeCandidates('merlin.local', { lookupImpl }), ['merlin.local']);
+  assert.deepEqual(await resolveProbeCandidates('engine.local', { lookupImpl }), ['engine.local']);
 });
 
 test('resolveProbeCandidates URL-encodes an IPv6 zone id so the host stays valid', async () => {
@@ -517,7 +517,7 @@ test('resolveProbeCandidates URL-encodes an IPv6 zone id so the host stays valid
     { address: 'fe80::1%en0', family: 6 },
     { address: '192.168.0.21', family: 4 },
   ]);
-  const hosts = await resolveProbeCandidates('merlin.local', { lookupImpl });
+  const hosts = await resolveProbeCandidates('engine.local', { lookupImpl });
   assert.deepEqual(hosts, ['192.168.0.21', '[fe80::1%25en0]']);
   // The zone-id delimiter is percent-encoded, not left as a raw `%` (RFC 6874).
   assert.ok(!/[^%]%[^2]/.test(hosts[1]) && hosts[1].includes('%25'), 'zone id is percent-encoded');
@@ -559,7 +559,7 @@ test('discoverAgenticHubs prefers a routable address when the resolver returns l
     if (host === '192.168.0.21') return true;
     return new Promise(() => {}); // link-local stalls forever
   };
-  const hubs = await discoverAgenticHubs('http://merlin.local:8080', {
+  const hubs = await discoverAgenticHubs('http://engine.local:8080', {
     fetchImpl: fetchReturning(NANO_WORKFORCE),
     wsProbe,
     lookupImpl,
@@ -567,7 +567,7 @@ test('discoverAgenticHubs prefers a routable address when the resolver returns l
   });
   assert.deepEqual(hubs, [{
     project: 'Nano_Workforce', port: 3000, label: 'Nano Workforce', host: '192.168.0.21',
-    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'merlin.local',
+    via: 'tunnel', enginePort: '8080', scheme: 'http:', engineHost: 'engine.local',
   }]);
 });
 
@@ -576,7 +576,7 @@ test('discoverAgenticHubs prefers a routable address when the resolver returns l
 // ---------------------------------------------------------------------------
 
 test('resolveAgenticTarget reuses a cached hub when a later discovery comes up empty', async () => {
-  await withEnv({}, { nanoUrl: 'http://merlin.local:8080' }, async () => {
+  await withEnv({}, { nanoUrl: 'http://engine.local:8080' }, async () => {
     const cache = new Map();
     // First: discovery succeeds → connect, and the hub is cached.
     const first = await resolveAgenticTarget({

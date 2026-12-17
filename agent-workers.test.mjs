@@ -480,25 +480,25 @@ test('fetchLinkedResourceContent: an empty authHeaders map means unauthenticated
 });
 
 test('normalizeRestBase: strips trailing slashes and an optional /v2 so resourceContentUrl re-adds it once', () => {
-  assert.equal(normalizeRestBase('http://merlin.local:8080/v2'), 'http://merlin.local:8080');
-  assert.equal(normalizeRestBase('http://merlin.local:8080/v2/'), 'http://merlin.local:8080');
-  assert.equal(normalizeRestBase('http://merlin.local:8080/'), 'http://merlin.local:8080');
-  assert.equal(normalizeRestBase('http://merlin.local:8080'), 'http://merlin.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080/v2'), 'http://engine.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080/v2/'), 'http://engine.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080/'), 'http://engine.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080'), 'http://engine.local:8080');
   // Round-trip: the normalized base yields exactly one /v2 in the content URL.
   assert.equal(
-    resourceContentUrl(normalizeRestBase('http://merlin.local:8080/v2'), '42'),
-    'http://merlin.local:8080/v2/resources/42/content/binary',
+    resourceContentUrl(normalizeRestBase('http://engine.local:8080/v2'), '42'),
+    'http://engine.local:8080/v2/resources/42/content/binary',
   );
 });
 
 test('resolveLinkedPromptSource: derives base + auth from the activating client', async () => {
   await withCleanAutoHome(async () => {
       const camunda = {
-        getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }),
+        getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }),
         getAuthHeaders: async () => ({ Authorization: 'Bearer CLIENT_TOKEN' }),
       };
       const src = await resolveLinkedPromptSource(camunda, {});
-      assert.equal(src.baseUrl, 'http://merlin.local:8080');
+      assert.equal(src.baseUrl, 'http://engine.local:8080');
       assert.deepEqual(src.authHeaders, { Authorization: 'Bearer CLIENT_TOKEN' });
   });
 });
@@ -597,9 +597,9 @@ function withCleanAutoHome(fn) {
 // from the activating client's profile REST address, NOT http://localhost:8080.
 test('resolveAutoRestConfig: derives the base from the active c8ctl profile (not localhost)', () => {
   withCleanAutoHome(() => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
-    assert.equal(cfg.baseUrl, 'http://merlin.local:8080');
+    assert.equal(cfg.baseUrl, 'http://engine.local:8080');
     assert.notEqual(cfg.baseUrl, 'http://localhost:8080');
   });
 });
@@ -610,7 +610,7 @@ test('resolveAutoRestConfig: derives the base from the active c8ctl profile (not
 // that reconstructed address must equal the client's own restAddress.
 test('resolveAutoRestConfig: reader base matches the job-activation client base (no divergence)', () => {
   withCleanAutoHome(() => {
-    const restAddress = 'http://merlin.local:8080/v2';
+    const restAddress = 'http://engine.local:8080/v2';
     const camunda = { getConfig: () => ({ restAddress }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
     // Mirror defaultC8RestReader's `${base}/v2` construction.
@@ -625,7 +625,7 @@ test('resolveAutoRestConfig: reader base matches the job-activation client base 
 test('resolveAutoRestConfig: explicit NANO_REST_URL overrides the profile', () => {
   withCleanAutoHome(() => {
     process.env.NANO_REST_URL = 'http://override:9000';
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
     assert.equal(cfg.baseUrl, 'http://override:9000');
   });
@@ -634,7 +634,7 @@ test('resolveAutoRestConfig: explicit NANO_REST_URL overrides the profile', () =
 test('resolveAutoRestConfig: cfg.nanoUrl override (the documented band-aid) wins over the profile', () => {
   withCleanAutoHome((home) => {
     writeFileSync(join(home, 'config.json'), JSON.stringify({ nanoUrl: 'http://from-config:8080' }));
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
     assert.equal(cfg.baseUrl, 'http://from-config:8080');
   });
@@ -661,14 +661,14 @@ test('resolveAutoRestConfig: degrades to the localhost default when the client e
 // ---------------------------------------------------------------------------
 test('resolveWorkerEngineBase: profile-only (no NANO_*/nanoUrl) resolves to the profile restAddress', () => {
   withCleanAutoHome(() => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
-    assert.equal(resolveWorkerEngineBase(camunda, process.env), 'http://merlin.local:8080');
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
+    assert.equal(resolveWorkerEngineBase(camunda, process.env), 'http://engine.local:8080');
   });
 });
 
 test('resolveWorkerEngineBase: explicit NANO_REST_URL / NANO_BASE_URL / cfg.nanoUrl win over the profile', () => {
   withCleanAutoHome((home) => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     assert.equal(
       resolveWorkerEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }),
       'http://rest-override:9000',
@@ -699,12 +699,12 @@ test('resolveWorkerEngineBase: no override + no usable profile → localhost def
 // the profile engine (jwulf/c8ctl-plugin-nano#108 review advisory).
 test('resolveWorkerPollEngineBase: prefers the profile restAddress even when a NANO_* override is set', () => {
   withCleanAutoHome((home) => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     // Override wins for the canonical (reads) resolver, but the poll engine is the profile.
     assert.equal(resolveWorkerEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }), 'http://rest-override:9000');
-    assert.equal(resolveWorkerPollEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }), 'http://merlin.local:8080');
+    assert.equal(resolveWorkerPollEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }), 'http://engine.local:8080');
     writeFileSync(join(home, 'config.json'), JSON.stringify({ nanoUrl: 'http://from-config:8080' }));
-    assert.equal(resolveWorkerPollEngineBase(camunda, {}), 'http://merlin.local:8080');
+    assert.equal(resolveWorkerPollEngineBase(camunda, {}), 'http://engine.local:8080');
   });
 });
 
@@ -727,19 +727,19 @@ test('resolveWorkerPollEngineBase: falls back to the canonical resolver when no 
 // escape hatch (e.g. a same-broker caching proxy).
 test('resolveLinkedPromptBase: prefers the polling engine over NANO_BASE_URL / cfg.nanoUrl overrides', () => {
   withCleanAutoHome((home) => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     // NANO_BASE_URL steers auxiliary reads, but the broker-local prompt base stays the polling engine.
     assert.equal(resolveWorkerEngineBase(camunda, { NANO_BASE_URL: 'http://base-override:9100' }), 'http://base-override:9100');
-    assert.equal(resolveLinkedPromptBase(camunda, { NANO_BASE_URL: 'http://base-override:9100' }), 'http://merlin.local:8080');
+    assert.equal(resolveLinkedPromptBase(camunda, { NANO_BASE_URL: 'http://base-override:9100' }), 'http://engine.local:8080');
     // cfg.nanoUrl likewise must not divert the broker-local prompt fetch.
     writeFileSync(join(home, 'config.json'), JSON.stringify({ nanoUrl: 'http://from-config:8080' }));
-    assert.equal(resolveLinkedPromptBase(camunda, {}), 'http://merlin.local:8080');
+    assert.equal(resolveLinkedPromptBase(camunda, {}), 'http://engine.local:8080');
   });
 });
 
 test('resolveLinkedPromptBase: NANO_REST_URL remains an explicit escape hatch; no profile → polling-base fallback chain', () => {
   withCleanAutoHome(() => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     // NANO_REST_URL wins even over the profile (same-broker proxy escape hatch).
     assert.equal(resolveLinkedPromptBase(camunda, { NANO_REST_URL: 'http://proxy:9000' }), 'http://proxy:9000');
     // No usable profile base → poll-engine fallback (canonical resolver): NANO_BASE_URL/localhost.

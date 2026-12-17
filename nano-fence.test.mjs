@@ -32,8 +32,8 @@ async function setup(patchStatus) {
   const stub = engineStub(patchStatus);
   const composed = await createSupervisorDeps({
     runner: { run: async () => {} },
-    restConfig: { baseUrl: "https://merlin.example.com" },
-    camunda: { getConfig: () => ({ restAddress: "https://merlin.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
+    restConfig: { baseUrl: "https://engine.example.com" },
+    camunda: { getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
     worker: "w",
     workers: [{ id: "w", types: [], capacity: 1 }],
     fetchImpl: stub.fetchImpl,
@@ -171,8 +171,8 @@ test("a hung engine renewal is bounded and cancelled (unknown, request aborted)"
   });
   const composed = await createSupervisorDeps({
     runner: { run: async () => {} },
-    restConfig: { baseUrl: "https://merlin.example.com" },
-    camunda: { getConfig: () => ({ restAddress: "https://merlin.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
+    restConfig: { baseUrl: "https://engine.example.com" },
+    camunda: { getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
     worker: "w",
     workers: [{ id: "w", types: [], capacity: 1 }],
     fetchImpl,

@@ -1,11 +1,10 @@
 // Issue #351: the supervised fleet survives a reboot / crash restart. A
 // SIGTERM (host shutdown) keeps the desired-fleet record (fleet.json) and the
 // next plain daemon start restores it; an explicit `stop` erases it.
-import { daemonPidsForHome, pidAlive } from './test-support/hermetic-service.mjs';
-import { pidStartToken, compareStartTokens } from './lib/process-identity.mjs';
+import { pidAlive } from './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,8 +13,12 @@ process.env.NANO_TEST_RUNNER_PID = String(process.pid);
 const pluginUrl = new URL('./c8ctl-plugin.js', import.meta.url).href;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function writeShim(path) {
+// #465: every process the shim starts (daemon and workers) records its pid
+// under the fixture home, so teardown kills exactly those, never by `ps` scan.
+function writeShim(path, pidDir) {
   writeFileSync(path, `
+import { writeFileSync as __w } from 'node:fs';
+__w(${JSON.stringify(pidDir)} + '/' + process.pid, '');
 const argv = process.argv.slice(2);
 if (argv[0] === 'nano' && argv[1] === 'supervisor' && argv[2] === '__daemon') {
   const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
@@ -43,66 +46,30 @@ function setup(t) {
     hires: { faker: { name: 'faker', rank: 'senior', command: 'true', model: '', capabilities: [] } },
   }));
   const shim = join(HOME, 'fake-entry.mjs');
-  writeShim(shim);
+  const pidDir = join(HOME, 'pids');
+  mkdirSync(pidDir);
+  writeShim(shim, pidDir);
   process.env.C8CTL_NANO_ENTRY = shim;
   t.after(async () => {
     const mod = await import(pluginUrl);
-    const before = mod.runningSupervisor();
-    // Identity = start token read BEFORE and AFTER the home check (both equal):
-    // a PID reused between the scan and the token read is never a target.
-    const tokens = new Map();
-    const verified = new Set();
-    const seen = new Set(); // every recorded or scanned PID, verified or not
-    const scan = () => {
-      let found;
-      try { found = daemonPidsForHome(HOME).map(Number); } catch { found = []; }
-      for (const p of found) seen.add(p);
-      return new Set(found);
-    };
-    const verify = (pids) => {
-      const t1 = new Map(pids.map((p) => [p, pidStartToken(p)]));
-      const home = scan();
-      for (const p of pids) {
-        if (verified.has(p) || !home.has(p)) continue;
-        const t2 = pidStartToken(p);
-        if (t1.get(p) != null && compareStartTokens(t1.get(p), t2) === 'same') { tokens.set(p, t2); verified.add(p); }
-      }
-    };
-    const record = (p) => { p = Number(p); if (p > 0) seen.add(p); };
-    record(before?.pid);
-    verify([...new Set([before?.pid, ...scan()].filter(Boolean).map(Number))]);
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
-    const st = mod.runningSupervisor();
-    record(st?.pid);
-    verify([...new Set([st?.pid, ...scan()].filter(Boolean).map(Number))]);
-    const same = (pid) => verified.has(pid) && compareStartTokens(tokens.get(pid), pidStartToken(pid)) === 'same';
-    if (st && same(Number(st.pid))) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
-    // #465: `stop` returns before the daemon exits; wait on EVERY recorded or
-    // scanned PID (also when the env scan is unavailable, e.g. on Windows) and
-    // signal only verified ones. An unverified PID still alive fails teardown and
-    // keeps HOME, since it may be a daemon of this fixture.
-    const survivors = [];
-    for (const p of scan()) seen.add(p);
-    for (const pid of seen) {
-      // A verified PID whose token changed has exited and been reused.
-      const alive = () => pidAlive(pid) && !(verified.has(pid) && compareStartTokens(tokens.get(pid), pidStartToken(pid)) === 'different');
-      for (let i = 0; i < 200 && alive(); i++) await sleep(50);
-      if (!alive()) continue;
-      if (!same(pid)) { survivors.push(pid); continue; } // identity unknown: never signal
-      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
-      // A signal is not an exit: wait again, and keep HOME for diagnosis if it survives.
-      for (let i = 0; i < 100 && alive(); i++) await sleep(50);
-      if (alive()) survivors.push(pid);
+    const tracked = () => { try { return readdirSync(pidDir).map(Number).filter((p) => p > 0); } catch { return []; } };
+    // Kill every recorded process group (daemon and shim workers), then the pid itself.
+    for (let round = 0; round < 3; round++) {
+      for (const pid of tracked()) {
+        if (!pidAlive(pid)) continue;
+        try { process.kill(-pid, 'SIGKILL'); } catch { /* not a group leader */ }
+        try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      }
+      await waitFor(() => tracked().every((p) => !pidAlive(p)), 50);
     }
-    // Keep the socket and supervisor.json when a daemon may still run: they are the diagnosis.
-    if (!survivors.length) {
-      try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
-      mod.clearSupervisorState();
-    }
+    const survivors = tracked().filter((p) => pidAlive(p));
+    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+    mod.clearSupervisorState();
     if (prev.home === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev.home;
     if (prev.entry === undefined) delete process.env.C8CTL_NANO_ENTRY; else process.env.C8CTL_NANO_ENTRY = prev.entry;
-    if (survivors.length) throw new Error(`supervisor daemon(s) ${survivors.join(', ')} could not be confirmed to have exited; leaving ${HOME} (socket and supervisor.json included) for diagnosis`);
     try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+    assert.deepEqual(survivors, [], 'no fixture daemon or shim worker survives teardown');
   });
   return HOME;
 }

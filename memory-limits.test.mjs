@@ -638,3 +638,31 @@ test('registry sweep never drops a LIVE worker registration, only completed/dead
     l.stop();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('resolveLauncherBins: resolves env/systemd-run/sh against the worker PATH (absolute only)', async () => {
+  const { resolveLauncherBins } = await import('./lib/memory-limits.mjs');
+  const have = new Set(['/w/bin/systemd-run', '/usr/bin/env', '/bin/sh']);
+  const b = resolveLauncherBins('rel:/w/bin:/usr/bin:/bin', { exists: (f) => have.has(f) });
+  assert.deepEqual(b, { env: '/usr/bin/env', systemdRun: '/w/bin/systemd-run', sh: '/bin/sh' });
+  assert.deepEqual(resolveLauncherBins('', { exists: () => false }), { env: 'env', systemdRun: 'systemd-run', sh: 'sh' });
+});
+
+test('wrapCommandLineInScope: launcher utilities use absolute bins, so a narrowed job PATH cannot break the wrap', () => {
+  const bins = { env: '/usr/bin/env', systemdRun: '/w/bin/systemd-run', sh: '/bin/sh' };
+  for (const launcherXdg of [undefined, null, '/run/user/1']) {
+    const opts = { ceilingBytes: 1, bins, ...(launcherXdg === undefined ? {} : { launcherXdg }) };
+    const line = wrapCommandLineInScope('true', opts);
+    assert.match(line, /'\/w\/bin\/systemd-run' /);
+    assert.match(line, / '\/bin\/sh' '-c' /);
+    if (launcherXdg !== undefined) assert.match(line, /^'\/usr\/bin\/env' /);
+  }
+});
+
+test('cgroupArbitrationBytes: arbitration threshold sits below the hard slice limit', async () => {
+  const { cgroupArbitrationBytes } = await import('./lib/memory-limits.mjs');
+  const G = 1024 ** 3;
+  assert.equal(cgroupArbitrationBytes(10 * G), 10 * G - Math.floor(10 * G * 0.05));
+  assert.equal(cgroupArbitrationBytes(100 * G), 99 * G);
+  assert.equal(cgroupArbitrationBytes(G), G - 64 * 1024 ** 2);
+  for (const p of [1, 1000, 100 * 1024 ** 2, 50 * G]) { const a = cgroupArbitrationBytes(p); assert.ok(a < p || p === 1); assert.ok(a >= 1); }
+});

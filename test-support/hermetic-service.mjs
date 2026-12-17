@@ -207,7 +207,7 @@ after(async () => {
       `Test run leaked supervisor services (issue #325):\n` +
       leakedFiles.map((f) => `  service file: ${f}`).join('\n') +
       (leakedFiles.length && leakedDaemons.length ? '\n' : '') +
-      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (C8CTL_NANO_HOME=${d.home}, temp home, still running after the grace period)`).join('\n'),
+      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (temp C8CTL_NANO_HOME, still running after the grace period)`).join('\n'),
     );
   }
 });

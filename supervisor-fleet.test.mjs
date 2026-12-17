@@ -27,10 +27,13 @@ __w(${JSON.stringify(pidDir)} + '/' + process.pid, __tok(process.pid) ?? '');
 {
   const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
   const t = setInterval(() => {
+    // Fixture-private shutdown marker: teardown never signals a recorded pid (it
+    // could be reused); each shim stops ITSELF when the marker appears.
+    if (__e(${JSON.stringify(pidDir + '.shutdown')})) process.exit(0);
     let gone = !__e(${JSON.stringify(pidDir)});
     if (!gone && Number.isInteger(rp) && rp > 0) { try { process.kill(rp, 0); } catch { gone = true; } }
     if (gone) { process.kill(process.pid, 'SIGTERM'); setTimeout(() => process.exit(1), 15000).unref(); }
-  }, 500);
+  }, 100);
   t.unref();
 }
 const argv = process.argv.slice(2);
@@ -66,12 +69,11 @@ function setup(t) {
     const mod = await import(pluginUrl);
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
     // Each marker holds the shim's start token: a PID is ours only while the token
-    // still matches ('different' = it exited and the PID was reused; 'unknown'
-    // never authorizes a signal). Only a VERIFIED live recorded pid is signalled,
-    // and its group only while that leader is verified alive (a pgid cannot be
-    // reused while its leader lives); a group whose leader is gone is never
-    // signalled, because its id may already belong to an unrelated group. Every
-    // shim writes its marker first, so each worker is itself a recorded pid.
+    // still matches ('different' = it exited and the PID was reused). Teardown sends
+    // NO signal to a recorded pid or group (a pid can be reused between any check and
+    // the signal): it writes a fixture-private shutdown marker that every shim
+    // watches and exits on by itself, then waits. 'unknown' is not proven gone, so it
+    // keeps HOME (fail closed).
     const tracked = () => {
       try {
         return readdirSync(pidDir).map((f) => {
@@ -86,19 +88,9 @@ function setup(t) {
       try { const st = readFileSync(`/proc/${pid}/stat`, 'utf-8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) === 'Z'; } catch { return false; }
     };
     const identity = ({ pid, token }) => (pidAlive(pid) && !zombie(pid) ? compareStartTokens(token, pidStartToken(pid)) : 'gone');
-    // 'unknown' cannot be signalled but is not proven gone: it keeps HOME (fail closed).
     const live = (r) => { const id = identity(r); return id === 'same' || id === 'unknown'; };
-    for (let round = 0; round < 3; round++) {
-      for (const r of tracked()) {
-        if (identity(r) !== 'same') continue;
-        // A successful group kill already signals the leader; only fall back to the
-        // single pid when that failed, and re-verify its identity first (no reuse race).
-        let grouped = false;
-        try { process.kill(-r.pid, 'SIGKILL'); grouped = true; } catch { /* not a group leader */ }
-        if (!grouped && identity(r) === 'same') { try { process.kill(r.pid, 'SIGKILL'); } catch { /* gone */ } }
-      }
-      await waitFor(() => !tracked().some(live), 50);
-    }
+    writeFileSync(`${pidDir}.shutdown`, '');
+    await waitFor(() => !tracked().some(live), 150);
     const survivors = tracked().filter(live).map((r) => r.pid);
     // Restore the env either way, but keep socket/state/HOME while a fixture
     // process survives: deleting them under it recreates the deleted-home race

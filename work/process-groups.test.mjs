@@ -2,11 +2,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { killAllProcessGroupsSync, liveProcessGroups, trackProcessGroup } from './liveness.mjs';
 
 const skip = process.platform === 'win32';
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// A zombie (killed but not yet reaped, e.g. reparented to a non-reaping PID 1) counts as dead.
+const zombie = (pid) => { try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return st.slice(st.lastIndexOf(')') + 1).trim()[0] === 'Z'; } catch { return false; } };
+const alive = (pid) => { try { process.kill(pid, 0); } catch (e) { return e.code === 'EPERM'; } return !(process.platform === 'linux' && zombie(pid)); };
 const waitDead = async (pid, ms = 3000) => { const end = Date.now() + ms; while (alive(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 50)); return !alive(pid); };
 
 test('killAllProcessGroupsSync SIGKILLs every tracked group, descendants included', { skip }, async () => {
@@ -148,4 +151,16 @@ test('reflectAbort leaves a clean success and an un-aborted failure alone', asyn
   const ok = { ok: true, exitCode: 0 };
   assert.equal(reflectAbort(ok, ac.signal), ok);
   assert.equal(reflectAbort(fail, ac.signal).aborted, true);
+});
+
+test('alive() treats a zombie as dead (Linux)', { skip: process.platform !== 'linux' }, async () => {
+  // sh backgrounds a short child then execs sleep, which never waits: the child becomes a zombie.
+  const parent = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    const pid = Number(await new Promise((r) => parent.stdout.once('data', (d) => r(String(d).trim()))));
+    const end = Date.now() + 3000;
+    while (!zombie(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+    assert.ok(zombie(pid), 'child should be a zombie');
+    assert.equal(alive(pid), false);
+  } finally { parent.kill('SIGKILL'); }
 });

@@ -18,13 +18,23 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // under the fixture home, so teardown kills exactly those, never by `ps` scan.
 function writeShim(path, pidDir) {
   writeFileSync(path, `
-import { writeFileSync as __w } from 'node:fs';
+import { writeFileSync as __w, existsSync as __e } from 'node:fs';
 import { pidStartToken as __tok } from ${JSON.stringify(new URL('./lib/process-identity.mjs', import.meta.url).href)};
 __w(${JSON.stringify(pidDir)} + '/' + process.pid, __tok(process.pid) ?? '');
+// Watchdog for EVERY shim (daemon and workers): exit when the test runner dies or
+// the fixture's pid dir is removed, so a worker that recorded itself after
+// teardown's last scan cannot outlive the fixture.
+{
+  const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
+  const t = setInterval(() => {
+    let gone = !__e(${JSON.stringify(pidDir)});
+    if (!gone && Number.isInteger(rp) && rp > 0) { try { process.kill(rp, 0); } catch { gone = true; } }
+    if (gone) { process.kill(process.pid, 'SIGTERM'); setTimeout(() => process.exit(1), 15000).unref(); }
+  }, 500);
+  t.unref();
+}
 const argv = process.argv.slice(2);
 if (argv[0] === 'nano' && argv[1] === 'supervisor' && argv[2] === '__daemon') {
-  const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
-  if (Number.isInteger(rp) && rp > 0) { const t = setInterval(() => { try { process.kill(rp, 0); } catch { process.kill(process.pid, 'SIGTERM'); setTimeout(() => process.exit(1), 15000).unref(); } }, 1000); t.unref(); }
   const mod = await import(${JSON.stringify(pluginUrl)});
   await mod.runSupervisorDaemon();
 } else {
@@ -81,8 +91,11 @@ function setup(t) {
     for (let round = 0; round < 3; round++) {
       for (const r of tracked()) {
         if (identity(r) !== 'same') continue;
-        try { process.kill(-r.pid, 'SIGKILL'); } catch { /* not a group leader */ }
-        try { process.kill(r.pid, 'SIGKILL'); } catch { /* gone */ }
+        // A successful group kill already signals the leader; only fall back to the
+        // single pid when that failed, and re-verify its identity first (no reuse race).
+        let grouped = false;
+        try { process.kill(-r.pid, 'SIGKILL'); grouped = true; } catch { /* not a group leader */ }
+        if (!grouped && identity(r) === 'same') { try { process.kill(r.pid, 'SIGKILL'); } catch { /* gone */ } }
       }
       await waitFor(() => !tracked().some(live), 50);
     }

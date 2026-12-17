@@ -935,3 +935,13 @@ test('#523 r9: qualified protected names and push-option values', () => {
     assert.equal(evaluatePushPolicy(argv, scope, c).allow, true, argv.join(' '));
   }
 });
+
+test('#537: --push-option=VALUE / -oVALUE single-token forms keep the value as data', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  for (const argv of [['push', '--push-option=--force', 'origin', 'HEAD:main'], ['push', '--push-option=--no-verify', 'origin', 'feat/x'], ['push', '--push-option=--mirror', 'origin', 'feat/x'], ['push', '--push-option=-f', 'origin', 'HEAD:main'], ['push', '--push-option=--receive-pack=x', 'origin', 'feat/x'], ['push', '-o--force', 'origin', 'HEAD:main'], ['push', '--push-opt=--force', 'origin', 'HEAD:main']]) {
+    const r = evaluatePushPolicy(argv, scope, c);
+    assert.equal(r.allow, true, `${argv.join(' ')}: ${r.reason}`);
+  }
+  // a real force after a push-option value is still seen
+  assert.equal(evaluatePushPolicy(['push', '--push-option=x', '--force', 'origin', 'HEAD:main'], scope, c).allow, false);
+});

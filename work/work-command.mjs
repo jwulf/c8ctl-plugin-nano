@@ -2835,7 +2835,19 @@ export async function workAgent(req, flags, ctx) {
               if (effectiveStopReason) result.stopReason = effectiveStopReason;
               if (nudgeStopReason) result.nudgeStopReason = nudgeStopReason;
               // #565: an OOM-killed nudge fails the job with the diagnosis (retryable).
-              if (nudgeMemoryError) { result.ok = false; result.error = nudgeMemoryError; }
+              if (nudgeMemoryError) {
+                result.ok = false; result.error = nudgeMemoryError;
+                // The failed-run checkpoint/recovery block above already ran on an ok
+                // result: run it now so the OOM keeps its durable recovery ref.
+                if (checkpointer && !checkpointFinalized) {
+                  await checkpointer.flush('failed', { timeoutMs: checkpointing.flushTimeoutMs }); checkpointFinalized = true;
+                  try { recoveryRefInfo = await checkpointing.preserveRecovery('failed') || recoveryRefInfo; } catch { /* best effort */ }
+                }
+                if (abortSignal?.aborted === true) {
+                  logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired after the OOM nudge — yielding WITHOUT settleJob.fail (the preserved recovery ref remains the durable handle).`);
+                  return;
+                }
+              }
             }
           }
 

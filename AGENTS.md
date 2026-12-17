@@ -354,6 +354,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   and re-hydrates afterwards (`brokeredFetchAndHydrate`). `git pull` is not brokered (git runs its
   internal fetch from the exec path, bypassing the shim). Tests: `partial-clone.test.mjs`,
   `git-fetch-broker.test.mjs`.
+- **Harness process groups at worker exit (issue #393, `work/liveness.mjs`).** Every detached harness
+  spawn (pipe + ACP capture) is registered with `trackProcessGroup` until its whole group is gone;
+  the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
+  `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
+  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
 - **Graceful cancel + job process sweep (issue #560, `work/job-sweep.mjs`).** `killTree` sends
   SIGTERM to the harness group, then SIGKILL after `NANO_KILL_GRACE_MS` (default 10000). Host
   harnesses get `NANO_JOB_RUN`/`NANO_JOB_OWNER` (`jobRunEnv`, via `lockedEnv`); the job finally runs
@@ -1210,3 +1215,13 @@ TMPDIR. Dependencies therefore land in the workspace (`./alire/cache`), never th
 A missing/unwritable `/dev/shm` on Linux is logged once per job (gnatprove semaphore failures)
 and noted in the prompt. Failures never block: prompt note + `NANO_ALIRE_UNAVAILABLE`.
 `alr` gets an allowlisted env (`alrHostEnv`: PATH/HOME/locale/proxy, never credentials). `update`/`build --stop-after=post-fetch` run the post-fetch actions of the crate and every dependency, so they run on the host only when the host sets `NANO_ALIRE_ACTIONS=on`; otherwise the private settings/runtime env is still prepared and returned, and the prompt note (`deferred`, naming any `alireTomlRisk` reason) tells the agent to run `alr -n update` in its sandbox; `toolchain --select` is skipped only when the host settings really select a toolchain (`settingsSelectToolchain`). `NANO_ALIRE_PROVISION=off` disables it. Tests: `alire-provision.test.mjs`.
+
+## Orphaned harness commands (issue #407, `lib/orphan-reaper.mjs`)
+
+`killTree` sends `SIGTERM` to the harness process group, then `SIGKILL` after
+`NANO_KILL_GRACE_MS` (default 10000; 0 = immediate), so nano-coder can stop the
+`setsid` command sessions it started. As a backstop, removing a job run dir or job
+TMPDIR (`removeRunTree(..., { killOrphans: true })`) first SIGKILLs every process
+whose cwd is inside it (`/proc/*/cwd` on Linux, `lsof -d cwd` elsewhere) and logs
+each one as `[cleanup] killed orphan pid …`. `NANO_ORPHAN_REAP=off` disables it.
+Tests: `lib/orphan-reaper.test.mjs`.

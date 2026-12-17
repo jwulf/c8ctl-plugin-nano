@@ -57,7 +57,24 @@ export function killGraceFor(abortSignal, env = process.env) {
   return abortSignal?.aborted ? Math.min(grace, ABORT_KILL_GRACE_MAX_MS) : grace;
 }
 
-export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = null, kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000, pollMs = 100, groupHasLive = (g) => groupHasLiveMember(g, { platform }) } = {}) {
+// Pending shutdowns per child: capture paths await these (awaitKill) before
+// resolving the run, so workspace removal never SIGKILLs a harness that is still
+// inside its SIGTERM grace period (issue #407).
+const pendingKills = new WeakMap();
+
+export function killGraceMs(env = process.env) { return resolveKillGraceMs(env); }
+
+export function killTree(child, opts = {}) {
+  if (!child) return Promise.resolve();
+  const existing = pendingKills.get(child);
+  if (existing) return existing;
+  const done = killTreeOnce(child, opts);
+  pendingKills.set(child, done);
+  done.then(() => { try { process.kill(-child.pid, 0); } catch (err) { if (err?.code !== 'EPERM') untrackProcessGroup(child); } });
+  return done;
+}
+
+function killTreeOnce(child, { graceMs = resolveKillGraceMs(), abortSignal = null, _kill = (pid, sig) => process.kill(pid, sig), kill = _kill, platform = process.platform, settleMs = 2_000, pollMs = 100, groupHasLive = (g) => groupHasLiveMember(g, { platform }) } = {}) {
   // Returns a promise that settles once the harness's whole process GROUP is
   // gone (a `shell: true` runner's shell can exit on SIGTERM while the harness
   // it started keeps running), or — as a backstop — `settleMs` after the final
@@ -171,6 +188,70 @@ export function groupHasLiveMember(pgid, { platform = process.platform, procRoot
   }
   // No member listed at all: leave it to kill(-pgid, 0) (e.g. a hidden pid namespace).
   return sawMember ? false : null;
+}
+
+// #393: an abort that lands while a timed-out/idle/failed run is still shutting
+// down (inside the SIGTERM grace) must still settle as aborted, so aborted-run
+// recovery and cleanup deadlines apply and no retry is consumed. A clean success
+// is left alone.
+export function reflectAbort(result, abortSignal) {
+  if (!abortSignal || !abortSignal.aborted || !result || result.ok || result.aborted) return result;
+  return { ...result, ok: false, error: 'aborted', aborted: true };
+}
+
+export function awaitKill(child) {
+  return (child && pendingKills.get(child)) || Promise.resolve();
+}
+
+// Issue #393: every harness started in its own process group is tracked here
+// until it exits, so a worker that exits before a (stuck) force abort completes
+// can still SIGKILL each whole group synchronously on the way out.
+const liveGroups = new Map(); // pgid -> child
+let exitHookInstalled = false;
+
+export function trackProcessGroup(child, { detached = true } = {}) {
+  if (!detached || process.platform === 'win32' || !child || typeof child.pid !== 'number') return;
+  const pid = child.pid;
+  liveGroups.set(pid, child);
+  // The group may outlive its leader, so forget it only once the leader has exited
+  // AND the group is gone, so a recycled pid is never signalled later.
+  // A zombie-only group still answers signal 0 on Linux; groupHasLiveMember
+  // (false = only zombies) lets it be forgotten instead of polled forever.
+  const groupGone = () => {
+    try { process.kill(-pid, 0); } catch (err) { return err?.code !== 'EPERM'; }
+    try { return groupHasLiveMember(pid) === false; } catch { return false; }
+  };
+  const forget = () => { if (liveGroups.get(pid) === child) liveGroups.delete(pid); };
+  try {
+    child.once?.('exit', () => {
+      if (groupGone()) { forget(); return; }
+      const t = setInterval(() => { if (groupGone() || liveGroups.get(pid) !== child) { clearInterval(t); forget(); } }, 1000);
+      t.unref?.();
+    });
+  } catch { /* best effort */ }
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    try { process.once('exit', () => { killAllProcessGroupsSync(); }); } catch { /* best effort */ }
+  }
+}
+
+export function liveProcessGroups() { return [...liveGroups.keys()]; }
+
+// SIGKILL every tracked process group (synchronous; safe in an exit handler).
+// Returns the pgids that were signalled. Groups that are already gone are dropped.
+export function killAllProcessGroupsSync({ _kill = (pid, sig) => process.kill(pid, sig) } = {}) {
+  const killed = [];
+  for (const [pgid, child] of liveGroups) {
+    try { _kill(-pgid, 'SIGKILL'); killed.push(pgid); } catch {
+      try { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch { /* gone */ }
+    }
+    liveGroups.delete(pgid);
+  }
+  return killed;
+}
+
+export function untrackProcessGroup(child) {
+  if (child && typeof child.pid === 'number') liveGroups.delete(child.pid);
 }
 
 export function parsePsTime(token) {

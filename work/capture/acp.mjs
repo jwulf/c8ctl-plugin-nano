@@ -6,7 +6,7 @@ import { sessionAcp as agenticSessionAcp } from '../../agentic.mjs';
 import { acpUpdateToDisplayChunk } from '../../acp-transcript-producer.mjs';
 import { getLogger } from '../../lib/paths.mjs';
 import { shQuote } from '../agent-command.mjs';
-import { joinCapped, killTreeFor, sampleWorkspaceCpu } from '../liveness.mjs';
+import { awaitKill, joinCapped, reflectAbort, killTreeFor, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from '../agent-result.mjs';
 import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createSandboxLineScanner, resultRootFor } from '../agent-result-path.mjs';
@@ -270,9 +270,17 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       let resolved = acpOutcome ? { ...result, acpOutcome } : result;
       if (acpStopReason) resolved = { ...resolved, stopReason: acpStopReason };
       if (floorOnly) resolved = { ...resolved, acpTranscriptFloorOnly: true };
-      // #560: resolve only once the reaped harness has actually exited.
-      if (reaping) Promise.resolve(reaping).catch(() => {}).then(() => resolve(resolved));
-      else resolve(resolved);
+      // #407/#560: let a SIGTERM'd harness finish shutting down before the run resolves.
+      // A force-reaped child may exit on the SIGTERM (or another signal), so record
+      // its actual exit once the shutdown settles; keep the fallback otherwise.
+      const withActualExit = () => {
+        if (!resolved.forcedReap || !child) return resolved;
+        const code = childClosed ? childClosed.code : child.exitCode;
+        const sig = childClosed ? childClosed.signal : child.signalCode;
+        if ((code === null || code === undefined) && (sig === null || sig === undefined)) return resolved;
+        return { ...resolved, exitCode: code ?? null, signal: sig ?? null };
+      };
+      Promise.resolve(reaping || awaitKill(child)).catch(() => {}).then(() => resolve(reflectAbort(withActualExit(), abortSignal)));
     };
 
     // --- JSON-RPC 2.0 plumbing (newline-delimited framing) -------------------
@@ -535,6 +543,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
     // --- spawn ---------------------------------------------------------------
     try {
       child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env, detached: process.platform !== 'win32', shell });
+      trackProcessGroup(child);
     } catch (err) {
       finish({ ok: false, exitCode: null, stdout: '', stderr: '', error: err.message, truncated: false, stderrTruncated: false });
       return;

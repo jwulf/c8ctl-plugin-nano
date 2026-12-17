@@ -2,7 +2,7 @@
 
 import { spawn } from 'node:child_process';
 import { getLogger } from '../../lib/paths.mjs';
-import { joinCapped, sampleWorkspaceCpu } from '../liveness.mjs';
+import { awaitKill, joinCapped, reflectAbort, killTreeFor, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
 import { MAX_CAPTURE_BYTES, loadPtyModule, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
 
@@ -69,16 +69,16 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
       if (onAbort && abortSignal) { try { abortSignal.removeEventListener('abort', onAbort); } catch { /* best effort */ } onAbort = null; }
       if (teeOut) teeOut('', true);
       if (teeErr) teeErr('', true);
-      // #560: await the harness's termination (killTree's promise) so a caller
+      // #407/#560: await the harness's termination (killTree's promise) so a caller
       // never acts on the workspace while the SIGTERM'd harness still runs.
-      if (reaping) Promise.resolve(reaping).catch(() => {}).then(() => resolve(result));
-      else resolve(result);
+      Promise.resolve(reaping || awaitKill(child)).catch(() => {}).then(() => resolve(reflectAbort(result, abortSignal)));
     };
     let reaping = null;
     const reap = () => { try { if (onTimeout) reaping = onTimeout(child) || null; } catch { /* best effort */ } };
 
     try {
       child = spawn(command, args, { shell, detached, cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+      trackProcessGroup(child, { detached: !!detached });
     } catch (err) {
       finish({ ok: false, exitCode: null, stdout: '', stderr: '', error: err.message, truncated: false, stderrTruncated: false });
       return;
@@ -246,8 +246,29 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       if (final && teePartial) { teeSink(`${streamPrefix}${teePartial}`); teePartial = ''; }
     };
 
-    const killTerm = () => {
-      try { term?.kill(); } catch { /* already gone */ }
+    // node-pty forkpty()s the child into a session of its own (setsid), so its pid
+    // is also its process-group id. Killing only the leader would leave any
+    // grandchild alive, so signal the whole group (issue #393).
+    const killGroup = () => {
+      const pid = term?.pid;
+      if (process.platform === 'win32' || typeof pid !== 'number' || pid <= 1) return;
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* group already gone */ }
+    };
+    let stopping = false;
+    let groupHandle = null;
+    // Abort/timeout/idle shut the group down gracefully via killTree (SIGTERM ->
+    // NANO_KILL_GRACE_MS -> SIGKILL, #407), awaited before the run settles so the
+    // workspace is never reaped while the harness is inside its grace period.
+    const stopThen = (result) => {
+      if (settled || stopping) return;
+      stopping = true;
+      // killTree signals the whole group; no term.kill() here, its SIGHUP would
+      // end the leader before its SIGTERM cleanup could run.
+      const done = groupHandle ? killTreeFor(groupHandle, abortSignal) : (() => { try { term?.kill(); } catch { /* gone */ } return Promise.resolve(); })();
+      // Output captured during the grace period (cleanup diagnostics, a final result
+      // sentinel) must reach the result, so refresh the snapshot once shutdown settles.
+      const settle = () => finish(reflectAbort({ ...result, stdout: joinCapped(chunks), truncated }, abortSignal));
+      done.then(settle, settle);
     };
 
     const finish = (result) => {
@@ -268,13 +289,38 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       return;
     }
     if (onSpawn) { try { onSpawn(term?.pid); } catch { /* best effort */ } }
+    // Register the PTY session's group so worker exit kills it too. The handle
+    // mimics the ChildProcess surface trackProcessGroup/killTree rely on.
+    const exitListeners = [];
+    groupHandle = {
+      pid: term?.pid,
+      exitCode: null,
+      signalCode: null,
+      kill: (sig) => { if (sig === 'SIGKILL') killGroup(); else { try { term?.kill(); } catch { /* gone */ } } },
+      once: (ev, fn) => { if (ev === 'exit') exitListeners.push(fn); },
+      removeListener: (ev, fn) => { const i = exitListeners.indexOf(fn); if (ev === 'exit' && i !== -1) exitListeners.splice(i, 1); },
+    };
+    trackProcessGroup(groupHandle);
+
+    // Register the exit handler BEFORE any early return (e.g. a pre-aborted
+    // signal) so the tracker always observes the leader's exit and never keeps a
+    // stale pgid that a later worker exit could SIGKILL after pid reuse.
+    term.onExit(({ exitCode, signal }) => {
+      // The leader is gone; reap any descendant left in its process group, unless
+      // a graceful shutdown is in progress (killTree owns the escalation then).
+      if (!stopping) killGroup();
+      groupHandle.exitCode = typeof exitCode === 'number' ? exitCode : 0;
+      if (signal) groupHandle.signalCode = signal;
+      for (const fn of exitListeners.splice(0)) { try { fn(); } catch { /* best effort */ } }
+      if (stopping) return; // stopThen settles with the abort/timeout/idle result
+      finish({ ok: exitCode === 0, exitCode: typeof exitCode === 'number' ? exitCode : null, signal: signal || null, stdout: joinCapped(chunks), stderr: '', truncated, stderrTruncated: false });
+    });
 
     // #202: abort (stop --force) kills the PTY and settles as aborted so the job
     // is failed/yielded for immediate retry rather than left to lock-lapse.
     if (abortSignal) {
       const abortNow = () => {
-        killTerm();
-        finish({ ok: false, exitCode: null, stdout: joinCapped(chunks), stderr: '', error: 'aborted', aborted: true, truncated, stderrTruncated: false });
+        stopThen({ ok: false, exitCode: null, stdout: joinCapped(chunks), stderr: '', error: 'aborted', aborted: true, truncated, stderrTruncated: false });
       };
       if (abortSignal.aborted) { abortNow(); return; }
       onAbort = abortNow;
@@ -283,8 +329,7 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
 
     timer = timeoutMs && timeoutMs > 0
       ? setTimeout(() => {
-          killTerm();
-          finish({ ok: false, exitCode: null, stdout: joinCapped(chunks), stderr: '', error: `timed out after ${timeoutMs}ms`, timedOut: true, truncated, stderrTruncated: false });
+          stopThen({ ok: false, exitCode: null, stdout: joinCapped(chunks), stderr: '', error: `timed out after ${timeoutMs}ms`, timedOut: true, truncated, stderrTruncated: false });
         }, timeoutMs)
       : null;
 
@@ -300,8 +345,7 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       // a silent compile holds off the idle-kill.
       extraSamplers: cwd ? [() => sampleWorkspaceCpu(cwd, { excludePids: [term?.pid] })] : null,
       onIdleKill: () => {
-        killTerm();
-        finish({ ok: false, exitCode: null, stdout: joinCapped(chunks), stderr: '', error: `no output and no subtree progress for >= ${idleTimeoutMs}ms (idle)`, timedOut: true, idle: true, truncated, stderrTruncated: false });
+        stopThen({ ok: false, exitCode: null, stdout: joinCapped(chunks), stderr: '', error: `no output and no subtree progress for >= ${idleTimeoutMs}ms (idle)`, timedOut: true, idle: true, truncated, stderrTruncated: false });
       },
     });
     armIdle();
@@ -315,10 +359,6 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       if (remaining <= 0) { truncated = true; return; }
       if (buf.length > remaining) { chunks.push(buf.subarray(0, remaining)); bytes = MAX_CAPTURE_BYTES; truncated = true; }
       else { chunks.push(buf); bytes += buf.length; }
-    });
-
-    term.onExit(({ exitCode, signal }) => {
-      finish({ ok: exitCode === 0, exitCode: typeof exitCode === 'number' ? exitCode : null, signal: signal || null, stdout: joinCapped(chunks), stderr: '', truncated, stderrTruncated: false });
     });
 
     // Steer-in: write cockpit bytes straight into the PTY so an operator can

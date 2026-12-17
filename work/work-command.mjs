@@ -30,7 +30,7 @@ import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identi
 import { SETTLEMENT_PENDING_GHOST_TTL_MS } from '../lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from '../lib/provider-timeout.mjs';
 import { agentCliProbeEnv, agenticInstanceName, buildAgentCommandLine, jobTypeMatrix, parseEnvPairs, parseJobTypeFlags, probeAgentCliVersion, resolveAgenticSetting } from './agent-command.mjs';
-import { killGraceFor, resolveKillGraceMs, resolveLivenessOverrides } from './liveness.mjs';
+import { killAllProcessGroupsSync, killGraceFor, resolveKillGraceMs, resolveLivenessOverrides } from './liveness.mjs';
 import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
@@ -46,7 +46,7 @@ import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvNa
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './worker-lifecycle.mjs';
-import { RECOVERY_HOLD, allocateWorkerNamespace, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
+import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
 import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegistry, normalizeAgenticMessage, resolveAgenticConfig } from './agentic.mjs';
@@ -1986,7 +1986,7 @@ export async function workAgent(req, flags, ctx) {
               GIT_COMMITTER_EMAIL: provisioned.committer.email,
             };
           } catch (err) {
-            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
+            if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); }
             if (isContainer) liveRunIds.delete(runId);
             // #222: guard the abort/error exit BEFORE settling. `provisionRepo` runs
             // blocking spawnSync clone/fetch/checkout ops and only observes the signal
@@ -2026,7 +2026,7 @@ export async function workAgent(req, flags, ctx) {
             liveRunDirs.add(runDir);
             cwd = runDir;
           } catch (err) {
-            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); runDir = null; }
+            if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); runDir = null; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
@@ -2110,7 +2110,7 @@ export async function workAgent(req, flags, ctx) {
           // orphaned instance after the runner exits, and an active one stays
           // unfinalized. This return only reaped the run dir before.
           await discardAgentInstanceProducer();
-          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -2135,7 +2135,7 @@ export async function workAgent(req, flags, ctx) {
           // activation on the about-to-be-reaped workspace.
           if (checkpointing?.close) { try { await checkpointing.close(); } catch { /* best effort */ } }
           await discardAgentInstanceProducer();
-          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -3024,7 +3024,7 @@ export async function workAgent(req, flags, ctx) {
           if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
           // #336: always release the per-job TMPDIR — aborted returns and exceptions
           // skip the success-path cleanup, and --keep-runs retains the workspace.
-          if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); jobTmpDir = null; }
+          if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR", killOrphans: true, logger: jobLogger }); jobTmpDir = null; }
           if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
           if (checkpointing?.checkpointer) liveCheckpointers.delete(checkpointing.checkpointer);
           if (isContainer) liveRunIds.delete(runId);
@@ -3043,8 +3043,13 @@ export async function workAgent(req, flags, ctx) {
           // diagnostics to the AgentInstance / relay timelines even with concurrent
           // jobs — jobKey alone is not enough, so carry the process + element keys.
           const corr = `instance ${job.processInstanceKey ?? '-'}/elem ${job.elementInstanceKey ?? '-'}`;
-          if (runDir && !keepRuns && !preserveForRecovery && !jsDepsInstallerAlive) { removeRunTree(runDir, { root: runDir }); }
-          else if (runDir && preserveForRecovery) {
+          if (runDir && !keepRuns && !preserveForRecovery && !jsDepsInstallerAlive) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); }
+          // A retained workspace (--keep-runs / recovery) still must not keep a
+          // separate-session command running after the job settles (#393).
+          if (runDir && (keepRuns || preserveForRecovery) && !jsDepsInstallerAlive) { killContainedOrphans(runDir, { logger: jobLogger }); }
+          // Independent of the sweep above: a failed push must ALWAYS refresh the
+          // recovery window, hold and log (review of #393).
+          if (runDir && preserveForRecovery) {
             // Refresh the run dir's mtime so the age-gated reaper grants it a FULL
             // recovery window from NOW. The reaper deletes `run-*`/`res-*` dirs whose
             // mtime is older than maxAgeMs (default 1h); a long-running (multi-hour)
@@ -3111,7 +3116,7 @@ export async function workAgent(req, flags, ctx) {
         }
         if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); }
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
-        if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); }
+        if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR", killOrphans: true, logger: jobLogger }); }
         await afterJsDepsInstaller(releaseJobBuildEnv);
         // #560: an abort that landed during the sweep/cleanup (after the harness
         // result) must not complete the AgentInstance or settle the job.
@@ -3583,7 +3588,7 @@ export async function workAgent(req, flags, ctx) {
         // dir: keep the namespace for orphan reclamation instead. Keyed on the
         // installers themselves, not liveRunDirs (which an early-return activation
         // path can leave populated without any surviving process).
-        if (workerNsDir && !keepRuns && liveJsDepsInstallers.size === 0) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
+        if (workerNsDir && !keepRuns && liveJsDepsInstallers.size === 0) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace', killOrphans: true, logger }); }
       },
       onAbortStart: (signal) => {
         draining = true;
@@ -3628,6 +3633,16 @@ export async function workAgent(req, flags, ctx) {
       onExit: () => {
         process.removeListener('SIGINT', onSigint);
         process.removeListener('SIGTERM', onSigterm);
+        // #393: a worker that exits (e.g. a repeated signal during a stuck force
+        // abort) must not leave any harness process tree running behind it.
+        try {
+          const killed = killAllProcessGroupsSync();
+          if (killed.length) logger.warn(`  killed ${killed.length} harness process group(s) still running at exit: ${killed.join(', ')}`);
+        } catch { /* best effort */ }
+        // Separate-session (setsid) commands escape the group kill: sweep every
+        // in-flight run dir by cwd, without deleting it (recovery data stays).
+        // The worker logger lacks each job's secret masker, so omit argv here.
+        for (const dir of liveRunDirs) { killContainedOrphans(dir, { logger, what: 'run dir at exit', includeCommand: false }); }
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });

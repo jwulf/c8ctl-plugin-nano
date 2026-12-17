@@ -757,3 +757,23 @@ test('a cgroup-mode monitor still samples and limits PID-based runs of a mixed f
     l.stop();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('cgroup mode: a failed ps sample keeps PID-based registrations and member identities', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-fail-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'cgroup' }, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
+    writeFileSync(join(dir, 'foreign.json'), JSON.stringify({ pid: 500, start: 'R', worker: process.pid, at: Date.now() }));
+    let table = [{ pid: 500, ppid: 1, pgid: 500, rssBytes: G, start: 'R' }, { pid: 501, ppid: 500, pgid: 501, rssBytes: G, start: 'C' }];
+    const killed = [];
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir,
+      sample: async () => table, startToken: () => null, workerAlive: () => true, kill: (pid) => killed.push(pid) });
+    await l.tick(); // records child 501 as a member of the foreign run
+    table = null; // ps fails while the root exits
+    await l.tick();
+    assert.ok(readdirSync(dir).includes('foreign.json'), 'a failed sample must not drop the registration');
+    table = [{ pid: 501, ppid: 1, pgid: 501, rssBytes: 8 * G, start: 'C' }];
+    const kills = await l.tick();
+    assert.deepEqual(kills.map((k) => k.runId), ['foreign'], 'the detached child is still accounted');
+    l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

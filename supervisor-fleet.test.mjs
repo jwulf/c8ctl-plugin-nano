@@ -2,6 +2,7 @@
 // SIGTERM (host shutdown) keeps the desired-fleet record (fleet.json) and the
 // next plain daemon start restores it; an explicit `stop` erases it.
 import { pidAlive } from './test-support/hermetic-service.mjs';
+import { pidStartToken, compareStartTokens } from './lib/process-identity.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
@@ -18,7 +19,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function writeShim(path, pidDir) {
   writeFileSync(path, `
 import { writeFileSync as __w } from 'node:fs';
-__w(${JSON.stringify(pidDir)} + '/' + process.pid, '');
+import { pidStartToken as __tok } from ${JSON.stringify(new URL('./lib/process-identity.mjs', import.meta.url).href)};
+__w(${JSON.stringify(pidDir)} + '/' + process.pid, __tok(process.pid) ?? '');
 const argv = process.argv.slice(2);
 if (argv[0] === 'nano' && argv[1] === 'supervisor' && argv[2] === '__daemon') {
   const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
@@ -53,23 +55,48 @@ function setup(t) {
   t.after(async () => {
     const mod = await import(pluginUrl);
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
-    const tracked = () => { try { return readdirSync(pidDir).map(Number).filter((p) => p > 0); } catch { return []; } };
-    // Kill every recorded process group (daemon and shim workers), then the pid itself.
+    // Each marker holds the shim's start token: a PID is ours only while the token
+    // still matches ('different' = it exited and the PID was reused; 'unknown'
+    // never authorizes a signal). A recorded pid is also its process GROUP (the
+    // daemon is spawned detached), and a pgid cannot be reused while any member
+    // lives, so the group is signalled even after its leader died: that reaps a
+    // worker the daemon spawned that never reached its own marker.
+    const tracked = () => {
+      try {
+        return readdirSync(pidDir).map((f) => {
+          let token = null;
+          try { token = readFileSync(join(pidDir, f), 'utf-8').trim() || null; } catch { /* raced */ }
+          return { pid: Number(f), token };
+        }).filter((r) => Number.isInteger(r.pid) && r.pid > 0);
+      } catch { return []; }
+    };
+    const identity = ({ pid, token }) => (pidAlive(pid) ? compareStartTokens(token, pidStartToken(pid)) : 'gone');
+    const groupAlive = (pid) => { try { process.kill(-pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
+    const leaderReused = (r) => identity(r) === 'different';
+    const live = (r) => { const id = identity(r); return id === 'same' || id === 'unknown' || (!leaderReused(r) && groupAlive(r.pid)); };
     for (let round = 0; round < 3; round++) {
-      for (const pid of tracked()) {
-        if (!pidAlive(pid)) continue;
-        try { process.kill(-pid, 'SIGKILL'); } catch { /* not a group leader */ }
-        try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+      for (const r of tracked()) {
+        const id = identity(r);
+        if (id === 'different') continue; // PID reused by an unrelated process
+        if (id === 'same' || (id === 'gone' && groupAlive(r.pid))) {
+          try { process.kill(-r.pid, 'SIGKILL'); } catch { /* not a group leader */ }
+        }
+        if (id === 'same') { try { process.kill(r.pid, 'SIGKILL'); } catch { /* gone */ } }
       }
-      await waitFor(() => tracked().every((p) => !pidAlive(p)), 50);
+      await waitFor(() => !tracked().some(live), 50);
     }
-    const survivors = tracked().filter((p) => pidAlive(p));
-    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
-    mod.clearSupervisorState();
+    const survivors = tracked().filter(live).map((r) => r.pid);
+    // Restore the env either way, but keep socket/state/HOME while a fixture
+    // process survives: deleting them under it recreates the deleted-home race
+    // and destroys what is needed to diagnose or stop it.
+    if (survivors.length === 0) {
+      try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+      mod.clearSupervisorState();
+    }
     if (prev.home === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev.home;
     if (prev.entry === undefined) delete process.env.C8CTL_NANO_ENTRY; else process.env.C8CTL_NANO_ENTRY = prev.entry;
-    try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
-    assert.deepEqual(survivors, [], 'no fixture daemon or shim worker survives teardown');
+    if (survivors.length === 0) { try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ } }
+    assert.deepEqual(survivors, [], `no fixture daemon or shim worker survives teardown (HOME kept: ${HOME})`);
   });
   return HOME;
 }

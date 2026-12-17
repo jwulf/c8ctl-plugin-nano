@@ -379,6 +379,19 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`--on-engine-unreachable <cmd>` > `NANO_ENGINE_UNREACHABLE_HOOK` > profile `engine.unreachableHook`)
   runs via the shell once per transition into unreachable, rate-limited
   (`engine.unreachableHookIntervalMs`, default 5 min). Tests: `engine-health.test.mjs`.
+- **Falcon job transport (issue #548, `work/falcon-engine.mjs`).** The supervisor's engine port
+  has a Falcon (WebSocket push) implementation beside REST: one `camunda.openJobStream()` per
+  worker, a `withLease: true` subscription per type, and each race `activate` GRANTS that type's
+  batch of credits and REVOKES them when it ends (win, timeout or interruption), so credits exist
+  only while the scheduler asks for that type. A job pushed to a losing call is buffered for the
+  next round (dropped once its initial lock nearly lapsed). `complete`/`fail` go through the
+  pushed job (SDK socket + 429/503 → REST + outcome-unknown rules, never an automatic failJob);
+  `extendLock` and jobs from an earlier stream use REST with their lease token. Mode:
+  `--transport` > profile `transport` > `NANO_WORKER_TRANSPORT` > `CAMUNDA_WORKER_TRANSPORT` >
+  `auto` (Falcon when the host SDK has `openJobStream` and the engine offers Falcon with leases,
+  else REST; `falcon` fails instead). The transport in use is logged, rides the activity marker
+  (`transport`) and the `supervisor status` ENGINE cell (`host [falcon]`). Drain revokes every
+  credit. Tests: `falcon-engine.test.mjs` (the race runs against both transports).
 - **Secret preflight (issue #467, `secret-preflight.mjs`).** A host, non-decide worker
   checks GITHUB_TOKEN (resolver, then a forced async `gh auth token`) BEFORE its activation
   loop starts; while it (or a secret a job reported missing) is unresolvable the registry is

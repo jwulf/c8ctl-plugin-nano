@@ -3,6 +3,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { expandHome, getLogger } from '../lib/paths.mjs';
 import { defaultSecretsFilePath, parseSecretsFileContent, readSecretsFile } from '../lib/secrets-file.mjs';
+import { isOutcomeUnknown } from '../lib/outcome-unknown.mjs';
 import { GH_AUTH_TOKEN_UNSET, ghAuthLastReadFailure, ghAuthTokenCache } from './gh-auth.mjs';
 
 // Memoize a resolver for ONE job activation: every name is read at most once,
@@ -135,6 +136,12 @@ export async function failProvisioningJob(settleJob, { errorMessage, retries, re
     // last-retry job instead of leaving it for the stop path's yield.
     if (signal?.aborted) {
       logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) after the activation was aborted — not retrying`);
+      return undefined;
+    }
+    // #548: an outcome-unknown rejection may already have applied — a second fail could
+    // double-decrement retries; the engine re-delivers if it did not apply.
+    if (isOutcomeUnknown(err)) {
+      logger.error(`${label}: failJob outcome unknown (${sanitizeJobErrorMessage(err?.message || err, 300)}) — not retrying (the engine re-delivers if it did not apply)`);
       return undefined;
     }
     logger.error(`${label}: failJob rejected (${sanitizeJobErrorMessage(err?.message || err, 300)}) — retrying with a minimal message`);

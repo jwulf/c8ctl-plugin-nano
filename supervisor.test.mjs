@@ -1158,6 +1158,7 @@ test('buildActivityPayload carries engine + agentic and derives busy from jobs',
     // #467: the secret-preflight block (reason + sinceMs); null when not blocked.
     blocked: null,
     engineHealth: null,
+    transport: null, // #548
   });
 
   // Busy: jobs present → busy:true; the live job list rides through untouched.

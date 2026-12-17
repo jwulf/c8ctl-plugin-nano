@@ -119,7 +119,7 @@ function fixture() {
 // No credentials and no route to the remote: every lazy fetch or prompt in the sandbox fails.
 const sandboxEnv = (f) => ({
   PATH: [f.bin, process.env.PATH].join(delimiter), HOME: f.root, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0', [GH_BROKER_SOCKET_ENV]: f.sock,
-  GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.file:///nonexistent-505/.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/',
+  GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'url.https://127.0.0.1:9/nonexistent-505/.insteadOf', GIT_CONFIG_VALUE_0: 'https://github.com/',
   GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t',
 });
 

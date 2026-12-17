@@ -1735,6 +1735,64 @@ export function shimGitArgv(argv, cwd) {
   return { argv: [...out, ...argv.slice(i)], cwd: dir };
 }
 
+/** True when a git URL/path names a LOCAL repository (a path or `file://`), never a network/helper transport. */
+export function isLocalGitUrl(url) {
+  const u = String(url ?? '').trim();
+  if (!u) return false;
+  if (/^file:\/\//i.test(u)) return true;
+  if (u.includes('://')) return false;
+  // scp-like `host:path` and `helper::addr` both have a colon before the first slash.
+  const colon = u.indexOf(':'); const slash = u.indexOf('/');
+  return colon < 0 || (slash >= 0 && slash < colon);
+}
+
+// Options of `git push` / `git fetch` that take a SEPARATE value argument.
+const GIT_VALUE_OPTS = new Set(['-o', '--push-option', '--server-option', '--receive-pack', '--exec', '--upload-pack', '--depth', '--deepen',
+  '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--refmap', '-j', '--jobs', '--filter', '--recurse-submodules-default', '--submodule-prefix', '--porcelain-v']);
+
+/**
+ * Issue #617: does this (shim-normalized) `git push|fetch` reach ONLY local repositories? Then it
+ * needs no credentials and no network and the shim runs the real git directly (still inside the
+ * agent's sandbox), whatever the cwd. Conservative: anything it cannot classify is NOT local and
+ * goes to the broker as before. `git(args)` runs the real git in the request cwd and returns
+ * stdout, or null on failure.
+ */
+export function gitDestinationIsLocal(argv, git) {
+  const cfg = []; let i = 0;
+  while (i < argv.length && (argv[i] === '-c' || /^-c./.test(argv[i]))) { if (argv[i] === '-c') { cfg.push('-c', argv[i + 1]); i += 2; } else { cfg.push(argv[i]); i += 1; } }
+  const sub = argv[i];
+  if (sub !== 'push' && sub !== 'fetch') return false;
+  let dest = null;
+  for (let j = i + 1; j < argv.length; j++) {
+    const a = argv[j];
+    if (a === '--') { dest = argv[j + 1] ?? null; break; }
+    if (/^--(repo|all|multiple|stdin)(=|$)/.test(a) && !(sub === 'push' && a === '--all')) return false;
+    if (GIT_VALUE_OPTS.has(a)) { j++; continue; }
+    if (a.startsWith('-')) continue;
+    dest = a; break;
+  }
+  const g = (args) => git([...cfg, ...args]);
+  const val = (k) => { const out = g(['config', '--get', k]); return out == null ? '' : String(out).trim(); };
+  if (dest == null) {
+    const branch = String(g(['symbolic-ref', '--quiet', '--short', 'HEAD']) ?? '').trim();
+    dest = (sub === 'push' && ((branch && val(`branch.${branch}.pushRemote`)) || val('remote.pushDefault')))
+      || (branch && val(`branch.${branch}.remote`)) || 'origin';
+  }
+  let urls;
+  if (/^[A-Za-z0-9._-]+$/.test(dest) && val(`remote.${dest}.url`)) {
+    if (val(`remote.${dest}.vcs`)) return false;
+    const out = g(['remote', 'get-url', ...(sub === 'push' ? ['--push'] : []), '--all', dest]);
+    if (out == null) return false;
+    urls = String(out).split('\n').map((u) => u.trim()).filter(Boolean);
+  } else {
+    if (!/^(file:\/\/|\/|\.\.?\/|\.\.?$)/i.test(dest)) return false; // an unknown name: let the broker answer
+    const out = g(['ls-remote', '--get-url', dest]); // applies url.*.insteadOf
+    if (out == null) return false;
+    urls = [String(out).trim()];
+  }
+  return urls.length > 0 && urls.every(isLocalGitUrl);
+}
+
 // Repo-local config that could run code or redirect a credentialed push is overridden at
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).
 export const GIT_PUSH_SAFE_CONFIG = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['core.sshCommand', 'ssh'], ['core.askPass', ''], ['http.sslVerify', 'true'], ['credential.helper', ''], ['credential.useHttpPath', 'false'],

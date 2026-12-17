@@ -14,7 +14,7 @@ import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { isGitAuthFailure } from './git-identity.mjs';
 import { commitMessagesOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
-import { scanPushForSecrets } from './push-secret-scan.mjs';
+import { scanPushForSecretsSteps } from './push-secret-scan.mjs';
 
 // After the harness runs: enumerate new commits, push the branch (when
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
@@ -37,7 +37,10 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
   // Issue #439: the pre-push secret scan (scanPushForSecrets) gates every push, before any
   // credentialed git runs. A refusal is reported like a failed push.
   if (verb === 'push' && typeof prePushCheck === 'function') {
-    const why = prePushCheck();
+    // A check may be a step generator (scanPushForSecretsSteps): its git steps run through this
+    // generator's driver, so the broker's scan is asynchronous and abortable like the push.
+    let why = prePushCheck();
+    if (why && typeof why.next === 'function') why = yield* why;
     if (why) {
       log?.warn?.(`${label}: push refused — ${why}`);
       return { push: { status: 1, stdout: '', stderr: `git (nano): push refused — ${why}\n`, refused: why }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 };
@@ -101,7 +104,7 @@ export function brokeredAgentPush(opts) {
 // connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
 // `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
 // per-push nonce username, at which the transport/proxy/TLS config is pinned.
-export async function brokeredAgentPushOnce({ protectedBranches = null, verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, secretValues = [], _runner = null, _remoteUrl = null, _hostCa = null }) {
+export async function brokeredAgentPushOnce({ protectedBranches = null, verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, secretValues = [], trustedTips = null, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
@@ -230,13 +233,18 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     if (fetchIso?.refuse) return refuse(fetchIso.refuse); else if (fetchIso?.env) Object.assign(pushEnv, fetchIso.env);
     // A transport retry reuses any credential the first attempt's auth recovery refreshed, so it
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
-    let scanned; // #439: scan once per brokered push (a transport retry reuses the verdict)
-    const pushScan = () => (scanned ??= scanPushForSecrets({ workspaceDir, gitEnv: baseEnv, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }));
+    // #439: scan once per brokered push (a transport retry reuses the verdict). The scan runs as
+    // steps of the push generator, so runPushAsync drives it off the event loop with `signal`.
+    let scanned; // undefined = not yet scanned
+    const pushScan = () => (scanned !== undefined ? scanned : (function* () {
+      scanned = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
+      return scanned;
+    })());
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
       rebindToken: credTokenFile ? (fresh) => { writeFileSync(credTokenFile, fresh, { mode: 0o600 }); return true; } : null,
       timeoutMs: () => timeoutMs, log: logger, label, prePushCheck: pushScan,
-    }), runner);
+    }), (args, opts) => (opts?.scan ? runGitAsyncForPush(args, { ...opts, signal }) : runner(args, opts)));
     let outcome = await attempt();
     // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
     // retry ONCE so the agent's own push (and its `gh pr create`) does not fail on a blip.
@@ -673,8 +681,8 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     const pushOutcome = runPushSync(pushWithAuthRecovery({
       pushArgs: ['--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`],
       workspaceDir, gitEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
-      prePushCheck: () => scanPushForSecrets({ workspaceDir, gitEnv, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
-    }), pushGit);
+      prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
+    }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
     let push = pushOutcome.push;
     gitEnv = pushOutcome.gitEnv;
     token = pushOutcome.token;

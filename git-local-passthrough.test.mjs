@@ -169,3 +169,29 @@ test('gitDestinationIsLocal: review rounds 5-6 — fetch -u stays brokered, bund
   assert.equal(gitDestinationIsLocal(['push', '--porcelain', '/tmp/up.git', 'HEAD'], git), true);
   assert.equal(gitDestinationIsLocal(['push', '--porcel', '/tmp/up.git', 'HEAD'], git), false);
 });
+
+test('gitDestinationIsLocal: review round 9 — three-character abbreviations and pushurl-only remotes stay brokered', () => {
+  const cfg = { 'remote.loc.url': '/srv/r.git', 'remote.net.url': 'https://github.com/a/b.git', 'remote.../up.git.pushurl': 'https://github.com/a/b.git' };
+  const git = (a) => {
+    if (a[0] === 'config' && a[1] === '--get-regexp') return null;
+    if (a[0] === 'config') return cfg[a[2]] ?? null;
+    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'remote') return a.includes('--push') ? (cfg[`remote.${a.at(-1)}.pushurl`] ?? cfg[`remote.${a.at(-1)}.url`]) : (cfg[`remote.${a.at(-1)}.url`] ?? a.at(-1));
+    if (a[0] === 'ls-remote') return a.at(-1);
+    return null;
+  };
+  for (const argv of [['fetch', '--m', 'loc', 'net'], ['fetch', 'loc', '--a'], ['fetch', 'loc', '--s'], ['push', '--r=net', 'loc']])
+    assert.equal(gitDestinationIsLocal(argv, git), false, argv.join(' '));
+  assert.equal(gitDestinationIsLocal(['push', '../up.git', 'HEAD'], git), false);
+  assert.equal(gitDestinationIsLocal(['push', 'loc', 'HEAD'], git), true);
+});
+
+test('e2e: a path-shaped remote with only an https pushurl is not local (real git)', { skip: process.platform === 'win32' }, () => {
+  const d = mkdtempSync(join(tmpdir(), 'nano-pushurl-'));
+  try {
+    execFileSync('git', ['init', '-q', d]);
+    execFileSync('git', ['-C', d, 'config', 'remote.../up.git.pushurl', 'https://github.com/a/b.git']);
+    const git = (a) => { try { return execFileSync('git', ['-C', d, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+    assert.equal(gitDestinationIsLocal(['push', '../up.git', 'HEAD'], git), false);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});

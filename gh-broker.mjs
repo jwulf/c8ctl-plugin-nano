@@ -1774,7 +1774,8 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   if (sub !== 'push' && sub !== 'fetch') return false;
   // Options that can reach MORE than the one destination (any position, abbreviations included):
   // --multiple/--all/--stdin/--repo and fetch's `-m` (also inside a short cluster); submodule recursion.
-  const reaches = (a, name) => a.length >= 4 && name.startsWith(a.split('=')[0]);
+  // `--m` is already an unambiguous abbreviation of `--multiple`: any `--x` prefix counts.
+  const reaches = (a, name) => a.length >= 3 && name.startsWith(a.split('=')[0]);
   let dest = null; let endOpts = false;
   for (let j = i + 1; j < argv.length; j++) {
     const a = argv[j];
@@ -1814,7 +1815,8 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   // A bundle URI makes fetch download over the network even from a local remote: stay brokered.
   if (sub === 'fetch' && (val('fetch.bundleURI') || val('transfer.bundleURI'))) return false;
   let urls;
-  if (val(`remote.${dest}.url`)) {
+  // A remote configured with only a pushurl (no url) is still a named remote: resolve it, never as a path.
+  if (val(`remote.${dest}.url`) || val(`remote.${dest}.pushurl`)) {
     if (val(`remote.${dest}.vcs`)) return false;
     const out = g(['remote', 'get-url', ...(sub === 'push' ? ['--push'] : []), '--all', dest]);
     if (out == null) return false;

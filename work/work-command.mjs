@@ -44,6 +44,7 @@ import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvNa
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './worker-lifecycle.mjs';
+import { killProcessesUnder } from '../lib/orphan-reaper.mjs';
 import { RECOVERY_HOLD, allocateWorkerNamespace, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
@@ -2988,6 +2989,9 @@ export async function workAgent(req, flags, ctx) {
           // jobs — jobKey alone is not enough, so carry the process + element keys.
           const corr = `instance ${job.processInstanceKey ?? '-'}/elem ${job.elementInstanceKey ?? '-'}`;
           if (runDir && !keepRuns && !preserveForRecovery && !jsDepsInstallerAlive) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); }
+          // A retained workspace (--keep-runs / recovery) still must not keep a
+          // separate-session command running after the job settles (#393).
+          if (runDir && (keepRuns || preserveForRecovery) && !jsDepsInstallerAlive) { try { killProcessesUnder(runDir, { logger: jobLogger }); } catch { /* best effort */ } }
           else if (runDir && preserveForRecovery) {
             // Refresh the run dir's mtime so the age-gated reaper grants it a FULL
             // recovery window from NOW. The reaper deletes `run-*`/`res-*` dirs whose
@@ -3567,6 +3571,9 @@ export async function workAgent(req, flags, ctx) {
           const killed = killAllProcessGroupsSync();
           if (killed.length) logger.warn(`  killed ${killed.length} harness process group(s) still running at exit: ${killed.join(', ')}`);
         } catch { /* best effort */ }
+        // Separate-session (setsid) commands escape the group kill: sweep every
+        // in-flight run dir by cwd, without deleting it (recovery data stays).
+        for (const dir of liveRunDirs) { try { killProcessesUnder(dir, { logger, what: 'run dir at exit' }); } catch { /* best effort */ } }
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });

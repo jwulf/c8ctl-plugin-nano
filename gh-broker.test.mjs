@@ -988,3 +988,16 @@ test('#454 a failing local filter on a successful write keeps the exit status an
   const f = settleShimFilter(raw, filter, 2, { write: true });
   assert.equal(f.exitCode, 2);
 });
+
+test('#454 nested and dashed gh read commands are reads, so a filter failure fails the call', async () => {
+  const { settleShimFilter, isGhWriteCommand } = await import('./gh-broker.mjs');
+  for (const argv of [['project', 'item-list', '1'], ['project', 'field-list', '1'], ['variable', 'get', 'X'],
+    ['repo', 'autolink', 'list'], ['repo', 'deploy-key', 'list'], ['repo', 'autolink', 'view', '1'], ['ruleset', 'check']]) {
+    assert.equal(isGhWriteCommand(argv), false, argv.join(' '));
+    const r = settleShimFilter(Buffer.from('{"id":7}'), { kind: 'template', expr: '{{nope .}}' }, 0, { write: isGhWriteCommand(argv) });
+    assert.equal(r.exitCode, 1, argv.join(' '));
+  }
+  for (const argv of [['repo', 'autolink', 'create', 'x'], ['repo', 'deploy-key', 'add', 'k'], ['variable', 'set', 'X'], ['project', 'item-add', '1'], ['repo', 'create', 'list']]) {
+    assert.equal(isGhWriteCommand(argv), true, argv.join(' '));
+  }
+});

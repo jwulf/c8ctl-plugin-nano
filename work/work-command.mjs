@@ -3531,7 +3531,7 @@ export async function workAgent(req, flags, ctx) {
         // dir: keep the namespace for orphan reclamation instead. Keyed on the
         // installers themselves, not liveRunDirs (which an early-return activation
         // path can leave populated without any surviving process).
-        if (workerNsDir && !keepRuns && liveJsDepsInstallers.size === 0) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace' }); }
+        if (workerNsDir && !keepRuns && liveJsDepsInstallers.size === 0) { removeRunTree(workerNsDir, { root: workerNsDir, what: 'worker namespace', killOrphans: true, logger }); }
       },
       onAbortStart: (signal) => {
         draining = true;

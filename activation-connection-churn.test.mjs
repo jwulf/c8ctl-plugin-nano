@@ -142,16 +142,22 @@ test("#551 red→green: cancelling losers churns ~K sockets per round; the pool 
 test("#551 guard: sockets stay ~constant with no jobs (empty long-polls) — independent of round count", async () => {
   const gw = await startGateway({ mode: "empty" });
   const engine = createRawEngineClient({ baseUrl: gw.url, requestTimeoutSlackMs: 1_000 });
-  for (let i = 0; i < 3; i++) assert.deepEqual(await round(engine, 50), []);
+  // Warm-up: undici returns a socket to its idle pool only a tick after the
+  // response body is consumed, so a round issued right after the previous one
+  // resolves can find sockets not yet released and open new ones. That saturates
+  // at ~2*K (one releasing + one new per slot) within a few rounds; plain `fetch`
+  // with no pool behaves the same, so it is not a leak. Measure growth only after
+  // that saturation.
+  for (let i = 0; i < 15; i++) assert.deepEqual(await round(engine, 50), []);
   const warm = gw.sockets();
-  for (let i = 0; i < 12; i++) assert.deepEqual(await round(engine, 50), []);
+  for (let i = 0; i < 15; i++) assert.deepEqual(await round(engine, 50), []);
   const sockets = gw.sockets();
   await gw.close();
-  console.log(`[#551] empty: ${warm} sockets after 3 rounds, ${sockets} after 15`);
-  // Bounded by the concurrent polls (undici may briefly open a second socket per
-  // origin slot while a response is being drained) and NOT growing with rounds.
-  assert.ok(sockets <= 4 * K, `empty polls must reuse sockets, got ${sockets}`);
-  assert.ok(sockets - warm <= 4, `sockets grew with rounds: ${warm} → ${sockets}`);
+  console.log(`[#551] empty: ${warm} sockets after 15 rounds, ${sockets} after 30`);
+  // Bounded by the concurrent polls (at most ~2 per slot, see above), NOT by the
+  // round count: churning would open ~K per round (~900 over 30 rounds). The
+  // warm-up curve is timing-dependent, so only the saturated total is asserted.
+  assert.ok(sockets <= 2 * K + 4, `empty polls must reuse sockets, got ${sockets} (after 15 rounds: ${warm})`);
 });
 
 test("#551 guard: gateway errors do not open new sockets per retry", async () => {

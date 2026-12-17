@@ -64,7 +64,10 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
       if (teeErr) teeErr('', true);
       // #407: wait for a SIGTERM'd harness to exit (or be SIGKILLed) before the
       // caller reaps its workspace.
-      awaitKill(child).then(() => resolve(result), () => resolve(result));
+      // An abort that lands during the wait must still settle as aborted.
+      const final = () => (abortSignal && abortSignal.aborted && !result.aborted
+        ? { ...result, ok: false, error: 'aborted', aborted: true } : result);
+      awaitKill(child).then(() => resolve(final()), () => resolve(final()));
     };
 
     try {

@@ -278,7 +278,13 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
         if ((code === null || code === undefined) && (sig === null || sig === undefined)) return resolved;
         return { ...resolved, exitCode: code ?? null, signal: sig ?? null };
       };
-      awaitKill(child).then(() => resolve(withActualExit()), () => resolve(withActualExit()));
+      // An abort that lands while we wait for the shutdown must still settle as
+      // aborted (the listener is already removed), so abort recovery runs.
+      const final = () => {
+        const r = withActualExit();
+        return abortSignal && abortSignal.aborted && !r.aborted ? { ...r, ok: false, error: 'aborted', aborted: true } : r;
+      };
+      awaitKill(child).then(() => resolve(final()), () => resolve(final()));
     };
 
     // --- JSON-RPC 2.0 plumbing (newline-delimited framing) -------------------

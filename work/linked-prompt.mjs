@@ -23,7 +23,7 @@ export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
     else if (token) headers.Authorization = `Bearer ${token}`;
     res = await retryingFetch(url, { method: 'GET', headers, signal: controller.signal });
   } catch (err) {
-    const tls = await describeTlsFetchFailure(err, url, lookup ? { lookup } : {}).catch(() => null);
+    const tls = await describeTlsFetchFailure(err, url, { ...(lookup ? { lookup } : {}), signal: controller.signal }).catch(() => null);
     throw new ProvisionError(`prompt resource ${resourceKey} fetch failed: ${tls || describeFetchError(err)}`);
   } finally {
     if (timer) clearTimeout(timer);

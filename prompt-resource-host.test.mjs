@@ -33,3 +33,23 @@ test('describeTlsFetchFailure: null for non-TLS errors; reports lookup failure',
   const m = await describeTlsFetchFailure(err, 'https://h.example', { lookup: async () => { throw Object.assign(new Error('nf'), { code: 'ENOTFOUND' }); } });
   assert.match(m, /host h\.example \(resolved to lookup failed: ENOTFOUND\)/);
 });
+
+test('sameOrigin / SDK credentials: a dotted profile keeps credentials for its undotted fetch URL', async () => {
+  const { sameOrigin, sdkCredentialsAllowedFor } = await import('./work/engine-fetch.mjs');
+  assert.equal(sameOrigin('https://engine.example.com/v2/x', 'https://engine.example.com./v2'), true);
+  assert.equal(sameOrigin('https://evil.example.com/x', 'https://engine.example.com./v2'), false);
+  const camunda = { getConfig: () => ({ restAddress: 'https://engine.example.com./v2' }), getAuthHeaders: async () => ({ Authorization: 'Basic x' }) };
+  const url = resourceContentUrl(normalizeRestBase('https://engine.example.com./v2'), '44');
+  assert.equal(sdkCredentialsAllowedFor(camunda, url), true);
+  assert.equal(sdkCredentialsAllowedFor(camunda, 'https://other.example.com/v2/resources/44/content/binary'), false);
+});
+
+test('describeTlsFetchFailure: the diagnostic lookup honours the abort signal', async () => {
+  const err = Object.assign(new Error('x'), { code: 'CERT_HAS_EXPIRED' });
+  const ac = new AbortController();
+  const p = describeTlsFetchFailure(err, 'https://h.example', { lookup: () => new Promise(() => {}), signal: ac.signal });
+  ac.abort();
+  assert.match(await p, /lookup failed: ETIMEOUT/);
+  const pre = new AbortController(); pre.abort();
+  assert.match(await describeTlsFetchFailure(err, 'https://h.example', { lookup: () => new Promise(() => {}), signal: pre.signal }), /ETIMEOUT/);
+});

@@ -18,7 +18,10 @@ import { readConfig } from '../lib/config.mjs';
 export function sameOrigin(a, b) {
   if (!a || !b) return false;
   try {
-    return new URL(a).origin === new URL(b).origin;
+    // Compare with any FQDN trailing dot removed (`h.example.` and `h.example`
+    // name the same host, issue #408) so a dotted profile keeps its credentials
+    // while a genuinely different host still mismatches.
+    return new URL(stripTrailingDotHost(a)).origin === new URL(stripTrailingDotHost(b)).origin;
   } catch {
     return false;
   }
@@ -335,13 +338,26 @@ export function isTlsFetchError(err) {
 // On a TLS/cert error, describe the failure naming the host and the address it
 // resolved to, so an operator can spot a DNS hijack (issue #408). Returns null
 // when the error is not TLS-related. `lookup` is injectable for tests.
-export async function describeTlsFetchFailure(err, url, { lookup = dnsLookup } = {}) {
+// `signal` bounds the diagnostic lookup: when it aborts (the caller's fetch
+// budget expired) the lookup is abandoned and reported as timed out.
+export async function describeTlsFetchFailure(err, url, { lookup = dnsLookup, signal } = {}) {
   if (!isTlsFetchError(err)) return null;
   let host = '';
   try { host = new URL(String(url)).hostname; } catch { return null; }
   let resolved;
   try {
-    const r = await lookup(host, { all: true });
+    if (signal && signal.aborted) throw Object.assign(new Error('aborted'), { code: 'ETIMEOUT' });
+    let onAbort;
+    const aborted = signal ? new Promise((_, rej) => {
+      onAbort = () => rej(Object.assign(new Error('aborted'), { code: 'ETIMEOUT' }));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }) : null;
+    let r;
+    try {
+      r = await (aborted ? Promise.race([lookup(host, { all: true }), aborted]) : lookup(host, { all: true }));
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
     const addrs = (Array.isArray(r) ? r : [r]).map((a) => (a && a.address) || a).filter(Boolean);
     resolved = addrs.length ? addrs.join(', ') : 'no address';
   } catch (e) {

@@ -158,6 +158,13 @@ function finish(stopReason, extra) {
   // not a fabricated clean exit (code 0 / signal null).
   if (process.env.FAKE_HANG_AFTER_TURN) {
     if (process.env.FAKE_IGNORE_SIGTERM) process.on('SIGTERM', () => {});
+    // FAKE_DETACHED_PIPE: leave a detached descendant (own process group, so the
+    // group kill misses it) holding our stdout/stderr open for a few seconds.
+    if (process.env.FAKE_DETACHED_PIPE) {
+      import('node:child_process').then(({ spawn }) => {
+        spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }).unref();
+      });
+    }
     setInterval(() => {}, 3_600_000); return;
   }
   setTimeout(() => process.exit(0), 10);
@@ -522,6 +529,32 @@ test('spawnCaptureAcp force-reaps a completed-but-hanging agent and reports the 
     assert.equal(result.exitCode, null, 'a force-reaped agent has no natural exit code');
     // The reap starts with SIGTERM; a harness that exits on it reports SIGTERM (#560).
     assert.equal(result.signal, 'SIGTERM', 'the observed shutdown signal is reported, not an assumed SIGKILL');
+  } finally {
+    if (prevGrace === undefined) delete process.env.NANO_ACP_POST_TURN_GRACE_MS;
+    else process.env.NANO_ACP_POST_TURN_GRACE_MS = prevGrace;
+    rmSync(resDir, { recursive: true, force: true });
+  }
+});
+
+test('spawnCaptureAcp reports the actual SIGTERM when a detached descendant keeps the pipes open (#560)', async () => {
+  const resDir = mkdtempSync(join(tmpdir(), 'acp-res-'));
+  const resultFile = join(resDir, 'result.json');
+  const prevGrace = process.env.NANO_ACP_POST_TURN_GRACE_MS;
+  process.env.NANO_ACP_POST_TURN_GRACE_MS = '150';
+  try {
+    const result = await spawnCaptureAcp({
+      command: 'node',
+      args: [FAKE_AGENT],
+      cwd: workRoot,
+      env: { ...baseEnv(), AGENT_RESULT_FILE: resultFile, FAKE_HANG_AFTER_TURN: '1', FAKE_DETACHED_PIPE: '1' },
+      stdinData: JSON.stringify({ prompt: 'do the thing' }),
+      timeoutMs: 20_000,
+      permission: 'yolo',
+    });
+    assert.equal(result.ok, true, result.error || result.stderr);
+    assert.equal(result.forcedReap, true);
+    assert.equal(result.exitCode, null);
+    assert.equal(result.signal, 'SIGTERM', 'inherited pipes must not turn an observed SIGTERM into SIGKILL');
   } finally {
     if (prevGrace === undefined) delete process.env.NANO_ACP_POST_TURN_GRACE_MS;
     else process.env.NANO_ACP_POST_TURN_GRACE_MS = prevGrace;

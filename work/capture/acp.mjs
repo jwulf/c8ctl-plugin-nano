@@ -784,15 +784,19 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
           // force-reaped it. Report the OBSERVED shutdown (SIGTERM if the group
           // exited on it, SIGKILL if escalation was needed) once reaping is done,
           // plus `forcedReap` so audits can spot agents that hang on shutdown.
-          const waitClose = () => new Promise((r) => {
-            if (childClosed !== null) { r(); return; }
+          // Wait on the child's `exit`, not `close`: a detached descendant may
+          // keep the stdio pipes open after the harness itself has exited.
+          const exited = () => childClosed !== null || child.exitCode !== null || child.signalCode !== null;
+          const waitExit = () => new Promise((r) => {
+            if (exited()) { r(); return; }
             const t = setTimeout(r, 500); t.unref?.();
-            child.once('close', () => { clearTimeout(t); r(); });
+            child.once('exit', () => { clearTimeout(t); r(); });
           });
-          Promise.resolve(reaping).catch(() => {}).then(waitClose).then(() => finish({
+          // Report the ACTUAL terminating signal / exit code; never infer one.
+          Promise.resolve(reaping).catch(() => {}).then(waitExit).then(() => finish({
             ok: true,
-            exitCode: childClosed ? childClosed.code : null,
-            signal: childClosed ? childClosed.signal : 'SIGKILL',
+            exitCode: childClosed ? childClosed.code : (child.exitCode ?? null),
+            signal: childClosed ? childClosed.signal : (child.signalCode ?? null),
             forcedReap: true,
             stdout: humanStdout(),
             stderr: joinCapped(stderrChunks),

@@ -63,6 +63,7 @@
  * @typedef {import('./supervisor.dist.js').ActivateRequest} ActivateRequest
  * @typedef {import('./supervisor.dist.js').ActivatedJob} ActivatedJob
  */
+import { createActivationPool } from "./lib/activation-pool.mjs";
 
 /**
  * Normalize a C8 REST base to `<origin>/v2`. The SDK's `restAddress` may or may
@@ -212,6 +213,7 @@ export function createRawEngineClient(opts = {}) {
     fetchImpl = fetch,
     requestTimeoutSlackMs = 5_000,
     camunda,
+    reuseActivations = true,
   } = opts;
   if (typeof fetchImpl !== "function") {
     throw new TypeError("createRawEngineClient: `fetchImpl` must be a function (global fetch or an injected fake)");
@@ -260,70 +262,82 @@ export function createRawEngineClient(opts = {}) {
     }
   }
 
-  return {
-    async activate(req, signal) {
-      // Prefer the SDK's typed `activateJobs` (operationId `activateJobs` →
-      // `POST /v2/jobs/activation`) so the ONE-type long-poll tracks the engine
-      // contract instead of a hand-rolled body/URL. The SDK's `createJobWorker`
-      // convenience loop can't express the supervisor's global-capacity single
-      // race — but `activateJobs` is the SAME single-shot primitive that loop is
-      // built on, and its input body (`JobActivationRequest`) is 1:1 with ours.
-      // Its `CancelablePromise.cancel()` aborts the in-flight long-poll, so a
-      // losing `raceAll` fiber (interruption → `signal.aborted`) stops its poll
-      // immediately. Fall back to the SAME call issued raw via `fetchImpl` when no
-      // SDK client is injected (keeps this module wire-testable and standalone).
-      // `timeout` is the SHORT initial lock applied to any returned job;
-      // `requestTimeout` is the server-side long-poll window.
-      const input = {
-        type: req.type,
-        worker,
-        maxJobsToActivate: req.maxJobsToActivate,
-        timeout: req.lockMs,
-        requestTimeout: req.requestTimeoutMs,
-        // Request a per-activation lease (Camunda v10 `withLease`): the engine then
-        // stamps each activated job with a distinct opaque `leaseToken`
-        // (ActivatedJobResult.leaseToken) which lease-gates the external agent job's
-        // `createAgentInstance` (nanobpmn #1099/#1106). Without it the token is absent
-        // and the durable AgentInstance producer stays inert.
-        withLease: true,
-      };
-      // Give the abort budget slack over the server long-poll so we don't cancel
-      // a still-valid long-poll a hair before the server would answer it.
-      const abortAfterMs = req.requestTimeoutMs > 0 ? req.requestTimeoutMs + requestTimeoutSlackMs : 0;
-      if (camunda && typeof camunda.activateJobs === "function") {
-        const p = camunda.activateJobs(input);
-        // Wire BOTH cancellation sources onto the CancelablePromise: the external
-        // interruption signal (fiber lost the race) and the client-side abort
-        // budget (a hung connection past the server window). `cancel()` aborts the
-        // SDK's own AbortController, ending the long-poll.
-        const cancel = typeof p?.cancel === "function" ? () => p.cancel() : () => {};
-        const timer = abortAfterMs > 0 ? setTimeout(cancel, abortAfterMs) : null;
-        const onExtAbort = () => cancel();
-        if (signal) {
-          if (signal.aborted) cancel();
-          else signal.addEventListener("abort", onExtAbort, { once: true });
+  // Issue #551: never abort a losing race poll (that destroys its keep-alive
+  // socket); detach it instead, and let the next poll of that type adopt it or
+  // take its stashed batch. `reuseActivations: false` restores the old cancel.
+  let pool = null;
+
+  const client = {
+    activationStats: () => (pool ? pool.stats() : null),
+
+    // Arrow, not an async method: the SDK-preference scan classifies `activateOnce`, the
+    // one method that reaches the wire.
+    activate: (req, signal) => (pool ? pool.activate(req, signal) : client.activateOnce(req, signal)),
+
+    /** ONE real activation request (cancelled by `signal`); `activate` goes through the pool. */
+    async activateOnce(req, signal) {
+        // Prefer the SDK's typed `activateJobs` (operationId `activateJobs` →
+        // `POST /v2/jobs/activation`) so the ONE-type long-poll tracks the engine
+        // contract instead of a hand-rolled body/URL. The SDK's `createJobWorker`
+        // convenience loop can't express the supervisor's global-capacity single
+        // race — but `activateJobs` is the SAME single-shot primitive that loop is
+        // built on, and its input body (`JobActivationRequest`) is 1:1 with ours.
+        // Its `CancelablePromise.cancel()` aborts the in-flight long-poll, so a
+        // losing `raceAll` fiber (interruption → `signal.aborted`) stops its poll
+        // immediately. Fall back to the SAME call issued raw via `fetchImpl` when no
+        // SDK client is injected (keeps this module wire-testable and standalone).
+        // `timeout` is the SHORT initial lock applied to any returned job;
+        // `requestTimeout` is the server-side long-poll window.
+        const input = {
+          type: req.type,
+          worker,
+          maxJobsToActivate: req.maxJobsToActivate,
+          timeout: req.lockMs,
+          requestTimeout: req.requestTimeoutMs,
+          // Request a per-activation lease (Camunda v10 `withLease`): the engine then
+          // stamps each activated job with a distinct opaque `leaseToken`
+          // (ActivatedJobResult.leaseToken) which lease-gates the external agent job's
+          // `createAgentInstance` (nanobpmn #1099/#1106). Without it the token is absent
+          // and the durable AgentInstance producer stays inert.
+          withLease: true,
+        };
+        // Give the abort budget slack over the server long-poll so we don't cancel
+        // a still-valid long-poll a hair before the server would answer it.
+        const abortAfterMs = req.requestTimeoutMs > 0 ? req.requestTimeoutMs + requestTimeoutSlackMs : 0;
+        if (camunda && typeof camunda.activateJobs === "function") {
+          const p = camunda.activateJobs(input);
+          // Wire BOTH cancellation sources onto the CancelablePromise: the external
+          // interruption signal (fiber lost the race) and the client-side abort
+          // budget (a hung connection past the server window). `cancel()` aborts the
+          // SDK's own AbortController, ending the long-poll.
+          const cancel = typeof p?.cancel === "function" ? () => p.cancel() : () => {};
+          const timer = abortAfterMs > 0 ? setTimeout(cancel, abortAfterMs) : null;
+          const onExtAbort = () => cancel();
+          if (signal) {
+            if (signal.aborted) cancel();
+            else signal.addEventListener("abort", onExtAbort, { once: true });
+          }
+          try {
+            const result = await p;
+            const jobs = Array.isArray(result?.jobs) ? result.jobs : Array.isArray(result) ? result : [];
+            return jobs.map(mapJob);
+          } catch (err) {
+            throw new Error(`activate ${req.type}: SDK activateJobs failed: ${err?.message ?? err}`, { cause: err });
+          } finally {
+            if (timer) clearTimeout(timer);
+            if (signal) signal.removeEventListener("abort", onExtAbort);
+          }
         }
-        try {
-          const result = await p;
-          const jobs = Array.isArray(result?.jobs) ? result.jobs : Array.isArray(result) ? result : [];
-          return jobs.map(mapJob);
-        } catch (err) {
-          throw new Error(`activate ${req.type}: SDK activateJobs failed: ${err?.message ?? err}`, { cause: err });
-        } finally {
-          if (timer) clearTimeout(timer);
-          if (signal) signal.removeEventListener("abort", onExtAbort);
+        const body = JSON.stringify(input);
+        const res = await call(`${base}/jobs/activation`, { method: "POST", body }, abortAfterMs, signal);
+        if (!res || !res.ok) {
+          const status = res ? res.status : "?";
+          throw new Error(`activate ${req.type}: HTTP ${status} from ${base}/jobs/activation${res ? await readErrorBody(res) : ""}`);
         }
-      }
-      const body = JSON.stringify(input);
-      const res = await call(`${base}/jobs/activation`, { method: "POST", body }, abortAfterMs, signal);
-      if (!res || !res.ok) {
-        const status = res ? res.status : "?";
-        throw new Error(`activate ${req.type}: HTTP ${status} from ${base}/jobs/activation${res ? await readErrorBody(res) : ""}`);
-      }
-      const json = await res.json();
-      const jobs = Array.isArray(json?.jobs) ? json.jobs : Array.isArray(json) ? json : [];
-      return jobs.map(mapJob);
-    },
+        const json = await res.json();
+        const jobs = Array.isArray(json?.jobs) ? json.jobs : Array.isArray(json) ? json : [];
+        return jobs.map(mapJob);
+      },
 
     async extendLock(jobKey, ms, leaseToken, signal) {
       // Prefer the SDK's typed `updateJob` (operationId `updateJob` →
@@ -460,4 +474,6 @@ export function createRawEngineClient(opts = {}) {
       }
     },
   };
+  if (reuseActivations) pool = createActivationPool({ issue: (req) => client.activateOnce(req) });
+  return client;
 }

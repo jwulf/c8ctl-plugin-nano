@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Duration, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import { activateWinner, batchSizeFor, defaultActivationConfig, errorBackoffFor } from "../src/activation.ts";
+import { activateWinner, batchSizeFor, defaultActivationConfig, errorBackoffFor, jitteredErrorBackoff } from "../src/activation.ts";
 import { SupervisorError } from "../src/ports.ts";
 import { activateAfter, activateBatchAfter, job, makeEngine } from "./fakes.ts";
 
@@ -187,7 +187,7 @@ test("a type whose poll fails stays in the race: it is retried with backoff, not
             { type: "down", freeSlots: 1 },
             { type: "quiet", freeSlots: 1 },
           ],
-          { ...defaultActivationConfig, minEmptyPollIntervalMs: 0, errorBackoffInitialMs: 1_000 },
+          { ...defaultActivationConfig, minEmptyPollIntervalMs: 0, errorBackoffInitialMs: 1_000, errorBackoffJitter: 0 },
           (type, err, retryInMs) => errors.push([type, err.message, retryInMs]),
         ),
       );
@@ -224,6 +224,7 @@ test("when every type's poll keeps failing the race does not fail fast: each typ
           ...defaultActivationConfig,
           errorBackoffInitialMs: 1_000,
           errorBackoffMaxMs: 4_000,
+          errorBackoffJitter: 0,
         }),
       );
       // Immediate failures at t=0, 1s, 3s, 7s, 11s, 15s (delays 1s, 2s, 4s, 4s, 4s).
@@ -318,4 +319,18 @@ test("#467: a closed admission gate ends the round before any poll; it is re-che
       }
     }).pipe(Effect.provide(TestClock.layer())),
   );
+});
+
+test("jitteredErrorBackoff stays within [base*(1-jitter), base] and never above the cap (#551)", () => {
+  const cfg = { ...defaultActivationConfig, errorBackoffInitialMs: 1_000, errorBackoffMaxMs: 30_000, errorBackoffJitter: 0.5 };
+  for (const n of [1, 3, 10]) {
+    const base = errorBackoffFor(n, cfg);
+    assert.equal(jitteredErrorBackoff(n, cfg, 0), base);
+    assert.equal(jitteredErrorBackoff(n, cfg, 1), base / 2);
+    for (let i = 0; i < 50; i++) {
+      const d = jitteredErrorBackoff(n, cfg, Math.random());
+      assert.ok(d >= base / 2 && d <= base && d <= 30_000);
+    }
+  }
+  assert.equal(jitteredErrorBackoff(2, { ...cfg, errorBackoffJitter: 0 }, 0.9), 2_000);
 });

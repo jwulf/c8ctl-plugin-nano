@@ -54,6 +54,13 @@ export interface ActivationConfig {
    * from starving variety and caps net over-pull per round. Clamped to ≥1.
    */
   readonly maxBatchPerType: number;
+  /**
+   * Jitter fraction (0..1) applied to every error-retry delay (issue #551): the
+   * delay is `errorBackoffFor(n) × (1 − jitter × random)`, so it never exceeds the
+   * cap and a fleet whose polls all failed at once (engine restart) doesn't retry
+   * in lock-step. 0 disables jitter. Optional; absent == the default (0.5).
+   */
+  readonly errorBackoffJitter?: number;
 }
 
 export const defaultActivationConfig: ActivationConfig = {
@@ -64,6 +71,15 @@ export const defaultActivationConfig: ActivationConfig = {
   errorBackoffInitialMs: 1_000,
   errorBackoffMaxMs: 30_000,
   maxBatchPerType: 10,
+  errorBackoffJitter: 0.5,
+};
+
+/** `errorBackoffFor` with subtractive jitter: in `[base × (1 − jitter), base]`, never above the cap. */
+export const jitteredErrorBackoff = (consecutiveFailures: number, cfg: ActivationConfig, random: number): number => {
+  const base = errorBackoffFor(consecutiveFailures, cfg);
+  const jitter = Math.min(1, Math.max(0, cfg.errorBackoffJitter ?? 0.5));
+  const r = Math.min(1, Math.max(0, random));
+  return Math.round(base * (1 - jitter * r));
 };
 
 /** Called each time one type's poll fails and is about to be retried. */
@@ -121,7 +137,8 @@ const activateType = (
         .pipe(Effect.result);
       if (result._tag === "Failure") {
         consecutiveFailures += 1;
-        const retryInMs = errorBackoffFor(consecutiveFailures, cfg);
+        const random = yield* Effect.sync(() => Math.random());
+        const retryInMs = jitteredErrorBackoff(consecutiveFailures, cfg, random);
         onPollError(type, result.failure, retryInMs);
         yield* Effect.sleep(Duration.millis(retryInMs));
         continue;

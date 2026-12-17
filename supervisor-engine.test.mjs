@@ -453,7 +453,7 @@ test("activate: the interruption signal cancels the SDK long-poll via Cancelable
       return p;
     },
   };
-  const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
+  const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda, reuseActivations: false });
   const ac = new AbortController();
   const pending = engine.activate(
     { type: "t", maxJobsToActivate: 1, requestTimeoutMs: 30_000, lockMs: 1 },
@@ -474,7 +474,7 @@ test("activate: an already-aborted signal cancels the SDK long-poll immediately"
       return p;
     },
   };
-  const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
+  const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda, reuseActivations: false });
   const ac = new AbortController();
   ac.abort();
   await assert.rejects(

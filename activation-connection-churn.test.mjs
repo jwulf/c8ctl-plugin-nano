@@ -1,0 +1,191 @@
+// Issue #551 (nano-bpm#3170): the supervisor's per-round race of K long-polls must
+// not open ~K-1 fresh TCP connections every round. A counting HTTP server holds
+// long-polls like Nano does; we drive the same race the supervisor runs (one poll
+// per type, first batch wins, losers interrupted via their signal) over real
+// `fetch` (undici keep-alive) and count distinct client sockets.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import { createRawEngineClient } from "./supervisor-engine.mjs";
+import { createActivationPool } from "./lib/activation-pool.mjs";
+
+const K = 30;
+const TYPES = Array.from({ length: K }, (_, i) => `agent:type-${i}`);
+
+function startGateway({ mode = "jobs" } = {}) {
+  let sockets = 0;
+  let nextKey = 1;
+  const waiting = new Map(); // type -> [{res, timer}]
+  const server = http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      if (mode === "error") {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end('{"title":"unavailable"}');
+        return;
+      }
+      const { type, requestTimeout } = JSON.parse(body);
+      const entry = { res, timer: null };
+      entry.timer = setTimeout(() => answer(type, entry, []), requestTimeout);
+      res.on("close", () => {
+        clearTimeout(entry.timer);
+        const list = waiting.get(type) ?? [];
+        waiting.set(type, list.filter((e) => e !== entry));
+      });
+      if (!waiting.has(type)) waiting.set(type, []);
+      waiting.get(type).push(entry);
+    });
+  });
+  function answer(type, entry, jobs) {
+    clearTimeout(entry.timer);
+    waiting.set(type, (waiting.get(type) ?? []).filter((e) => e !== entry));
+    if (entry.res.writableEnded || entry.res.destroyed) return;
+    entry.res.writeHead(200, { "content-type": "application/json" });
+    entry.res.end(JSON.stringify({ jobs }));
+  }
+  server.on("connection", () => (sockets += 1));
+  server.keepAliveTimeout = 75_000;
+  // Frequent job arrivals on a random type with a waiting long-poll.
+  const arrivals =
+    mode === "jobs"
+      ? setInterval(() => {
+          const ready = [...waiting.entries()].filter(([, l]) => l.length > 0);
+          if (ready.length === 0) return;
+          const [type, list] = ready[Math.floor(Math.random() * ready.length)];
+          answer(type, list[0], [{ jobKey: String(nextKey++), type, retries: 3, variables: {}, customHeaders: {} }]);
+        }, 5)
+      : null;
+  return new Promise((resolve) =>
+    server.listen(0, "127.0.0.1", () =>
+      resolve({
+        url: `http://127.0.0.1:${server.address().port}`,
+        sockets: () => sockets,
+        close: () =>
+          new Promise((r) => {
+            if (arrivals) clearInterval(arrivals);
+            server.closeAllConnections();
+            server.close(r);
+          }),
+      }),
+    ),
+  );
+}
+
+/** One supervisor-style round: race every type, first non-empty batch wins, losers interrupted. */
+async function round(engine, requestTimeoutMs) {
+  const ac = new AbortController();
+  try {
+    return await new Promise((resolve, reject) => {
+      let pending = TYPES.length;
+      for (const type of TYPES) {
+        engine
+          .activate({ type, maxJobsToActivate: 1, requestTimeoutMs, lockMs: 15_000 }, ac.signal)
+          .then(
+            (jobs) => (jobs.length > 0 ? resolve(jobs) : --pending === 0 && resolve([])),
+            (err) => (--pending === 0 ? (ac.signal.aborted ? resolve([]) : reject(err)) : undefined),
+          );
+      }
+    });
+  } finally {
+    ac.abort();
+  }
+}
+
+async function measure({ reuseActivations, rounds = 40 }) {
+  const gw = await startGateway();
+  const engine = createRawEngineClient({ baseUrl: gw.url, reuseActivations, requestTimeoutSlackMs: 1_000 });
+  const started = Date.now();
+  let jobs = 0;
+  for (let i = 0; i < rounds; i++) jobs += (await round(engine, 2_000)).length;
+  const seconds = (Date.now() - started) / 1000;
+  const sockets = gw.sockets();
+  await gw.close();
+  return { sockets, rounds, jobs, perSecond: sockets / seconds, perRound: sockets / rounds };
+}
+
+test("#551 red→green: cancelling losers churns ~K sockets per round; the pool keeps them bounded by K", async () => {
+  const before = await measure({ reuseActivations: false });
+  const after = await measure({ reuseActivations: true });
+  console.log(
+    `[#551] K=${K} rounds=${before.rounds}: abort-losers ${before.sockets} sockets (${before.perRound.toFixed(1)}/round, ${before.perSecond.toFixed(0)}/s)` +
+      ` → pooled ${after.sockets} sockets (${after.perRound.toFixed(2)}/round, ${after.perSecond.toFixed(0)}/s)`,
+  );
+  // The old behaviour really destroys sockets (proves the hypothesis).
+  assert.ok(before.sockets > K * 5, `abort-losers should churn sockets, got ${before.sockets}`);
+  // The fix: at most one socket per concurrent long-poll (K), plus small slack.
+  assert.ok(after.sockets <= K + 2, `pooled activation must reuse sockets, got ${after.sockets} for K=${K}`);
+  assert.ok(after.jobs >= after.rounds, "every round still activates a job");
+});
+
+test("#551 guard: sockets stay ~constant with no jobs (empty long-polls) — independent of round count", async () => {
+  const gw = await startGateway({ mode: "empty" });
+  const engine = createRawEngineClient({ baseUrl: gw.url, requestTimeoutSlackMs: 1_000 });
+  for (let i = 0; i < 3; i++) assert.deepEqual(await round(engine, 50), []);
+  const warm = gw.sockets();
+  for (let i = 0; i < 12; i++) assert.deepEqual(await round(engine, 50), []);
+  const sockets = gw.sockets();
+  await gw.close();
+  console.log(`[#551] empty: ${warm} sockets after 3 rounds, ${sockets} after 15`);
+  // Bounded by the concurrent polls (undici may briefly open a second socket per
+  // origin slot while a response is being drained) and NOT growing with rounds.
+  assert.ok(sockets <= 4 * K, `empty polls must reuse sockets, got ${sockets}`);
+  assert.ok(sockets - warm <= 4, `sockets grew with rounds: ${warm} → ${sockets}`);
+});
+
+test("#551 guard: gateway errors do not open new sockets per retry", async () => {
+  const gw = await startGateway({ mode: "error" });
+  const engine = createRawEngineClient({ baseUrl: gw.url });
+  for (let i = 0; i < 20; i++) {
+    await assert.rejects(engine.activate({ type: TYPES[0], maxJobsToActivate: 1, requestTimeoutMs: 100, lockMs: 1 }), /HTTP 503/);
+  }
+  const sockets = gw.sockets();
+  await gw.close();
+  assert.ok(sockets <= 2, `error responses must keep the connection alive, got ${sockets}`);
+});
+
+test("activation pool: an interrupted caller detaches; the next poll adopts the request and gets its batch", async () => {
+  let issued = 0;
+  let release;
+  const pool = createActivationPool({
+    issue: () => {
+      issued += 1;
+      return new Promise((r) => (release = r));
+    },
+  });
+  const ac = new AbortController();
+  const first = pool.activate({ type: "t", lockMs: 10_000 }, ac.signal);
+  ac.abort();
+  await assert.rejects(first, { name: "AbortError" });
+  const second = pool.activate({ type: "t", lockMs: 10_000 });
+  assert.equal(issued, 1, "adopted, not re-issued");
+  release([{ jobKey: "1" }]);
+  assert.deepEqual(await second, [{ jobKey: "1" }]);
+});
+
+test("activation pool: a detached batch is stashed for the next poll, and dropped once its lock is too old", async () => {
+  let t = 0;
+  let release;
+  const pool = createActivationPool({ now: () => t, issue: () => new Promise((r) => (release = r)) });
+  const ac = new AbortController();
+  const p = pool.activate({ type: "t", lockMs: 1_000 }, ac.signal);
+  ac.abort();
+  await assert.rejects(p);
+  release([{ jobKey: "1" }]);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pool.inFlight(), 0);
+  assert.deepEqual(await pool.activate({ type: "t", lockMs: 1_000 }), [{ jobKey: "1" }]);
+
+  const ac2 = new AbortController();
+  const p2 = pool.activate({ type: "t", lockMs: 1_000 }, ac2.signal);
+  ac2.abort();
+  await assert.rejects(p2);
+  release([{ jobKey: "2" }]);
+  await new Promise((r) => setImmediate(r));
+  t = 600; // past half the 1s lock
+  const next = pool.activate({ type: "t", lockMs: 1_000 });
+  assert.equal(pool.stats().droppedStale, 1);
+  await new Promise((r) => setImmediate(r));
+  release([]);
+  assert.deepEqual(await next, []);
+});

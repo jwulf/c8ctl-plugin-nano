@@ -31,7 +31,7 @@ const SRC = readFileSync(join(HERE, "supervisor-engine.mjs"), "utf8");
 
 /** Engine job-mutation methods that HAVE a typed SDK method → the SDK method they must prefer. */
 const SDK_BACKED = {
-  activate: "activateJobs",
+  activateOnce: "activateJobs",
   extendLock: "updateJob",
   complete: "completeJob",
   fail: "failJob",
@@ -40,7 +40,7 @@ const SDK_BACKED = {
 /**
  * Methods sanctioned to issue a raw REST call with NO SDK preference, each with a
  * documented reason. Currently EMPTY: every engine method maps to a typed SDK
- * method (`activate`→`activateJobs`, `extendLock`→`updateJob`,
+ * method (`activateOnce`→`activateJobs` (`activate` pools it, issue #551), `extendLock`→`updateJob`,
  * `complete`→`completeJob`, `fail`→`failJob`). `createJobWorker` (the SDK's
  * managed poll loop) can't express the supervisor's global-capacity race, but
  * `activateJobs` — the single-shot primitive it wraps, with a cancellable
@@ -77,7 +77,7 @@ function discoverMethods(src) {
 test("every engine method is classified as SDK-backed or explicitly raw-allowlisted", () => {
   const methods = discoverMethods(SRC);
   // Sanity: the four known methods are present (guards against a broken scan).
-  for (const known of ["activate", "extendLock", "complete", "fail"]) {
+  for (const known of ["activateOnce", "extendLock", "complete", "fail"]) {
     assert.ok(methods.includes(known), `expected to discover engine method \`${known}\``);
   }
   for (const name of methods) {

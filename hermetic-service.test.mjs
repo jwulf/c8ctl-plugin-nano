@@ -1,6 +1,6 @@
 // Issues #417 / #465: the hermetic-service leak guard flagged a supervisor
 // daemon that a teardown had just stopped but that was still exiting.
-import { HERMETIC_RUN_ID, HERMETIC_RUN_ENV, awaitLeakedDaemons, listOrphanTempDaemons, pidAlive, scanDaemons } from './test-support/hermetic-service.mjs';
+import { HERMETIC_RUN_ID, HERMETIC_RUN_ENV, awaitLeakedDaemons, listOrphanTempDaemons, pidAlive, psEnvValue, scanDaemons } from './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -83,7 +83,7 @@ test('a zombie (exited, unreaped) pid is not alive', () => {
 test('the env read uses a per-pid environment flag, not -e (all processes)', () => {
   const calls = [];
   const ps = (args) => { calls.push(args); return args[0] === '-axww' ? { status: 0, stdout: '  9 S node supervisor __daemon\n' } : { status: 0, stdout: '' }; };
-  scanDaemons({ ps });
+  scanDaemons({ ps, readEnviron: () => null });
   if (platform() === 'win32') return;
   assert.equal(calls[1][0], platform() === 'darwin' ? '-Eww' : 'eww');
 });
@@ -111,8 +111,22 @@ test('the scan reads environments only for live daemon pids', () => {
     if (args[0] === '-axww') return { status: 0, stdout: '  1 S other\n  7 Z node x supervisor __daemon\n  9 S node x supervisor __daemon\n' };
     return { status: 0, stdout: `  9 S node x supervisor __daemon C8CTL_NANO_HOME=/tmp/h C8CTL_NANO_TEST_RUN_ID=r1\n` };
   };
-  const got = scanDaemons({ ps });
+  const got = scanDaemons({ ps, readEnviron: () => null });
   if (platform() === 'win32') return;
   assert.deepEqual(got, [{ pid: '9', home: '/tmp/h', runId: 'r1' }]);
   assert.deepEqual(calls[1].slice(-2), ['-p', '9'], 'env read is limited to the daemon pid; the zombie is skipped');
+});
+
+test('a daemon home containing spaces is read whole (proc and ps paths)', () => {
+  if (platform() === 'win32') return;
+  const ps = (args) => args[0] === '-axww'
+    ? { status: 0, stdout: '  9 S node x supervisor __daemon\n  11 S node x supervisor __daemon\n' }
+    : { status: 0, stdout: '  11 S node x supervisor __daemon C8CTL_NANO_HOME=/tmp/nano tests/h2 C8CTL_NANO_TEST_RUN_ID=r2\n' };
+  const readEnviron = (pid) => (pid === '9' ? { C8CTL_NANO_HOME: '/tmp/nano tests/h1', C8CTL_NANO_TEST_RUN_ID: 'r1' } : null);
+  assert.deepEqual(scanDaemons({ ps, readEnviron }), [
+    { pid: '9', home: '/tmp/nano tests/h1', runId: 'r1' },
+    { pid: '11', home: '/tmp/nano tests/h2', runId: 'r2' },
+  ]);
+  assert.equal(psEnvValue('x C8CTL_NANO_HOME=/a b/c', 'C8CTL_NANO_HOME'), '/a b/c');
+  assert.equal(psEnvValue('x C8CTL_NANO_HOME=', 'C8CTL_NANO_HOME'), null);
 });

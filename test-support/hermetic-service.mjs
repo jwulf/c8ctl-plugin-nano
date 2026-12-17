@@ -13,7 +13,7 @@
 // the run left a new supervisor plist / systemd unit in the real user dirs, or
 // a live `supervisor __daemon` whose temp state home is gone.
 import { after } from 'node:test';
-import { mkdtempSync, readdirSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir, platform } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -96,7 +96,7 @@ const runPs = (args) => spawnSync('ps', args, { encoding: 'utf8', maxBuffer: PS_
  * environment of just those pids. Never returns the raw ps line (it carries
  * the daemon's environment, i.e. credentials).
  */
-export function scanDaemons({ ps = runPs } = {}) {
+export function scanDaemons({ ps = runPs, readEnviron = procEnviron } = {}) {
   if (platform() === 'win32') return [];
   const r = ps(['-axww', '-o', 'pid=,stat=,command=']);
   if (r.status !== 0 || !r.stdout) return [];
@@ -109,19 +109,47 @@ export function scanDaemons({ ps = runPs } = {}) {
   if (!pids.length) return [];
   // `-e` on Linux procps selects ALL processes and shows no environment; the
   // BSD-style `e` (Linux) / `-E` (macOS) prints environments for just `-p`.
-  const envFlag = platform() === 'darwin' ? '-Eww' : 'eww';
-  const e = ps([envFlag, '-o', 'pid=,stat=,command=', '-p', pids.join(',')]);
-  if (!e.stdout) return [];
+  // Linux: /proc/<pid>/environ keeps value boundaries (NUL-separated), so a
+  // home containing spaces is read whole. Elsewhere fall back to `ps`.
   const out = [];
+  const viaPs = [];
+  for (const pid of pids) {
+    const env = readEnviron(pid);
+    if (env == null) { viaPs.push(pid); continue; }
+    if (!env.C8CTL_NANO_HOME) continue;
+    out.push({ pid, home: env.C8CTL_NANO_HOME, runId: env[HERMETIC_RUN_ENV] ?? null });
+  }
+  if (!viaPs.length) return out;
+  const envFlag = platform() === 'darwin' ? '-Eww' : 'eww';
+  const e = ps([envFlag, '-o', 'pid=,stat=,command=', '-p', viaPs.join(',')]);
+  if (!e.stdout) return out;
   for (const line of e.stdout.split('\n')) {
     const m = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
     if (!m || m[2].startsWith('Z') || !m[3].includes('supervisor __daemon')) continue;
-    const home = m[3].match(/C8CTL_NANO_HOME=(\S+)/);
+    const home = psEnvValue(m[3], 'C8CTL_NANO_HOME');
     if (!home) continue;
-    const run = m[3].match(new RegExp(`${HERMETIC_RUN_ENV}=(\\S+)`));
-    out.push({ pid: m[1], home: home[1], runId: run ? run[1] : null });
+    out.push({ pid: m[1], home, runId: psEnvValue(m[3], HERMETIC_RUN_ENV) });
   }
   return out;
+}
+
+/**
+ * A variable's value from a `ps` environment listing, which separates entries
+ * with spaces and prints values verbatim: the value runs up to the next
+ * ` NAME=` entry (or the end), so a value containing spaces is kept whole.
+ */
+export function psEnvValue(line, name) {
+  const m = line.match(new RegExp(`(?:^|\\s)${name}=(.*?)(?=\\s[A-Za-z_][A-Za-z0-9_]*=|$)`));
+  return m && m[1] ? m[1] : null;
+}
+
+/** A pid's environment from /proc (NUL-separated, exact), or null when unavailable. */
+export function procEnviron(pid) {
+  let raw;
+  try { raw = readFileSync(`/proc/${pid}/environ`, 'utf8'); } catch { return null; }
+  const env = {};
+  for (const kv of raw.split('\0')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
+  return env;
 }
 
 /**

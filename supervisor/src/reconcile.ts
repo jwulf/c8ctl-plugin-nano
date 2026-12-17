@@ -41,9 +41,66 @@ export interface ReconcileResult {
   readonly fetchedKeys: ReadonlyArray<string>;
   /** Keys whose fetch failed this pass; retried on the next pass. */
   readonly failedKeys: ReadonlyArray<string>;
-  /** The first fetch error of a partial pass (undefined when complete). */
+  /**
+   * A representative fetch error of a partial pass (undefined when complete): an
+   * auth-looking (401/403) failure when any fetch had one, else the first.
+   */
   readonly error?: SupervisorError;
+  /** EVERY fetch error of this pass, so callers can classify all of them (PR #564 review). */
+  readonly errors?: ReadonlyArray<SupervisorError>;
 }
+
+const AUTH_CODES = new Set([401, 403]);
+
+/** A structured HTTP status: a NUMERIC integer in 100..599 only (issue #466 scope decision). */
+const structuredStatus = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 599 ? v : undefined;
+
+/**
+ * Render an error message plus the first `code`/`message` found in its bounded
+ * `cause` chain (issue #323): a bare `fetch failed` hides the reason
+ * (e.g. `ECONNRESET`). Text already present in the message is not repeated.
+ */
+export function describeErrorWithCause(err: unknown): string {
+  const base = err instanceof Error ? err.message : String(err);
+  let cur: unknown = (err as { cause?: unknown } | null)?.cause;
+  for (let i = 0; cur && i < 6; i++) {
+    const c = cur as { code?: unknown; message?: unknown; cause?: unknown };
+    const parts = [c.code, c.message].filter((v) => v !== undefined && v !== null && String(v) !== "").map(String);
+    const fresh = parts.filter((p) => !base.includes(p));
+    if (fresh.length > 0) return `${base} (${fresh.join(": ")})`;
+    cur = c.cause;
+  }
+  return base;
+}
+
+/**
+ * The ONE auth classifier (issue #466): decides ONLY from a structured, numeric
+ * HTTP status (`status`, `statusCode`, `response.status`, `response.statusCode`)
+ * found in the bounded cause chain. The first one found decides: 401/403 => auth,
+ * any other status => not auth. No structured status => not auth. Message text is
+ * never inspected (deep classification is out of scope for #466).
+ * Shared by reconcile's representative-error pick and the supervisor's backoff.
+ */
+export const isAuthError = (err: unknown): boolean => {
+  if (!(err instanceof Error)) return false;
+  let cur: unknown = err;
+  for (let i = 0; cur && typeof cur === "object" && i < 7; i++) {
+    const c = cur as {
+      status?: unknown;
+      statusCode?: unknown;
+      response?: { status?: unknown; statusCode?: unknown } | null;
+      cause?: unknown;
+    };
+    const r = c.response && typeof c.response === "object" ? c.response : undefined;
+    for (const v of [c.status, c.statusCode, r?.status, r?.statusCode]) {
+      const n = structuredStatus(v);
+      if (n !== undefined) return AUTH_CODES.has(n);
+    }
+    cur = c.cause;
+  }
+  return false;
+};
 
 export const DEFAULT_RECONCILE_CONCURRENCY = 8;
 
@@ -116,17 +173,20 @@ export const reconcile = (
     );
     const fetchedKeys: string[] = [];
     const failedKeys: string[] = [];
-    let error: SupervisorError | undefined;
+    const errors: SupervisorError[] = [];
     for (const o of outcomes) {
       if ("error" in o) {
         failedKeys.push(o.key);
-        error ??= o.error;
+        errors.push(o.error);
       } else {
         next.set(o.key, o.leaves);
         fetchedKeys.push(o.key);
       }
     }
 
+    // Prefer an auth failure as the representative error, so a 404 that happened to
+    // come first cannot hide a 403 from the caller's auth backoff (PR #564 review).
+    const error = errors.find(isAuthError) ?? errors[0];
     // Nothing known and nothing fetched: fail the pass so the caller KEEPS its
     // running subscriptions through an outage instead of publishing [] (PR #450 review).
     if (error && next.size === 0) return yield* Effect.fail(error);
@@ -136,6 +196,6 @@ export const reconcile = (
       crawled: true,
       fetchedKeys,
       failedKeys,
-      ...(error ? { error } : {}),
+      ...(error ? { error, errors } : {}),
     };
   });

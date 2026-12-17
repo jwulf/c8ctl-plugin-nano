@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
-import { CLIENT_CERT_CONFIG_RE, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
+import { CLIENT_CERT_CONFIG_RE, scrubCredentialEnv, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
 import { prepareIsolatedFetch, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
@@ -14,6 +14,35 @@ import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { isGitAuthFailure } from './git-identity.mjs';
 import { commitMessagesOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
+import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
+
+/**
+ * #439: add the coverage guard's config pins (counted GIT_CONFIG_* pairs, appended after any
+ * existing ones so they win) and env to `env`. Pure.
+ */
+export function withCoverageGuard(env, guard) {
+  if (!guard) return env;
+  const out = { ...env, ...(guard.env || {}) };
+  let n = Number.parseInt(String(out.GIT_CONFIG_COUNT ?? '0'), 10);
+  if (!Number.isFinite(n) || n < 0) n = 0;
+  for (const [k, v] of guard.pins || []) { out[`GIT_CONFIG_KEY_${n}`] = k; out[`GIT_CONFIG_VALUE_${n}`] = v; n += 1; }
+  out.GIT_CONFIG_COUNT = String(n);
+  return out;
+}
+
+/**
+ * #439: undo `withCoverageGuard` on an env derived from the guarded one (e.g. the #293 retry env,
+ * which adds GIT_TOKEN/GIT_ASKPASS and drops GIT_CONFIG_GLOBAL). Only keys the guard injected or
+ * changed (guarded[k] !== base[k]) are restored to `base`; every change the caller made survives. Pure.
+ */
+export function withoutCoverageGuard(after, base, guarded) {
+  const out = { ...after };
+  for (const k of Object.keys(guarded)) {
+    if (guarded[k] === base[k]) continue;
+    if (Object.prototype.hasOwnProperty.call(base, k)) out[k] = base[k]; else delete out[k];
+  }
+  return out;
+}
 
 // After the harness runs: enumerate new commits, push the branch (when
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
@@ -27,12 +56,24 @@ import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 // Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
 // and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
 // Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
-export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push' }) {
+export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push', rebindToken = null, prePushCheck = null }) {
   // The full rationale for the retry lives in the #293 notes: only a gh-cache
   // credential may be swapped; only a DIFFERENT fresh token retries; the
   // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
   // inside the worktree) and restores global config; the env is rebound to the
   // fresh credential whenever the retry ran; a failed retry is the reported one.
+  // Issue #439: the pre-push secret scan (scanPushForSecrets) gates every push, before any
+  // credentialed git runs. A refusal is reported like a failed push.
+  if (verb === 'push' && typeof prePushCheck === 'function') {
+    // A check may be a step generator (scanPushForSecretsSteps): its git steps run through this
+    // generator's driver, so the broker's scan is asynchronous and abortable like the push.
+    let why = prePushCheck();
+    if (why && typeof why.next === 'function') why = yield* why;
+    if (why) {
+      log?.warn?.(`${label}: push refused — ${why}`);
+      return { push: { status: 1, stdout: '', stderr: `git (nano): push refused — ${why}\n`, refused: why }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 };
+    }
+  }
   const pushTimeout = timeoutMs();
   let push = yield { args: [...credArgs(gitEnv), verb, ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
   let pushFailureToken = token;
@@ -41,8 +82,11 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
     const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: timeoutMs() });
     if (fresh) {
       log?.info?.(`${label}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
-      const retryEnv = { ...gitEnv, GIT_TOKEN: fresh };
-      if (!retryEnv.GIT_ASKPASS) {
+      // Issue #518: a caller whose credential helper reads the token from a 0600 file rebinds it
+      // there, so the token never enters the push child's environment (/proc/<pid>/environ).
+      const rebound = rebindToken ? rebindToken(fresh) : false;
+      const retryEnv = rebound ? { ...gitEnv } : { ...gitEnv, GIT_TOKEN: fresh };
+      if (!rebound && !retryEnv.GIT_ASKPASS) {
         const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
         if (retryAskpass) {
           retryEnv.GIT_ASKPASS = retryAskpass;
@@ -88,7 +132,7 @@ export function brokeredAgentPush(opts) {
 // connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
 // `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
 // per-push nonce username, at which the transport/proxy/TLS config is pinned.
-export async function brokeredAgentPushOnce({ protectedBranches = null, verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, _runner = null, _remoteUrl = null, _hostCa = null }) {
+export async function brokeredAgentPushOnce({ protectedBranches = null, verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, secretValues = [], trustedTips = null, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
@@ -154,6 +198,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
   // host or protocol (e.g. a URL added to repo config after the audit) gets no credential.
   let credDir = null;
   let credEnv = null;
+  let credTokenFile = null;
   const credScope = /^https?:\/\//.test(url) ? brokerCredentialScope(url) : null;
   if (credScope) {
     try {
@@ -166,20 +211,31 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
       writeFileSync(refuser, '#!/bin/sh\necho "nano askpass: refused prompt \\"$1\\" (brokered pushes get the token only from the repo-scoped credential helper)" >&2\nexit 1\n', { mode: 0o700 });
       const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
       pins.push(...brokerCredentialConfig(credScope, `!${q(process.execPath)} ${q(helper)}`));
-      credEnv = { GIT_ASKPASS: refuser, NANO_CRED_SCOPE: JSON.stringify(credScope) };
+      // Issue #518: the token goes to the helper through a 0600 file, never the push child's env
+      // (same-UID code could read it from /proc/<pid>/environ while the push runs).
+      credTokenFile = join(credDir, 'token');
+      writeFileSync(credTokenFile, token || '', { mode: 0o600 });
+      credEnv = { GIT_ASKPASS: refuser, NANO_CRED_SCOPE: JSON.stringify(credScope), NANO_CRED_TOKEN_FILE: credTokenFile };
     } catch (e) {
       if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
       return refuse(`could not install the scoped credential helper (${e?.message || e})`);
     }
   }
   let guardDir = null; let guard = null; // issue #523: exact protected-branch guard (pre-push hook)
-  try { if (protectedBranches?.length) { guardDir = mkdtempSync(join(tmpdir(), 'nano-guard-')); guard = installProtectedRefGuard(guardDir, protectedBranches); } } catch (e) { for (const d of [guardDir, credDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } return refuse(`could not install the protected-branch guard (${e?.message || e})`); }
+  // #439: the scan's coverage file binds its verdict to the objects git sends (checked by the hook).
+  const scanOn = verb === 'push' && pushSecretScanEnabled(process.env); // the same switch the scan reads
+  let coverageFile = null;
+  try { if (protectedBranches?.length || scanOn) { guardDir = mkdtempSync(join(tmpdir(), 'nano-guard-')); coverageFile = scanOn ? join(guardDir, 'scan-coverage.json') : null; guard = installProtectedRefGuard(guardDir, protectedBranches, process.execPath, { coverageFile }); } } catch (e) { for (const d of [guardDir, credDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } return refuse(`could not install the protected-branch guard (${e?.message || e})`); }
   const pushEnv = { ...brokerPushEnv(baseEnv, [...pins, ...(guard?.pins || [])]), ...(guard?.env || {}) };
   if (credScope) {
     Object.assign(pushEnv, credEnv);
     delete pushEnv.SSH_ASKPASS;
     delete pushEnv.NANO_ASKPASS_ONLY;
-    if (token) pushEnv.GIT_TOKEN = token;
+    delete pushEnv.GIT_TOKEN; // issue #518: the helper reads NANO_CRED_TOKEN_FILE instead
+  }
+  try { scrubPushChildEnv(pushEnv, token, { privateDir: credDir }); } catch (e) {
+    for (const d of [credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
+    return refuse(`could not isolate token-bearing push config (${e?.message || e})`);
   }
   // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
   // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
@@ -208,10 +264,18 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     if (fetchIso?.refuse) return refuse(fetchIso.refuse); else if (fetchIso?.env) Object.assign(pushEnv, fetchIso.env);
     // A transport retry reuses any credential the first attempt's auth recovery refreshed, so it
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
+    // #439: scan once per brokered push (a transport retry reuses the verdict). The scan runs as
+    // steps of the push generator, so runPushAsync drives it off the event loop with `signal`.
+    let scanned; // undefined = not yet scanned
+    const pushScan = () => (scanned !== undefined ? scanned : (function* () {
+      scanned = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
+      return scanned;
+    })());
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
-      timeoutMs: () => timeoutMs, log: logger, label,
-    }), runner);
+      rebindToken: credTokenFile ? (fresh) => { writeFileSync(credTokenFile, fresh, { mode: 0o600 }); return true; } : null,
+      timeoutMs: () => timeoutMs, log: logger, label, prePushCheck: pushScan,
+    }), (args, opts) => (opts?.scan ? runGitAsyncForPush(args, { ...opts, signal }) : runner(args, opts)));
     let outcome = await attempt();
     // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
     // retry ONCE so the agent's own push (and its `gh pr create`) does not fail on a blip.
@@ -229,7 +293,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
   }
 }
 
-export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null }) {
+export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [] }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
   // unpushedBranchCommits / final stranded) AND the remote-tip VERIFICATION calls
@@ -645,10 +709,41 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     // agent's brokered mid-job `git push` both run `pushWithAuthRecovery` (askpass +
     // token, credential helpers disabled, the #293 fresh-token retry). finalizeGit
     // drives it synchronously; the broker drives the same generator asynchronously.
-    const pushOutcome = runPushSync(pushWithAuthRecovery({
-      pushArgs: ['--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`],
-      workspaceDir, gitEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
-    }), pushGit);
+    // #439: like the brokered push, bind the scan verdict to the objects git actually sends: the
+    // scan writes its coverage and a pre-push hook refuses any outgoing commit it did not cover, so
+    // a process that advances the branch after the scan cannot publish an unscanned commit.
+    const scanCovered = pushSecretScanEnabled(process.env);
+    let finGuardDir = null; let finCoverage = null; let finPushEnv = gitEnv;
+    if (scanCovered) {
+      try {
+        finGuardDir = mkdtempSync(join(tmpdir(), 'nano-guard-'));
+        finCoverage = join(finGuardDir, 'scan-coverage.json');
+        finPushEnv = withCoverageGuard(gitEnv, installProtectedRefGuard(finGuardDir, [], process.execPath, { coverageFile: finCoverage }));
+      } catch (e) {
+        if (finGuardDir) try { rmSync(finGuardDir, { recursive: true, force: true }); } catch { /* best effort */ }
+        finGuardDir = null; finCoverage = null;
+        finPushEnv = null;
+        log.warn?.(`finalizeGit${cs}: could not install the secret-scan coverage guard (${e?.message || e}) — refusing the push`);
+      }
+    }
+    let pushOutcome;
+    try {
+      pushOutcome = finPushEnv === null
+        ? { push: { status: 1, stdout: '', stderr: 'git (nano): push refused — could not install the secret-scan coverage guard\n', refused: 'could not install the secret-scan coverage guard' }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 }
+        : runPushSync(pushWithAuthRecovery({
+          pushArgs: ['--set-upstream', '--no-follow-tags', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
+          workspaceDir, gitEnv: finPushEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
+          prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
+        }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
+    } finally {
+      if (finGuardDir) try { rmSync(finGuardDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    // Later git calls must not inherit the (now removed) guard, but must keep the #293 retry's
+    // credential setup (GIT_TOKEN, GIT_ASKPASS, dropped GIT_CONFIG_GLOBAL) for remote-tip verification.
+    if (finPushEnv && finPushEnv !== gitEnv) {
+      const after = pushOutcome.gitEnv;
+      pushOutcome.gitEnv = after && after !== finPushEnv ? withoutCoverageGuard(after, gitEnv, finPushEnv) : gitEnv;
+    }
     let push = pushOutcome.push;
     gitEnv = pushOutcome.gitEnv;
     token = pushOutcome.token;
@@ -862,4 +957,45 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // particular (Copilot review on #293). Absent when the token was never rotated.
   if (token && token !== originalToken) out.rotatedToken = token;
   return out;
+}
+
+// Issue #518 r1: the push child must carry no credential in its env — neither the inherited
+// GITHUB_TOKEN/GH_TOKEN family nor any alias (e.g. a custom authRef name) whose VALUE is the token.
+export const PUSH_CHILD_CREDENTIAL_NAMES = ['GIT_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+// Issue #518 r2: GIT_CONFIG_KEY_n/VALUE_n are COUNTED — deleting one half of a pair (or leaving a
+// gap) makes git reject the whole env before the credential helper runs. So config pairs are never
+// scrubbed piecemeal: a pair whose key or value carries the token (e.g. a url.*.insteadOf pin of a
+// remote URL with the token in its userinfo) moves into a private 0600 config file pulled in by
+// `include.path` (when `privateDir` is given; otherwise the pair is dropped), and the remaining
+// pairs are renumbered densely with a matching GIT_CONFIG_COUNT.
+export function scrubPushChildEnv(env, token, { privateDir = null } = {}) {
+  const tok = typeof token === 'string' && token ? token : null;
+  const count = Number.parseInt(env.GIT_CONFIG_COUNT || '0', 10) || 0;
+  const pairs = [];
+  for (let i = 0; i < count; i++) {
+    const k = env[`GIT_CONFIG_KEY_${i}`];
+    const v = env[`GIT_CONFIG_VALUE_${i}`];
+    if (typeof k === 'string') pairs.push([k, v == null ? '' : String(v)]);
+  }
+  for (const k of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k) || k === 'GIT_CONFIG_COUNT') delete env[k];
+  const leaks = (s) => tok != null && String(s).includes(tok);
+  const kept = pairs.filter(([k, v]) => !leaks(k) && !leaks(v));
+  const moved = pairs.filter(([k, v]) => leaks(k) || leaks(v));
+  if (moved.length && privateDir) {
+    const lines = [];
+    for (const [k, v] of moved) {
+      const a = k.indexOf('.'); const b = k.lastIndexOf('.');
+      if (a < 1 || b === k.length - 1 || /[\r\n\0]/.test(k + v)) continue; // unrepresentable: drop
+      const q = (x) => x.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      lines.push(a === b ? `[${k.slice(0, a)}]` : `[${k.slice(0, a)} "${q(k.slice(a + 1, b))}"]`, `\t${k.slice(b + 1)} = "${q(v)}"`);
+    }
+    if (lines.length) {
+      const file = join(privateDir, 'private.gitconfig');
+      writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 });
+      kept.push(['include.path', file]);
+    }
+  }
+  kept.forEach(([k, v], i) => { env[`GIT_CONFIG_KEY_${i}`] = k; env[`GIT_CONFIG_VALUE_${i}`] = v; });
+  if (kept.length) env.GIT_CONFIG_COUNT = String(kept.length);
+  return scrubCredentialEnv(env, { stripNames: PUSH_CHILD_CREDENTIAL_NAMES, secretValues: tok ? [tok] : [] });
 }

@@ -36,7 +36,8 @@ export function normalizeRepo(value) {
   if (typeof value !== 'string') return null;
   let s = value.trim();
   if (!s) return null;
-  const ssh = /^(?:ssh:\/\/)?git@([^:/]+)[:/](.+)$/.exec(s);
+  // scp-like `git@host:o/r` only; `ssh://` URLs go through URL parsing (host, optional port, path).
+  const ssh = /^git@([^:/]+):(.+)$/.exec(s);
   if (ssh) { if (ssh[1].toLowerCase() !== 'github.com') return null; s = ssh[2]; }
   else if (/^[a-z]+:\/\//i.test(s)) {
     let u; try { u = new URL(s); } catch { return null; }
@@ -893,6 +894,43 @@ export function applyShimFilter(stdout, filter, opts = {}) {
   return Buffer.from(docs.map((d) => renderGoTemplate(filter.expr, d)).join(''));
 }
 
+const READ_SUBS = new Set(['view', 'list', 'status', 'diff', 'checks', 'search', 'ls', 'watch', 'download', 'browse',
+  'get', 'item-list', 'field-list', 'check', 'verify', 'trusted-root']);
+// Command groups nested one level deeper (`gh repo autolink list`): the read verb is argv[2].
+const NESTED_GROUPS = { repo: new Set(['autolink', 'deploy-key', 'gitignore', 'license']) };
+
+/**
+ * Whether a (shim-rewritten) gh argv may change remote state (issue #454): `gh api` with a method
+ * other than GET/HEAD, or any non-read subcommand. Errs on the side of "write".
+ */
+export function isGhWriteCommand(argv) {
+  if (!Array.isArray(argv) || !argv.length) return false;
+  const [cmd, sub] = argv;
+  if (cmd === 'api') {
+    const { flags } = parseArgs(argv.slice(1), valueFlagsFor('api'));
+    const m = apiMethod(flags);
+    return m !== 'GET' && m !== 'HEAD';
+  }
+  if (cmd === 'search' || cmd === 'status') return false;
+  if (NESTED_GROUPS[cmd]?.has(sub)) return !READ_SUBS.has(argv[2]);
+  return !READ_SUBS.has(sub);
+}
+
+/**
+ * Settle the brokered output through the shim's local filter (issue #454). A filter failure after a
+ * successful WRITE keeps the brokered exit status and raw output (so the agent never retries and
+ * duplicates the write) and reports "command succeeded; local filter failed" on stderr.
+ * Returns { body, exitCode, stderr }.
+ */
+export function settleShimFilter(body, filter, exitCode, { write = false, apply = applyShimFilter } = {}) {
+  if (!filter || exitCode !== 0) return { body, exitCode, stderr: '' };
+  try { return { body: apply(body, filter), exitCode, stderr: '' }; } catch (e) {
+    const msg = e?.message || String(e);
+    if (write) return { body, exitCode, stderr: `gh (nano broker): command succeeded; local filter failed: ${msg} (raw output printed; do not retry the command)\n` };
+    return { body: Buffer.alloc(0), exitCode: 1, stderr: `gh (nano broker): ${msg}\n` };
+  }
+}
+
 // ── broker server ───────────────────────────────────────────────────────────
 
 /** Async git read (never blocks the worker's event loop); '' on any failure/timeout. */
@@ -1021,7 +1059,10 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     const mine = new Set();
     sock.on('close', () => { callerGone = true; for (const c of mine) { try { c.kill('SIGKILL'); } catch { /* gone */ } } });
     const send = (o) => { try { sock.write(`${JSON.stringify(o)}\n`); } catch { /* gone */ } };
-    const finish = (code, err) => { if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
+    let finished = false;
+    // Called only after the child's stdio has closed (its 'close' event), so every buffered
+    // out/err frame is written before the exit frame; sock.end() flushes them in order (#435).
+    const finish = (code, err) => { if (finished) return; finished = true; if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
     sock.on('error', () => {});
     sock.on('data', (chunk) => { handle(chunk).catch((e) => { try { finish(2, `gh broker: internal error (${e?.message})`); } catch { /* gone */ } }); });
     const handlePush = async (req) => {
@@ -2040,15 +2081,51 @@ export function protectedRefUpdateViolation(lines, protectedBranches, isAncestor
   return null;
 }
 
-/** The pre-push hook script (node) for protectedRefUpdateViolation; NANO_PROTECTED_BRANCHES = JSON list. */
+/**
+ * Issue #439: bind the pre-push secret scan's verdict to the objects git ACTUALLY sends. `lines` =
+ * the pre-push hook's stdin; `coverage` = { commits, exclude } recorded by the clean scan;
+ * `outgoing(lsha, exclude)` lists the commits reachable from lsha and not from exclude (null when
+ * git cannot tell), and `typeOf(sha)` the object type. Refuses (returns a reason) when an update
+ * sends a commit the scan did not inspect — a branch the agent advanced after the scan, a
+ * remote-tracking/wildcard/configured refspec source, a dangling SHA — or a non-commit object
+ * (an annotated tag message is never scanned). Fail closed on an unreadable coverage. Pure.
+ */
+export function scanCoverageViolation(lines, coverage, outgoing, typeOf) {
+  if (!coverage || !Array.isArray(coverage.commits) || !Array.isArray(coverage.exclude)) return 'the pre-push secret scan coverage is unreadable';
+  const seen = new Set(coverage.commits);
+  for (const line of lines) {
+    const [lref, lsha] = String(line).trim().split(/\s+/);
+    if (!lsha || /^0+$/.test(lsha)) continue; // a deletion sends no objects
+    if (typeOf(lsha) !== 'commit') return `'${String(lref).slice(0, 80)}' is not a commit; the secret scan inspects only commits`;
+    const out = outgoing(lsha, coverage.exclude);
+    if (!out) return `could not list the commits '${String(lref).slice(0, 80)}' sends`;
+    const miss = out.find((c) => !seen.has(c));
+    if (miss) return `'${String(lref).slice(0, 80)}' sends commit ${miss.slice(0, 12)} that the pre-push secret scan did not inspect (it changed after the scan, or is not a local branch); push again`;
+  }
+  return null;
+}
+
+/**
+ * The pre-push hook script (node): protectedRefUpdateViolation (NANO_PROTECTED_BRANCHES = JSON list)
+ * and, when NANO_SCAN_COVERAGE names a file, scanCoverageViolation against that file.
+ */
 export function protectedRefGuardScript() {
   return `const { spawnSync } = require('node:child_process');\n`
     + `const violation = ${protectedRefUpdateViolation.toString()};\n`
+    + `const coverageViolation = ${scanCoverageViolation.toString()};\n`
     + `let prot = []; try { prot = JSON.parse(process.env.NANO_PROTECTED_BRANCHES || '[]'); } catch { process.stderr.write('git (nano broker): refused — unreadable protected-branch list\\n'); process.exit(1); }\n`
     + `const input = require('node:fs').readFileSync(0, 'utf8').split('\\n').filter(Boolean);\n`
-    + `const isAncestor = (a, b) => spawnSync('git', ['--no-replace-objects', 'merge-base', '--is-ancestor', a, b], { stdio: 'ignore', env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' } }).status === 0;\n`
+    + `const genv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null', GIT_NO_LAZY_FETCH: '1' };\n`
+    + `const isAncestor = (a, b) => spawnSync('git', ['--no-replace-objects', 'merge-base', '--is-ancestor', a, b], { stdio: 'ignore', env: genv }).status === 0;\n`
     + `const hit = violation(input, prot, isAncestor);\n`
-    + `if (hit) { process.stderr.write(\`git (nano broker): refused — forced update or deletion of protected branch '\${hit}' is not allowed; force-push only the job's own work branch\\n\`); process.exit(1); }\n`;
+    + `if (hit) { process.stderr.write(\`git (nano broker): refused — forced update or deletion of protected branch '\${hit}' is not allowed; force-push only the job's own work branch\\n\`); process.exit(1); }\n`
+    + `if (process.env.NANO_SCAN_COVERAGE) {\n`
+    + `  let cov = null; try { cov = JSON.parse(require('node:fs').readFileSync(process.env.NANO_SCAN_COVERAGE, 'utf8')); } catch {}\n`
+    + `  const typeOf = (x) => { const r = spawnSync('git', ['--no-replace-objects', 'cat-file', '-t', x], { encoding: 'utf8', env: genv }); return r.status === 0 ? String(r.stdout).trim() : null; };\n`
+    + `  const outgoing = (x, ex) => { const r = spawnSync('git', ['--no-replace-objects', 'rev-list', '--stdin'], { encoding: 'utf8', env: genv, maxBuffer: 256 * 1024 * 1024, input: [x, '--not', ...ex].join('\\n') + '\\n' }); return r.status === 0 ? String(r.stdout).split('\\n').filter(Boolean) : null; };\n`
+    + `  const why = coverageViolation(input, cov, outgoing, typeOf);\n`
+    + `  if (why) { process.stderr.write('git (nano broker): refused — ' + why + '\\n'); process.exit(1); }\n`
+    + `}\n`;
 }
 
 /**
@@ -2056,13 +2133,14 @@ export function protectedRefGuardScript() {
  * push (`core.hooksPath` overrides the safe `/dev/null` pin, which comes earlier). Null when there
  * is nothing to protect.
  */
-export function installProtectedRefGuard(dir, protectedBranches, nodePath = process.execPath) {
-  if (!Array.isArray(protectedBranches) || !protectedBranches.length) return null;
+export function installProtectedRefGuard(dir, protectedBranches, nodePath = process.execPath, { coverageFile = null } = {}) {
+  const prot = Array.isArray(protectedBranches) && protectedBranches.length;
+  if (!prot && !coverageFile) return null;
   const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
   const script = join(dir, 'guard.cjs');
   writeFileSync(script, protectedRefGuardScript(), { mode: 0o600 });
   writeFileSync(join(dir, 'pre-push'), `#!/bin/sh\nexec ${q(nodePath)} ${q(script)}\n`, { mode: 0o700 });
-  return { pins: [['core.hooksPath', dir]], env: { NANO_PROTECTED_BRANCHES: JSON.stringify(protectedBranches) } };
+  return { pins: [['core.hooksPath', dir]], env: { NANO_PROTECTED_BRANCHES: JSON.stringify(prot ? protectedBranches : []), ...(coverageFile ? { NANO_SCAN_COVERAGE: coverageFile } : {}) } };
 }
 
 /**
@@ -2103,7 +2181,7 @@ export function brokerCredentialConfig(scope, helperCmd) {
   return [['credential.helper', ''], ['credential.useHttpPath', 'true'], [`credential.${scoped}.helper`, ''], [`credential.${scoped}.helper`, helperCmd]];
 }
 
-/** Source of the helper (`node <file> get|store|erase`); env NANO_CRED_SCOPE = JSON scope, GIT_TOKEN = token. */
+/** Source of the helper (`node <file> get|store|erase`); env NANO_CRED_SCOPE = JSON scope, NANO_CRED_TOKEN_FILE = path of a 0600 file holding the token (issue #518: never the env). */
 export function brokerCredentialHelperScript() {
   return `const allows = ${brokerCredentialAllows.toString()};\n`
     + `const op = process.argv[2];\n`
@@ -2116,8 +2194,8 @@ export function brokerCredentialHelperScript() {
     + `  let scope = null; try { scope = JSON.parse(process.env.NANO_CRED_SCOPE || 'null'); } catch {}\n`
     + `  const where = (fields.protocol || '?') + '://' + (fields.host || '?') + '/' + (fields.path || '');\n`
     + `  if (!allows(fields, scope)) { process.stderr.write('nano credential helper: refused ' + JSON.stringify(where) + ' (answers only the validated push repository)\\n'); process.exit(0); }\n`
-    + `  const tok = process.env.GIT_TOKEN;\n`
-    + `  if (!tok || /[\\r\\n]/.test(tok)) { process.stderr.write('nano credential helper: no usable GIT_TOKEN for ' + JSON.stringify(where) + '\\n'); process.exit(0); }\n`
+    + `  let tok = ''; try { tok = require('fs').readFileSync(process.env.NANO_CRED_TOKEN_FILE || '', 'utf8'); } catch {}\n`
+    + `  if (!tok || /[\\r\\n]/.test(tok)) { process.stderr.write('nano credential helper: no usable token file for ' + JSON.stringify(where) + '\\n'); process.exit(0); }\n`
     + `  process.stdout.write('username=x-access-token\\npassword=' + tok + '\\n');\n`
     + `});\n`;
 }

@@ -468,7 +468,7 @@ test("reconcile 401/403 emits a distinct loud auth warning instead of the generi
       // 401 on reconcile → loud auth-failed warning naming --auto 0-job-types impact.
       const reader401 = {
         searchProcessDefinitionKeys: () =>
-          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized")),
+          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized", { status: 401 })),
         getProcessDefinitionXml: () => Effect.succeed(""),
       };
       const sup401 = yield* makeSupervisor({
@@ -492,7 +492,7 @@ test("reconcile 401/403 emits a distinct loud auth warning instead of the generi
       warnings.length = 0;
       const reader403 = {
         searchProcessDefinitionKeys: () =>
-          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 403 Forbidden")),
+          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 403 Forbidden", { status: 403 })),
         getProcessDefinitionXml: () => Effect.succeed(""),
       };
       const sup403 = yield* makeSupervisor({
@@ -530,6 +530,166 @@ test("reconcile 401/403 emits a distinct loud auth warning instead of the generi
       const w503 = warnings[0] ?? "";
       assert.match(w503, /reconcile skipped — .*503/);
       assert.doesNotMatch(w503, /RECONCILE AUTH FAILED/);
+    }),
+  );
+});
+
+test("reconcile auth failures back off exponentially instead of re-hitting the engine every pass (#466)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: activateAfter({}) });
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto-w", [], 1);
+      let calls = 0;
+      let fail = true;
+      const reader = {
+        searchProcessDefinitionKeys: () => {
+          calls += 1;
+          return fail
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized", { status: 401 }))
+            : Effect.succeed([] as string[]);
+        },
+        getProcessDefinitionXml: () => Effect.succeed(""),
+      };
+      const sup = yield* makeSupervisor({
+        engine,
+        runner: makeRunner(100),
+        registry: reg,
+        reconcileReader: reader as never,
+        scan,
+        logger: noopLogger,
+        autoWorkerId: "auto-w",
+      });
+      // Passes: 1 hit (fail, skip 0), 2 hit (skip 1), 3 skipped, 4 hit (skip 3), 5-7 skipped, 8 hit.
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      assert.equal(calls, 4, "auth failures skip 0,1,3 passes in turn");
+      // Recovery resets the backoff: after the next hit succeeds, every pass hits.
+      fail = false;
+      for (let i = 0; i < 7; i++) yield* sup.reconcileOnce; // 7 skipped (skip 7 after 4th failure)
+      assert.equal(calls, 4);
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 5, "backed-off pass retries");
+      yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 7, "a success resets the backoff");
+    }),
+  );
+});
+
+test("a PARTIAL reconcile with a 401/403 XML fetch still backs off (#466, PR #564 review)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: activateAfter({}) });
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto-w", [], 1);
+      let calls = 0;
+      let deny = true;
+      const reader = {
+        searchProcessDefinitionKeys: () => {
+          calls += 1;
+          return Effect.succeed(["ok", "denied"]);
+        },
+        getProcessDefinitionXml: (key: string) =>
+          key === "denied" && deny
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden", { status: 403 }))
+            : Effect.succeed(""),
+      };
+      const sup = yield* makeSupervisor({
+        engine,
+        runner: makeRunner(100),
+        registry: reg,
+        reconcileReader: reader as never,
+        scan,
+        logger: noopLogger,
+        autoWorkerId: "auto-w",
+      });
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      assert.equal(calls, 4, "partial auth failures skip 0,1,3 passes in turn");
+      deny = false;
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 7, "a fully successful pass resets the backoff");
+    }),
+  );
+});
+
+test("a later 403 after a 404 in a PARTIAL pass still backs off (#466, PR #564 review)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: activateAfter({}) });
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto-w", [], 1);
+      let calls = 0;
+      let deny = true;
+      const reader = {
+        searchProcessDefinitionKeys: () => {
+          calls += 1;
+          return Effect.succeed(["ok", "gone", "denied"]);
+        },
+        getProcessDefinitionXml: (key: string) =>
+          key === "gone" && deny
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/gone/xml failed: 404 Not Found"))
+            : key === "denied" && deny
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden", { status: 403 }))
+            : Effect.succeed(""),
+      };
+      const sup = yield* makeSupervisor({
+        engine,
+        runner: makeRunner(100),
+        registry: reg,
+        reconcileReader: reader as never,
+        scan,
+        logger: noopLogger,
+        autoWorkerId: "auto-w",
+      });
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      assert.equal(calls, 4, "partial auth failures skip 0,1,3 passes in turn");
+      deny = false;
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 7, "a fully successful pass resets the backoff");
+    }),
+  );
+});
+
+test("a 403 after a 404 when EVERY XML fetch fails still backs off (#466, PR #564 review)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: activateAfter({}) });
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto-w", [], 1);
+      let calls = 0;
+      let deny = true;
+      const reader = {
+        searchProcessDefinitionKeys: () => {
+          calls += 1;
+          return Effect.succeed(["gone", "denied"]);
+        },
+        getProcessDefinitionXml: (key: string) =>
+          key === "gone" && deny
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/gone/xml failed: 404 Not Found"))
+            : key === "denied" && deny
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden", { status: 403 }))
+            : Effect.succeed(""),
+      };
+      const sup = yield* makeSupervisor({
+        engine,
+        runner: makeRunner(100),
+        registry: reg,
+        reconcileReader: reader as never,
+        scan,
+        logger: noopLogger,
+        autoWorkerId: "auto-w",
+      });
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      assert.equal(calls, 4, "auth failures skip 0,1,3 passes in turn");
+      deny = false;
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 7, "a fully successful pass resets the backoff");
     }),
   );
 });

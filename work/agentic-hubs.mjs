@@ -167,7 +167,7 @@ export async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders,
     // localhost default is trusted only when no engine base is available.
     try { engineOrigins.push(resolveWorkerEngineBase(camunda, env)); } catch { /* none */ }
     if (!engineOrigins.some((o) => sameOrigin(target, o))) return undefined;
-    const h = await resolveEngineRestAuthHeaders({ camunda, authHeaders, env, targetUrl: target });
+    const h = await resolveEngineRestAuthHeaders({ camunda, authHeaders, env, targetUrl: target, channelSecretFallback: true });
     return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
   } catch {
     return undefined;
@@ -343,7 +343,7 @@ export async function discoverAgenticHubs(engineBaseUrl, {
     // credentials are only forwarded same-origin (targetUrl gate).
     // Issue #463: same credential precedence as the WS legs (incl. NANOBPM_API_TOKEN).
     const authedFetch = withEngineAuthFetch(fetchImpl, {
-      authHeaders: () => resolveEngineRestAuthHeaders({ camunda, authHeaders, env: process.env, targetUrl: base }),
+      authHeaders: () => resolveEngineRestAuthHeaders({ camunda, authHeaders, env: process.env, targetUrl: base, channelSecretFallback: true }),
     });
     const res = await authedFetch(`${base}/console/api/projects`, { signal: controller.signal });
     if (!res || !res.ok) return [];

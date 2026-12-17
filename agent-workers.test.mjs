@@ -306,83 +306,17 @@ test('resolveBrokerRestConfig: env base URL + optional bearer token', () => {
   }
 });
 
-test('resolveBrokerRestConfig: agentic token only forwarded when same-origin as REST URL', () => {
-  const keys = ['NANO_REST_URL', 'NANO_BASE_URL', 'NANO_REST_TOKEN', 'NANO_AGENTIC_URL', 'NANO_AGENTIC_SECRET', 'NANO_AGENTIC_TOKEN'];
-  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  try {
-    for (const k of keys) delete process.env[k];
-    // Different-origin REST host with only an agentic token set: no leak.
-    process.env.NANO_REST_URL = 'http://broker:9999';
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_AGENTIC_TOKEN = 'identity-tok';
-    let cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.baseUrl, 'http://broker:9999');
-    assert.equal(cfg.token, '', 'agentic token must not leak to a different-origin REST host');
-    // Same-origin single-token deployment: agentic token IS forwarded.
-    process.env.NANO_AGENTIC_URL = 'http://broker:9999';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'identity-tok');
-    // An explicit REST token always wins regardless of origin.
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_REST_TOKEN = 'rest-tok';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'rest-tok');
-  } finally {
-    for (const k of keys) {
-      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
-    }
-  }
-});
-
-test('resolveBrokerRestConfig: config-file vs env token precedence and same-origin gate (issue #499)', () => {
-  const env = (o) => ({ ...o });
-  const cfg = { agenticToken: 'cfg-tok', agenticSecret: 'cfg-secret', agenticUrl: 'http://hub:8080', nanoUrl: 'http://cfg-nano:1' };
+test('resolveBrokerRestConfig: the agentic secret is never an engine REST token, even same-origin (issue #466)', () => {
+  const cfg = { agenticToken: 'cfg-tok', agenticSecret: 'cfg-sec', agenticUrl: 'http://hub:8080', nanoUrl: 'http://cfg-nano:1' };
   // Config-file base URL is used when no env URL is set.
-  assert.equal(resolveBrokerRestConfig(env({}), { config: { nanoUrl: 'http://cfg-nano:1' } }).baseUrl, 'http://cfg-nano:1');
-  // A config-file agentic secret is gated by same-origin too: different origin -> no token.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://broker:9999' }), { config: cfg }).token, '');
-  // Same origin (config agenticUrl == REST URL) -> config secret forwarded, outranking config token.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080' }), { config: cfg }).token, 'cfg-secret');
-  // Env NANO_AGENTIC_SECRET outranks the config-file secret.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_SECRET: 'env-secret' }), { config: cfg }).token, 'env-secret');
-  // Config-file secret outranks the legacy env NANO_AGENTIC_TOKEN; legacy env token outranks config token.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_TOKEN: 'env-legacy' }), { config: cfg }).token, 'cfg-secret');
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_TOKEN: 'env-legacy' }), { config: { agenticToken: 'cfg-tok', agenticUrl: 'http://hub:8080' } }).token, 'env-legacy');
-  // Env NANO_AGENTIC_URL overrides the config agenticUrl for the gate.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_URL: 'http://other:1' }), { config: cfg }).token, '');
-  // An explicit env REST token always wins.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://broker:9999', NANO_REST_TOKEN: 'rest-tok' }), { config: cfg }).token, 'rest-tok');
-});
-
-test('resolveBrokerRestConfig: NANO_AGENTIC_SECRET honours same-origin gate and outranks legacy token', () => {
-  const keys = ['NANO_REST_URL', 'NANO_BASE_URL', 'NANO_REST_TOKEN', 'NANO_AGENTIC_URL', 'NANO_AGENTIC_SECRET', 'NANO_AGENTIC_TOKEN'];
-  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  try {
-    for (const k of keys) delete process.env[k];
-    // (1) Different-origin REST host with only the identity secret set: no leak.
-    process.env.NANO_REST_URL = 'http://broker:9999';
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_AGENTIC_SECRET = 'ident-secret';
-    let cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, '', 'agentic secret must not leak to a different-origin REST host');
-    // (2) Same-origin single-token deployment: the identity secret IS forwarded.
-    process.env.NANO_AGENTIC_URL = 'http://broker:9999';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'ident-secret', 'agentic secret forwarded same-origin');
-    // (3) Secret outranks the legacy NANO_AGENTIC_TOKEN alias when both are set.
-    process.env.NANO_AGENTIC_TOKEN = 'legacy-tok';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'ident-secret', 'NANO_AGENTIC_SECRET wins over the legacy NANO_AGENTIC_TOKEN alias');
-    // An explicit REST token still wins over everything, regardless of origin.
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_REST_TOKEN = 'rest-tok';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'rest-tok');
-  } finally {
-    for (const k of keys) {
-      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
-    }
-  }
+  assert.equal(resolveBrokerRestConfig({}, { config: { nanoUrl: 'http://cfg-nano:1' } }).baseUrl, 'http://cfg-nano:1');
+  // Same origin as agenticUrl: still no token (the profile auth applies instead).
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://hub:8080' }, { config: cfg }).token, '');
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_URL: 'http://hub:8080', NANO_AGENTIC_SECRET: 'env-sec', NANO_AGENTIC_TOKEN: 'env-tok' }, { config: cfg }).token, '');
+  assert.equal(resolveBrokerRestConfig({}, { config: cfg, baseUrl: 'http://hub:8080' }).token, '');
+  // An explicit NANO_REST_TOKEN still wins.
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://hub:8080', NANO_REST_TOKEN: 'rest-tok' }, { config: cfg }).token, 'rest-tok');
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://broker:9999', NANO_REST_TOKEN: 'rest-tok' }, { config: cfg }).token, 'rest-tok');
 });
 
 test('fetchLinkedResourceContent: GETs /content/binary and decodes UTF-8 (with bearer when set)', async () => {
@@ -5818,10 +5752,9 @@ test('resolveLivenessOverrides: envelope overrides worker defaults; absent → u
 // derivePollTimeoutMs resolves the broker long-poll window passed to the SDK as
 // pollTimeoutMs. Parsing is parseInt-style: only input with no leading integer
 // (absent/blank/non-numeric such as 'abc') falls back to the 30s default, while
-// a leading integer with trailing junk (e.g. '30000ms') is honoured; 0 (broker
-// default) and negative (immediate return) also pass through — the whole point
-// of a dedicated helper rather than reusing intFlag's ">0" guard.
-test('derivePollTimeoutMs: defaults to 30s but honours 0 and negative', () => {
+// a leading integer with trailing junk (e.g. '30000ms') is honoured; zero or
+// negative maps to the default (a non-positive window stalls pooled requests).
+test('derivePollTimeoutMs: defaults to 30s and maps 0 / negative to the default', () => {
   // Absent / blank / non-numeric → default.
   assert.equal(derivePollTimeoutMs(undefined), 30_000);
   assert.equal(derivePollTimeoutMs(null), 30_000);
@@ -5833,10 +5766,12 @@ test('derivePollTimeoutMs: defaults to 30s but honours 0 and negative', () => {
   // Explicit positive window (string, as flags arrive from the CLI).
   assert.equal(derivePollTimeoutMs('60000'), 60_000);
   assert.equal(derivePollTimeoutMs(45_000), 45_000);
-  // 0 = broker default, negative = immediate — must pass through, NOT be floored.
-  assert.equal(derivePollTimeoutMs('0'), 0);
-  assert.equal(derivePollTimeoutMs('-1'), -1);
-  assert.equal(derivePollTimeoutMs('-5000'), -5_000);
+  // Zero or negative would stall pooled requests and block fresh ones of the
+  // same type, so they are never passed through: they map to the default.
+  assert.equal(derivePollTimeoutMs('0'), 30_000);
+  assert.equal(derivePollTimeoutMs(0), 30_000);
+  assert.equal(derivePollTimeoutMs('-1'), 30_000);
+  assert.equal(derivePollTimeoutMs('-5000', 5_000), 5_000);
   // Leading numeric with trailing junk parses like parseInt (best-effort).
   assert.equal(derivePollTimeoutMs('30000ms'), 30_000);
 });

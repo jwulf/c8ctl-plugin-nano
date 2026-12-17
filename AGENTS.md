@@ -332,6 +332,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`token`, `password`, `Authorization`, `user:pass@`, `*_KEY`; only literal values with >= 2
   character classes, never `${…}` refs or code). Output is `[redacted:<kind>]`. Tests:
   `secret-mask.test.mjs` (per sink + false positives).
+- **Pre-push secret scan (issue #439, `work/push-secret-scan.mjs`).** `pushWithAuthRecovery` (so both
+  the brokered agent push and finalizeGit's safety-net push) runs `prePushCheck` before any credentialed
+  git: `scanPushForSecrets` scans every commit reachable from HEAD/local branches and not from a
+  remote-tracking ref (`git log -p`, commit messages + ADDED lines only, credential-free,
+  `GIT_NO_LAZY_FETCH`) for the job's secret values (the job masker's known values + the repo token) and
+  `SECRET_CONTENT_PATTERNS`, and refuses the push naming the commit and match kind (never the value).
+  An incomplete scan fails closed. `NANO_PUSH_SECRET_SCAN=off` disables it. Tests: `push-secret-scan.test.mjs`.
 - **Partial clones + `git fetch` broker (issue #505, `lib/partial-clone.mjs`).** A blob-filtered
   (`repository.filter`) workspace is hydrated on the host before the harness starts: `origin/<base>`
   is fetched when the single-branch clone lacks it, and every missing blob of HEAD, `origin/<base>`
@@ -590,6 +597,15 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   leased delete; archives are purged past `NANO_AGENT_WORK_ARCHIVE_TTL_MS` (90d). `agentCheckpoint` is written via
   `camunda.createElementInstanceVariables` (`local:true`), best-effort, warning once.
   Tests: `agent-checkpoint.test.mjs` (real temp repos + bare remote).
+- **Checkpoint resume hygiene (issue #623, `agent-checkpoint.mjs`).** Snapshots also leave out NEW
+  paths under `.scratch/` (`SCRATCH_PATTERNS`, excluded `scratch`) and changed paths the repo marks
+  `linguist-generated` in `.gitattributes` (`generatedPaths`, excluded `generated`); `.gitignore`d
+  paths were already skipped by `add -A`. `restoreCheckpoint` skips a snapshot whose changes are already
+  in the fresh HEAD or in `deliveredShas` (setup fetches the remote working branch tip = an open PR's
+  head) via `checkpointContainedIn` → `alreadyDelivered` (ref not retained; the note says "already
+  delivered"). A real restore returns `manifest` (`restoreManifest`: unpushed commits, uncommitted paths,
+  paths differing from the remote tip), printed by `checkpointRestoredNote` with a debug/partial-edit
+  warning. Tests: `checkpoint-resume-hygiene.test.mjs`.
 - **SLA-cancel-safe checkpoints (issue #295, `agent-checkpoint.mjs`).** The #264 GC
   treated an element-terminal WIP ref as an orphan, but an SLA **boundary timer**
   cancels the *element* (→ TERMINATED) while its *process* keeps waiting for a human

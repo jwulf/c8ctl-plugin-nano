@@ -838,15 +838,23 @@ export async function checkpointContainedIn({ git, checkpoint, candidate }) {
 // `checkpointParent` (the snapshot's parent commit) adds `replayedCommits`: commits the
 // prior run made that are NOT on the current branch (patch-mode restores after a fallback
 // re-cut or an advanced base) — their changes are in the worktree, not recovered as commits.
-export async function restoreManifest({ git, remoteTip = '', checkpointParent = '', limit = 30 }) {
+// `checkpointBase` (the snapshot's base trailer) bounds that list to what the patch restore
+// actually replayed (`base..parent`): after the remote base was rebased/force-pushed, the old
+// base commits are still ancestors of the parent but were NOT restored. Commits whose patch is
+// already on HEAD (e.g. rebased onto the new base) are dropped too (`--cherry-pick`).
+export async function restoreManifest({ git, remoteTip = '', checkpointParent = '', checkpointBase = '', limit = 30 }) {
   const lines = (r) => (ok(r) ? r.stdout.split('\n').map((l) => l.trimEnd()).filter(Boolean) : []);
   const parseLog = (r) => lines(r).map((l) => { const [sha, ...rest] = l.split('\t'); return { sha, subject: rest.join('\t') }; });
   const hasHead = Boolean(out(await git(['rev-parse', '--verify', '-q', 'HEAD'])));
   const unpushed = !hasHead ? [] : parseLog(await git(['log', '--format=%H%x09%s', `-n${limit + 1}`, remoteTip ? `${remoteTip}..HEAD` : 'HEAD']));
   let replayed = [];
   if (checkpointParent && out(await git(['rev-parse', '--verify', '-q', `${checkpointParent}^{commit}`]))) {
-    const excl = [hasHead ? '^HEAD' : null, remoteTip ? `^${remoteTip}` : null].filter(Boolean);
-    replayed = parseLog(await git(['log', '--format=%H%x09%s', `-n${limit + 1}`, checkpointParent, ...excl]));
+    const baseOk = checkpointBase && out(await git(['rev-parse', '--verify', '-q', `${checkpointBase}^{commit}`]));
+    // HEAD descends from the remote tip, so `HEAD...parent` already drops it; an extra `^tip`
+    // would hide the left side from `--cherry-pick` and keep patch-equivalent commits.
+    const excl = [remoteTip && !hasHead ? `^${remoteTip}` : null, baseOk ? `^${checkpointBase}` : null].filter(Boolean);
+    const range = hasHead ? ['--right-only', '--cherry-pick', `HEAD...${checkpointParent}`] : [checkpointParent];
+    replayed = parseLog(await git(['log', '--format=%H%x09%s', `-n${limit + 1}`, ...range, ...excl]));
   }
   const uncommitted = lines(await git(['status', '--porcelain', '--untracked-files=all'])).map((l) => l.slice(3));
   let differs;
@@ -865,7 +873,7 @@ export async function restoreManifest({ git, remoteTip = '', checkpointParent = 
 export async function restoreCheckpoint({ git, checkpoint, expectedBranch = null, expectedBranchEphemeral = false, expectedBaseRef = '', deliveredShas = [], remoteTip = '' }) {
   const r0 = await restoreCheckpointInner({ git, checkpoint, expectedBranch, expectedBranchEphemeral, expectedBaseRef, deliveredShas });
   if (r0?.restored) {
-    try { r0.manifest = await restoreManifest({ git, remoteTip: remoteTip || r0.priorHead || '', checkpointParent: checkpoint?.parent || '' }); } catch { /* best effort */ }
+    try { r0.manifest = await restoreManifest({ git, remoteTip: remoteTip || r0.priorHead || '', checkpointParent: checkpoint?.parent || '', checkpointBase: checkpoint?.base || '' }); } catch { /* best effort */ }
   }
   return r0;
 }

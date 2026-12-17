@@ -228,6 +228,27 @@ test('manifest labels prior-run commits replayed into the worktree (not on the b
   } finally { f.cleanup(); }
 });
 
+test('manifest lists only commits replayed when the remote base was force-pushed', async () => {
+  const f = fixture();
+  try {
+    const a = f.clone('a');
+    const oldBase0 = sh(a.dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(a.dir, 'o.txt'), 'old\n'); sh(a.dir, 'add', 'o.txt'); sh(a.dir, 'commit', '-qm', 'old base commit');
+    const oldBase = sh(a.dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(a.dir, 'w.txt'), 'w\n'); sh(a.dir, 'add', 'w.txt'); sh(a.dir, 'commit', '-qm', 'prior work A');
+    writeFileSync(join(a.dir, 'v.txt'), 'v\n'); sh(a.dir, 'add', 'v.txt'); sh(a.dir, 'commit', '-qm', 'prior work B');
+    const parent = sh(a.dir, 'rev-parse', 'HEAD');
+    // Force-pushed base: rewritten from oldBase0, and already carries a cherry-pick of work A.
+    sh(a.dir, 'checkout', '-q', oldBase0);
+    writeFileSync(join(a.dir, 'n.txt'), 'new\n'); sh(a.dir, 'add', 'n.txt'); sh(a.dir, 'commit', '-qm', 'rewritten base');
+    writeFileSync(join(a.dir, 'w.txt'), 'w\n'); sh(a.dir, 'add', 'w.txt'); sh(a.dir, 'commit', '-qm', 'prior work A (picked)');
+    const tip = sh(a.dir, 'rev-parse', 'HEAD');
+    const m = await restoreManifest({ git: a.git, remoteTip: tip, checkpointParent: parent, checkpointBase: oldBase });
+    assert.deepEqual(m.replayedCommits.map((c) => c.subject), ['prior work B']);
+    assert.ok(!m.replayedCommits.some((c) => c.sha === oldBase));
+  } finally { f.cleanup(); }
+});
+
 test('manifestBaselineTip falls back to the prior fallback branch tip (#623)', async () => {
   const { manifestBaselineTip } = await import('./work/workspace-checkpoints.mjs');
   assert.equal(manifestBaselineTip('', 'abc'), 'abc');

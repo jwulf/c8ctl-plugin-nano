@@ -1679,6 +1679,7 @@ export async function workAgent(req, flags, ctx) {
           // #560: decision runs share the run-tag + end-of-job sweep lifecycle.
           const decideRunId = randomUUID();
           let settlement;
+          const decideMemReleases = [];
           try {
           settlement = await runDecideJob(profile, job, {
             envelope,
@@ -1701,6 +1702,7 @@ export async function workAgent(req, flags, ctx) {
             idleTimeoutMs: effectiveIdleTimeoutMs,
             recoveryWindowMs: effectiveRecoveryWindowMs,
             memoryLimiter, // #565: decide runs share the pool and ceiling
+            deferMemoryRelease: decideMemReleases, // released after the sweep below
             abortSignal,
             logger,
             logPrefix: `[${jobType}] job ${job.jobKey}`,
@@ -1714,6 +1716,17 @@ export async function workAgent(req, flags, ctx) {
               if (line) logger.warn(line);
               if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
             }
+            // #565 review: keep the decision run tracked through the sweep; a late OOM
+            // of a retained descendant fails a decision that would otherwise complete.
+            for (const release of decideMemReleases) {
+              let late = null;
+              try { late = release.verdict?.() || null; } catch { /* best effort */ }
+              if (late && settlement?.kind === 'complete') {
+                logger.warn(`[${jobType}] job ${job.jobKey}: ${late}`);
+                settlement = { kind: 'fail', fail: { errorMessage: String(late).slice(0, 2000), retries: Math.max(0, (Number(job.retries) || 1) - 1), retryBackOff: 15_000 } };
+              }
+            }
+            for (const release of decideMemReleases.splice(0)) { try { release(); } catch { /* best effort */ } }
             const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
             if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
             removeRunTree(decideDir, { root: decideDir });
@@ -2918,6 +2931,22 @@ export async function workAgent(req, flags, ctx) {
               if (line) logger.warn(line);
               if (early.killed.length) result.processSweep = { killed: early.killed, forced: early.forced };
             } catch (err) { logger.warn(`[${jobType}] job ${job.jobKey}: pre-finalization process sweep failed — ${err?.message || err}`); }
+            // The sweep await can span a lease loss / force-stop (it only shortens):
+            // re-check before finalizeGit publishes anything.
+            if (abortSignal?.aborted === true) {
+              logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired during the pre-finalization sweep — yielding WITHOUT finalizeGit/settle (lease lost or force-stopped).`);
+              return;
+            }
+          }
+          // #565 review: a retained descendant OOM-killed during checkpointing, broker
+          // draining or the sweep fails the run BEFORE finalizeGit publishes it as a
+          // success. The cleanup-time check still catches later kills.
+          if (result.ok && !result.aborted) {
+            for (const release of memReleases) {
+              let early = null;
+              try { early = release.verdict?.() || null; } catch { /* best effort */ }
+              if (early) { logger.warn(`[${jobType}] job ${job.jobKey}: ${early}`); result.ok = false; result.error = early; break; }
+            }
           }
           if (provisioned && result.ok) {
             try {

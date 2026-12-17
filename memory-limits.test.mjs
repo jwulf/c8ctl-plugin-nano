@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
-  MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, intentionalTermination, parsePsTable, parseEtime, sameStart, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
+  MEMORY_CONTROL_ENV_KEYS, orphanGroupMembers, containerOomVerdict, intentionalTermination, parsePsTable, parseEtime, sameStart, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
   claimPoolKillSlot,
 } from './lib/memory-limits.mjs';
 
@@ -716,4 +716,40 @@ test('#565 review: retained descendants are swept before the blocking finalizeGi
   const early = src.indexOf('(before finalization):');
   const fin = src.indexOf('gitResult = finalizeGit({');
   assert.ok(early > 0 && fin > 0 && early < fin, 'a process sweep must run before finalizeGit');
+});
+
+test('treeRssBytes accounts a dead root\'s orphaned process group even before any sample (#565 review)', () => {
+  // The harness (pid 50) exited before the first tick; its detached child kept the group.
+  const table = [
+    { pid: 60, ppid: 1, pgid: 50, rssBytes: 7, start: 1000 },
+    { pid: 61, ppid: 60, pgid: 61, rssBytes: 3, start: 1001 },
+  ];
+  assert.deepEqual(orphanGroupMembers(50, 999, table).map((p) => p.pid), [60]);
+  assert.equal(treeRssBytes(50, table, null, { rootAlive: false, rootStart: 999 }).bytes, 10);
+  // A live process holding the root's pid means reuse: nothing is claimed.
+  assert.deepEqual(orphanGroupMembers(50, 999, [...table, { pid: 50, ppid: 1, pgid: 50, rssBytes: 1, start: 2000 }]), []);
+  // A member older than the root cannot be its child.
+  assert.deepEqual(orphanGroupMembers(50, 5000, table), []);
+  // Without a known root identity nothing is claimed.
+  assert.deepEqual(orphanGroupMembers(50, null, table), []);
+});
+
+test('a cgroup-mode monitor still samples and limits PID-based runs of a mixed fleet (#565 review)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const killed = [];
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '2G', runCeiling: '50%', intervalMs: 60_000 };
+    const table = [{ pid: 424243, ppid: 1, pgid: 424243, rssBytes: 6 * G, start: 'W' }];
+    writeFileSync(join(dir, 'foreign.json'), JSON.stringify({ pid: 424243, start: 'W', cgroup: null, at: Date.now(), worker: process.pid }));
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir, sample: async () => table, startToken: (p) => table.find((x) => x.pid === p)?.start, kill: (pid) => killed.push(pid) });
+    assert.equal(l.mode, 'cgroup');
+    const origKill = process.kill;
+    process.kill = (pid, sig) => { if (sig === 'SIGKILL') return true; return origKill.call(process, pid, sig); };
+    try {
+      const kills = await l.tick();
+      assert.deepEqual(kills.map((k) => [k.runId, k.reason]), [['foreign', 'run ceiling']]);
+    } finally { process.kill = origKill; }
+    assert.deepEqual(killed, [424243]);
+    l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -100,7 +100,17 @@ export async function runDecideJob(profile, job, opts = {}) {
     abortSignal,
   });
   run = applyMemoryVerdict(run, memHandle);
-  } finally { memHandle?.release(); }
+  } finally {
+    // #565 review: like ordinary jobs, a caller that sweeps detached descendants
+    // passes `deferMemoryRelease` (an array) so the run stays tracked (and a late
+    // OOM is still recorded) until that sweep finishes; it reads `.verdict()` first.
+    if (memHandle && Array.isArray(opts.deferMemoryRelease)) {
+      const h = memHandle;
+      const release = () => h.release();
+      release.verdict = () => h.verdict(null);
+      opts.deferMemoryRelease.push(release);
+    } else memHandle?.release();
+  }
   if (run.ok === false && run.error && /^out-of-memory:/.test(run.error)) {
     logger?.warn(`${logPrefix} ${run.error}`);
     return { kind: 'fail', fail: { errorMessage: run.error.slice(0, 2000), retries: retriesLeft, retryBackOff: 15_000 } };

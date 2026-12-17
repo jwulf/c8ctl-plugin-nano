@@ -305,3 +305,32 @@ test('a stored profile keeps its transport through normalization', () => {
   assert.equal(profile.transport, 'rest');
   assert.equal(resolveWorkerTransport({ profile, env: { NANO_WORKER_TRANSPORT: 'falcon' } }), 'rest');
 });
+
+test('an aborted activate never revokes the credits of a replacement that reused the subscription', async () => {
+  let credits = 0;
+  const stream = { transport: 'falcon', leaseSupported: true, subscribe() { return { closed: false, credits: 0, grant(n) { credits += n; }, revoke() { credits = 0; } }; }, close() {} };
+  const c = createFalconEngineClient({ stream, rest: fakeRest() });
+  const ac1 = new AbortController();
+  const p1 = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5000, lockMs: 1000 }, ac1.signal);
+  ac1.abort();
+  const ac2 = new AbortController();
+  const p2 = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5000, lockMs: 1000 }, ac2.signal);
+  assert.deepEqual(await p1, []);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(credits, 1, 'the replacement keeps its credit');
+  ac2.abort();
+  await p2;
+  assert.equal(credits, 0);
+});
+
+test('failProvisioningJob sends no fallback fail after an outcome-unknown rejection', async () => {
+  const { failProvisioningJob } = await import('./work/secrets.mjs');
+  let calls = 0;
+  const settleJob = { fail: async () => { calls++; const e = new Error('wrapped', { cause: Object.assign(new Error('x'), { outcomeUnknown: true }) }); throw e; } };
+  const logger = { error() {}, warn() {}, info() {} };
+  assert.equal(await failProvisioningJob(settleJob, { errorMessage: 'm', retries: 2 }, { logger }), undefined);
+  assert.equal(calls, 1);
+  let plain = 0;
+  await failProvisioningJob({ fail: async () => { plain++; throw new Error('rejected'); } }, { errorMessage: 'm', retries: 2 }, { logger });
+  assert.equal(plain, 2, 'an ordinary rejection still retries once');
+});

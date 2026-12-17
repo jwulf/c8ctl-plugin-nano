@@ -23,6 +23,7 @@
 // frame can carry them, with the SDK's 429/503 → REST and outcome-unknown rules); an
 // outcome-unknown error is surfaced, never followed by an automatic failJob. `extendLock`
 // (updateJob) has no Falcon frame and uses the REST client.
+import { isOutcomeUnknown } from '../lib/outcome-unknown.mjs';
 import { mapActivatedJob } from '../supervisor-engine.mjs';
 
 export const WORKER_TRANSPORTS = Object.freeze(['auto', 'rest', 'falcon']);
@@ -117,22 +118,32 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
         return signal?.aborted ? [] : take(e, max);
       }
       if (signal?.aborted) return [];
+      // This request owns the type's credits until it ends. Cleanup runs synchronously and
+      // once, and revokes only while it still owns them: a replacement request that reused
+      // the subscription (after this one was aborted) must keep the credits it granted.
+      const owner = {};
       await new Promise((resolve, reject) => {
         let timer;
+        let cleaned = false;
         const cleanup = () => {
+          if (cleaned) return;
+          cleaned = true;
           clearTimeout(timer);
           e.waiters.delete(done);
           if (signal) signal.removeEventListener('abort', done);
+          if (e.creditOwner === owner) {
+            e.creditOwner = null;
+            // No credit outlives the request: the scheduler re-grants on its next round.
+            try { e.sub.revoke(); } catch { /* stream closing */ }
+          }
         };
         const done = () => { cleanup(); resolve(); };
         e.waiters.add(done);
         if (signal) signal.addEventListener('abort', done, { once: true });
         const waitMs = Number(req.requestTimeoutMs);
         timer = setTimeout(done, Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 10_000);
+        e.creditOwner = owner;
         try { e.sub.grant(max); } catch (err) { cleanup(); reject(err); }
-      }).finally(() => {
-        // No credit outlives the request: the scheduler re-grants on its next round.
-        try { e.sub.revoke(); } catch { /* stream closing */ }
       });
       // An interrupted (losing) call returns nothing; what it received stays buffered.
       if (!signal?.aborted) await settleTick();
@@ -140,7 +151,7 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
     },
     /** Drain: drop every outstanding credit (jobs already pushed run to completion). */
     revokeAll() {
-      for (const e of types.values()) { try { e.sub.revoke(); } catch { /* closed */ } }
+      for (const e of types.values()) { e.creditOwner = null; try { e.sub.revoke(); } catch { /* closed */ } }
     },
     extendLock: (jobKey, ms, leaseToken, signal) => rest.extendLock(jobKey, ms, leaseToken, signal),
     async complete(jobKey, variables, leaseToken) {
@@ -176,15 +187,7 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
   return client;
 }
 
-/** True when `err` (or any error in its `cause` chain) says the command's outcome is unknown. */
-export function isOutcomeUnknown(err) {
-  for (let e = err, i = 0; e && i < 10; e = e.cause, i++) {
-    if (e.outcomeUnknown === true) return true;
-    const tag = `${e.code ?? ''} ${e.name ?? ''}`;
-    if (/outcome[_ -]?unknown/i.test(tag) || /outcome[ -]unknown/i.test(String(e.message ?? ''))) return true;
-  }
-  return false;
-}
+export { isOutcomeUnknown };
 
 function settleError(verb, jobKey, err) {
   const out = new Error(`${verb} ${jobKey}: Falcon ${verb} failed: ${err?.message ?? err}`, { cause: err });

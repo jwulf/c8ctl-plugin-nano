@@ -252,9 +252,13 @@ export function selectJobProcesses(procs, { runId = null, workspaceDirs = [], se
   const out = [];
   for (const p of procs) {
     if (p.pid === selfPid || p.pid <= 1 || ancestors.has(p.pid)) continue;
-    const tagged = Boolean(runId) && p.runTag === runId;
+    const inRoots = roots.length > 0 && cwdInRoots(p.cwd, roots);
+    // A tag read from a FLATTENED environment (macOS `ps -E`, tagExact false)
+    // may be tag-like text inside another variable's value, so it only counts
+    // with independent membership evidence: a cwd inside the job workspace.
+    const tagged = Boolean(runId) && p.runTag === runId && (p.tagExact !== false || inRoots);
     if (tagged) { out.push(p); continue; }
-    if (roots.length && cwdInRoots(p.cwd, roots) && !mine.has(p.pid)) out.push(p);
+    if (inRoots && !mine.has(p.pid)) out.push(p);
   }
   return out;
 }

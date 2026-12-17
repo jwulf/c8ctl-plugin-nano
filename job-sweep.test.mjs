@@ -155,7 +155,11 @@ test('startup sweep kills a tagged leftover whose worker is gone', { skip: !supp
   const dead = spawn(process.execPath, ['-e', '0']);
   await new Promise((r) => dead.on('exit', r));
   const root = tmp();
-  const left = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('old-run', dead.pid) } });
+  // An existing run dir under root: on macOS (flattened ps -E env) the tag
+  // needs a cwd inside the run workspaces to corroborate it.
+  const runDir = join(root, 'w', 'run-old');
+  mkdirSync(runDir, { recursive: true });
+  const left = spawn('sleep', ['300'], { cwd: runDir, detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('old-run', dead.pid) } });
   const keep = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('other-live-run', process.pid) } });
   await sleep(300);
   const r = await sweepStaleJobProcesses({ runsRoot: root, activeRunIds: new Set(['other-live-run']), graceMs: 500 });
@@ -178,6 +182,13 @@ test('selection is exact: tag and path-prefix collisions do not match', () => {
   ];
   const got = selectJobProcesses(procs, { runId: 'id', workspaceDirs: ['/r/run-1'], selfPid: 99, realpath: (p) => p }).map((p) => p.pid);
   assert.deepEqual(got.sort(), [10, 12, 14]);
+  // A flattened (ambiguous) tag needs a cwd inside the workspace.
+  const amb = [
+    { pid: 20, ppid: 1, comm: 'x', cwd: '/elsewhere', runTag: 'id', tagExact: false },
+    { pid: 21, ppid: 1, comm: 'y', cwd: '/r/run-1/s', runTag: 'id', tagExact: false },
+  ];
+  assert.deepEqual(selectJobProcesses(amb, { runId: 'id', workspaceDirs: ['/r/run-1'], selfPid: 99, realpath: (p) => p }).map((p) => p.pid), [21]);
+  assert.deepEqual(selectJobProcesses(amb, { runId: 'id', workspaceDirs: [], selfPid: 99, realpath: (p) => p }).map((p) => p.pid), []);
   const stale = selectStaleProcesses([
     { pid: 20, ppid: 1, cwd: '/root/w/run-gone/ws', runTag: null },
     { pid: 21, ppid: 1, cwd: '/root/w/run-here', runTag: null },

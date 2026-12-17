@@ -78,6 +78,9 @@ export async function runDecideJob(profile, job, opts = {}) {
     command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
     shell: true,
     detached: process.platform !== 'win32',
+    // #560 review: run inside the private decision dir so the per-job sweep's
+    // workspace-cwd corroboration (macOS) covers the harness and its children.
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
     env: decideEnv,
     stdinData: req.input,
     timeoutMs,

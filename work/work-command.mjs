@@ -1660,6 +1660,7 @@ export async function workAgent(req, flags, ctx) {
           try {
           settlement = await runDecideJob(profile, job, {
             envelope,
+            cwd: decideDir || undefined, // #560 review: sweep corroboration needs a workspace cwd
             secretMasker: jobMasker, args: effectiveArgs, // #509: shared job masker
             // #470 review: unmerged layers so setup/resolved overrides can't hide an aliased credential.
             credentialEnvLayers: [profile.env, workEnv, envelope?.setup?.env, resolved],

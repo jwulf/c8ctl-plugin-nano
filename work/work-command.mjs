@@ -1695,7 +1695,8 @@ export async function workAgent(req, flags, ctx) {
             removeRunTree(decideDir, { root: decideDir });
             liveRunDirs.delete(decideDir);
           }
-          if (settlement.kind === 'aborted') return;
+          // #560: an abort that landed during the sweep/cleanup still wins — never settle.
+          if (settlement.kind === 'aborted' || abortSignal?.aborted) return;
           if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
           return settleJob.fail(settlement.fail);
         }
@@ -3105,6 +3106,12 @@ export async function workAgent(req, flags, ctx) {
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
         if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); }
         await afterJsDepsInstaller(releaseJobBuildEnv);
+        // #560: an abort that landed during the sweep/cleanup (after the harness
+        // result) must not complete the AgentInstance or settle the job.
+        if (abortSignal?.aborted) {
+          logger.warn(`[${jobType}] job ${job.jobKey}: aborted during cleanup — not settling`);
+          return;
+        }
         const resultVars = sanitizeResultVars(rawResult);
 
         const resultEnvelope = buildResultEnvelope(result, { sandbox, image, git: gitResult, result: rawResult, promptResourceKey });

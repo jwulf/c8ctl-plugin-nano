@@ -300,6 +300,9 @@ export function isTransientPushDisconnect(push, token) {
   if (!push || push.status === 0 || push.timedOut) return false;
   const err = String(push.stderr || '');
   if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass:|nano credential helper:|unable to read askpass response|git \(nano broker\): refused/.test(err)) return false;
+  // Issue #480: with `--porcelain`, per-ref status goes to STDOUT (`!` flag = rejected ref).
+  const out = String(push.stdout || '');
+  if (/^!\t/m.test(out) || /\[rejected\]|\[remote rejected\]/.test(out)) return false;
   return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
 }
 

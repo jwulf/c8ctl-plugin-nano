@@ -26,6 +26,10 @@ test('transient classification', () => {
   assert.equal(isTransientPushDisconnect({ status: 1, stderr: 'remote: Invalid username or password.\nfatal: Authentication failed\n' }), false);
   assert.equal(isTransientPushDisconnect({ status: null, timedOut: true, stderr: 'the remote end hung up unexpectedly' }), false);
   assert.equal(isTransientPushDisconnect({ status: 0, stderr: '' }), false);
+  // Issue #480: a --porcelain rejection is on stdout; a disconnect on stderr must not retry it.
+  assert.equal(isTransientPushDisconnect({ status: 1, stdout: 'To https://github.com/o/r.git\n!\trefs/heads/x:refs/heads/x\t[rejected] (non-fast-forward)\nDone\n', stderr: 'fatal: the remote end hung up unexpectedly\n' }), false);
+  assert.equal(isTransientPushDisconnect({ status: 1, stdout: '!\trefs/heads/x:refs/heads/x\t[remote rejected] (hook declined)\n', stderr: 'send-pack: unexpected disconnect while reading sideband packet\n' }), false);
+  assert.equal(isTransientPushDisconnect({ status: 128, stdout: 'To https://github.com/o/r.git\n', stderr: 'fatal: the remote end hung up unexpectedly\n' }), true);
 });
 
 function ws() {

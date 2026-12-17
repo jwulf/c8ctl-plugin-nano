@@ -1959,7 +1959,7 @@ export async function workAgent(req, flags, ctx) {
               GIT_COMMITTER_EMAIL: provisioned.committer.email,
             };
           } catch (err) {
-            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
+            if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true }); liveRunDirs.delete(runDir); }
             if (isContainer) liveRunIds.delete(runId);
             // #222: guard the abort/error exit BEFORE settling. `provisionRepo` runs
             // blocking spawnSync clone/fetch/checkout ops and only observes the signal
@@ -1999,7 +1999,7 @@ export async function workAgent(req, flags, ctx) {
             liveRunDirs.add(runDir);
             cwd = runDir;
           } catch (err) {
-            if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); runDir = null; }
+            if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true }); liveRunDirs.delete(runDir); runDir = null; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
             logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
@@ -2074,7 +2074,7 @@ export async function workAgent(req, flags, ctx) {
           // orphaned instance after the runner exits, and an active one stays
           // unfinalized. This return only reaped the run dir before.
           await discardAgentInstanceProducer();
-          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -2099,7 +2099,7 @@ export async function workAgent(req, flags, ctx) {
           // activation on the about-to-be-reaped workspace.
           if (checkpointing?.close) { try { await checkpointing.close(); } catch { /* best effort */ } }
           await discardAgentInstanceProducer();
-          if (runDir) { removeRunTree(runDir, { root: runDir }); liveRunDirs.delete(runDir); }
+          if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true }); liveRunDirs.delete(runDir); }
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -2968,7 +2968,7 @@ export async function workAgent(req, flags, ctx) {
           if (ghBroker) { try { await ghBroker.close(); } catch { /* best effort */ } ghBroker = null; }
           // #336: always release the per-job TMPDIR — aborted returns and exceptions
           // skip the success-path cleanup, and --keep-runs retains the workspace.
-          if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); jobTmpDir = null; }
+          if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR", killOrphans: true }); jobTmpDir = null; }
           if (jobTmpAlias) { try { rmSync(jobTmpAlias, { force: true }); } catch { /* best effort */ } jobTmpAlias = null; }
           if (checkpointing?.checkpointer) liveCheckpointers.delete(checkpointing.checkpointer);
           if (isContainer) liveRunIds.delete(runId);
@@ -2987,7 +2987,7 @@ export async function workAgent(req, flags, ctx) {
           // diagnostics to the AgentInstance / relay timelines even with concurrent
           // jobs — jobKey alone is not enough, so carry the process + element keys.
           const corr = `instance ${job.processInstanceKey ?? '-'}/elem ${job.elementInstanceKey ?? '-'}`;
-          if (runDir && !keepRuns && !preserveForRecovery && !jsDepsInstallerAlive) { removeRunTree(runDir, { root: runDir }); }
+          if (runDir && !keepRuns && !preserveForRecovery && !jsDepsInstallerAlive) { removeRunTree(runDir, { root: runDir, killOrphans: true }); }
           else if (runDir && preserveForRecovery) {
             // Refresh the run dir's mtime so the age-gated reaper grants it a FULL
             // recovery window from NOW. The reaper deletes `run-*`/`res-*` dirs whose
@@ -3055,7 +3055,7 @@ export async function workAgent(req, flags, ctx) {
         }
         if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); }
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
-        if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR" }); }
+        if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR", killOrphans: true }); }
         await afterJsDepsInstaller(releaseJobBuildEnv);
         const resultVars = sanitizeResultVars(rawResult);
 

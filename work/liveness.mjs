@@ -25,10 +25,26 @@ export function joinCapped(chunks) {
   return buf.toString('utf8');
 }
 
-export function killTree(child) {
+// Issue #407: SIGTERM the group first so the harness can clean up the command
+// sessions it started (setsid), then SIGKILL after a grace period
+// (NANO_KILL_GRACE_MS, default 3000; 0 = immediate SIGKILL).
+export function killGraceMs(env = process.env) {
+  const n = Number(env.NANO_KILL_GRACE_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 3000;
+}
+
+export function killTree(child, { graceMs = killGraceMs(), _kill = (pid, sig) => process.kill(pid, sig) } = {}) {
   const pid = child.pid;
   if (process.platform !== 'win32' && typeof pid === 'number') {
-    try { process.kill(-pid, 'SIGKILL'); return; } catch { /* fall through */ }
+    if (graceMs > 0) {
+      try {
+        _kill(-pid, 'SIGTERM');
+        const t = setTimeout(() => { try { _kill(-pid, 'SIGKILL'); } catch { /* group gone */ } }, graceMs);
+        t.unref?.();
+        return;
+      } catch { /* fall through */ }
+    }
+    try { _kill(-pid, 'SIGKILL'); return; } catch { /* fall through */ }
   }
   try { child.kill('SIGKILL'); } catch { /* already gone */ }
 }

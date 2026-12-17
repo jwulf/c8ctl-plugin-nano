@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
-import { CLIENT_CERT_CONFIG_RE, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
+import { CLIENT_CERT_CONFIG_RE, scrubCredentialEnv, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
 import { prepareIsolatedFetch, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
@@ -27,7 +27,7 @@ import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 // Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
 // and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
 // Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
-export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push' }) {
+export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push', rebindToken = null }) {
   // The full rationale for the retry lives in the #293 notes: only a gh-cache
   // credential may be swapped; only a DIFFERENT fresh token retries; the
   // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
@@ -41,8 +41,11 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
     const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: timeoutMs() });
     if (fresh) {
       log?.info?.(`${label}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
-      const retryEnv = { ...gitEnv, GIT_TOKEN: fresh };
-      if (!retryEnv.GIT_ASKPASS) {
+      // Issue #518: a caller whose credential helper reads the token from a 0600 file rebinds it
+      // there, so the token never enters the push child's environment (/proc/<pid>/environ).
+      const rebound = rebindToken ? rebindToken(fresh) : false;
+      const retryEnv = rebound ? { ...gitEnv } : { ...gitEnv, GIT_TOKEN: fresh };
+      if (!rebound && !retryEnv.GIT_ASKPASS) {
         const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
         if (retryAskpass) {
           retryEnv.GIT_ASKPASS = retryAskpass;
@@ -154,6 +157,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
   // host or protocol (e.g. a URL added to repo config after the audit) gets no credential.
   let credDir = null;
   let credEnv = null;
+  let credTokenFile = null;
   const credScope = /^https?:\/\//.test(url) ? brokerCredentialScope(url) : null;
   if (credScope) {
     try {
@@ -166,7 +170,11 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
       writeFileSync(refuser, '#!/bin/sh\necho "nano askpass: refused prompt \\"$1\\" (brokered pushes get the token only from the repo-scoped credential helper)" >&2\nexit 1\n', { mode: 0o700 });
       const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
       pins.push(...brokerCredentialConfig(credScope, `!${q(process.execPath)} ${q(helper)}`));
-      credEnv = { GIT_ASKPASS: refuser, NANO_CRED_SCOPE: JSON.stringify(credScope) };
+      // Issue #518: the token goes to the helper through a 0600 file, never the push child's env
+      // (same-UID code could read it from /proc/<pid>/environ while the push runs).
+      credTokenFile = join(credDir, 'token');
+      writeFileSync(credTokenFile, token || '', { mode: 0o600 });
+      credEnv = { GIT_ASKPASS: refuser, NANO_CRED_SCOPE: JSON.stringify(credScope), NANO_CRED_TOKEN_FILE: credTokenFile };
     } catch (e) {
       if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
       return refuse(`could not install the scoped credential helper (${e?.message || e})`);
@@ -179,7 +187,11 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     Object.assign(pushEnv, credEnv);
     delete pushEnv.SSH_ASKPASS;
     delete pushEnv.NANO_ASKPASS_ONLY;
-    if (token) pushEnv.GIT_TOKEN = token;
+    delete pushEnv.GIT_TOKEN; // issue #518: the helper reads NANO_CRED_TOKEN_FILE instead
+  }
+  try { scrubPushChildEnv(pushEnv, token, { privateDir: credDir }); } catch (e) {
+    for (const d of [credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
+    return refuse(`could not isolate token-bearing push config (${e?.message || e})`);
   }
   // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
   // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
@@ -210,6 +222,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
+      rebindToken: credTokenFile ? (fresh) => { writeFileSync(credTokenFile, fresh, { mode: 0o600 }); return true; } : null,
       timeoutMs: () => timeoutMs, log: logger, label,
     }), runner);
     let outcome = await attempt();
@@ -862,4 +875,45 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // particular (Copilot review on #293). Absent when the token was never rotated.
   if (token && token !== originalToken) out.rotatedToken = token;
   return out;
+}
+
+// Issue #518 r1: the push child must carry no credential in its env — neither the inherited
+// GITHUB_TOKEN/GH_TOKEN family nor any alias (e.g. a custom authRef name) whose VALUE is the token.
+export const PUSH_CHILD_CREDENTIAL_NAMES = ['GIT_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+// Issue #518 r2: GIT_CONFIG_KEY_n/VALUE_n are COUNTED — deleting one half of a pair (or leaving a
+// gap) makes git reject the whole env before the credential helper runs. So config pairs are never
+// scrubbed piecemeal: a pair whose key or value carries the token (e.g. a url.*.insteadOf pin of a
+// remote URL with the token in its userinfo) moves into a private 0600 config file pulled in by
+// `include.path` (when `privateDir` is given; otherwise the pair is dropped), and the remaining
+// pairs are renumbered densely with a matching GIT_CONFIG_COUNT.
+export function scrubPushChildEnv(env, token, { privateDir = null } = {}) {
+  const tok = typeof token === 'string' && token ? token : null;
+  const count = Number.parseInt(env.GIT_CONFIG_COUNT || '0', 10) || 0;
+  const pairs = [];
+  for (let i = 0; i < count; i++) {
+    const k = env[`GIT_CONFIG_KEY_${i}`];
+    const v = env[`GIT_CONFIG_VALUE_${i}`];
+    if (typeof k === 'string') pairs.push([k, v == null ? '' : String(v)]);
+  }
+  for (const k of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k) || k === 'GIT_CONFIG_COUNT') delete env[k];
+  const leaks = (s) => tok != null && String(s).includes(tok);
+  const kept = pairs.filter(([k, v]) => !leaks(k) && !leaks(v));
+  const moved = pairs.filter(([k, v]) => leaks(k) || leaks(v));
+  if (moved.length && privateDir) {
+    const lines = [];
+    for (const [k, v] of moved) {
+      const a = k.indexOf('.'); const b = k.lastIndexOf('.');
+      if (a < 1 || b === k.length - 1 || /[\r\n\0]/.test(k + v)) continue; // unrepresentable: drop
+      const q = (x) => x.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      lines.push(a === b ? `[${k.slice(0, a)}]` : `[${k.slice(0, a)} "${q(k.slice(a + 1, b))}"]`, `\t${k.slice(b + 1)} = "${q(v)}"`);
+    }
+    if (lines.length) {
+      const file = join(privateDir, 'private.gitconfig');
+      writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 });
+      kept.push(['include.path', file]);
+    }
+  }
+  kept.forEach(([k, v], i) => { env[`GIT_CONFIG_KEY_${i}`] = k; env[`GIT_CONFIG_VALUE_${i}`] = v; });
+  if (kept.length) env.GIT_CONFIG_COUNT = String(kept.length);
+  return scrubCredentialEnv(env, { stripNames: PUSH_CHILD_CREDENTIAL_NAMES, secretValues: tok ? [tok] : [] });
 }

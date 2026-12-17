@@ -215,6 +215,33 @@ test('cgroup mode: resolves the exact scope, arbitrates the pool by killing the 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('cgroup mode: a worker arbitrating the pool kills ANOTHER worker\'s largest scope (revalidated by scope path)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'memcg2-'));
+  const dir = join(root, 'runs');
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+    const scopes = {};
+    const mk = () => createMemoryLimiter({
+      conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir,
+      resolveUnitCgroup: async (unit) => { const d = join(root, unit); mkdirSync(d, { recursive: true }); scopes[unit] = d; return d; },
+    });
+    const a = mk(); const b = mk();
+    a.wrapHost('x', 'big'); b.wrapHost('y', 'small');
+    const ha = a.track('big', 1); const hb = b.track('small', 2);
+    await new Promise((r) => setTimeout(r, 20));
+    const ub = Object.keys(scopes).find((u) => u.includes('big'));
+    const us = Object.keys(scopes).find((u) => u.includes('small'));
+    for (const [u, n] of [[us, 4 * G], [ub, 7 * G]]) {
+      writeFileSync(join(scopes[u], 'memory.current'), String(n));
+      writeFileSync(join(scopes[u], 'memory.events'), 'oom 0\noom_kill 0\n');
+    }
+    const kills = await b.tick();
+    assert.deepEqual(kills.map((k) => [k.runId, k.reason]), [['big', 'pool exhausted']]);
+    assert.equal(readFileSync(join(scopes[ub], 'cgroup.kill'), 'utf8'), '1');
+    ha.release(); hb.release(); a.stop(); b.stop();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('container OOM verdict: exit 137 of a capped container, not a timeout', () => {
   const l = createMemoryLimiter({ conf: resolveMemoryLimitsConfig({}, {}), totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }) });
   assert.match(containerOomVerdict({ ok: false, exitCode: 137 }, l), /^out-of-memory:/);

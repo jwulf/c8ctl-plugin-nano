@@ -534,6 +534,48 @@ test("reconcile 401/403 emits a distinct loud auth warning instead of the generi
   );
 });
 
+test("reconcile auth failures back off exponentially instead of re-hitting the engine every pass (#466)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: activateAfter({}) });
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto-w", [], 1);
+      let calls = 0;
+      let fail = true;
+      const reader = {
+        searchProcessDefinitionKeys: () => {
+          calls += 1;
+          return fail
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized"))
+            : Effect.succeed([] as string[]);
+        },
+        getProcessDefinitionXml: () => Effect.succeed(""),
+      };
+      const sup = yield* makeSupervisor({
+        engine,
+        runner: makeRunner(100),
+        registry: reg,
+        reconcileReader: reader as never,
+        scan,
+        logger: noopLogger,
+        autoWorkerId: "auto-w",
+      });
+      // Passes: 1 hit (fail, skip 0), 2 hit (skip 1), 3 skipped, 4 hit (skip 3), 5-7 skipped, 8 hit.
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      assert.equal(calls, 4, "auth failures skip 0,1,3 passes in turn");
+      // Recovery resets the backoff: after the next hit succeeds, every pass hits.
+      fail = false;
+      for (let i = 0; i < 7; i++) yield* sup.reconcileOnce; // 7 skipped (skip 7 after 4th failure)
+      assert.equal(calls, 4);
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 5, "backed-off pass retries");
+      yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 7, "a success resets the backoff");
+    }),
+  );
+});
+
 test("a non --auto worker never runs the reconcile loop: zero process-definition search/XML requests (#323)", async () => {
   await Effect.runPromise(
     Effect.gen(function* () {

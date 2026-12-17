@@ -37,26 +37,12 @@ export function resolveBrokerRestConfig(env = process.env, opts = {}) {
     env.NANO_BASE_URL ||
     cfg.nanoUrl ||
     DEFAULT_NANO_URL;
-  // An explicit REST token always wins. The agentic identity secret is only a
-  // fallback for single-token deployments where the broker REST endpoint IS the
-  // agentic endpoint — so only forward it when the REST base URL is same-origin
-  // as the agentic URL. This prevents leaking the identity secret to a different
-  // NANO_REST_URL host when no REST token is set (see resolveAgenticConfig).
-  let token = env.NANO_REST_TOKEN || '';
-  if (!token) {
-    const agenticToken = env.NANO_AGENTIC_SECRET
-      || cfg.agenticSecret
-      || env.NANO_AGENTIC_TOKEN
-      || cfg.agenticToken
-      || '';
-    const agenticUrl =
-      env.NANO_AGENTIC_URL ||
-      cfg.agenticUrl ||
-      cfg.nanoUrl ||
-      env.NANO_BASE_URL ||
-      DEFAULT_NANO_URL;
-    if (agenticToken && sameOrigin(baseUrl, agenticUrl)) token = agenticToken;
-  }
+  // Engine REST auth (issue #466): ONLY an explicit NANO_REST_TOKEN. The
+  // agentic channel secret is an app identity, never an engine credential — it
+  // used to be forwarded here when agenticUrl was same-origin with the engine,
+  // which REPLACED the profile's Basic/OAuth Authorization (401 behind a front
+  // door). With no explicit token, callers fall through to the profile auth.
+  const token = env.NANO_REST_TOKEN || '';
   return { baseUrl, token };
 }
 

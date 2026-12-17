@@ -245,7 +245,15 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     };
 
     // Reconcile against the *current* cache each pass and publish job types.
-    const doReconcile = Ref.get(cacheRef).pipe(
+    // Issue #466: an auth failure (401/403) is not transient, so back off instead of
+    // re-hitting the engine every pass (repeated 401s can get the worker's IP banned
+    // by fail2ban). After k consecutive auth failures, skip the next
+    // min(2^(k-1) - 1, AUTH_BACKOFF_MAX_SKIP) passes; any non-auth outcome resets.
+    let authFailures = 0;
+    let authSkipRemaining = 0;
+    let authFailedThisPass = false;
+    const AUTH_BACKOFF_MAX_SKIP = 15;
+    const doReconcileOnce = Ref.get(cacheRef).pipe(
       Effect.flatMap((prev) => reconcile(deps.reconcileReader, deps.scan, prev, cfg.scope, cfg.reconcileConcurrency)),
       Effect.flatMap((res) =>
         Ref.set(cacheRef, res.cache).pipe(
@@ -283,6 +291,9 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           // not a transient network blip — surface a loud, distinct warning so an
           // `--auto` worker serving 0 job types doesn't look like a routine skip.
           if (/\b(?:401|403)\b/.test(err.message)) {
+            authFailedThisPass = true;
+            authFailures += 1;
+            authSkipRemaining = Math.min(2 ** Math.min(authFailures - 1, 30) - 1, AUTH_BACKOFF_MAX_SKIP);
             logger.warn(
               `RECONCILE AUTH FAILED (check profile credentials / NANO_REST_TOKEN) — ${describeErrorWithCause(err)}; job-type set NOT updated${deps.autoWorkerId ? " (--auto worker may be serving 0 job types)" : ""}`,
             );
@@ -292,6 +303,16 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         }),
       ),
     );
+    const doReconcile: Effect.Effect<void> = Effect.suspend(() => {
+      if (authSkipRemaining > 0) {
+        authSkipRemaining -= 1;
+        return Effect.void;
+      }
+      authFailedThisPass = false;
+      return doReconcileOnce.pipe(
+        Effect.tap(() => Effect.sync(() => { if (!authFailedThisPass) authFailures = 0; })),
+      );
+    });
 
     const tick: Effect.Effect<void> = deps.registry.pollBatch.pipe(
       Effect.flatMap((targets) => {

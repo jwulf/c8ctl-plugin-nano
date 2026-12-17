@@ -51,19 +51,24 @@ function setup(t) {
     // Record start tokens at discovery so a reused PID is never signalled.
     const tokens = new Map();
     const note = (p) => { p = Number(p); if (p && !tokens.has(p)) tokens.set(p, pidStartToken(p)); };
-    note(before?.pid);
-    for (const p of daemonPidsForHome(HOME)) note(p);
+    // A recorded PID counts only while its environment shows THIS fixture's
+    // home: a crashed daemon's PID reused by an unrelated process is never a target.
+    const ours = new Set(daemonPidsForHome(HOME).map(Number));
+    const mine = (p) => ours.has(Number(p));
+    if (mine(before?.pid)) note(before.pid);
+    for (const p of ours) note(p);
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
     const st = mod.runningSupervisor();
     const survivors = [];
-    note(st?.pid);
+    for (const p of daemonPidsForHome(HOME)) ours.add(Number(p));
+    if (mine(st?.pid)) note(st.pid);
     const same = (pid) => compareStartTokens(tokens.get(pid), pidStartToken(pid)) === 'same';
-    if (st && same(Number(st.pid))) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
+    if (st && mine(st.pid) && same(Number(st.pid))) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
     // #465: `stop` returns before the daemon exits; wait for every daemon this
     // test started to be gone before deleting its home.
     // A daemon that has not written supervisor.json yet is invisible to
     // runningSupervisor(); find it by its C8CTL_NANO_HOME as well.
-    const pids = new Set([before?.pid, st?.pid].filter(Boolean).map(Number));
+    const pids = new Set([before?.pid, st?.pid].filter(Boolean).map(Number).filter(mine));
     for (const p of daemonPidsForHome(HOME)) { note(p); pids.add(Number(p)); }
     for (const pid of pids) {
       // A changed token means the daemon exited and the PID was reused.
@@ -75,11 +80,14 @@ function setup(t) {
       for (let i = 0; i < 100 && alive(); i++) await sleep(50);
       if (alive()) survivors.push(pid);
     }
-    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
-    mod.clearSupervisorState();
+    // Keep the socket and supervisor.json when a daemon may still run: they are the diagnosis.
+    if (!survivors.length) {
+      try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+      mod.clearSupervisorState();
+    }
     if (prev.home === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev.home;
     if (prev.entry === undefined) delete process.env.C8CTL_NANO_ENTRY; else process.env.C8CTL_NANO_ENTRY = prev.entry;
-    if (survivors.length) throw new Error(`supervisor daemon(s) ${survivors.join(', ')} survived SIGKILL; leaving ${HOME} for diagnosis`);
+    if (survivors.length) throw new Error(`supervisor daemon(s) ${survivors.join(', ')} could not be confirmed to have exited; leaving ${HOME} (socket and supervisor.json included) for diagnosis`);
     try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
   });
   return HOME;

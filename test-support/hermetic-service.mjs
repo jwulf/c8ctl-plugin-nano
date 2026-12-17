@@ -17,6 +17,7 @@ import { mkdtempSync, readdirSync, existsSync, rmSync } from 'node:fs';
 import { homedir, tmpdir, platform } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 
 for (const k of ['SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY']) delete process.env[k];
 process.env.C8CTL_NANO_NO_LAUNCHD = '1';
@@ -24,6 +25,14 @@ const serviceDir = mkdtempSync(join(tmpdir(), 'c8ctl-nano-svc-'));
 process.env.C8CTL_NANO_SERVICE_DIR = serviceDir;
 
 export const HERMETIC_SERVICE_DIR = serviceDir;
+
+// Tag every daemon this test process spawns (the env is inherited), so the
+// leak guard of one test file never blames a sibling file's daemon that `node
+// --test` runs in parallel (issues #417, #465).
+export const HERMETIC_RUN_ENV = 'C8CTL_NANO_TEST_RUN_ID';
+const runId = randomBytes(6).toString('hex');
+process.env[HERMETIC_RUN_ENV] = runId;
+export const HERMETIC_RUN_ID = runId;
 
 /** Real per-user service dirs that a leaky test would pollute. */
 export function realServiceDirs() {
@@ -54,7 +63,7 @@ export function listRealServiceFiles() {
  * signature. Returns only `{ pid, home }` (never the raw ps line, which
  * includes the process environment and thus credentials). Best-effort: returns [] where `ps` cannot show environments.
  */
-export function listOrphanTempDaemons() {
+export function listOrphanTempDaemons({ runId = null } = {}) {
   if (platform() === 'win32') return [];
   const r = spawnSync('ps', ['-axeww', '-o', 'pid=,command='], { encoding: 'utf8' });
   if (r.status !== 0 || !r.stdout) return [];
@@ -65,6 +74,10 @@ export function listOrphanTempDaemons() {
     const m = line.match(/C8CTL_NANO_HOME=(\S+)/);
     if (!m) continue;
     const home = m[1];
+    if (runId) {
+      const r2 = line.match(new RegExp(`${HERMETIC_RUN_ENV}=(\\S+)`));
+      if (r2 && r2[1] !== runId) continue; // another test process's daemon
+    }
     if ((home.startsWith(tmp) || home.startsWith('/tmp') || home.startsWith('/private/var/folders')) && !existsSync(home)) {
       // Never keep the raw `ps -e` line: it carries the daemon's whole
       // environment (GITHUB_TOKEN, …) and would leak it into test/CI logs.
@@ -75,19 +88,36 @@ export function listOrphanTempDaemons() {
   return hits;
 }
 
+/**
+ * The leaked daemons after a grace period. A daemon whose temp home a test
+ * teardown just removed is usually still mid-exit (a `stop` request returns
+ * before the process is gone, and the SIGTERM path persists state on the way
+ * out), so a single `ps` snapshot reported it as a leak although it exited a
+ * moment later (issues #417, #465). Only a daemon still alive after `graceMs`
+ * is a leak.
+ */
+export async function awaitLeakedDaemons(baselinePids, { graceMs = 20_000, pollMs = 250, runId = HERMETIC_RUN_ID, list = listOrphanTempDaemons } = {}) {
+  const deadline = Date.now() + graceMs;
+  for (;;) {
+    const leaked = list({ runId }).filter((d) => !baselinePids.has(d.pid));
+    if (!leaked.length || Date.now() >= deadline) return leaked;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
 const baselineFiles = new Set(listRealServiceFiles());
 const baselineDaemons = new Set(listOrphanTempDaemons().map((d) => d.pid));
 
-after(() => {
+after(async () => {
   try { rmSync(serviceDir, { recursive: true, force: true }); } catch {}
   const leakedFiles = listRealServiceFiles().filter((f) => !baselineFiles.has(f));
-  const leakedDaemons = listOrphanTempDaemons().filter((d) => !baselineDaemons.has(d.pid));
+  const leakedDaemons = await awaitLeakedDaemons(baselineDaemons);
   if (leakedFiles.length || leakedDaemons.length) {
     throw new Error(
       `Test run leaked supervisor services (issue #325):\n` +
       leakedFiles.map((f) => `  service file: ${f}`).join('\n') +
       (leakedFiles.length && leakedDaemons.length ? '\n' : '') +
-      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (C8CTL_NANO_HOME=${d.home}, gone)`).join('\n'),
+      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (C8CTL_NANO_HOME=${d.home}, home gone, still running after the grace period)`).join('\n'),
     );
   }
 });

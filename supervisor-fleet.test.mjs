@@ -46,9 +46,17 @@ function setup(t) {
   process.env.C8CTL_NANO_ENTRY = shim;
   t.after(async () => {
     const mod = await import(pluginUrl);
+    const before = mod.runningSupervisor();
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
     const st = mod.runningSupervisor();
     if (st) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
+    // #465: `stop` returns before the daemon exits; wait for every daemon this
+    // test started to be gone before deleting its home.
+    for (const pid of [before?.pid, st?.pid].filter(Boolean)) {
+      const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+      for (let i = 0; i < 200 && alive(); i++) await sleep(50);
+      if (alive()) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+    }
     try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
     mod.clearSupervisorState();
     if (prev.home === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev.home;

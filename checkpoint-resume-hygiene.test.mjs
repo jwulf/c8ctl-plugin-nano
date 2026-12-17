@@ -234,3 +234,39 @@ test('manifestBaselineTip falls back to the prior fallback branch tip (#623)', a
   assert.equal(manifestBaselineTip('def', 'abc'), 'def');
   assert.equal(manifestBaselineTip('', ''), '');
 });
+
+test('a delivery tip HEAD already includes (then changed the same file) counts as checked out', async () => {
+  const f = fixture();
+  try {
+    const a = f.clone('a');
+    const base = sh(a.dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(a.dir, 'a.txt'), 'pr\n');
+    const snap = await snapshotWorktree({ git: a.git, baseSha: base });
+    await pushCheckpoint({ git: a.git, ref: 'refs/nano/wip/9', sha: snap.sha });
+    sh(a.dir, 'commit', '-qam', 'pr work');
+    const prTip = sh(a.dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(a.dir, 'a.txt'), 'newer\n');
+    sh(a.dir, 'commit', '-qam', 'newer'); sh(a.dir, 'push', '-q', 'origin', 'HEAD:main');
+    const b = f.clone('b');
+    const cp = await fetchCheckpoint({ git: b.git, ref: 'refs/nano/wip/9' });
+    const r = await restoreCheckpoint({ git: b.git, checkpoint: cp, deliveredShas: [prTip] });
+    assert.equal(r.alreadyDelivered, true);
+    assert.equal(r.deliveredIn, prTip);
+    assert.equal(r.deliveredIsHead, true);
+    assert.doesNotMatch(checkpointRestoredNote(r), /NOT checked out/);
+  } finally { f.cleanup(); }
+});
+
+test('checkpointContainedIn sees gitlink changes despite diff.ignoreSubmodules=all', async () => {
+  const f = fixture();
+  try {
+    const a = f.clone('a');
+    const base = sh(a.dir, 'rev-parse', 'HEAD');
+    sh(a.dir, 'config', 'diff.ignoreSubmodules', 'all');
+    sh(a.dir, 'update-index', '--add', '--cacheinfo', `160000,${base},sub`);
+    sh(a.dir, 'commit', '-qm', 'gitlink');
+    const sha = sh(a.dir, 'rev-parse', 'HEAD');
+    assert.equal(await checkpointContainedIn({ git: a.git, checkpoint: { sha, base }, candidate: base }), false);
+    assert.equal(await checkpointContainedIn({ git: a.git, checkpoint: { sha, base }, candidate: sha }), true);
+  } finally { f.cleanup(); }
+});

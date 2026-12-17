@@ -824,11 +824,11 @@ export async function checkpointContainedIn({ git, checkpoint, candidate }) {
     if (!ok(mk)) return false;
     from = out(mk);
   }
-  const names = await git(['diff', '--name-only', '--no-renames', '-z', from, sha]);
+  const names = await git(['diff', '--name-only', '--no-renames', '--ignore-submodules=none', '-z', from, sha]);
   if (!ok(names)) return false;
   const paths = names.stdout.split('\0').filter(Boolean);
   if (!paths.length) return true;
-  const d = await git(['diff', '--quiet', '--no-renames', candidate, sha, '--', ...paths]);
+  const d = await git(['diff', '--quiet', '--no-renames', '--ignore-submodules=none', candidate, sha, '--', ...paths]);
   return d?.status === 0;
 }
 
@@ -851,7 +851,7 @@ export async function restoreManifest({ git, remoteTip = '', checkpointParent = 
   const uncommitted = lines(await git(['status', '--porcelain', '--untracked-files=all'])).map((l) => l.slice(3));
   let differs;
   if (remoteTip) {
-    const tracked = lines(await git(['diff', '--name-only', '--no-renames', remoteTip]));
+    const tracked = lines(await git(['diff', '--name-only', '--no-renames', '--ignore-submodules=none', remoteTip]));
     const untracked = lines(await git(['ls-files', '--others', '--exclude-standard']));
     differs = [...new Set([...tracked, ...untracked])];
   } else {
@@ -882,7 +882,10 @@ async function restoreCheckpointInner({ git, checkpoint, expectedBranch, expecte
   // point the agent at stale, already-delivered work.
   for (const candidate of [head, ...deliveredShas].filter(Boolean)) {
     if (await checkpointContainedIn({ git, checkpoint, candidate })) {
-      return { restored: false, reason: `already delivered (contained in ${String(candidate).slice(0, 12)})`, alreadyDelivered: true, deliveredIn: candidate, deliveredIsHead: candidate === head };
+      // HEAD already includes the delivery tip (it merged it, then moved on): the
+      // work IS checked out, so never recommend resetting onto the older commit.
+      const inHead = candidate === head || (!!head && (await git(['merge-base', '--is-ancestor', candidate, head]))?.status === 0);
+      return { restored: false, reason: `already delivered (contained in ${String(candidate).slice(0, 12)})`, alreadyDelivered: true, deliveredIn: candidate, deliveredIsHead: inHead };
     }
   }
 

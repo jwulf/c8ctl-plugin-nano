@@ -123,7 +123,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 
 export function runAgentJob(profile, job, opts = {}) {
   const memFallbackId = `job-${job.jobKey}-${randomUUID()}`;
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -230,8 +230,17 @@ export function runAgentJob(profile, job, opts = {}) {
     const onSpawn = memoryLimiter
       ? (pid) => { memHandle = memoryLimiter.track(runId || memFallbackId, pid); onSpawnOpt?.(pid); }
       : onSpawnOpt;
+    // #565 review: a caller that sweeps the job's detached descendants later
+    // (workAgent) passes `deferMemoryRelease` (an array) so the run stays tracked —
+    // and limited — until that sweep finishes; it then calls each queued release.
+    const releaseMem = () => {
+      const h = memHandle;
+      if (!h) return;
+      if (Array.isArray(deferMemoryRelease)) deferMemoryRelease.push(() => h.release());
+      else h.release();
+    };
     const limited = (p) => (memoryLimiter
-      ? p.then((r) => { const out = applyMemoryVerdict(r, memHandle); memHandle?.release(); return out; }, (e) => { memHandle?.release(); throw e; })
+      ? p.then((r) => { const out = applyMemoryVerdict(r, memHandle); releaseMem(); return out; }, (e) => { releaseMem(); throw e; })
       : p);
     const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, runId || memFallbackId) : line);
 

@@ -2182,6 +2182,8 @@ export async function workAgent(req, flags, ctx) {
         let resultDir = null;
         let resultFile = null;
         let fenceToken = null;
+        // #565 review: memory tracking outlives the harness until the process sweep.
+        const memReleases = [];
         let fenceEnv = null;
         let jobTmpDir = null;
         let jobTmpPath = null;
@@ -2455,6 +2457,7 @@ export async function workAgent(req, flags, ctx) {
             // and graceful-drain paths, where the harness runs to completion.
             abortSignal,
             memoryLimiter, // #565
+            deferMemoryRelease: memReleases,
             // #239: the resume-seeded envelope when this is a re-activation with a
             // prior transcript (else the original envelope). Only the task prompt is
             // reframed as a continuation; repository/setup are unchanged.
@@ -3026,6 +3029,9 @@ export async function workAgent(req, flags, ctx) {
             if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
             if (result && sweep.killed.length) result.processSweep = { killed: sweep.killed, forced: sweep.forced };
           }
+          // #565 review: release memory tracking only now, after detached descendants
+          // were swept, so a runaway child stays limited through finalization.
+          for (const release of memReleases.splice(0)) { try { release(); } catch { /* best effort */ } }
           // #431: drain checkpoint git FIRST — its runners use the private
           // C8CTL_DATA_DIR, which releaseJobBuildEnv removes (and then tamper-checks).
           if (checkpointing) {

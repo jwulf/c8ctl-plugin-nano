@@ -666,3 +666,23 @@ test('cgroupArbitrationBytes: arbitration threshold sits below the hard slice li
   assert.equal(cgroupArbitrationBytes(G), G - 64 * 1024 ** 2);
   for (const p of [1, 1000, 100 * 1024 ** 2, 50 * G]) { const a = cgroupArbitrationBytes(p); assert.ok(a < p || p === 1); assert.ok(a >= 1); }
 });
+
+test('#565 review: runAgentJob defers the memory release to the caller (after the process sweep)', async () => {
+  const { runAgentJob } = await import('./work/run-agent-job.mjs');
+  const events = [];
+  const limiter = {
+    env() {}, wrapHost: (l) => l,
+    track(id, pid) { events.push('track'); return { verdict: () => null, release() { events.push('release'); } }; },
+  };
+  const profile = { name: 't', command: process.platform === 'win32' ? 'exit 0' : 'true' };
+  const job = { jobKey: '1', type: 't', variables: {} };
+  const deferred = [];
+  await runAgentJob(profile, job, { memoryLimiter: limiter, deferMemoryRelease: deferred, timeoutMs: 10_000 });
+  assert.deepEqual(events, ['track'], 'still tracked after the harness exits');
+  assert.equal(deferred.length, 1);
+  deferred.forEach((r) => r());
+  assert.deepEqual(events, ['track', 'release']);
+  events.length = 0;
+  await runAgentJob(profile, job, { memoryLimiter: limiter, timeoutMs: 10_000 });
+  assert.deepEqual(events, ['track', 'release'], 'released immediately without a deferral list');
+});

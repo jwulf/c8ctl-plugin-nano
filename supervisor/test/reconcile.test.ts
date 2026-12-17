@@ -164,3 +164,10 @@ test("isAuthError walks the whole cause chain, past an intermediate diagnostic (
   assert.ok(isAuthError(deeper));
   assert.ok(!isAuthError(new Error("fetch failed", { cause: new Error("request rejected", { cause: new Error("ECONNRESET") }) })));
 });
+
+test("isAuthError recognises a nested response status (PR #564 review)", () => {
+  assert.ok(isAuthError(new SupervisorError("fetch failed", { response: { status: 403 } })));
+  assert.ok(isAuthError(new SupervisorError("fetch failed", { cause: { response: { statusCode: 401 } } })));
+  assert.ok(isAuthError(Object.assign(new Error("boom"), { response: { status: 401 } })));
+  assert.ok(!isAuthError(new SupervisorError("fetch failed", { response: { status: 503 } })));
+});

@@ -338,3 +338,17 @@ test("makeReconcileReader: fiber interruption aborts the raw read's signal", asy
   assert.ok(seen, "signal forwarded");
   assert.equal(seen!.aborted, true, "aborted on interruption");
 });
+
+test("makeReconcileReader: a generic SDK rejection with a nested response 401/403 classifies as auth (PR #564 review)", async () => {
+  const { isAuthError } = await import("../src/reconcile.ts");
+  for (const response of [{ status: 403 }, { statusCode: 401 }]) {
+    const raw: RawReconcileReader = {
+      searchProcessDefinitionKeys: async () => [],
+      getProcessDefinitionXml: async () => {
+        throw Object.assign(new Error("Request failed"), { response });
+      },
+    };
+    const err = await errOf(makeReconcileReader(raw).getProcessDefinitionXml("k"));
+    assert.ok(isAuthError(err), JSON.stringify(response));
+  }
+});

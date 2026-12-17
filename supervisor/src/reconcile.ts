@@ -82,8 +82,17 @@ export const isAuthError = (err: unknown): boolean => {
   // → `403 Forbidden` is still auth (PR #564 review).
   let cur: unknown = err;
   for (let i = 0; cur && i < 7; i++) {
-    const c = cur as { code?: unknown; message?: unknown; status?: unknown; statusCode?: unknown; cause?: unknown };
-    for (const v of [c.message, c.code, c.status, c.statusCode]) {
+    const c = cur as {
+      code?: unknown;
+      message?: unknown;
+      status?: unknown;
+      statusCode?: unknown;
+      response?: { status?: unknown; statusCode?: unknown } | null;
+      cause?: unknown;
+    };
+    // SDK rejections may carry the status only on `response` (same shapes as dispatch.ts).
+    const r = c.response && typeof c.response === "object" ? c.response : undefined;
+    for (const v of [c.message, c.code, c.status, c.statusCode, r?.status, r?.statusCode]) {
       if (v !== undefined && v !== null && AUTH_STATUS.test(String(v))) return true;
     }
     cur = c.cause;

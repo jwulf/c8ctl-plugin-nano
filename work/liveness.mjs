@@ -91,8 +91,10 @@ export function killTree(child, { graceMs = killGraceMs(), _kill = (pid, sig) =>
     };
     const startPolling = () => {
       if (poll || settled) return;
+      // Kept referenced: a caller awaiting this shutdown must not see the event
+      // loop drain while group members are still exiting (the escalation and
+      // settle timers bound it). An unref'd poll let the process idle out on Linux.
       poll = setInterval(() => { if (!groupAlive()) finish(); }, 50);
-      poll.unref?.();
     };
     const onExit = () => {
       // Group members remain: poll; the armed escalation (or settle window) bounds it.

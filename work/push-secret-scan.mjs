@@ -25,7 +25,8 @@ export function pushSecretScanEnabled(env = process.env) {
 // The diff line indicators are pinned so a repository `diff.outputIndicator*` cannot hide added
 // lines from the `+`-based parser.
 const SCAN_CONFIG = [['log.showSignature', 'false'], ['core.useReplaceRefs', 'false'], ['core.quotePath', 'false'],
-  ['diff.outputIndicatorNew', '+'], ['diff.outputIndicatorOld', '-'], ['diff.outputIndicatorContext', ' '], ['diff.suppressBlankEmpty', 'false']];
+  ['diff.outputIndicatorNew', '+'], ['diff.outputIndicatorOld', '-'], ['diff.outputIndicatorContext', ' '], ['diff.suppressBlankEmpty', 'false'],
+  ['i18n.logOutputEncoding', 'UTF-8']]; // stdout is decoded as UTF-8; a repo encoding would corrupt non-ASCII secrets
 
 /** Credential-free, hook-free, lazy-fetch-free env for the local scan. */
 export function pushScanEnv(baseEnv = process.env) {
@@ -168,7 +169,7 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   const nonce = randomBytes(12).toString('hex');
   // Enough context that every line of a multi-line known value adjoining an addition is visible.
   const ctx = Math.max(3, ...normalizeSecretValues(secretValues).map((v) => v.split('\n').length));
-  const r = yield step(['-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+  const r = yield step(['-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   if (r.status !== 0) {
     return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}); refusing to publish unscanned commits`;
   }

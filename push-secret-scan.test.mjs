@@ -256,8 +256,21 @@ test('#439 r5: async git runner decodes UTF-8 split across chunks', async () => 
   try {
     execFileSync('git', ['init', '-q', dir]);
     const val = 'é'.repeat(100000);
-    execFileSync('git', ['-C', dir, 'config', 'x.y', val]);
+    // Written to the config file directly: a 200 KB argv entry exceeds Linux's per-argument limit.
+    writeFileSync(join(dir, '.git', 'config'), `[core]\n\trepositoryformatversion = 0\n[x]\n\ty = ${val}\n`);
     const r = await runGitAsyncForPush(['config', 'x.y'], { cwd: dir });
     assert.equal(r.stdout.trim(), val);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#439 r6: a repository i18n.logOutputEncoding cannot corrupt a non-ASCII message secret', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pss-enc-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    git(dir, 'config', 'i18n.logOutputEncoding', 'ISO-8859-1');
+    writeFileSync(join(dir, 'a.txt'), 'x\n');
+    git(dir, 'add', 'a.txt');
+    git(dir, 'commit', '-q', '-m', 'note pässwörd-Ünïcödé-42');
+    assert.match(String(scanPushForSecrets({ workspaceDir: dir, secretValues: ['pässwörd-Ünïcödé-42'] })), /secret|refus/i);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

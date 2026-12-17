@@ -284,3 +284,26 @@ test('gitDestinationIsLocal: review round 10 — a network URL rewritten to a lo
     assert.equal(gitDestinationIsLocal(['fetch', 'https://example.com/other.git'], git, exists), false);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test('gitDestinationIsLocal: review round 11 — a named remote whose url/pushurl insteadOf rewrites to local is local (real git)', { skip: process.platform === 'win32' }, () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'nano-rewrite-named-')));
+  try {
+    execFileSync('git', ['init', '-q', d]);
+    execFileSync('git', ['-C', d, 'config', `url.file://${d}/up.git.insteadOf`, 'https://example.com/up.git']);
+    execFileSync('git', ['-C', d, 'config', 'remote.origin.url', 'https://example.com/up.git']);
+    const git = (a) => { try { return execFileSync('git', ['-C', d, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+    const exists = (p) => gitLocalPathExists(d, p);
+    assert.equal(gitDestinationIsLocal(['fetch', 'origin'], git, exists), true);
+    assert.equal(gitDestinationIsLocal(['push', 'origin', 'HEAD'], git, exists), true);
+    // A pushurl rewritten to local is local too.
+    execFileSync('git', ['-C', d, 'config', 'remote.origin.pushurl', 'https://example.com/up.git']);
+    assert.equal(gitDestinationIsLocal(['push', 'origin', 'HEAD'], git, exists), true);
+    // A second, un-rewritten network entry stays brokered — even behind a trailing empty reset.
+    execFileSync('git', ['-C', d, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/a/b.git']);
+    execFileSync('git', ['-C', d, 'config', '--add', 'remote.origin.pushurl', '']);
+    assert.equal(gitDestinationIsLocal(['push', 'origin', 'HEAD'], git, exists), false);
+    execFileSync('git', ['-C', d, 'config', '--add', 'remote.origin.url', 'https://github.com/a/b.git']);
+    execFileSync('git', ['-C', d, 'config', '--add', 'remote.origin.url', '']);
+    assert.equal(gitDestinationIsLocal(['fetch', 'origin'], git, exists), false);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});

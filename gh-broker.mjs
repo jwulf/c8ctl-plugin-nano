@@ -1881,9 +1881,11 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
     // A push uses only the pushurl entries when any non-empty one is configured (the fetch url is
     // then unused); with none (or only empty resets) it falls back to url, so check both (fail closed).
     const rawOf = (k) => String(g(['config', '--get-all', `remote.${dest}.${k}`]) ?? '').split('\n').map((u) => u.trim()).filter(Boolean);
+    const effectiveIsLocal = (u) => { const o = g(['ls-remote', '--get-url', u]); const e = o == null ? '' : String(o).trim(); return !!e && e !== u && isLocalGitUrl(e); };
     const pushRaw = sub === 'push' ? rawOf('pushurl') : [];
     for (const k of (sub === 'push' && pushRaw.length ? ['pushurl'] : sub === 'push' ? ['url', 'pushurl'] : ['url'])) {
-      if (rawOf(k).some((u) => !isLocalGitUrl(u))) return false;
+      // Judge each raw entry by its EFFECTIVE url (`url.*.insteadOf` applied), as git uses it.
+      if (rawOf(k).some((u) => !isLocalGitUrl(u) && !effectiveIsLocal(u))) return false;
     }
   } else {
     // A path: explicit (`/`, `./`, `../`, file://) or a relative one that exists; an unknown name goes to the broker.

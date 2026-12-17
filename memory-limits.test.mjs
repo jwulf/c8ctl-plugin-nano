@@ -709,3 +709,11 @@ test('#565 review: each harness invocation tracks under its own id and exposes a
   oom = 'out-of-memory: run used 2 GB, limit 1 GB';
   assert.equal(deferred[0].verdict(), oom, 'a late OOM is visible before release');
 });
+
+test('#565 review: retained descendants are swept before the blocking finalizeGit (watchdog timer stalls during sync git)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  const early = src.indexOf('(before finalization):');
+  const fin = src.indexOf('gitResult = finalizeGit({');
+  assert.ok(early > 0 && fin > 0 && early < fin, 'a process sweep must run before finalizeGit');
+});

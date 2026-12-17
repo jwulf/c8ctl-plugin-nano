@@ -2905,6 +2905,20 @@ export async function workAgent(req, flags, ctx) {
           }
           // #335: copy a workspace-held result into the result dir before the run dir is reaped.
           if (resultDir && resultFile) resultFile = collectAgentResultFile(resultFile, resultDir, { root: cwd });
+          // #565 review: finalizeGit runs SYNCHRONOUS git (clone-side commit, push, pre-push
+          // hooks) that blocks the event loop — and so the in-process memory watchdog timer —
+          // for up to minutes. Sweep the harness's retained descendants (tagged with the run
+          // id, or working in the workspace) NOW, while the watchdog still runs, so no
+          // unenforced runaway survives into that window. The finally-block sweep still
+          // catches anything finalization itself leaves behind.
+          if (provisioned && result.ok && !isContainer && sweepSupported()) {
+            try {
+              const early = await sweepJobProcesses({ runId, workspaceDirs: [runDir || cwd].filter(Boolean), graceMs: resolveKillGraceMs(), abortSignal });
+              const line = describeSweep(early, `[${jobType}] job ${job.jobKey} (before finalization):`);
+              if (line) logger.warn(line);
+              if (early.killed.length) result.processSweep = { killed: early.killed, forced: early.forced };
+            } catch (err) { logger.warn(`[${jobType}] job ${job.jobKey}: pre-finalization process sweep failed — ${err?.message || err}`); }
+          }
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({
@@ -3027,7 +3041,7 @@ export async function workAgent(req, flags, ctx) {
             const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
             if (line) logger.warn(line);
             if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
-            if (result && sweep.killed.length) result.processSweep = { killed: sweep.killed, forced: sweep.forced };
+            if (result && sweep.killed.length) { const prev = result.processSweep; result.processSweep = prev ? { killed: [...prev.killed, ...sweep.killed], forced: (prev.forced || 0) + (sweep.forced || 0) } : { killed: sweep.killed, forced: sweep.forced }; }
           }
           // #565 review: release memory tracking only now, after detached descendants
           // were swept, so a runaway child stays limited through finalization.

@@ -24,6 +24,7 @@ import { withCheckpointNote } from '../agent-checkpoint.mjs';
 import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.mjs';
 import { FORCE_STOP_RECOVERY_MS, PRE_ABORT_CHECKPOINT_MS, SUPERVISOR_DRAIN_SIGNAL, agentRunsRoot, agentRunsWhitespaceWarning, enableWorkerLogTimestamps, getLogger, getStateHome, syncWorkerLogTimestamps, workerLogTimestamps } from '../lib/paths.mjs';
 import { getConfigFile, pluginPackage, readConfig } from '../lib/config.mjs';
+import { createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
 import { derivePollTimeoutMs } from '../lib/args.mjs';
 import { CONTAINER_SANDBOXES, PERMISSION_MODES, PROTOCOLS, SANDBOXES, coerceBool, hasValuelessArg, normalizeArgList, normalizeEnvMap, normalizeStoredProfile, readHires, readHiresStrict } from '../lib/hires.mjs';
 import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identity.mjs';
@@ -483,6 +484,15 @@ export async function workAgent(req, flags, ctx) {
   // #413: per-job build environment + shared-cache LRU cap (host jobs only).
   // The container disable is applied AFTER env overrides: NANO_BUILD_ENV=on must not let a
   // container worker sweep host caches with default (not host-configured) caps.
+  // #565: per-run memory limits (shared pool + runaway ceiling). Host runs are
+  // capped by a systemd scope (Linux) or the watchdog; containers get --memory.
+  const memoryLimiter = createMemoryLimiter({
+    conf: resolveMemoryLimitsConfig(readConfig().memoryLimits),
+    registryDir: join(getStateHome(), 'memory', 'runs'),
+    probe: isContainer ? () => ({ ok: false, why: 'container sandbox' }) : undefined,
+    log: logger,
+  });
+  logger.info(memoryLimiter.describe());
   const buildEnvConf = isContainer ? { ...resolveBuildEnvConfig({}), enabled: false } : resolveBuildEnvConfig(readConfig().buildEnv);
   const buildEnvSccacheBin = sccacheBinary(buildEnvConf);
   const buildEnvLiveDir = join(getStateHome(), 'build-env', 'live');
@@ -1526,6 +1536,17 @@ export async function workAgent(req, flags, ctx) {
             return settleJob.fail({ errorMessage: `host temp space exhausted: ${tmpBudget.path} has only ${freeMb}MB free`, retries, retryBackOff: 30_000 });
           }
         }
+        {
+          // #565: memory admission — don't start a job while the agent pool is nearly full.
+          const mem = memoryLimiter.admit();
+          if (!mem.ok) {
+            const retries = Math.max(1, Number(job.retries) || 1);
+            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
+            const freeMb = Math.round(mem.free / 1_048_576);
+            logger.warn(`[${jobType}] job ${job.jobKey} shed — agent memory pool has ${freeMb}MB free (floor ${Math.round(mem.floor / 1_048_576)}MB); retries left ${retries}`);
+            return settleJob.fail({ errorMessage: `agent memory pool exhausted: ${freeMb}MB free`, retries, retryBackOff: 30_000 });
+          }
+        }
         if (isContainer) {
           const budget = diskBudgetOk(sandbox, minFreeBytes);
           if (!budget.ok) {
@@ -1662,6 +1683,7 @@ export async function workAgent(req, flags, ctx) {
           // #560: decision runs share the run-tag + end-of-job sweep lifecycle.
           const decideRunId = randomUUID();
           let settlement;
+          const decideMemReleases = [];
           try {
           settlement = await runDecideJob(profile, job, {
             envelope,
@@ -1683,6 +1705,8 @@ export async function workAgent(req, flags, ctx) {
             timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
             idleTimeoutMs: effectiveIdleTimeoutMs,
             recoveryWindowMs: effectiveRecoveryWindowMs,
+            memoryLimiter, // #565: decide runs share the pool and ceiling
+            deferMemoryRelease: decideMemReleases, // released after the sweep below
             abortSignal,
             logger,
             logPrefix: `[${jobType}] job ${job.jobKey}`,
@@ -1696,6 +1720,17 @@ export async function workAgent(req, flags, ctx) {
               if (line) logger.warn(line);
               if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
             }
+            // #565 review: keep the decision run tracked through the sweep; a late OOM
+            // of a retained descendant fails a decision that would otherwise complete.
+            for (const release of decideMemReleases) {
+              let late = null;
+              try { late = release.verdict?.() || null; } catch { /* best effort */ }
+              if (late && settlement?.kind === 'complete') {
+                logger.warn(`[${jobType}] job ${job.jobKey}: ${late}`);
+                settlement = { kind: 'fail', fail: { errorMessage: String(late).slice(0, 2000), retries: Math.max(0, (Number(job.retries) || 1) - 1), retryBackOff: 15_000 } };
+              }
+            }
+            for (const release of decideMemReleases.splice(0)) { try { release(); } catch { /* best effort */ } }
             const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
             if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
             removeRunTree(decideDir, { root: decideDir });
@@ -2164,6 +2199,8 @@ export async function workAgent(req, flags, ctx) {
         let resultDir = null;
         let resultFile = null;
         let fenceToken = null;
+        // #565 review: memory tracking outlives the harness until the process sweep.
+        const memReleases = [];
         let fenceEnv = null;
         let jobTmpDir = null;
         let jobTmpPath = null;
@@ -2436,6 +2473,8 @@ export async function workAgent(req, flags, ctx) {
             // detached agent grandchild to init. Absent (undefined) on the normal
             // and graceful-drain paths, where the harness runs to completion.
             abortSignal,
+            memoryLimiter, // #565
+            deferMemoryRelease: memReleases,
             // #239: the resume-seeded envelope when this is a re-activation with a
             // prior transcript (else the original envelope). Only the task prompt is
             // reframed as a continuation; repository/setup are unchanged.
@@ -2774,7 +2813,7 @@ export async function workAgent(req, flags, ctx) {
           // the result is recoverable only via the stdout `::nano:result::`
           // sentinel, which `resolveAgentResultWithNudge` handles directly.
           if (result.ok) {
-            const { stdout, nudged, truncated, acpOutcome, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason } = await resolveAgentResultWithNudge({
+            const { stdout, nudged, truncated, acpOutcome, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason, memoryError: nudgeMemoryError } = await resolveAgentResultWithNudge({
               result,
               resultFile, resultRoot: resultFile && cwd && dirname(resultFile) !== resultDir ? cwd : null,
               logger,
@@ -2815,6 +2854,20 @@ export async function workAgent(req, flags, ctx) {
               // separately for audit.
               if (effectiveStopReason) result.stopReason = effectiveStopReason;
               if (nudgeStopReason) result.nudgeStopReason = nudgeStopReason;
+              // #565: an OOM-killed nudge fails the job with the diagnosis (retryable).
+              if (nudgeMemoryError) {
+                result.ok = false; result.error = nudgeMemoryError;
+                // The failed-run checkpoint/recovery block above already ran on an ok
+                // result: run it now so the OOM keeps its durable recovery ref.
+                if (checkpointer && !checkpointFinalized) {
+                  await checkpointer.flush('failed', { timeoutMs: checkpointing.flushTimeoutMs }); checkpointFinalized = true;
+                  try { recoveryRefInfo = await checkpointing.preserveRecovery('failed') || recoveryRefInfo; } catch { /* best effort */ }
+                }
+                if (abortSignal?.aborted === true) {
+                  logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired after the OOM nudge — yielding WITHOUT settleJob.fail (the preserved recovery ref remains the durable handle).`);
+                  return;
+                }
+              }
             }
           }
 
@@ -2869,6 +2922,36 @@ export async function workAgent(req, flags, ctx) {
           }
           // #335: copy a workspace-held result into the result dir before the run dir is reaped.
           if (resultDir && resultFile) resultFile = collectAgentResultFile(resultFile, resultDir, { root: cwd });
+          // #565 review: finalizeGit runs SYNCHRONOUS git (clone-side commit, push, pre-push
+          // hooks) that blocks the event loop — and so the in-process memory watchdog timer —
+          // for up to minutes. Sweep the harness's retained descendants (tagged with the run
+          // id, or working in the workspace) NOW, while the watchdog still runs, so no
+          // unenforced runaway survives into that window. The finally-block sweep still
+          // catches anything finalization itself leaves behind.
+          if (provisioned && result.ok && !isContainer && sweepSupported()) {
+            try {
+              const early = await sweepJobProcesses({ runId, workspaceDirs: [runDir || cwd].filter(Boolean), graceMs: resolveKillGraceMs(), abortSignal });
+              const line = describeSweep(early, `[${jobType}] job ${job.jobKey} (before finalization):`);
+              if (line) logger.warn(line);
+              if (early.killed.length) result.processSweep = { killed: early.killed, forced: early.forced };
+            } catch (err) { logger.warn(`[${jobType}] job ${job.jobKey}: pre-finalization process sweep failed — ${err?.message || err}`); }
+            // The sweep await can span a lease loss / force-stop (it only shortens):
+            // re-check before finalizeGit publishes anything.
+            if (abortSignal?.aborted === true) {
+              logger.warn(`[${jobType}] job ${job.jobKey}: abortSignal fired during the pre-finalization sweep — yielding WITHOUT finalizeGit/settle (lease lost or force-stopped).`);
+              return;
+            }
+          }
+          // #565 review: a retained descendant OOM-killed during checkpointing, broker
+          // draining or the sweep fails the run BEFORE finalizeGit publishes it as a
+          // success. The cleanup-time check still catches later kills.
+          if (result.ok && !result.aborted) {
+            for (const release of memReleases) {
+              let early = null;
+              try { early = release.verdict?.() || null; } catch { /* best effort */ }
+              if (early) { logger.warn(`[${jobType}] job ${job.jobKey}: ${early}`); result.ok = false; result.error = early; break; }
+            }
+          }
           if (provisioned && result.ok) {
             try {
               gitResult = finalizeGit({
@@ -2991,8 +3074,22 @@ export async function workAgent(req, flags, ctx) {
             const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
             if (line) logger.warn(line);
             if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
-            if (result && sweep.killed.length) result.processSweep = { killed: sweep.killed, forced: sweep.forced };
+            if (result && sweep.killed.length) { const prev = result.processSweep; result.processSweep = prev ? { killed: [...prev.killed, ...sweep.killed], forced: (prev.forced || 0) + (sweep.forced || 0) } : { killed: sweep.killed, forced: sweep.forced }; }
           }
+          // #565 review: release memory tracking only now, after detached descendants
+          // were swept, so a runaway child stays limited through finalization.
+          // A late OOM (a retained descendant killed during checkpointing or
+          // finalization) must still fail the job: read every verdict first.
+          for (const release of memReleases) {
+            let late = null;
+            try { late = release.verdict?.() || null; } catch { /* best effort */ }
+            if (late && result && result.ok && !result.aborted) {
+              logger.warn(`[${jobType}] job ${job.jobKey}: ${late}`);
+              result.ok = false;
+              result.error = late;
+            }
+          }
+          for (const release of memReleases.splice(0)) { try { release(); } catch { /* best effort */ } }
           // #431: drain checkpoint git FIRST — its runners use the private
           // C8CTL_DATA_DIR, which releaseJobBuildEnv removes (and then tamper-checks).
           if (checkpointing) {

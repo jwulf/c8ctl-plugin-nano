@@ -7,6 +7,7 @@ import { dirname } from 'node:path';
 import { FORCE_STOP_DAEMON_GRACE_MS, getLogger } from '../../lib/paths.mjs';
 import { getSupervisorLogDir } from '../../lib/supervisor-state.mjs';
 import { CPU_CONTROL_ENV_KEYS } from '../../lib/cpu-affinity.mjs';
+import { MEMORY_CONTROL_ENV_KEYS } from '../../lib/memory-limits.mjs';
 import { isPidAlive } from '../../lib/process.mjs';
 import { liveSupervisor, readSupervisorState, supervisorRequest } from '../../lib/supervisor-client.mjs';
 import { SUPERVISOR_SERVICE_ENV_KEYS, SUPERVISOR_SERVICE_PREFLIGHT_KEYS, buildLaunchAgentPlist, buildSystemdUserUnit, ensureLaunchAgentStarted, ghPathNotice, isSshSession, launchAgentPlistPath, launchdDomainTarget, launchdServiceTarget, runLaunchctl, runSystemctlUser, serviceDirOverride, sshAutoInstallPolicy, supervisorServiceInstalled, supervisorServiceLabel, systemdUnitName, systemdUserAvailable, systemdUserUnitPath, warnSshTeardown, withGhOnPath } from './service.mjs';
@@ -15,7 +16,7 @@ import { c8ctlInvocation, clearFleetAfterDaemonExit, clearFleetState, clearSuper
 
 export function supervisorServiceEnv(env = process.env) {
   const out = {};
-  for (const k of [...SUPERVISOR_SERVICE_ENV_KEYS, ...CPU_CONTROL_ENV_KEYS]) { // #511: keep CPU-control settings
+  for (const k of [...SUPERVISOR_SERVICE_ENV_KEYS, ...CPU_CONTROL_ENV_KEYS, ...MEMORY_CONTROL_ENV_KEYS]) { // #511/#565: keep CPU- and memory-control settings
     if (env[k] != null && env[k] !== '') out[k] = String(env[k]);
   }
   // #467: non-secret preflight controls. REQUIRE keeps an explicitly EMPTY value

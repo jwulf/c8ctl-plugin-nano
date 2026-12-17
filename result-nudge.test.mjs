@@ -581,3 +581,13 @@ test('a result behind a symlinked ancestor of the workspace is not read (review 
   assert.equal(nudged, true);
   assert.equal(reruns, 1);
 });
+
+test('a memory-killed nudge surfaces its out-of-memory error (#565)', async () => {
+  const { resolveAgentResultWithNudge: resolve } = await import('./work/agent-result-resolve.mjs');
+  const result = { ok: true, stdout: 'did work, no result' };
+  const oom = await resolve({ result, resultFile: null, rerun: async () => ({ ok: false, error: 'out-of-memory: run used 9 GB, limit 6 GB (run ceiling)', stdout: '' }) });
+  assert.equal(oom.nudged, true);
+  assert.match(oom.memoryError, /^out-of-memory:/);
+  const other = await resolve({ result, resultFile: null, rerun: async () => ({ ok: false, error: 'boom', stdout: '' }) });
+  assert.equal(other.memoryError, null);
+});

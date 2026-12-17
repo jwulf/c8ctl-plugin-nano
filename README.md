@@ -1445,6 +1445,28 @@ directly and both sweeps are skipped; jobs run as before.
 > are frozen so the [nano-ide element-template pack](https://github.com/jwulf/nano-ide/issues/37)
 > can be built against this contract.
 
+## Agent memory limits
+
+An agent run (the harness and everything it starts) gets a memory limit, so one runaway test
+cannot exhaust the host. All runs share a **pool** of `total − reserve`; a run may use whatever
+the pool has free, up to a **run ceiling**. When the pool runs out the largest run is killed as a
+whole, and the job fails (retryable) with `out-of-memory: run used X GB, limit Y`.
+
+Set these under `memoryLimits` in `config.json`, or with environment variables (env wins):
+
+| Setting | Env | Default | Meaning |
+| --- | --- | --- | --- |
+| `mode` | `NANO_MEMORY_LIMITS` | `off` | `auto`, `cgroup`, `watchdog` or `off` (enforcement is opt-in until validated on real hosts) |
+| `reserve` | `NANO_MEMORY_RESERVE` | `15%` | kept free for the engine, gateway and OS (size or % of RAM) |
+| `runCeiling` | `NANO_MEMORY_RUN_CEILING` | `60%` | largest single run (size or % of the pool) |
+| `admissionFree` | `NANO_MEMORY_ADMISSION_FREE` | off | don't take a job while less than this is free in the pool |
+| `nodeHeap` | `NANO_MEMORY_NODE_HEAP` | off | add `--max-old-space-size` to the agent's `NODE_OPTIONS` (size or `auto`) |
+
+On Linux, `auto` uses a systemd user scope per run under `nano-agents.slice` (`MemoryMax`,
+`MemorySwapMax=0`, whole-run OOM kill). Without systemd (macOS, or no cgroup delegation) a
+watchdog samples each run's process tree every second. Container sandboxes get
+`--memory`/`--memory-swap`. The worker logs the effective limits at startup.
+
 ## Supervising a fleet of workers: `supervisor`
 
 Running several workers means several `nano work` foreground processes — one

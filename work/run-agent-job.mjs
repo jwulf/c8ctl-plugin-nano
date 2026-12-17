@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // Run one activated job through the profile's harness (`runAgentJob`, `runDecideJob`). Moved from c8ctl-plugin.js.
 
 import { spawnSync } from 'node:child_process';
@@ -15,6 +16,7 @@ import { ptyAvailable } from './harness-shell.mjs';
 import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
 import { withIpv4FirstNodeOptions } from './engine-network.mjs';
 import { containerCpusetArgs } from '../lib/cpu-affinity.mjs';
+import { applyMemoryVerdict, containerMemoryArgs, containerOomVerdict } from '../lib/memory-limits.mjs';
 import { credentialValuesFor } from './job-secrets.mjs';
 import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
 import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
@@ -52,7 +54,7 @@ import { createSecretMasker, maskChunk, maskTranscriptChunk, secretValuesFromEnv
  * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
  */
 export async function runDecideJob(profile, job, opts = {}) {
-  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '', memoryLimiter = null } = opts;
   const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
   const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
   if (!req.ok) {
@@ -74,9 +76,17 @@ export async function runDecideJob(profile, job, opts = {}) {
     return { kind: 'fail', fail: { errorMessage: leak, retries: 0 } };
   }
   const started = Date.now();
-  const run = await spawnCaptureOneShot({
-    command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
+  // #565: decide harnesses are host runs too — same scope/watchdog, env and verdict.
+  if (memoryLimiter) memoryLimiter.env(decideEnv);
+  const memRunId = `decide-${job.jobKey}-${randomUUID()}`; // per activation: overlapping redeliveries must not share registry/OOM files
+  let memHandle = null;
+  const decideLine = buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model));
+  let run;
+  try {
+  run = await spawnCaptureOneShot({
+    command: memoryLimiter ? memoryLimiter.wrapHost(decideLine, memRunId) : decideLine,
     shell: true,
+    onSpawn: memoryLimiter ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid); } : undefined,
     detached: process.platform !== 'win32',
     // #560 review: run inside the private decision dir so the per-job sweep's
     // workspace-cwd corroboration (macOS) covers the harness and its children.
@@ -89,6 +99,22 @@ export async function runDecideJob(profile, job, opts = {}) {
     onTimeout: (child) => killTreeFor(child, abortSignal),
     abortSignal,
   });
+  run = applyMemoryVerdict(run, memHandle);
+  } finally {
+    // #565 review: like ordinary jobs, a caller that sweeps detached descendants
+    // passes `deferMemoryRelease` (an array) so the run stays tracked (and a late
+    // OOM is still recorded) until that sweep finishes; it reads `.verdict()` first.
+    if (memHandle && Array.isArray(opts.deferMemoryRelease)) {
+      const h = memHandle;
+      const release = () => h.release();
+      release.verdict = () => h.verdict(null);
+      opts.deferMemoryRelease.push(release);
+    } else memHandle?.release();
+  }
+  if (run.ok === false && run.error && /^out-of-memory:/.test(run.error)) {
+    logger?.warn(`${logPrefix} ${run.error}`);
+    return { kind: 'fail', fail: { errorMessage: run.error.slice(0, 2000), retries: retriesLeft, retryBackOff: 15_000 } };
+  }
   if (run.aborted) {
     logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
     return { kind: 'aborted' };
@@ -106,7 +132,8 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 export function runAgentJob(profile, job, opts = {}) {
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null } = opts;
+  const memFallbackId = `job-${job.jobKey}-${randomUUID()}`;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -206,6 +233,38 @@ export function runAgentJob(profile, job, opts = {}) {
       return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: credentialLeak, truncated: false, stderrTruncated: false });
     }
 
+    // #565: per-run memory limits — a systemd scope (cgroup) or the watchdog
+    // tracks the run; an out-of-memory kill becomes a clear job failure.
+    if (memoryLimiter) memoryLimiter.env(harnessEnv);
+    let memHandle = null;
+    // #565 review: a unique tracking id per harness invocation — a result nudge
+    // reuses the job's runId, and tracking it under that id would overwrite the
+    // first (deferred-release) entry and drop its retained descendants. The job's
+    // runId still tags the processes for the sweep (jobRunEnv).
+    const memRunId = `${runId || memFallbackId}-${randomUUID().slice(0, 8)}`;
+    const onSpawn = memoryLimiter
+      ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid); onSpawnOpt?.(pid); }
+      : onSpawnOpt;
+    // #565 review: a caller that sweeps the job's detached descendants later
+    // (workAgent) passes `deferMemoryRelease` (an array) so the run stays tracked —
+    // and limited — until that sweep finishes; it then calls each queued release.
+    const releaseMem = () => {
+      const h = memHandle;
+      if (!h) return;
+      if (Array.isArray(deferMemoryRelease)) {
+        // The caller reads `.verdict()` before releasing, so an OOM kill of a
+        // retained descendant during finalization still fails the job.
+        const release = () => h.release();
+        release.verdict = () => h.verdict(null);
+        deferMemoryRelease.push(release);
+      }
+      else h.release();
+    };
+    const limited = (p) => (memoryLimiter
+      ? p.then((r) => { const out = applyMemoryVerdict(r, memHandle); releaseMem(); return out; }, (e) => { releaseMem(); throw e; })
+      : p);
+    const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, memRunId) : line);
+
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe
     // or a PTY. Checked BEFORE the PTY branch: ACP owns the process when selected
@@ -214,12 +273,12 @@ export function runAgentJob(profile, job, opts = {}) {
     // it isn't already present. `permission` selects the request_permission
     // policy (yolo enforced; escalate/filter warned interim, pending #559).
     if (protocol === 'acp') {
-      return spawnCaptureAcp({
+      return limited(spawnCaptureAcp({
         // Route the assembled line through the platform shell (cmd.exe on
         // Windows, /bin/sh elsewhere) exactly like the pipe path, rather than
         // hard-coding `sh -c` which does not exist on Windows hosts. The
         // Windows `--arg` restriction is already enforced by the guard above.
-        command: ensureAcpFlag(commandLine),
+        command: wrapLine(ensureAcpFlag(commandLine)),
         shell: true,
         cwd,
         env: harnessEnv,
@@ -238,7 +297,7 @@ export function runAgentJob(profile, job, opts = {}) {
         abortSignal,
         onSpawn,
         resumePlan,
-      });
+      }));
     }
 
     // A role opted into a full PTY (`terminal: pty`) runs the harness on a real
@@ -246,9 +305,9 @@ export function runAgentJob(profile, job, opts = {}) {
     // terminal and cockpit steer-in reaches it. Falls back to a pipe (still
     // relayed) when node-pty is unavailable or on Windows.
     if (terminal === 'pty' && ptyAvailable(ptyFactory)) {
-      return spawnCapturePty({
+      return limited(spawnCapturePty({
         command: 'sh',
-        args: ['-c', commandLine],
+        args: ['-c', wrapLine(commandLine)],
         cwd,
         env: harnessEnv,
         stdinData: payload,
@@ -262,11 +321,11 @@ export function runAgentJob(profile, job, opts = {}) {
         onStreamOut,
         abortSignal,
         onSpawn,
-      });
+      }));
     }
 
-    return spawnCaptureOneShot({
-      command: commandLine,
+    return limited(spawnCaptureOneShot({
+      command: wrapLine(commandLine),
       shell: true,
       // Own process group so the timeout handler can kill the whole tree.
       detached: process.platform !== 'win32',
@@ -287,9 +346,10 @@ export function runAgentJob(profile, job, opts = {}) {
       relayTap,
       abortSignal,
       onSpawn,
-    });
+    }));
   }
 
+  const onSpawn = onSpawnOpt;
   const engine = sandbox;
   const containerName = `nano-${runId}`;
   // #110: ACP-in-container is deferred for this slice — a container sandbox runs
@@ -339,6 +399,7 @@ export function runAgentJob(profile, job, opts = {}) {
   // value stays out of argv/`docker inspect`; `-e NODE_OPTIONS` is added only when
   // it wasn't already forwarded via the static env above (avoid a duplicate flag).
   const containerEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...staticEnv, ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+  if (memoryLimiter) memoryLimiter.env(containerEnv); // #565: Node heap cap applies in containers too
   if (!Object.prototype.hasOwnProperty.call(staticEnv, 'NODE_OPTIONS')) {
     envArgs.push('-e', 'NODE_OPTIONS');
   }
@@ -352,12 +413,17 @@ export function runAgentJob(profile, job, opts = {}) {
     '--label', `nano.run=${runId}`,
     '--log-opt', 'max-size=10m',
     '--log-opt', 'max-file=3', ...containerCpusetArgs({ engine, env: containerEnv }), // #511: containers don't inherit worker affinity
+    ...containerMemoryArgs(memoryLimiter), // #565: run ceiling
     ...mountArgs,
     ...envArgs,
     image,
     'sh', '-c', commandLine,
   ];
 
+  // #565: `--rm` removes the container, so an engine OOM kill (exit 137 of a
+  // memory-capped container we did not time out) becomes the OOM failure here.
+  // #565: account the container in the shared pool (across workers), not only its own ceiling.
+  const memContainer = memoryLimiter?.trackContainer ? memoryLimiter.trackContainer(runId || containerName, { engine, name: containerName, env: containerEnv }) : null;
   return spawnCaptureOneShot({
     command: engine,
     args,
@@ -385,5 +451,8 @@ export function runAgentJob(profile, job, opts = {}) {
       try { return killTreeFor(child, abortSignal); } catch { return null; }
     },
     abortSignal,
-  });
+  }).then((r) => {
+    const oom = memContainer?.verdict() || containerOomVerdict(r, memoryLimiter);
+    return oom ? { ...r, ok: false, error: oom } : r;
+  }).finally(() => { memContainer?.release(); });
 }

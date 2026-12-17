@@ -498,8 +498,9 @@ test('brokeredAgentPush refuses a remote named exactly like the ssh push URL', {
 test('finalization drains the push broker first (finalizeGit is the last writer)', () => {
   const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   const i = src.indexOf('gitResult = finalizeGit({');
-  const pre = src.slice(i - 1200, i);
-  assert.match(pre, /await ghBroker\.close\(\)/);
+  const c = src.lastIndexOf('await ghBroker.close()', i);
+  assert.ok(c >= 0 && c < i, 'ghBroker.close() must precede finalizeGit');
+  const pre = src.slice(c, i);
   assert.match(pre, /brokerPushQueues\.get\(provisioned\.workspaceDir\)/);
   assert.match(pre, /abortSignal\?\.aborted === true\) \{[\s\S]*?return;/);
 });

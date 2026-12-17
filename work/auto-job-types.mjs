@@ -1,8 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 // `nano work --auto` engine-read enrolment: agent task leaves, engine REST auth and readers. Moved from c8ctl-plugin.js.
 
 import { DEFAULT_XML_FETCH_CONCURRENCY, mapSettledBounded } from '../xml-cache.mjs';
 import { AUTO_ENGINE_READ_TIMEOUT_MS, DEFAULT_NANO_URL } from '../lib/paths.mjs';
-import { combineSignals, createEngineAuthResolver, profileTokenAllowedFor, readerSignalScope, resolveBrokerRestConfig, withTransientFetchRetry, withXmlCacheRoot } from './engine-fetch.mjs';
+import { combineSignals, createEngineAuthResolver, profileTokenAllowedFor, readerSignalScope, resolveSameOriginAgenticSecret, withTransientFetchRetry, withXmlCacheRoot } from './engine-fetch.mjs';
 import { AGENT_TASK_AUTO_SUBSCRIBE_PROP, AGENT_TASK_PROTOCOL_PROP, externalAgentElementIds, serviceTaskElementIds, serviceTaskIsDecision, serviceTaskOptsOutOfAutoSubscribe } from './auto-enrol.mjs';
 
 // ---- Linked resources → live agent prompt (issue #63) ----------------------
@@ -138,7 +139,7 @@ export function agentJobTypesFromXmls(xmls, { scope = '', protocol, demand }) {
  * the implicit same-origin agentic channel secret (last: it is a channel
  * identity, so it must never shadow a real API credential).
  */
-export async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env = process.env, targetUrl } = {}) {
+export async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env = process.env, targetUrl, channelSecretFallback = false } = {}) {
   const hasAuthz = (h) => !!h && typeof h === 'object' && Object.keys(h).some((k) => k.toLowerCase() === 'authorization');
   if (authHeaders) {
     const r = createEngineAuthResolver({ authHeaders });
@@ -150,7 +151,9 @@ export async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env =
   let h = profile ? await profile() : undefined;
   if (hasAuthz(h)) return h;
   const apiToken = profileTokenAllowedFor(camunda, targetUrl) && typeof env.NANOBPM_API_TOKEN === 'string' ? env.NANOBPM_API_TOKEN.trim() : '';
-  const fallback = apiToken || (resolveBrokerRestConfig(env, { baseUrl: targetUrl }).token || '');
+  // Issue #466: the agentic channel secret is never engine REST auth; only the
+  // agentic channel legs (WS upgrade, hub discovery) opt into it, last resort.
+  const fallback = apiToken || (channelSecretFallback ? resolveSameOriginAgenticSecret(env, targetUrl) : '');
   if (fallback) h = { ...(h && typeof h === 'object' ? h : {}), Authorization: `Bearer ${fallback}` };
   return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
 }
@@ -218,6 +221,9 @@ export function withEngineAuthFetch(fetchImpl, authOpts) {
 }
 
 
+// Per-call box recording the last HTTP status seen by the reader's fetch (issue #466).
+const readerStatusScope = new AsyncLocalStorage();
+
 export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot } = {}) {
   const { demand } = await import('../agentic.mjs');
   const base = String(restConfig?.baseUrl || DEFAULT_NANO_URL).replace(/\/+$/, '');
@@ -229,7 +235,25 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
   });
   const scopedFetch = (input, init = {}) => {
     const s = combineSignals(init && init.signal, signal, readerSignalScope.getStore());
-    return authedFetch(input, s ? { ...init, signal: s } : init);
+    return authedFetch(input, s ? { ...init, signal: s } : init).then((res) => {
+      // Record the HTTP status for the call in flight (issue #466): the upstream
+      // reader throws a message-only Error, and auth classification reads ONLY a
+      // structured status, so attach it to the rejection below.
+      const box = readerStatusScope.getStore();
+      if (box && res && typeof res.status === 'number') box.status = res.status;
+      return res;
+    });
+  };
+  const withStatus = async (callSignal, fn) => {
+    const box = {};
+    try {
+      return await readerStatusScope.run(box, () => readerSignalScope.run(callSignal, fn));
+    } catch (err) {
+      if (Number.isInteger(box.status) && box.status >= 400 && err && typeof err === 'object' && err.status === undefined) {
+        try { err.status = box.status; } catch { /* frozen error: leave as-is */ }
+      }
+      throw err;
+    }
   };
   const inner = demand.httpC8RestReader({
     restAddress: `${base}/v2`,
@@ -237,9 +261,9 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
   });
   return withXmlCacheRoot({
     searchProcessDefinitionKeys: (callSignal) =>
-      readerSignalScope.run(callSignal, () => inner.searchProcessDefinitionKeys()),
+      withStatus(callSignal, () => inner.searchProcessDefinitionKeys()),
     getProcessDefinitionXml: (key, callSignal) =>
-      readerSignalScope.run(callSignal, () => inner.getProcessDefinitionXml(key)),
+      withStatus(callSignal, () => inner.getProcessDefinitionXml(key)),
   }, xmlCacheRoot, `${base}/v2`);
 }
 

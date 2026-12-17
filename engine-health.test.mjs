@@ -129,8 +129,8 @@ test('activity JSON and supervisor status carry the state', () => {
   const coerced = coerceEngineHealth(JSON.parse(JSON.stringify(payload)).engineHealth);
   assert.equal(coerced.state, 'unreachable');
   assert.equal(coerceEngineHealth({ state: 'bogus' }), null);
-  const w = { id: 'w1', profile: 'p', state: 'running', restarts: 0, uptimeMs: 1, activity: { state: 'idle', jobs: [] }, engine: 'http://127.0.0.1:58081', engineHealth: coerced };
-  assert.equal(supervisorEngineCell(w), '127.0.0.1:58081 (unreachable)');
+  const w = { id: 'w1', profile: 'p', state: 'running', restarts: 0, uptimeMs: 1, activity: { state: 'idle', jobs: [] }, engine: 'http://127.0.0.1:18080', engineHealth: coerced };
+  assert.equal(supervisorEngineCell(w), '127.0.0.1:18080 (unreachable)');
   const text = formatSupervisorStatus({ running: true, daemon: {}, workers: [w] });
   assert.match(text, /engine-unreachable/);
   assert.match(supervisorBlockedLines([w]).join('\n'), /w1 engine-unreachable/);

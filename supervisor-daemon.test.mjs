@@ -1190,7 +1190,7 @@ test('formatSupervisorStatus: renders a rolling-reload progress line while a rel
     pluginVersion: '1.1.0',
     reload: {
       inProgress: true,
-      current: 'omarchy-nano-coder-00ea3c71',
+      current: 'worker-a-nano-coder-00ea3c71',
       targets: ['a', 'b', 'c'],
       reloaded: ['a'],
       total: 3,
@@ -1198,7 +1198,7 @@ test('formatSupervisorStatus: renders a rolling-reload progress line while a rel
     workers: [],
   });
   assert.match(rolling, /reload:\s+rolling 1\/3 adopted/, 'N/M adopted is visible');
-  assert.match(rolling, /surging omarchy-nano-coder-00ea3c71/, 'the worker currently being surged is named');
+  assert.match(rolling, /surging worker-a-nano-coder-00ea3c71/, 'the worker currently being surged is named');
   assert.match(rolling, /1\.0\.0 → 1\.1\.0/, 'the version hop is shown when disk and daemon differ');
   assert.match(rolling, /do not restart the daemon/, 'operators are told not to bounce the daemon mid-roll');
 

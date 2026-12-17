@@ -19,6 +19,7 @@ import { ensureJsDeps, resolveJsDepsConfig, withJsDepsNote } from '../js-deps.mj
 import { buildJobEnv, checkSharedDirs, effectiveCacheDirs, jobBuildDirFor, killSccacheServersFor, liveJobsSince, readRecordedCaches, recordEffectiveCaches, recordLiveHarnessPid, resolveBuildEnvConfig, unrecordLiveHarnessPid, sccacheBinary, sccacheCleanupSupported, sccacheLifecycleEnv, sccacheStopTimeoutMs, stopJobSccache, sweepSharedCaches, sweepTargets, waitSccacheServersExit } from '../build-env.mjs';
 import { alireEnv, alireProvisionEnabled, provisionAlire, withAlireNote } from '../alire-provision.mjs';
 import { provisionPinnedToolchains, toolchainEnv, toolchainProvisionEnabled, toolchainStoreLock, withToolchainNote } from '../toolchain-provision.mjs';
+import { provisionManifestTools } from '../provision-manifest.mjs';
 import { withCheckpointNote } from '../agent-checkpoint.mjs';
 import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.mjs';
 import { FORCE_STOP_RECOVERY_MS, PRE_ABORT_CHECKPOINT_MS, SUPERVISOR_DRAIN_SIGNAL, agentRunsRoot, agentRunsWhitespaceWarning, enableWorkerLogTimestamps, getLogger, getStateHome, syncWorkerLogTimestamps, workerLogTimestamps } from '../lib/paths.mjs';
@@ -187,9 +188,9 @@ import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionPr
 
 /**
  * True when `address` is a private (RFC1918) or link-local IPv4 — i.e. a *local
- * network* peer, the class macOS 15+ Local Network Privacy gates. Tailscale's
- * CGNAT range (100.64.0.0/10) is deliberately EXCLUDED: it rides the `utun`
- * tunnel, which the OS does not treat as "local network", so it is not blocked
+ * network* peer, the class macOS 15+ Local Network Privacy gates. The
+ * CGNAT range (100.64.0.0/10) is deliberately EXCLUDED: overlay networks route
+ * it over a tunnel interface, which the OS does not treat as "local network", so it is not blocked
  * and must not trip the heuristic. Loopback and public addresses are excluded.
  * @param {unknown} address
  */
@@ -632,7 +633,7 @@ export async function workAgent(req, flags, ctx) {
     typeof camunda.updateAgentInstance === 'function';
   // #289: best-effort host c8ctl / SDK versions, so the startup warning and the
   // per-job "producer unavailable" diagnostic can name the package that must be
-  // upgraded (the macbook workers ran @camunda8/cli 4.1.0-alpha.2 bundling
+  // upgraded (one worker host ran @camunda8/cli 4.1.0-alpha.2 bundling
   // @camunda8/orchestration-cluster-api 9.1.5, which has no AgentInstance verbs).
   // Resolved from the HOST c8ctl CLI's dependency graph (rooted at the real entry /
   // CLI package), not this plugin's sibling node_modules, so the nested host SDK
@@ -727,7 +728,7 @@ export async function workAgent(req, flags, ctx) {
   // agent jobs needs the host c8ctl SDK's createAgentInstance/updateAgentInstance
   // verbs. When the host SDK lacks them (e.g. @camunda8/cli 4.1.0-alpha.2 bundling
   // @camunda8/orchestration-cluster-api 9.1.5), EVERY job silently records no
-  // transcript — the exact macbook-fleet defect. Name the host versions and the fix so
+  // transcript — the exact worker-host fleet defect. Name the host versions and the fix so
   // it is actionable from the startup log alone, rather than a per-job "producer
   // unavailable" line that merges two causes. NANO_AGENT_INSTANCE=off suppresses the
   // warning (transcripts were intentionally disabled).
@@ -2104,6 +2105,7 @@ export async function workAgent(req, flags, ctx) {
           return;
         }
         if (checkpointing?.restored) effectiveEnvelope = withCheckpointNote(effectiveEnvelope, checkpointing.restored);
+        else if (checkpointing?.delivered) effectiveEnvelope = withCheckpointNote(effectiveEnvelope, checkpointing.delivered);
         const checkpointer = checkpointing?.checkpointer ?? null;
         if (checkpointer) liveCheckpointers.add(checkpointer);
 
@@ -2281,6 +2283,8 @@ export async function workAgent(req, flags, ctx) {
                 transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
+                secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
+                trustedTips: [provisioned.startSha, provisioned.baseCloneSha], // #439: host-recorded, not agent-writable
               }) : null;
               const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
               const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, serialKey: provisioned.workspaceDir, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGitAsyncForPush(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER, signal }), /* async: never blocks the event loop */ fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
@@ -2327,7 +2331,7 @@ export async function workAgent(req, flags, ctx) {
               try { mkdirSync(buildEnvLiveDir, { recursive: true }); const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`); writeFileSync(m, ''); jobLiveMarker = m; } catch { jobLiveMarker = null; }
             }
             // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
-            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
+            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); tc.push(...await provisionManifestTools(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger })); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
             // #545: Alire crate deps fetched on the host; alr gets private settings + XDG_RUNTIME_DIR (locked: profile/setup env can't diverge them from provisioning).
             if (provisioned?.workspaceDir && alireProvisionEnabled() && !abortSignal?.aborted) { const al = await provisionAlire(provisioned.workspaceDir, { jobTmpDir: jobTmpPath, signal: abortSignal, logger }); effectiveEnvelope = withAlireNote(effectiveEnvelope, al); jobToolchainLockedEnv = { ...jobToolchainLockedEnv, ...alireEnv(al) }; }
             // #413: per-job build environment (class-1 dirs under the run dir, shared
@@ -2828,6 +2832,7 @@ export async function workAgent(req, flags, ctx) {
             try {
               gitResult = finalizeGit({
                 workspaceDir: provisioned.workspaceDir,
+                secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 startSha: provisioned.startSha,
@@ -3479,7 +3484,12 @@ export async function workAgent(req, flags, ctx) {
     const lifecycle = createWorkerStopLifecycle({
       logger,
       teardownMs: workerTeardownTimeoutMs(),
-      interrupt: () => SupervisorEffect.runPromise(SupervisorFiber.interrupt(supervisorFiber)),
+      // Close the activation pool first (issue #551): detached race-loser long-polls
+      // are aborted with their budget timers, so teardown is not held by them.
+      interrupt: () => {
+        composed.closeActivations?.();
+        return SupervisorEffect.runPromise(SupervisorFiber.interrupt(supervisorFiber));
+      },
       inFlightCount: () => {
         try { return SupervisorEffect.runSync(workerRegistry.activeCount); }
         catch { return activeJobs.size; }

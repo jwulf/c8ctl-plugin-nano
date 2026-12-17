@@ -8,7 +8,7 @@
 // inferred from the cwd's git remote (still scope-checked by the broker) — #443.
 import { connect } from 'node:net';
 import { readFileSync } from 'node:fs';
-import { shimPrepare, cwdGitRepo, applyShimFilter, lineReader } from './gh-broker.mjs';
+import { shimPrepare, cwdGitRepo, settleShimFilter, isGhWriteCommand, lineReader, viewCommentsNote } from './gh-broker.mjs';
 
 const sock = process.env.NANO_GH_BROKER_SOCK;
 const fail = (msg) => { process.stderr.write(`gh (nano broker): ${msg}\n`); process.exit(1); };
@@ -31,20 +31,24 @@ const s = connect(sock);
 const lines = lineReader();
 let exitCode = 1;
 const held = [];
+let streamedBytes = 0;
 s.on('connect', () => s.write(`${JSON.stringify({ argv: out, cwd: process.cwd(), env: { GH_REPO: process.env.GH_REPO, GH_HOST: process.env.GH_HOST }, stdin: stdinData ? stdinData.toString('base64') : null })}\n`));
 s.on('error', (e) => fail(`cannot reach the supervisor broker (${e.message})`));
 s.on('data', (d) => {
   for (const line of lines(d)) {
     let m; try { m = JSON.parse(line); } catch { continue; }
-    if (m.t === 'out') { const b = Buffer.from(m.d, 'base64'); if (rw.filter) held.push(b); else process.stdout.write(b); }
+    if (m.t === 'out') { const b = Buffer.from(m.d, 'base64'); if (rw.filter) held.push(b); else { streamedBytes += b.length; process.stdout.write(b); } }
     else if (m.t === 'err') process.stderr.write(Buffer.from(m.d, 'base64'));
     else if (m.t === 'exit') exitCode = Number.isInteger(m.code) ? m.code : 1;
   }
 });
 s.on('close', () => {
-  let body = Buffer.concat(held);
-  if (rw.filter && exitCode === 0) {
-    try { body = applyShimFilter(body, rw.filter); } catch (e) { process.stderr.write(`gh (nano broker): ${e.message}\n`); exitCode = 1; body = Buffer.alloc(0); }
-  }
-  process.stdout.write(body, () => process.exit(exitCode));
+  const r = settleShimFilter(Buffer.concat(held), rw.filter, exitCode, { write: isGhWriteCommand(out) });
+  if (r.stderr) process.stderr.write(r.stderr);
+  exitCode = r.exitCode;
+  const note = viewCommentsNote(process.argv.slice(2), { exitCode, stdoutBytes: streamedBytes + r.body.length });
+  if (note) process.stderr.write(note);
+  // #435: flush BOTH streams (a pipe write is async) before exiting, so a large stderr
+  // written right before the exit frame is never truncated.
+  process.stdout.write(r.body, () => process.stderr.write('', () => process.exit(exitCode)));
 });

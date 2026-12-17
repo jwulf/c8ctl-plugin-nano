@@ -240,7 +240,7 @@ test("supervisor: a worker whose connect resolves AFTER the first presence tick 
         logger: noopLogger,
         // Connect resolves only after 50ms — so the presence projection's first
         // (immediate) tick fires while `currentHandle` is still null, dropping the
-        // initial register. This reproduces the macbook cockpit-invisibility bug.
+        // initial register. This reproduces the worker-host cockpit-invisibility bug.
         agenticEndpoint: {
           connect: () => Effect.sleep(Duration.millis(50)).pipe(Effect.as(rec.handle)),
         },

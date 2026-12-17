@@ -221,9 +221,12 @@ export class ProvisionError extends Error {}
 // an absent-token clone genuinely anonymous.
 // Issue #472: a brokered push carries its OWN reset + repo-scoped helper in GIT_CONFIG_* (marked by
 // NANO_CRED_SCOPE); a command-line `-c credential.helper=` is read after those and would clear it.
+// Issue #396: an inherited `credential.interactive=never` (e.g. via GIT_CONFIG_COUNT/KEY/VALUE in
+// the worker env) makes git refuse to run our token-backed GIT_ASKPASS. Override it to `always`
+// on the command line (read after env config); GIT_TERMINAL_PROMPT=0 still forbids terminal prompts.
 export function credArgs(env = null) {
   if (env && env.NANO_CRED_SCOPE) return [];
-  return ['-c', 'credential.helper='];
+  return ['-c', 'credential.helper=', '-c', 'credential.interactive=always'];
 }
 
 export function runPushSync(gen, runner = runGit) {
@@ -260,6 +263,8 @@ export function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal
     const onAbort = () => terminate();
     signal?.addEventListener?.('abort', onAbort, { once: true });
     let overflow = false; const cap = (d, cur) => { if (cur.length + d.length > maxBuffer) { if (!overflow) { overflow = true; terminate(); } return cur; } return cur + d; };
+    // Streaming UTF-8 decode: a multibyte character split across chunks must not become U+FFFD.
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { stdout = cap(d, stdout); }); child.stderr.on('data', (d) => { stderr = cap(d, stderr); });
     child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
     child.on('close', (code, sig) => {
@@ -300,6 +305,9 @@ export function isTransientPushDisconnect(push, token) {
   if (!push || push.status === 0 || push.timedOut) return false;
   const err = String(push.stderr || '');
   if (!TRANSIENT_PUSH_RE.test(err) || /\[rejected\]|\[remote rejected\]|nano askpass:|nano credential helper:|unable to read askpass response|git \(nano broker\): refused/.test(err)) return false;
+  // Issue #480: with `--porcelain`, per-ref status goes to STDOUT (`!` flag = rejected ref).
+  const out = String(push.stdout || '');
+  if (/^!\t/m.test(out) || /\[rejected\]|\[remote rejected\]/.test(out)) return false;
   return !isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: push.timeoutMs }));
 }
 

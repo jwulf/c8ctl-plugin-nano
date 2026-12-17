@@ -1,10 +1,11 @@
 // Issue #351: the supervised fleet survives a reboot / crash restart. A
 // SIGTERM (host shutdown) keeps the desired-fleet record (fleet.json) and the
 // next plain daemon start restores it; an explicit `stop` erases it.
-import './test-support/hermetic-service.mjs';
+import { pidAlive } from './test-support/hermetic-service.mjs';
+import { pidStartToken, compareStartTokens } from './lib/process-identity.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -13,12 +14,30 @@ process.env.NANO_TEST_RUNNER_PID = String(process.pid);
 const pluginUrl = new URL('./c8ctl-plugin.js', import.meta.url).href;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-function writeShim(path) {
+// #465: every process the shim starts (daemon and workers) records its pid
+// under the fixture home, so teardown kills exactly those, never by `ps` scan.
+function writeShim(path, pidDir) {
   writeFileSync(path, `
+import { writeFileSync as __w, existsSync as __e } from 'node:fs';
+import { pidStartToken as __tok } from ${JSON.stringify(new URL('./lib/process-identity.mjs', import.meta.url).href)};
+__w(${JSON.stringify(pidDir)} + '/' + process.pid, __tok(process.pid) ?? '');
+// Watchdog for EVERY shim (daemon and workers): exit when the test runner dies or
+// the fixture's pid dir is removed, so a worker that recorded itself after
+// teardown's last scan cannot outlive the fixture.
+{
+  const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
+  const t = setInterval(() => {
+    // Fixture-private shutdown marker: teardown never signals a recorded pid (it
+    // could be reused); each shim stops ITSELF when the marker appears.
+    if (__e(${JSON.stringify(pidDir + '.shutdown')})) process.exit(0);
+    let gone = !__e(${JSON.stringify(pidDir)});
+    if (!gone && Number.isInteger(rp) && rp > 0) { try { process.kill(rp, 0); } catch { gone = true; } }
+    if (gone) { process.kill(process.pid, 'SIGTERM'); setTimeout(() => process.exit(1), 15000).unref(); }
+  }, 100);
+  t.unref();
+}
 const argv = process.argv.slice(2);
 if (argv[0] === 'nano' && argv[1] === 'supervisor' && argv[2] === '__daemon') {
-  const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
-  if (Number.isInteger(rp) && rp > 0) { const t = setInterval(() => { try { process.kill(rp, 0); } catch { process.kill(process.pid, 'SIGTERM'); setTimeout(() => process.exit(1), 15000).unref(); } }, 1000); t.unref(); }
   const mod = await import(${JSON.stringify(pluginUrl)});
   await mod.runSupervisorDaemon();
 } else {
@@ -42,18 +61,48 @@ function setup(t) {
     hires: { faker: { name: 'faker', rank: 'senior', command: 'true', model: '', capabilities: [] } },
   }));
   const shim = join(HOME, 'fake-entry.mjs');
-  writeShim(shim);
+  const pidDir = join(HOME, 'pids');
+  mkdirSync(pidDir);
+  writeShim(shim, pidDir);
   process.env.C8CTL_NANO_ENTRY = shim;
   t.after(async () => {
     const mod = await import(pluginUrl);
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
-    const st = mod.runningSupervisor();
-    if (st) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
-    try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
-    mod.clearSupervisorState();
+    // Each marker holds the shim's start token: a PID is ours only while the token
+    // still matches ('different' = it exited and the PID was reused). Teardown sends
+    // NO signal to a recorded pid or group (a pid can be reused between any check and
+    // the signal): it writes a fixture-private shutdown marker that every shim
+    // watches and exits on by itself, then waits. 'unknown' is not proven gone, so it
+    // keeps HOME (fail closed).
+    const tracked = () => {
+      try {
+        return readdirSync(pidDir).map((f) => {
+          let token = null;
+          try { token = readFileSync(join(pidDir, f), 'utf-8').trim() || null; } catch { /* raced */ }
+          return { pid: Number(f), token };
+        }).filter((r) => Number.isInteger(r.pid) && r.pid > 0);
+      } catch { return []; }
+    };
+    // An exited-but-unreaped (zombie) process runs nothing: count it as gone.
+    const zombie = (pid) => {
+      try { const st = readFileSync(`/proc/${pid}/stat`, 'utf-8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) === 'Z'; } catch { return false; }
+    };
+    const identity = ({ pid, token }) => (pidAlive(pid) && !zombie(pid) ? compareStartTokens(token, pidStartToken(pid)) : 'gone');
+    const live = (r) => { const id = identity(r); return id === 'same' || id === 'unknown'; };
+    writeFileSync(`${pidDir}.shutdown`, '');
+    await waitFor(() => !tracked().some(live), 150);
+    const survivors = tracked().filter(live).map((r) => r.pid);
+    // Restore the env either way, but keep socket/state/HOME while a fixture
+    // process survives: deleting them under it recreates the deleted-home race
+    // and destroys what is needed to diagnose or stop it.
+    if (survivors.length === 0) {
+      try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
+      mod.clearSupervisorState();
+    }
     if (prev.home === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev.home;
     if (prev.entry === undefined) delete process.env.C8CTL_NANO_ENTRY; else process.env.C8CTL_NANO_ENTRY = prev.entry;
-    try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
+    if (survivors.length === 0) { try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ } }
+    assert.deepEqual(survivors, [], `no fixture daemon or shim worker survives teardown (HOME kept: ${HOME})`);
   });
   return HOME;
 }
@@ -66,12 +115,12 @@ async function runningIds(mod) {
 test('normalizeFleetRecords keeps only well-formed unique records', async () => {
   const mod = await import(pluginUrl);
   assert.deepEqual(mod.normalizeFleetRecords([
-    { id: 'a', profile: 'p', args: ['--auto', '--profile', 'merlin', 3] },
+    { id: 'a', profile: 'p', args: ['--auto', '--profile', 'engine-host', 3] },
     { id: 'a', profile: 'p' },
     { id: 'bad id', profile: 'p' },
     { id: 'b' },
     null,
-  ]), [{ id: 'a', profile: 'p', args: ['--auto', '--profile', 'merlin'] }]);
+  ]), [{ id: 'a', profile: 'p', args: ['--auto', '--profile', 'engine-host'] }]);
   assert.deepEqual(mod.normalizeFleetRecords('nope'), []);
 });
 
@@ -80,7 +129,7 @@ test('#351: SIGTERM keeps the fleet; a fresh daemon start restores the same work
   const mod = await import(pluginUrl);
   const st = await mod.startSupervisorDaemon();
   for (const name of ['w1', 'w2']) {
-    const r = await mod.supervisorRequest({ op: 'add', profile: 'faker', name, args: ['--auto', '--profile', 'merlin'] });
+    const r = await mod.supervisorRequest({ op: 'add', profile: 'faker', name, args: ['--auto', '--profile', 'engine-host'] });
     assert.equal(r.ok, true, r.error);
   }
   assert.deepEqual(await waitFor(async () => { const ids = await runningIds(mod); return ids.length === 2 ? ids : null; }), ['w1', 'w2']);
@@ -99,7 +148,7 @@ test('#351: SIGTERM keeps the fleet; a fresh daemon start restores the same work
     assert.equal(w.profile, 'faker');
   }
   const restored = mod.readFleetState();
-  for (const w of restored) assert.deepEqual(w.args, ['--auto', '--profile', 'merlin']);
+  for (const w of restored) assert.deepEqual(w.args, ['--auto', '--profile', 'engine-host']);
   assert.match(readFileSync(mod.supervisorDaemonLogFile(), 'utf8'), /restoring 2 worker\(s\) from fleet\.json/);
 });
 

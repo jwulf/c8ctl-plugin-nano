@@ -34,11 +34,11 @@ import { SUPERVISOR_SERVICE_LABEL_PREFIX } from '../../lib/supervisor-client.mjs
 // CAVEAT (macOS 15 Sequoia / 26 Tahoe — Local Network Privacy): the `gui/$UID`
 // LaunchAgent is a distinct TCC identity that is NOT granted Local Network
 // access (an interactive SSH/Terminal session inherits it for free). So a
-// service-owned fleet whose engine is on the LAN (`merlin.local`, `192.168.x.x`)
+// service-owned fleet whose engine is on the LAN (`engine.local`, `192.168.x.x`)
 // hits the SAME wedge — `fetch failed` / `EHOSTUNREACH` to the LAN IP, `0` job
 // types — even while logged in, while internet hosts still work. There is no
 // `tccutil`/CLI grant for a headless tool: grant the node runtime Local Network
-// access in System Settings, route over Tailscale (utun is exempt), or run in
+// access in System Settings, route over a VPN or overlay network (tunnel interfaces are exempt), or run in
 // the SSH session / as root. See README "Surviving SSH logout" for the full note.
 // ---------------------------------------------------------------------------
 

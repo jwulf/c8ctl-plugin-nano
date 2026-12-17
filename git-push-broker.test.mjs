@@ -313,7 +313,7 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   runPushSync(pushWithAuthRecovery(input()), (args) => { seenSync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   await runPushAsync(pushWithAuthRecovery(input()), async (args) => { seenAsync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   assert.deepEqual(seenSync, seenAsync);
-  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
+  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', '-c', 'credential.interactive=always', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
   const viaBroker = [];
   await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
   // The SAME invocation as the agent's own push (git resolves everything); only the connection is
@@ -934,4 +934,91 @@ test('#523 r9: qualified protected names and push-option values', () => {
   for (const argv of [['push', '-o', '--force', 'origin', 'HEAD:main'], ['push', '--push-option', '--no-verify', 'origin', 'feat/x'], ['push', '-o', '--mirror', 'origin', 'feat/x'], ['push', '--push-option', '-f', 'origin', 'HEAD:main']]) {
     assert.equal(evaluatePushPolicy(argv, scope, c).allow, true, argv.join(' '));
   }
+});
+
+test('#537: --push-option=VALUE / -oVALUE single-token forms keep the value as data', () => {
+  const c = { ...ctx, cwdBranch: 'feat/x' };
+  for (const argv of [['push', '--push-option=--force', 'origin', 'HEAD:main'], ['push', '--push-option=--no-verify', 'origin', 'feat/x'], ['push', '--push-option=--mirror', 'origin', 'feat/x'], ['push', '--push-option=-f', 'origin', 'HEAD:main'], ['push', '--push-option=--receive-pack=x', 'origin', 'feat/x'], ['push', '-o--force', 'origin', 'HEAD:main'], ['push', '--push-opt=--force', 'origin', 'HEAD:main']]) {
+    const r = evaluatePushPolicy(argv, scope, c);
+    assert.equal(r.allow, true, `${argv.join(' ')}: ${r.reason}`);
+  }
+  // a real force after a push-option value is still seen
+  assert.equal(evaluatePushPolicy(['push', '--push-option=x', '--force', 'origin', 'HEAD:main'], scope, c).allow, false);
+});
+
+test('issue #518: the credential helper reads the token from a 0600 file, never the environment', async () => {
+  const { brokerCredentialHelperScript } = await import('./gh-broker.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'nano-518-'));
+  try {
+    const helper = join(dir, 'cred.cjs');
+    writeFileSync(helper, brokerCredentialHelperScript());
+    const tokenFile = join(dir, 'token');
+    writeFileSync(tokenFile, 'filetok', { mode: 0o600 });
+    const scope = { protocol: 'https', host: 'github.com', path: 'o/r.git' };
+    const run = (env) => execFileSync(process.execPath, [helper, 'get'], { input: 'protocol=https\nhost=github.com\npath=o/r.git\n\n', env: { PATH: process.env.PATH, NANO_CRED_SCOPE: JSON.stringify(scope), ...env }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    assert.match(run({ NANO_CRED_TOKEN_FILE: tokenFile }), /password=filetok/);
+    assert.equal(run({ GIT_TOKEN: 'envtok' }), '');
+    const src = readFileSync(new URL('./work/finalize.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /pushEnv\.GIT_TOKEN\s*=/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('issue #518 r1: the push child env drops inherited credential names and token-valued aliases', async () => {
+  const { scrubPushChildEnv } = await import('./work/finalize.mjs');
+  const tok = ['tk', 'secretvalue123'].join('-');
+  const env = { PATH: '/bin', GITHUB_TOKEN: 'other', GH_TOKEN: 'x', GH_ENTERPRISE_TOKEN: 'y', MY_AUTH_REF: tok, NOTE: `Bearer ${tok}`, KEEP: 'ok' };
+  scrubPushChildEnv(env, tok);
+  assert.deepEqual(env, { PATH: '/bin', KEEP: 'ok' });
+  const env2 = { GIT_TOKEN: 'a', KEEP: 'ok' };
+  scrubPushChildEnv(env2, '');
+  assert.deepEqual(env2, { KEEP: 'ok' });
+});
+
+test('issue #518 r2: token-bearing GIT_CONFIG pairs move to a private include file; the counted env stays consistent', async () => {
+  const { scrubPushChildEnv } = await import('./work/finalize.mjs');
+  const tok = ['tk', 'urltoken987'].join('-');
+  const dir = mkdtempSync(join(tmpdir(), 'nano-518b-'));
+  try {
+    const raw = `https://x:${tok}@github.com/acme/app.git`;
+    const mk = () => ({ GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'url.https://github.com/acme/app.git.insteadOf', GIT_CONFIG_VALUE_1: raw, GIT_CONFIG_KEY_2: `url.${raw}.x`, GIT_CONFIG_VALUE_2: 'y', KEEP: 'ok' });
+    const env = mk();
+    scrubPushChildEnv(env, tok, { privateDir: dir });
+    assert.equal(env.GIT_CONFIG_COUNT, '2');
+    assert.equal(env.GIT_CONFIG_KEY_0, 'core.hooksPath');
+    assert.equal(env.GIT_CONFIG_KEY_1, 'include.path');
+    assert.ok(!Object.values(env).some((v) => String(v).includes(tok)));
+    assert.ok(!Object.keys(env).some((k) => k.includes(tok)));
+    // git accepts the env and sees the moved rewrite through the include.
+    const out = execFileSync('git', ['config', '--get-regexp', '^url\\.https://github\\.com/acme'], { env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', ...env }, encoding: 'utf8' });
+    assert.match(out, /insteadof https:\/\/x:/);
+    // Without a private dir the pairs are dropped but the counted env stays dense.
+    const env2 = mk();
+    scrubPushChildEnv(env2, tok);
+    assert.deepEqual(env2, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', KEEP: 'ok' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('issue #518 r2: a brokered gh-cache auth failure rebinds the fresh token in the file, never the env, and cleans up', async () => {
+  const { brokeredAgentPush } = await import('./work/finalize.mjs');
+  const { setGhAuthTokenReader, resetGhAuthTokenReader, invalidateGhAuthToken } = await import('./work/gh-auth.mjs');
+  const oldTok = ['old', 'tok', '111'].join('-'); const freshTok = ['fresh', 'tok', '222'].join('-');
+  const ws = mkdtempSync(join(tmpdir(), 'nano-518c-'));
+  execFileSync('git', ['init', '-q', ws]);
+  execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', 'https://github.com/acme/app.git']);
+  setGhAuthTokenReader(() => freshTok);
+  const seen = [];
+  try {
+    await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, gitEnv: { PATH: process.env.PATH, GITHUB_TOKEN: oldTok }, token: oldTok, credentialSource: 'gh-cache', _remoteUrl: 'https://github.com/acme/app.git', _hostCa: {},
+      _runner: async (args, opts) => {
+        const file = opts.env.NANO_CRED_TOKEN_FILE;
+        seen.push({ env: { ...opts.env }, file, tok: readFileSync(file, 'utf8') });
+        return seen.length === 1 ? { status: 128, stdout: '', stderr: 'remote: Invalid username or password.\nfatal: Authentication failed for https://github.com/acme/app.git/\n' } : { status: 0, stdout: '', stderr: '' };
+      } });
+    assert.equal(seen.length, 2, 'retried once');
+    assert.equal(seen[0].tok, oldTok);
+    assert.equal(seen[1].tok, freshTok);
+    assert.equal(seen[0].file, seen[1].file);
+    for (const s of seen) for (const t of [oldTok, freshTok]) assert.ok(!Object.entries(s.env).some(([k, v]) => k.includes(t) || String(v).includes(t)), 'no token in the push child env');
+    assert.throws(() => readFileSync(seen[0].file), /ENOENT/, 'credential dir removed');
+  } finally { resetGhAuthTokenReader(); invalidateGhAuthToken?.(); rmSync(ws, { recursive: true, force: true }); }
 });

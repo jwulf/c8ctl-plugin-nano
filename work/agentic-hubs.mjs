@@ -167,7 +167,7 @@ export async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders,
     // localhost default is trusted only when no engine base is available.
     try { engineOrigins.push(resolveWorkerEngineBase(camunda, env)); } catch { /* none */ }
     if (!engineOrigins.some((o) => sameOrigin(target, o))) return undefined;
-    const h = await resolveEngineRestAuthHeaders({ camunda, authHeaders, env, targetUrl: target });
+    const h = await resolveEngineRestAuthHeaders({ camunda, authHeaders, env, targetUrl: target, channelSecretFallback: true });
     return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
   } catch {
     return undefined;
@@ -267,7 +267,7 @@ export async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders,
  * that advertise an agentic UI port, and WS-probes each app's `/agentic` **on the
  * engine's own host** to confirm the channel is actually served there. Works
  * cross-machine on a trusted LAN: a loopback engine probes `127.0.0.1`, a remote
- * engine (e.g. `merlin.local`) probes that same host — the port is taken from the
+ * engine (e.g. `engine.local`) probes that same host — the port is taken from the
  * projects API but the host is always the engine's, so a rogue projects API can
  * never steer a probe at the worker's own loopback (#76).
  *
@@ -286,7 +286,7 @@ export async function resolveAgenticWsAuthHeaders(wsUrl, { camunda, authHeaders,
  * network failure, malformed body, or a timeout — degrades to `[]` so the worker's
  * real job is never blocked.
  *
- * @param {string} engineBaseUrl the engine base URL (e.g. `http://merlin.local:8080`)
+ * @param {string} engineBaseUrl the engine base URL (e.g. `http://engine.local:8080`)
  * @param {{ token?: string, fetchImpl?: Function, wsProbe?: Function, lookupImpl?: Function, timeoutMs?: number, fetchTimeoutMs?: number, probeTimeoutMs?: number }} [opts]
  * @returns {Promise<Array<{ project: string, port: number, label?: string, host: string, via: 'tunnel'|'direct', enginePort?: string, scheme?: string }>>}
  */
@@ -310,7 +310,7 @@ export async function discoverAgenticHubs(engineBaseUrl, {
   // so its /agentic port lives on the same host the worker already trusts as its
   // engine (that's where it pulls jobs from). A loopback engine keeps probing
   // 127.0.0.1 (unchanged local behaviour); a remote/LAN engine (e.g.
-  // merlin.local) steers the probe back to ITSELF, never at the worker's own
+  // engine.local) steers the probe back to ITSELF, never at the worker's own
   // loopback services — which was the actual #76 concern (a rogue projects API
   // making the worker probe its own localhost). So the port comes from the
   // engine's projects API, but the HOST is always the engine's, never guessed.
@@ -343,7 +343,7 @@ export async function discoverAgenticHubs(engineBaseUrl, {
     // credentials are only forwarded same-origin (targetUrl gate).
     // Issue #463: same credential precedence as the WS legs (incl. NANOBPM_API_TOKEN).
     const authedFetch = withEngineAuthFetch(fetchImpl, {
-      authHeaders: () => resolveEngineRestAuthHeaders({ camunda, authHeaders, env: process.env, targetUrl: base }),
+      authHeaders: () => resolveEngineRestAuthHeaders({ camunda, authHeaders, env: process.env, targetUrl: base, channelSecretFallback: true }),
     });
     const res = await authedFetch(`${base}/console/api/projects`, { signal: controller.signal });
     if (!res || !res.ok) return [];

@@ -16,6 +16,10 @@ const pol = (argv, c = ctx) => evaluateGhPolicy(argv, scope, c);
 test('normalizeRepo', () => {
   assert.equal(normalizeRepo('https://github.com/Acme/App.git'), 'acme/app');
   assert.equal(normalizeRepo('git@github.com:acme/app.git'), 'acme/app');
+  // #435: ssh:// URLs parse with URL semantics — an explicit port is not part of the path.
+  assert.equal(normalizeRepo('ssh://git@github.com:22/o/r.git'), 'o/r');
+  assert.equal(normalizeRepo('ssh://git@github.com/o/r.git'), 'o/r');
+  assert.equal(normalizeRepo('ssh://git@evil.com:22/o/r.git'), null);
   assert.equal(normalizeRepo('github.com/acme/app'), 'acme/app');
   assert.equal(normalizeRepo('ghe.corp.com/acme/app'), null);
   assert.equal(normalizeRepo('https://evil.com/acme/app'), null);
@@ -144,7 +148,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
   try {
     // A fake "real gh" that echoes argv/stdin and proves it got the HOST token.
     const fake = join(root, 'fake-gh');
-    writeFileSync(fake, '#!/bin/sh\nif [ "$2" = "repos/acme/app/pulls" ]; then echo \'[{"number":7,"title":"a"},{"number":8,"title":"b"}]\'; exit 0; fi\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\ncase " $* " in *" boom "*) echo bad >&2; exit 3;; esac\ncat\n');
+    writeFileSync(fake, '#!/bin/sh\nif [ "$2" = "repos/acme/app/pulls" ]; then echo \'[{"number":7,"title":"a"},{"number":8,"title":"b"}]\'; exit 0; fi\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\ncase " $* " in *" boom "*) echo bad >&2; exit 3;; *" bigerr "*) head -c 1048576 /dev/zero | tr \\\\000 e >&2; exit 4;; esac\ncat\n');
     chmodSync(fake, 0o755);
     const ws = join(root, 'ws');
     execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
@@ -173,6 +177,12 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     assert.equal(ok.status, 0, ok.stderr);
     assert.match(ok.stdout, /argv:issue view (-R acme\/app )?433 --comments$/m);
     assert.match(ok.stdout, /token:host-secret/); // the REAL gh (worker side) has the credential
+
+    // #435: a large stderr write right before exit reaches the caller in full, before the exit frame.
+    const big = await run(['issue', 'view', 'bigerr']);
+    assert.equal(big.status, 4);
+    assert.equal(big.stderr.length, 1048576);
+    assert.match(big.stderr, /^e+$/);
 
     const body = join(ws, 'body.md'); writeFileSync(body, 'hello from file');
     const c = await run(['issue', 'comment', '1', '--body-file', body]);
@@ -914,4 +924,82 @@ test('#510: endpoint policy checks the {branch}-substituted path that executes',
 test('#510: broker decodes base64 stdin before policy', () => {
   assert.equal(_decodeStdin(Buffer.from('mutation { addDeployKey }').toString('base64')), 'mutation { addDeployKey }');
   assert.equal(_decodeStdin(undefined), undefined);
+});
+
+import { viewCommentsNote, brokerExecEnv as _execEnv556 } from './gh-broker.mjs';
+test('issue #556: brokered gh never pages', () => {
+  const e = _execEnv556({ GH_PAGER: 'less', PAGER: 'less' });
+  assert.equal(e.GH_PAGER, 'cat'); assert.equal(e.PAGER, 'cat'); assert.equal(e.GH_PROMPT_DISABLED, '1');
+});
+test('issue #556: empty non-TTY `view --comments` gets a stderr note, stdout untouched', () => {
+  assert.match(viewCommentsNote(['issue', 'view', '556', '-R', 'o/r', '--comments'], { exitCode: 0, stdoutBytes: 0 }), /has no comments.*without --comments/);
+  assert.match(viewCommentsNote(['-R', 'o/r', 'pr', 'view', '1', '-c'], { exitCode: 0, stdoutBytes: 0 }), /pull request has no comments/);
+  assert.match(viewCommentsNote(['issue', 'view', '5', '--comments'], { exitCode: 0, stdoutBytes: 40 }), /prints only the comments/);
+  assert.equal(viewCommentsNote(['issue', 'view', '5'], { exitCode: 0, stdoutBytes: 0 }), null);
+  assert.equal(viewCommentsNote(['issue', 'view', '5', '--comments', '--json', 'comments'], { exitCode: 0, stdoutBytes: 0 }), null);
+  assert.equal(viewCommentsNote(['issue', 'view', '5', '--comments'], { exitCode: 1, stdoutBytes: 0 }), null);
+  assert.equal(viewCommentsNote(['issue', 'list', '--comments'], { exitCode: 0, stdoutBytes: 0 }), null);
+});
+
+test('shim: streamed (unfiltered) view --comments output counts as non-empty (no "no comments" note)', async () => {
+  const { createServer } = await import('node:net');
+  const dir = mkdtempSync(join(tmpdir(), 'ghshim-'));
+  const sockPath = join(dir, 's.sock');
+  const srv = createServer((c) => {
+    c.once('data', () => {
+      c.write(`${JSON.stringify({ t: 'out', d: Buffer.from('author:\tbob\nhello\n').toString('base64') })}\n`);
+      c.end(`${JSON.stringify({ t: 'exit', code: 0 })}\n`);
+    });
+  });
+  await new Promise((r) => srv.listen(sockPath, r));
+  try {
+    const run = (args) => new Promise((resolve) => {
+      const c = spawn(process.execPath, [new URL('./gh-broker-shim.mjs', import.meta.url).pathname, ...args], { env: { ...process.env, NANO_GH_BROKER_SOCK: sockPath }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = ''; let err = '';
+      c.stdout.on('data', (d) => { out += d; });
+      c.stderr.on('data', (d) => { err += d; });
+      c.on('close', (code) => resolve({ code, out, err }));
+    });
+    const r = await run(['pr', 'view', '5', '--comments', '-R', 'acme/app']);
+    assert.equal(r.code, 0);
+    assert.match(r.out, /hello/);
+    assert.doesNotMatch(r.err, /no comments/i);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#454 a failing local filter on a successful write keeps the exit status and raw output', async () => {
+  const { settleShimFilter, isGhWriteCommand } = await import('./gh-broker.mjs');
+  assert.equal(isGhWriteCommand(['pr', 'comment', '1', '-b', 'x']), true);
+  assert.equal(isGhWriteCommand(['api', '-X', 'POST', 'repos/o/r/issues/1/comments']), true);
+  assert.equal(isGhWriteCommand(['api', 'repos/o/r/issues/1/comments', '-f', 'body=x']), true);
+  assert.equal(isGhWriteCommand(['api', 'repos/o/r/pulls']), false);
+  assert.equal(isGhWriteCommand(['pr', 'view', '1']), false);
+  assert.equal(isGhWriteCommand(['attestation', 'trusted-root']), false);
+  assert.equal(isGhWriteCommand(['attestation', 'trusted-root', '--verify-only']), false);
+  const raw = Buffer.from('{"id":7}');
+  const filter = { kind: 'template', expr: '{{nope .}}' };
+  const w = settleShimFilter(raw, filter, 0, { write: true });
+  assert.equal(w.exitCode, 0);
+  assert.equal(String(w.body), '{"id":7}');
+  assert.match(w.stderr, /command succeeded; local filter failed/);
+  const r = settleShimFilter(raw, filter, 0, { write: false });
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.body.length, 0);
+  assert.doesNotMatch(r.stderr, /command succeeded/);
+  assert.equal(String(settleShimFilter(raw, { kind: 'template', expr: '{{.id}}' }, 0, { write: true }).body), '7');
+  const f = settleShimFilter(raw, filter, 2, { write: true });
+  assert.equal(f.exitCode, 2);
+});
+
+test('#454 nested and dashed gh read commands are reads, so a filter failure fails the call', async () => {
+  const { settleShimFilter, isGhWriteCommand } = await import('./gh-broker.mjs');
+  for (const argv of [['project', 'item-list', '1'], ['project', 'field-list', '1'], ['variable', 'get', 'X'],
+    ['repo', 'autolink', 'list'], ['repo', 'deploy-key', 'list'], ['repo', 'autolink', 'view', '1'], ['ruleset', 'check']]) {
+    assert.equal(isGhWriteCommand(argv), false, argv.join(' '));
+    const r = settleShimFilter(Buffer.from('{"id":7}'), { kind: 'template', expr: '{{nope .}}' }, 0, { write: isGhWriteCommand(argv) });
+    assert.equal(r.exitCode, 1, argv.join(' '));
+  }
+  for (const argv of [['repo', 'autolink', 'create', 'x'], ['repo', 'deploy-key', 'add', 'k'], ['variable', 'set', 'X'], ['project', 'item-add', '1'], ['repo', 'create', 'list']]) {
+    assert.equal(isGhWriteCommand(argv), true, argv.join(' '));
+  }
 });

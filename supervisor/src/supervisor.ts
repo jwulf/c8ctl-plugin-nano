@@ -20,7 +20,9 @@ import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
 import { activateWinner, defaultActivationConfig, type ActivationConfig } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
 import { makeParkingLot, type ParkingLot } from "./parking.ts";
-import { DEFAULT_RECONCILE_CONCURRENCY, emptyCache, reconcile, type ReconcileCache } from "./reconcile.ts";
+import { DEFAULT_RECONCILE_CONCURRENCY, describeErrorWithCause, emptyCache, isAuthError, reconcile, type ReconcileCache } from "./reconcile.ts";
+
+export { describeErrorWithCause };
 import {
   superviseAgentic,
   type AgenticConfig,
@@ -245,17 +247,34 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     };
 
     // Reconcile against the *current* cache each pass and publish job types.
-    const doReconcile = Ref.get(cacheRef).pipe(
+    // Issue #466: an auth failure (401/403) is not transient, so back off instead of
+    // re-hitting the engine every pass (repeated 401s can get the worker's IP banned
+    // by fail2ban). After k consecutive auth failures, skip the next
+    // min(2^(k-1) - 1, AUTH_BACKOFF_MAX_SKIP) passes; any non-auth outcome resets.
+    let authFailures = 0;
+    let authSkipRemaining = 0;
+    let authFailedThisPass = false;
+    const AUTH_BACKOFF_MAX_SKIP = 15;
+    const noteAuthFailure = (): void => {
+      authFailedThisPass = true;
+      authFailures += 1;
+      authSkipRemaining = Math.min(2 ** Math.min(authFailures - 1, 30) - 1, AUTH_BACKOFF_MAX_SKIP);
+    };
+    const doReconcileOnce = Ref.get(cacheRef).pipe(
       Effect.flatMap((prev) => reconcile(deps.reconcileReader, deps.scan, prev, cfg.scope, cfg.reconcileConcurrency)),
       Effect.flatMap((res) =>
         Ref.set(cacheRef, res.cache).pipe(
           Effect.tap(() =>
             res.failedKeys.length > 0
-              ? Effect.sync(() =>
+              ? Effect.sync(() => {
+                  // A partial pass whose failures include a 401/403 still counts toward
+                  // the auth backoff (PR #564 review): cache/type updates are kept, but
+                  // the denied XML fetches must not repeat every pass.
+                  if ((res.errors ?? (res.error ? [res.error] : [])).some(isAuthError)) noteAuthFailure();
                   logger.warn(
                     `reconcile partial — ${res.failedKeys.length} definition(s) not fetched (${res.error ? describeErrorWithCause(res.error) : "unknown error"}); kept ${res.fetchedKeys.length} newly fetched, serving ${res.cache.jobTypes.length} job type(s); retrying the rest next pass`,
-                  ),
-                )
+                  );
+                })
               : Effect.void,
           ),
           Effect.flatMap(() =>
@@ -282,7 +301,8 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           // Issue #315: a 401/403 from reconcile is an auth-misconfiguration error,
           // not a transient network blip — surface a loud, distinct warning so an
           // `--auto` worker serving 0 job types doesn't look like a routine skip.
-          if (/\b(?:401|403)\b/.test(err.message)) {
+          if (isAuthError(err)) {
+            noteAuthFailure();
             logger.warn(
               `RECONCILE AUTH FAILED (check profile credentials / NANO_REST_TOKEN) — ${describeErrorWithCause(err)}; job-type set NOT updated${deps.autoWorkerId ? " (--auto worker may be serving 0 job types)" : ""}`,
             );
@@ -292,6 +312,16 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         }),
       ),
     );
+    const doReconcile: Effect.Effect<void> = Effect.suspend(() => {
+      if (authSkipRemaining > 0) {
+        authSkipRemaining -= 1;
+        return Effect.void;
+      }
+      authFailedThisPass = false;
+      return doReconcileOnce.pipe(
+        Effect.tap(() => Effect.sync(() => { if (!authFailedThisPass) authFailures = 0; })),
+      );
+    });
 
     const tick: Effect.Effect<void> = deps.registry.pollBatch.pipe(
       Effect.flatMap((targets) => {
@@ -433,20 +463,3 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
 // Re-export the surface a JS consumer (c8ctl-plugin.js) needs.
 export { Clock, Duration, Effect, Fiber, Ref, Schedule };
 
-/**
- * Render an error message plus the first `code`/`message` found in its bounded
- * `cause` chain (issue #323): a bare `fetch failed` hides the reason
- * (e.g. `ECONNRESET`). Text already present in the message is not repeated.
- */
-export function describeErrorWithCause(err: unknown): string {
-  const base = err instanceof Error ? err.message : String(err);
-  let cur: unknown = (err as { cause?: unknown } | null)?.cause;
-  for (let i = 0; cur && i < 6; i++) {
-    const c = cur as { code?: unknown; message?: unknown; cause?: unknown };
-    const parts = [c.code, c.message].filter((v) => v !== undefined && v !== null && String(v) !== "").map(String);
-    const fresh = parts.filter((p) => !base.includes(p));
-    if (fresh.length > 0) return `${base} (${fresh.join(": ")})`;
-    cur = c.cause;
-  }
-  return base;
-}

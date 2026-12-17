@@ -13,10 +13,11 @@
 // the run left a new supervisor plist / systemd unit in the real user dirs, or
 // a live `supervisor __daemon` whose temp state home is gone.
 import { after } from 'node:test';
-import { mkdtempSync, readdirSync, existsSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir, platform } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 
 for (const k of ['SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY']) delete process.env[k];
 process.env.C8CTL_NANO_NO_LAUNCHD = '1';
@@ -24,6 +25,14 @@ const serviceDir = mkdtempSync(join(tmpdir(), 'c8ctl-nano-svc-'));
 process.env.C8CTL_NANO_SERVICE_DIR = serviceDir;
 
 export const HERMETIC_SERVICE_DIR = serviceDir;
+
+// Tag every daemon this test process spawns (the env is inherited), so the
+// leak guard of one test file never blames a sibling file's daemon that `node
+// --test` runs in parallel (issues #417, #465).
+export const HERMETIC_RUN_ENV = 'C8CTL_NANO_TEST_RUN_ID';
+const runId = randomBytes(6).toString('hex');
+process.env[HERMETIC_RUN_ENV] = runId;
+export const HERMETIC_RUN_ID = runId;
 
 /** Real per-user service dirs that a leaky test would pollute. */
 export function realServiceDirs() {
@@ -50,44 +59,155 @@ export function listRealServiceFiles() {
 
 /**
  * Live `supervisor __daemon` processes whose C8CTL_NANO_HOME is under the temp
- * dir but no longer exists — the "launchd respawns a torn-down test daemon"
+ * dir and (untagged scan) no longer exists, or (with `runId`) any that carry
+ * this run's tag — the "launchd respawns a torn-down test daemon"
  * signature. Returns only `{ pid, home }` (never the raw ps line, which
  * includes the process environment and thus credentials). Best-effort: returns [] where `ps` cannot show environments.
  */
-export function listOrphanTempDaemons() {
-  if (platform() === 'win32') return [];
-  const r = spawnSync('ps', ['-axeww', '-o', 'pid=,command='], { encoding: 'utf8' });
-  if (r.status !== 0 || !r.stdout) return [];
+export function listOrphanTempDaemons({ runId = null } = {}) {
   const tmp = tmpdir();
   const hits = [];
-  for (const line of r.stdout.split('\n')) {
-    if (!line.includes('supervisor __daemon')) continue;
-    const m = line.match(/C8CTL_NANO_HOME=(\S+)/);
-    if (!m) continue;
-    const home = m[1];
-    if ((home.startsWith(tmp) || home.startsWith('/tmp') || home.startsWith('/private/var/folders')) && !existsSync(home)) {
-      // Never keep the raw `ps -e` line: it carries the daemon's whole
-      // environment (GITHUB_TOKEN, …) and would leak it into test/CI logs.
-      const pid = line.trim().split(/\s+/)[0];
-      hits.push({ pid, home });
+  for (const d of scanDaemons()) {
+    if (runId) {
+      // Positive ownership only: an untagged daemon (e.g. one a launchd/systemd
+      // service started, which does not forward the run id) may belong to a
+      // sibling test file, so it is never attributed to this run.
+      if (d.runId !== runId) continue;
+    }
+    const home = d.home;
+    // A daemon tagged with this run is a candidate whether or not its home still
+    // exists: it may recreate the home before the first scan. Untagged scans
+    // (the baseline) still require the "home gone" signature.
+    if ((home.startsWith(tmp) || home.startsWith('/tmp') || home.startsWith('/private/var/folders')) && (runId || !existsSync(home))) {
+      hits.push({ pid: d.pid, home });
     }
   }
   return hits;
 }
 
+/** Live (non-zombie) `supervisor __daemon` pids whose C8CTL_NANO_HOME is `home`. */
+export function daemonPidsForHome(home) {
+  return scanDaemons().filter((d) => d.home === home).map((d) => d.pid);
+}
+
+const PS_MAX_BUFFER = 64 * 1024 * 1024;
+const runPs = (args) => spawnSync('ps', args, { encoding: 'utf8', maxBuffer: PS_MAX_BUFFER });
+
+/**
+ * Two-phase scan: list pid/state/command WITHOUT environments (small output,
+ * so unrelated processes with huge environments cannot overflow the buffer),
+ * keep only live (non-zombie) `supervisor __daemon` pids, then read the
+ * environment of just those pids. Never returns the raw ps line (it carries
+ * the daemon's environment, i.e. credentials).
+ */
+export function scanDaemons({ ps = runPs, readEnviron = procEnviron } = {}) {
+  if (platform() === 'win32') return [];
+  const r = ps(['-axww', '-o', 'pid=,stat=,command=']);
+  if (r.status !== 0 || !r.stdout) return [];
+  const pids = [];
+  for (const line of r.stdout.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
+    if (!m || m[2].startsWith('Z') || !m[3].includes('supervisor __daemon')) continue;
+    pids.push(m[1]);
+  }
+  if (!pids.length) return [];
+  // `-e` on Linux procps selects ALL processes and shows no environment; the
+  // BSD-style `e` (Linux) / `-E` (macOS) prints environments for just `-p`.
+  // Linux: /proc/<pid>/environ keeps value boundaries (NUL-separated), so a
+  // home containing spaces is read whole. Elsewhere fall back to `ps`.
+  const out = [];
+  const viaPs = [];
+  for (const pid of pids) {
+    const env = readEnviron(pid);
+    if (env == null) { viaPs.push(pid); continue; }
+    if (!env.C8CTL_NANO_HOME) continue;
+    out.push({ pid, home: env.C8CTL_NANO_HOME, runId: env[HERMETIC_RUN_ENV] ?? null });
+  }
+  if (!viaPs.length) return out;
+  const envFlag = platform() === 'darwin' ? '-Eww' : 'eww';
+  const e = ps([envFlag, '-o', 'pid=,stat=,command=', '-p', viaPs.join(',')]);
+  if (!e.stdout) return out;
+  for (const line of e.stdout.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
+    if (!m || m[2].startsWith('Z') || !m[3].includes('supervisor __daemon')) continue;
+    const home = psEnvValue(m[3], 'C8CTL_NANO_HOME');
+    if (!home) continue;
+    out.push({ pid: m[1], home, runId: psEnvValue(m[3], HERMETIC_RUN_ENV) });
+  }
+  return out;
+}
+
+/**
+ * A variable's value from a `ps` environment listing, which separates entries
+ * with spaces and prints values verbatim: the value runs up to the next
+ * ` NAME=` entry (or the end), so a value containing spaces is kept whole.
+ */
+export function psEnvValue(line, name) {
+  const m = line.match(new RegExp(`(?:^|\\s)${name}=(.*?)(?=\\s[A-Za-z_][A-Za-z0-9_]*=|$)`));
+  return m && m[1] ? m[1] : null;
+}
+
+/** A pid's environment from /proc (NUL-separated, exact), or null when unavailable. */
+export function procEnviron(pid) {
+  let raw;
+  try { raw = readFileSync(`/proc/${pid}/environ`, 'utf8'); } catch { return null; }
+  const env = {};
+  for (const kv of raw.split('\0')) { const i = kv.indexOf('='); if (i > 0) env[kv.slice(0, i)] = kv.slice(i + 1); }
+  return env;
+}
+
+/**
+ * The leaked daemons after a grace period. A daemon whose temp home a test
+ * teardown just removed is usually still mid-exit (a `stop` request returns
+ * before the process is gone, and the SIGTERM path persists state on the way
+ * out), so a single `ps` snapshot reported it as a leak although it exited a
+ * moment later (issues #417, #465). Only a daemon still alive after `graceMs`
+ * is a leak.
+ */
+export async function awaitLeakedDaemons(baselinePids, { graceMs = 20_000, pollMs = 250, runId = HERMETIC_RUN_ID, list = listOrphanTempDaemons, isAlive = pidAlive } = {}) {
+  const deadline = Date.now() + graceMs;
+  // A missing home only DISCOVERS candidates: a surviving daemon can recreate
+  // its home while persisting state and drop out of the scan while still
+  // running. Once seen, a candidate is tracked by pid until it exits.
+  const candidates = new Map();
+  for (;;) {
+    for (const d of list({ runId })) if (!baselinePids.has(d.pid) && !candidates.has(d.pid)) candidates.set(d.pid, d);
+    for (const pid of [...candidates.keys()]) if (!isAlive(pid)) candidates.delete(pid);
+    const leaked = [...candidates.values()];
+    if (!leaked.length || Date.now() >= deadline) return leaked;
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
+
+/**
+ * Whether a pid is still alive (EPERM counts as alive). An exited but unreaped
+ * (zombie, state `Z`) process still answers `kill(pid, 0)`, so it is dead here.
+ */
+export function pidAlive(pid, { stateOf = processState } = {}) {
+  try { process.kill(Number(pid), 0); } catch (e) { if (e?.code !== 'EPERM') return false; }
+  return !String(stateOf(pid) ?? '').startsWith('Z');
+}
+
+/** The ps state (`S`, `R`, `Z`, …) of a pid, or null when unknown. */
+export function processState(pid) {
+  if (platform() === 'win32') return null;
+  const r = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim() || null : null;
+}
+
 const baselineFiles = new Set(listRealServiceFiles());
 const baselineDaemons = new Set(listOrphanTempDaemons().map((d) => d.pid));
 
-after(() => {
+after(async () => {
   try { rmSync(serviceDir, { recursive: true, force: true }); } catch {}
   const leakedFiles = listRealServiceFiles().filter((f) => !baselineFiles.has(f));
-  const leakedDaemons = listOrphanTempDaemons().filter((d) => !baselineDaemons.has(d.pid));
+  const leakedDaemons = await awaitLeakedDaemons(baselineDaemons);
   if (leakedFiles.length || leakedDaemons.length) {
     throw new Error(
       `Test run leaked supervisor services (issue #325):\n` +
       leakedFiles.map((f) => `  service file: ${f}`).join('\n') +
       (leakedFiles.length && leakedDaemons.length ? '\n' : '') +
-      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (C8CTL_NANO_HOME=${d.home}, gone)`).join('\n'),
+      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (temp C8CTL_NANO_HOME, still running after the grace period)`).join('\n'),
     );
   }
 });

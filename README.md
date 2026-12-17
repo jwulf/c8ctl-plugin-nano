@@ -287,7 +287,7 @@ specialisation.
 > **Dual-stack / IPv6-first engine hosts.** The engine client races IPv4 and IPv6
 > (Happy-Eyeballs, RFC 8305) at connect time, so a worker whose engine host
 > resolves to an **unreachable IPv6 address first** — common with macOS mDNS
-> (`merlin.local → fe80::… (dead) → 192.168.x.x`), a stray/misordered `AAAA`, or
+> (`engine.local → fe80::… (dead) → 192.168.x.x`), a stray/misordered `AAAA`, or
 > an IPv6-advertised host — transparently falls back to IPv4 instead of failing
 > the activation / `--auto` engine read (`fetch failed` / `write EPIPE` /
 > `UND_ERR_CONNECT_TIMEOUT`). Without this, the `--auto` autoscaler would read
@@ -338,8 +338,8 @@ reads `GET <engine>/console/api/projects` and, for each running app that
 advertises an agentic UI port (`appUi.enabled === true` and `appUi.port`), probes
 that app's direct `ws://<engine-host>:<port>/agentic`. Discovery runs **against
 the engine's own host** — a local engine keeps probing `127.0.0.1`, while a
-remote/LAN engine (e.g. `merlin.local:8080`) steers the probe back at *itself*
-(`merlin.local:<port>`), never at the worker's own loopback services. It is
+remote/LAN engine (e.g. `engine.local:8080`) steers the probe back at *itself*
+(`engine.local:<port>`), never at the worker's own loopback services. It is
 **time-bounded** (≤2s) and never meaningfully delays job polling. The discovered
 host and port are printed for debugging. (An IPv6 literal engine host is bracketed
 in the URL authority, e.g. `ws://[2001:db8::1]:3000/agentic`.)
@@ -812,9 +812,9 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 > window instead of reconnecting every few seconds — cutting the number of
 > connection establishments, and thus the chances of hitting a transient connect
 > error (`ECONNREFUSED` / connect-timeout) on a flaky link. It maps straight to
-> the SDK's `pollTimeoutMs` → the broker's `requestTimeout`: `0` selects the
-> broker's own default (~5s) and a negative value returns immediately when no job
-> is available.
+> the SDK's `pollTimeoutMs` → the broker's `requestTimeout`. Zero or a negative
+> value is replaced by the default: a non-positive window would leave pooled
+> activation requests stalled and blocking fresh requests of the same type.
 
 > **Trust boundary.** The profile `command` is run through a shell so you can
 > write a full invocation (args, pipes, multi-word commands). It is
@@ -1749,7 +1749,7 @@ an orphaned temp-home daemon).
 > The `gui/$UID` LaunchAgent that keeps the fleet alive across SSH logout is a
 > **distinct TCC identity** — and on macOS 15+ it is **not** granted **Local
 > Network** access, which an interactive SSH/Terminal session inherits for free.
-> So a service-owned fleet whose engine is on the **LAN** (`merlin.local`,
+> So a service-owned fleet whose engine is on the **LAN** (`engine.local`,
 > `192.168.x.x`, `10.x`, …) hits the **same wedge** as the logout case —
 > `activateJobs failed: fetch failed`, `reconcile skipped — fetch failed`,
 > `listening on 0 job type(s)`, agentic `disconnected` — **even while you are
@@ -1766,10 +1766,10 @@ an orphaned temp-home daemon).
 >   *“Node.js Foundation”* / *“App Background Activity”*). Then
 >   `c8ctl nano supervisor stop && c8ctl nano supervisor start`. The grant is
 >   keyed to the node binary, so it persists across restarts.
-> - **Route over Tailscale (keeps logout survival, no LAN grant needed).** Traffic
->   over the Tailscale `utun` interface is **not** classified as “local network”,
->   so the launchd service reaches it fine. Point the engine at the tailnet
->   address (e.g. `NANO_REST_URL=http://<host>.<tailnet>.ts.net:8080`, or bake it
+> - **Route over a VPN or overlay network (keeps logout survival, no LAN grant needed).**
+>   Traffic over a VPN/overlay tunnel interface is **not** classified as “local
+>   network”, so the launchd service reaches it fine. Point the engine at its
+>   overlay address (e.g. `NANO_REST_URL=http://engine.example.com:8080`, or bake it
 >   into the active profile so the service inherits it).
 > - **Run in the SSH session instead** (`supervisor uninstall`) — inherits the
 >   Terminal grant, but reverts to dying on logout unless you pin a `tmux`/SSH
@@ -1798,7 +1798,7 @@ To run a recovery command when it happens, use `--on-engine-unreachable <cmd>` o
 profile. It runs once for each change to unreachable, at most every 5 minutes:
 
 ```sh
-c8ctl nano work coder --on-engine-unreachable 'launchctl kickstart -k gui/$UID/io.jwulf.agents-vm-tunnel'
+c8ctl nano work coder --on-engine-unreachable 'launchctl kickstart -k gui/$UID/io.example.engine-tunnel'
 ```
 
 Thresholds: `NANO_ENGINE_UNREACHABLE_FAILURES`, `NANO_ENGINE_UNREACHABLE_MS`,

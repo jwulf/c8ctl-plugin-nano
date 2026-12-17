@@ -306,83 +306,17 @@ test('resolveBrokerRestConfig: env base URL + optional bearer token', () => {
   }
 });
 
-test('resolveBrokerRestConfig: agentic token only forwarded when same-origin as REST URL', () => {
-  const keys = ['NANO_REST_URL', 'NANO_BASE_URL', 'NANO_REST_TOKEN', 'NANO_AGENTIC_URL', 'NANO_AGENTIC_SECRET', 'NANO_AGENTIC_TOKEN'];
-  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  try {
-    for (const k of keys) delete process.env[k];
-    // Different-origin REST host with only an agentic token set: no leak.
-    process.env.NANO_REST_URL = 'http://broker:9999';
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_AGENTIC_TOKEN = 'identity-tok';
-    let cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.baseUrl, 'http://broker:9999');
-    assert.equal(cfg.token, '', 'agentic token must not leak to a different-origin REST host');
-    // Same-origin single-token deployment: agentic token IS forwarded.
-    process.env.NANO_AGENTIC_URL = 'http://broker:9999';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'identity-tok');
-    // An explicit REST token always wins regardless of origin.
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_REST_TOKEN = 'rest-tok';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'rest-tok');
-  } finally {
-    for (const k of keys) {
-      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
-    }
-  }
-});
-
-test('resolveBrokerRestConfig: config-file vs env token precedence and same-origin gate (issue #499)', () => {
-  const env = (o) => ({ ...o });
-  const cfg = { agenticToken: 'cfg-tok', agenticSecret: 'cfg-secret', agenticUrl: 'http://hub:8080', nanoUrl: 'http://cfg-nano:1' };
+test('resolveBrokerRestConfig: the agentic secret is never an engine REST token, even same-origin (issue #466)', () => {
+  const cfg = { agenticToken: 'cfg-tok', agenticSecret: 'cfg-sec', agenticUrl: 'http://hub:8080', nanoUrl: 'http://cfg-nano:1' };
   // Config-file base URL is used when no env URL is set.
-  assert.equal(resolveBrokerRestConfig(env({}), { config: { nanoUrl: 'http://cfg-nano:1' } }).baseUrl, 'http://cfg-nano:1');
-  // A config-file agentic secret is gated by same-origin too: different origin -> no token.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://broker:9999' }), { config: cfg }).token, '');
-  // Same origin (config agenticUrl == REST URL) -> config secret forwarded, outranking config token.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080' }), { config: cfg }).token, 'cfg-secret');
-  // Env NANO_AGENTIC_SECRET outranks the config-file secret.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_SECRET: 'env-secret' }), { config: cfg }).token, 'env-secret');
-  // Config-file secret outranks the legacy env NANO_AGENTIC_TOKEN; legacy env token outranks config token.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_TOKEN: 'env-legacy' }), { config: cfg }).token, 'cfg-secret');
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_TOKEN: 'env-legacy' }), { config: { agenticToken: 'cfg-tok', agenticUrl: 'http://hub:8080' } }).token, 'env-legacy');
-  // Env NANO_AGENTIC_URL overrides the config agenticUrl for the gate.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_URL: 'http://other:1' }), { config: cfg }).token, '');
-  // An explicit env REST token always wins.
-  assert.equal(resolveBrokerRestConfig(env({ NANO_REST_URL: 'http://broker:9999', NANO_REST_TOKEN: 'rest-tok' }), { config: cfg }).token, 'rest-tok');
-});
-
-test('resolveBrokerRestConfig: NANO_AGENTIC_SECRET honours same-origin gate and outranks legacy token', () => {
-  const keys = ['NANO_REST_URL', 'NANO_BASE_URL', 'NANO_REST_TOKEN', 'NANO_AGENTIC_URL', 'NANO_AGENTIC_SECRET', 'NANO_AGENTIC_TOKEN'];
-  const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
-  try {
-    for (const k of keys) delete process.env[k];
-    // (1) Different-origin REST host with only the identity secret set: no leak.
-    process.env.NANO_REST_URL = 'http://broker:9999';
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_AGENTIC_SECRET = 'ident-secret';
-    let cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, '', 'agentic secret must not leak to a different-origin REST host');
-    // (2) Same-origin single-token deployment: the identity secret IS forwarded.
-    process.env.NANO_AGENTIC_URL = 'http://broker:9999';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'ident-secret', 'agentic secret forwarded same-origin');
-    // (3) Secret outranks the legacy NANO_AGENTIC_TOKEN alias when both are set.
-    process.env.NANO_AGENTIC_TOKEN = 'legacy-tok';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'ident-secret', 'NANO_AGENTIC_SECRET wins over the legacy NANO_AGENTIC_TOKEN alias');
-    // An explicit REST token still wins over everything, regardless of origin.
-    process.env.NANO_AGENTIC_URL = 'http://hub:8080';
-    process.env.NANO_REST_TOKEN = 'rest-tok';
-    cfg = resolveBrokerRestConfig(process.env);
-    assert.equal(cfg.token, 'rest-tok');
-  } finally {
-    for (const k of keys) {
-      if (prev[k] === undefined) delete process.env[k]; else process.env[k] = prev[k];
-    }
-  }
+  assert.equal(resolveBrokerRestConfig({}, { config: { nanoUrl: 'http://cfg-nano:1' } }).baseUrl, 'http://cfg-nano:1');
+  // Same origin as agenticUrl: still no token (the profile auth applies instead).
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://hub:8080' }, { config: cfg }).token, '');
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://hub:8080', NANO_AGENTIC_URL: 'http://hub:8080', NANO_AGENTIC_SECRET: 'env-sec', NANO_AGENTIC_TOKEN: 'env-tok' }, { config: cfg }).token, '');
+  assert.equal(resolveBrokerRestConfig({}, { config: cfg, baseUrl: 'http://hub:8080' }).token, '');
+  // An explicit NANO_REST_TOKEN still wins.
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://hub:8080', NANO_REST_TOKEN: 'rest-tok' }, { config: cfg }).token, 'rest-tok');
+  assert.equal(resolveBrokerRestConfig({ NANO_REST_URL: 'http://broker:9999', NANO_REST_TOKEN: 'rest-tok' }, { config: cfg }).token, 'rest-tok');
 });
 
 test('fetchLinkedResourceContent: GETs /content/binary and decodes UTF-8 (with bearer when set)', async () => {
@@ -480,25 +414,25 @@ test('fetchLinkedResourceContent: an empty authHeaders map means unauthenticated
 });
 
 test('normalizeRestBase: strips trailing slashes and an optional /v2 so resourceContentUrl re-adds it once', () => {
-  assert.equal(normalizeRestBase('http://merlin.local:8080/v2'), 'http://merlin.local:8080');
-  assert.equal(normalizeRestBase('http://merlin.local:8080/v2/'), 'http://merlin.local:8080');
-  assert.equal(normalizeRestBase('http://merlin.local:8080/'), 'http://merlin.local:8080');
-  assert.equal(normalizeRestBase('http://merlin.local:8080'), 'http://merlin.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080/v2'), 'http://engine.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080/v2/'), 'http://engine.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080/'), 'http://engine.local:8080');
+  assert.equal(normalizeRestBase('http://engine.local:8080'), 'http://engine.local:8080');
   // Round-trip: the normalized base yields exactly one /v2 in the content URL.
   assert.equal(
-    resourceContentUrl(normalizeRestBase('http://merlin.local:8080/v2'), '42'),
-    'http://merlin.local:8080/v2/resources/42/content/binary',
+    resourceContentUrl(normalizeRestBase('http://engine.local:8080/v2'), '42'),
+    'http://engine.local:8080/v2/resources/42/content/binary',
   );
 });
 
 test('resolveLinkedPromptSource: derives base + auth from the activating client', async () => {
   await withCleanAutoHome(async () => {
       const camunda = {
-        getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }),
+        getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }),
         getAuthHeaders: async () => ({ Authorization: 'Bearer CLIENT_TOKEN' }),
       };
       const src = await resolveLinkedPromptSource(camunda, {});
-      assert.equal(src.baseUrl, 'http://merlin.local:8080');
+      assert.equal(src.baseUrl, 'http://engine.local:8080');
       assert.deepEqual(src.authHeaders, { Authorization: 'Bearer CLIENT_TOKEN' });
   });
 });
@@ -597,9 +531,9 @@ function withCleanAutoHome(fn) {
 // from the activating client's profile REST address, NOT http://localhost:8080.
 test('resolveAutoRestConfig: derives the base from the active c8ctl profile (not localhost)', () => {
   withCleanAutoHome(() => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
-    assert.equal(cfg.baseUrl, 'http://merlin.local:8080');
+    assert.equal(cfg.baseUrl, 'http://engine.local:8080');
     assert.notEqual(cfg.baseUrl, 'http://localhost:8080');
   });
 });
@@ -610,7 +544,7 @@ test('resolveAutoRestConfig: derives the base from the active c8ctl profile (not
 // that reconstructed address must equal the client's own restAddress.
 test('resolveAutoRestConfig: reader base matches the job-activation client base (no divergence)', () => {
   withCleanAutoHome(() => {
-    const restAddress = 'http://merlin.local:8080/v2';
+    const restAddress = 'http://engine.local:8080/v2';
     const camunda = { getConfig: () => ({ restAddress }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
     // Mirror defaultC8RestReader's `${base}/v2` construction.
@@ -625,7 +559,7 @@ test('resolveAutoRestConfig: reader base matches the job-activation client base 
 test('resolveAutoRestConfig: explicit NANO_REST_URL overrides the profile', () => {
   withCleanAutoHome(() => {
     process.env.NANO_REST_URL = 'http://override:9000';
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
     assert.equal(cfg.baseUrl, 'http://override:9000');
   });
@@ -634,7 +568,7 @@ test('resolveAutoRestConfig: explicit NANO_REST_URL overrides the profile', () =
 test('resolveAutoRestConfig: cfg.nanoUrl override (the documented band-aid) wins over the profile', () => {
   withCleanAutoHome((home) => {
     writeFileSync(join(home, 'config.json'), JSON.stringify({ nanoUrl: 'http://from-config:8080' }));
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     const cfg = resolveAutoRestConfig(camunda, process.env);
     assert.equal(cfg.baseUrl, 'http://from-config:8080');
   });
@@ -661,14 +595,14 @@ test('resolveAutoRestConfig: degrades to the localhost default when the client e
 // ---------------------------------------------------------------------------
 test('resolveWorkerEngineBase: profile-only (no NANO_*/nanoUrl) resolves to the profile restAddress', () => {
   withCleanAutoHome(() => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
-    assert.equal(resolveWorkerEngineBase(camunda, process.env), 'http://merlin.local:8080');
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
+    assert.equal(resolveWorkerEngineBase(camunda, process.env), 'http://engine.local:8080');
   });
 });
 
 test('resolveWorkerEngineBase: explicit NANO_REST_URL / NANO_BASE_URL / cfg.nanoUrl win over the profile', () => {
   withCleanAutoHome((home) => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     assert.equal(
       resolveWorkerEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }),
       'http://rest-override:9000',
@@ -699,12 +633,12 @@ test('resolveWorkerEngineBase: no override + no usable profile → localhost def
 // the profile engine (jwulf/c8ctl-plugin-nano#108 review advisory).
 test('resolveWorkerPollEngineBase: prefers the profile restAddress even when a NANO_* override is set', () => {
   withCleanAutoHome((home) => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     // Override wins for the canonical (reads) resolver, but the poll engine is the profile.
     assert.equal(resolveWorkerEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }), 'http://rest-override:9000');
-    assert.equal(resolveWorkerPollEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }), 'http://merlin.local:8080');
+    assert.equal(resolveWorkerPollEngineBase(camunda, { NANO_REST_URL: 'http://rest-override:9000' }), 'http://engine.local:8080');
     writeFileSync(join(home, 'config.json'), JSON.stringify({ nanoUrl: 'http://from-config:8080' }));
-    assert.equal(resolveWorkerPollEngineBase(camunda, {}), 'http://merlin.local:8080');
+    assert.equal(resolveWorkerPollEngineBase(camunda, {}), 'http://engine.local:8080');
   });
 });
 
@@ -727,19 +661,19 @@ test('resolveWorkerPollEngineBase: falls back to the canonical resolver when no 
 // escape hatch (e.g. a same-broker caching proxy).
 test('resolveLinkedPromptBase: prefers the polling engine over NANO_BASE_URL / cfg.nanoUrl overrides', () => {
   withCleanAutoHome((home) => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     // NANO_BASE_URL steers auxiliary reads, but the broker-local prompt base stays the polling engine.
     assert.equal(resolveWorkerEngineBase(camunda, { NANO_BASE_URL: 'http://base-override:9100' }), 'http://base-override:9100');
-    assert.equal(resolveLinkedPromptBase(camunda, { NANO_BASE_URL: 'http://base-override:9100' }), 'http://merlin.local:8080');
+    assert.equal(resolveLinkedPromptBase(camunda, { NANO_BASE_URL: 'http://base-override:9100' }), 'http://engine.local:8080');
     // cfg.nanoUrl likewise must not divert the broker-local prompt fetch.
     writeFileSync(join(home, 'config.json'), JSON.stringify({ nanoUrl: 'http://from-config:8080' }));
-    assert.equal(resolveLinkedPromptBase(camunda, {}), 'http://merlin.local:8080');
+    assert.equal(resolveLinkedPromptBase(camunda, {}), 'http://engine.local:8080');
   });
 });
 
 test('resolveLinkedPromptBase: NANO_REST_URL remains an explicit escape hatch; no profile → polling-base fallback chain', () => {
   withCleanAutoHome(() => {
-    const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+    const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
     // NANO_REST_URL wins even over the profile (same-broker proxy escape hatch).
     assert.equal(resolveLinkedPromptBase(camunda, { NANO_REST_URL: 'http://proxy:9000' }), 'http://proxy:9000');
     // No usable profile base → poll-engine fallback (canonical resolver): NANO_BASE_URL/localhost.
@@ -5818,10 +5752,9 @@ test('resolveLivenessOverrides: envelope overrides worker defaults; absent → u
 // derivePollTimeoutMs resolves the broker long-poll window passed to the SDK as
 // pollTimeoutMs. Parsing is parseInt-style: only input with no leading integer
 // (absent/blank/non-numeric such as 'abc') falls back to the 30s default, while
-// a leading integer with trailing junk (e.g. '30000ms') is honoured; 0 (broker
-// default) and negative (immediate return) also pass through — the whole point
-// of a dedicated helper rather than reusing intFlag's ">0" guard.
-test('derivePollTimeoutMs: defaults to 30s but honours 0 and negative', () => {
+// a leading integer with trailing junk (e.g. '30000ms') is honoured; zero or
+// negative maps to the default (a non-positive window stalls pooled requests).
+test('derivePollTimeoutMs: defaults to 30s and maps 0 / negative to the default', () => {
   // Absent / blank / non-numeric → default.
   assert.equal(derivePollTimeoutMs(undefined), 30_000);
   assert.equal(derivePollTimeoutMs(null), 30_000);
@@ -5833,10 +5766,12 @@ test('derivePollTimeoutMs: defaults to 30s but honours 0 and negative', () => {
   // Explicit positive window (string, as flags arrive from the CLI).
   assert.equal(derivePollTimeoutMs('60000'), 60_000);
   assert.equal(derivePollTimeoutMs(45_000), 45_000);
-  // 0 = broker default, negative = immediate — must pass through, NOT be floored.
-  assert.equal(derivePollTimeoutMs('0'), 0);
-  assert.equal(derivePollTimeoutMs('-1'), -1);
-  assert.equal(derivePollTimeoutMs('-5000'), -5_000);
+  // Zero or negative would stall pooled requests and block fresh ones of the
+  // same type, so they are never passed through: they map to the default.
+  assert.equal(derivePollTimeoutMs('0'), 30_000);
+  assert.equal(derivePollTimeoutMs(0), 30_000);
+  assert.equal(derivePollTimeoutMs('-1'), 30_000);
+  assert.equal(derivePollTimeoutMs('-5000', 5_000), 5_000);
   // Leading numeric with trailing junk parses like parseInt (best-effort).
   assert.equal(derivePollTimeoutMs('30000ms'), 30_000);
 });

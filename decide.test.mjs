@@ -4,7 +4,7 @@
 import './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, chmodSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, chmodSync, readFileSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -97,6 +97,7 @@ function withStub(fn) {
 input=$(cat)
 printf '%s' "$input" > "${dir}/stdin.json"
 printf '%s\\n' "$*" > "${dir}/argv.txt"
+pwd -P > "${dir}/cwd.txt"
 case "\${STUB_EXIT:-0}" in
   0) echo '{"answers":{"team":{"type":"choice","choice":"billing","confidence":0.9}},"attempts":1,"model":"stub/m"}' ;;
   1) echo '{"error":"provider down"}'; echo 'nano-coder: --decide: provider down' >&2; exit 1 ;;
@@ -118,6 +119,15 @@ test('runDecideJob completes with the answers under the decision variable', () =
   assert.equal(readFileSync(join(dir, 'argv.txt'), 'utf8').trim(), '--model github-copilot/gpt-6-luna-decisions --decide -');
   const sent = JSON.parse(readFileSync(join(dir, 'stdin.json'), 'utf8'));
   assert.deepEqual(sent.state, { ticket: 'charged twice' });
+}));
+
+test('runDecideJob runs the harness in opts.cwd (#560 sweep corroboration)', () => withStub(async ({ dir, stub }) => {
+  const cwd = mkdtempSync(join(tmpdir(), 'decide-cwd-'));
+  try {
+    const s = await runDecideJob(profile(stub), job(), { envelope, cwd, idleTimeoutMs: 10_000 });
+    assert.equal(s.kind, 'complete');
+    assert.equal(readFileSync(join(dir, 'cwd.txt'), 'utf8').trim(), realpathSync(cwd));
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
 }));
 
 test('runDecideJob: exit 1 is retryable, exit 2 and bad input are not', () => withStub(async ({ stub }) => {

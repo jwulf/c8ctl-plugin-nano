@@ -25,12 +25,152 @@ export function joinCapped(chunks) {
   return buf.toString('utf8');
 }
 
-export function killTree(child) {
-  const pid = child.pid;
-  if (process.platform !== 'win32' && typeof pid === 'number') {
-    try { process.kill(-pid, 'SIGKILL'); return; } catch { /* fall through */ }
+// Issue #560: graceful cancel. The harness gets SIGTERM first (so it can run its
+// own cleanup, e.g. nano-coder's procreap), then SIGKILL after a bounded grace
+// period to whatever is left of its process group. A harness that exits on
+// SIGTERM is never sent SIGKILL (the group signal finds no leader; ESRCH).
+export const DEFAULT_KILL_GRACE_MS = 10_000;
+export const MAX_KILL_GRACE_MS = 300_000;
+
+export function resolveKillGraceMs(env = process.env) {
+  const raw = env?.NANO_KILL_GRACE_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_KILL_GRACE_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_KILL_GRACE_MS;
+  return Math.min(Math.floor(n), MAX_KILL_GRACE_MS);
+}
+
+// On an abort (worker force-stop / lease loss) the harness grace is capped so
+// harness termination fits inside the force-stop window: the supervisor SIGKILLs
+// the worker after WORKER_FORCE_STOP_BACKSTOP_MS, and a worker killed before its
+// harness's SIGKILL timer fires would leave the harness alive.
+export const ABORT_KILL_GRACE_MAX_MS = 5_000;
+
+/** killTree with the abort-aware grace: capped if aborted now, shortened if aborted later. */
+export function killTreeFor(child, abortSignal, opts = {}) {
+  return killTree(child, { graceMs: killGraceFor(abortSignal), abortSignal, ...opts });
+}
+
+/** The kill grace for a harness, capped while `abortSignal` has fired. */
+export function killGraceFor(abortSignal, env = process.env) {
+  const grace = resolveKillGraceMs(env);
+  return abortSignal?.aborted ? Math.min(grace, ABORT_KILL_GRACE_MAX_MS) : grace;
+}
+
+export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = null, kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000, pollMs = 100, groupHasLive = (g) => groupHasLiveMember(g, { platform }) } = {}) {
+  // Returns a promise that settles once the harness's whole process GROUP is
+  // gone (a `shell: true` runner's shell can exit on SIGTERM while the harness
+  // it started keeps running), or — as a backstop — `settleMs` after the final
+  // SIGKILL, so the wait is bounded by graceMs + settleMs. Never rejects.
+  // The group is polled; once it is empty the escalation timer is retired, so a
+  // later SIGKILL can never hit an unrelated group that reused the id.
+  const pid = child?.pid;
+  const exited = () => child?.exitCode != null || child?.signalCode != null;
+  let resolveDone;
+  const done = new Promise((r) => { resolveDone = r; });
+  let backstop = null;
+  let timer = null;
+  let poller = null;
+  let settled = false;
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    if (backstop) clearTimeout(backstop);
+    if (timer) clearTimeout(timer);
+    if (poller) clearInterval(poller);
+    resolveDone();
+  };
+  const armBackstop = () => {
+    if (backstop || settled) return;
+    backstop = setTimeout(settle, Math.max(0, settleMs));
+    backstop.unref?.();
+  };
+  if (!child) { settle(); return done; }
+  if (platform === 'win32' || typeof pid !== 'number') {
+    // Windows has no process groups or SIGTERM delivery: kill the child directly.
+    if (exited()) { settle(); return done; }
+    if (typeof child.once === 'function') child.once('exit', settle);
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    armBackstop();
+    return done;
   }
-  try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  const groupGone = () => {
+    try { kill(-pid, 0); } catch (err) { return err?.code !== 'EPERM'; }
+    // kill(-pgid, 0) also succeeds for a ZOMBIE-only group (unreaped members,
+    // e.g. under a non-reaping PID 1): nothing is left to kill, so it is gone.
+    let live = null;
+    try { live = groupHasLive(pid); } catch { live = null; }
+    return live === false;
+  };
+  let group = true;
+  try { kill(-pid, 'SIGTERM'); } catch {
+    group = false;
+    try { if (!exited()) child.kill('SIGTERM'); } catch { /* already gone */ }
+  }
+  if (group) {
+    poller = setInterval(() => { if (groupGone()) settle(); }, Math.max(1, pollMs));
+    // Deliberately REFERENCED: once pipe cleanup drops the last handles, this
+    // poller is what keeps Node alive until the group is reaped (the timers
+    // below are unref'd); settle() clears it, and the backstop bounds it.
+  } else if (exited()) {
+    settle();
+    return done;
+  } else if (typeof child.once === 'function') {
+    child.once('exit', settle);
+  }
+  const final = () => {
+    if (settled) return;
+    armBackstop();
+    if (group) {
+      if (groupGone()) { settle(); return; }
+      try { kill(-pid, 'SIGKILL'); return; } catch { /* group empty */ }
+    }
+    try { if (!exited()) child.kill('SIGKILL'); } catch { /* already gone */ }
+  };
+  if (!(graceMs > 0)) { final(); return done; }
+  const startedAt = Date.now();
+  timer = setTimeout(final, graceMs);
+  timer.unref?.();
+  // An abort (force-stop) that lands DURING the grace shortens what is left of
+  // it to ABORT_KILL_GRACE_MAX_MS, so a long configured grace cannot outlive the
+  // worker's force-stop window.
+  if (abortSignal && !abortSignal.aborted && typeof abortSignal.addEventListener === 'function') {
+    const onAbort = () => {
+      if (settled || !timer) return;
+      const left = graceMs - (Date.now() - startedAt);
+      if (left <= ABORT_KILL_GRACE_MAX_MS) return;
+      clearTimeout(timer);
+      timer = setTimeout(final, ABORT_KILL_GRACE_MAX_MS);
+      timer.unref?.();
+    };
+    abortSignal.addEventListener('abort', onAbort, { once: true });
+    done.then(() => { try { abortSignal.removeEventListener('abort', onAbort); } catch { /* best effort */ } });
+  }
+  return done;
+}
+
+/**
+ * Whether process group `pgid` has a member that is not a zombie: true/false
+ * on Linux (from /proc), null (unknown) elsewhere or when /proc is unreadable.
+ */
+export function groupHasLiveMember(pgid, { platform = process.platform, procRoot = '/proc' } = {}) {
+  if (platform !== 'linux') return null;
+  let entries;
+  try { entries = readdirSync(procRoot); } catch { return null; }
+  let sawMember = false;
+  for (const name of entries) {
+    if (!/^\d+$/.test(name)) continue;
+    let stat;
+    try { stat = readFileSync(`${procRoot}/${name}/stat`, 'utf8'); } catch { continue; }
+    const close = stat.lastIndexOf(')');
+    if (close < 0) continue;
+    const f = stat.slice(close + 2).split(' ');
+    if (Number(f[2]) !== pgid) continue;
+    sawMember = true;
+    if (f[0] !== 'Z' && f[0] !== 'X') return true;
+  }
+  // No member listed at all: leave it to kill(-pgid, 0) (e.g. a hidden pid namespace).
+  return sawMember ? false : null;
 }
 
 export function parsePsTime(token) {

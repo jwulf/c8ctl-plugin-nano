@@ -91,6 +91,10 @@ export function buildResultEnvelope(result, { sandbox, image, git, result: agent
   // shutdown (didn't exit on its own within the post-turn grace) — surfaced so
   // consistently-hanging agents are visible rather than hidden behind a success.
   if (result.forcedReap) env.forcedReap = true;
+  // #560: processes the end-of-job sweep had to kill (leaked past the harness).
+  if (result.processSweep && Array.isArray(result.processSweep.killed) && result.processSweep.killed.length) {
+    env.leakedProcesses = { count: result.processSweep.killed.length, forced: result.processSweep.forced || 0, processes: result.processSweep.killed.slice(0, 50) };
+  }
   // The agent's explicit ACP end-of-task report (`_meta.outcome`), host-recorded
   // alongside whatever result vars it returned.
   if (result.acpOutcome) env.outcome = result.acpOutcome;

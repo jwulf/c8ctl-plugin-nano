@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 // Run one activated job through the profile's harness (`runAgentJob`, `runDecideJob`). Moved from c8ctl-plugin.js.
 
 import { spawnSync } from 'node:child_process';
@@ -77,7 +78,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   const started = Date.now();
   // #565: decide harnesses are host runs too — same scope/watchdog, env and verdict.
   if (memoryLimiter) memoryLimiter.env(decideEnv);
-  const memRunId = `decide-${job.jobKey}`;
+  const memRunId = `decide-${job.jobKey}-${randomUUID()}`; // per activation: overlapping redeliveries must not share registry/OOM files
   let memHandle = null;
   const decideLine = buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model));
   let run;
@@ -121,6 +122,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 export function runAgentJob(profile, job, opts = {}) {
+  const memFallbackId = `job-${job.jobKey}-${randomUUID()}`;
   const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
@@ -226,12 +228,12 @@ export function runAgentJob(profile, job, opts = {}) {
     if (memoryLimiter) memoryLimiter.env(harnessEnv);
     let memHandle = null;
     const onSpawn = memoryLimiter
-      ? (pid) => { memHandle = memoryLimiter.track(runId || job.jobKey, pid); onSpawnOpt?.(pid); }
+      ? (pid) => { memHandle = memoryLimiter.track(runId || memFallbackId, pid); onSpawnOpt?.(pid); }
       : onSpawnOpt;
     const limited = (p) => (memoryLimiter
       ? p.then((r) => { const out = applyMemoryVerdict(r, memHandle); memHandle?.release(); return out; }, (e) => { memHandle?.release(); throw e; })
       : p);
-    const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, runId || job.jobKey) : line);
+    const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, runId || memFallbackId) : line);
 
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe

@@ -332,6 +332,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`token`, `password`, `Authorization`, `user:pass@`, `*_KEY`; only literal values with >= 2
   character classes, never `${…}` refs or code). Output is `[redacted:<kind>]`. Tests:
   `secret-mask.test.mjs` (per sink + false positives).
+- **Pre-push secret scan (issue #439, `work/push-secret-scan.mjs`).** `pushWithAuthRecovery` (so both
+  the brokered agent push and finalizeGit's safety-net push) runs `prePushCheck` before any credentialed
+  git: `scanPushForSecrets` scans every commit reachable from HEAD/local branches and not from a
+  remote-tracking ref (`git log -p`, commit messages + ADDED lines only, credential-free,
+  `GIT_NO_LAZY_FETCH`) for the job's secret values (the job masker's known values + the repo token) and
+  `SECRET_CONTENT_PATTERNS`, and refuses the push naming the commit and match kind (never the value).
+  An incomplete scan fails closed. `NANO_PUSH_SECRET_SCAN=off` disables it. Tests: `push-secret-scan.test.mjs`.
 - **Partial clones + `git fetch` broker (issue #505, `lib/partial-clone.mjs`).** A blob-filtered
   (`repository.filter`) workspace is hydrated on the host before the harness starts: `origin/<base>`
   is fetched when the single-branch clone lacks it, and every missing blob of HEAD, `origin/<base>`

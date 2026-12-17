@@ -722,20 +722,26 @@ test('#565 review: retained descendants are swept before the blocking finalizeGi
   assert.ok(early > 0 && fin > 0 && early < fin, 'a process sweep must run before finalizeGit');
 });
 
-test('treeRssBytes accounts a dead root\'s orphaned process group even before any sample (#565 review)', () => {
+test('treeRssBytes accounts a dead root\'s orphaned process group only when a verified member corroborates it (#565 review)', () => {
   // The harness (pid 50) exited before the first tick; its detached child kept the group.
   const table = [
     { pid: 60, ppid: 1, pgid: 50, rssBytes: 7, start: 1000 },
     { pid: 61, ppid: 60, pgid: 61, rssBytes: 3, start: 1001 },
   ];
-  assert.deepEqual(orphanGroupMembers(50, 999, table).map((p) => p.pid), [60]);
-  assert.equal(treeRssBytes(50, table, null, { rootAlive: false, rootStart: 999 }).bytes, 10);
+  const m = new Map([[60, 1000]]);
+  assert.deepEqual(orphanGroupMembers(50, 999, table, m).map((p) => p.pid), [60]);
+  assert.equal(treeRssBytes(50, table, m, { rootAlive: false, rootStart: 999 }).bytes, 10);
+  // Uncorroborated (no verified member in the group): a reused pgid is never adopted.
+  assert.deepEqual(orphanGroupMembers(50, 999, table), []);
+  assert.deepEqual(orphanGroupMembers(50, 999, table, new Map([[60, 1500]])), []);
+  assert.deepEqual(orphanGroupMembers(50, 999, table, new Map([[61, 1001]])), []);
+  assert.equal(treeRssBytes(50, table, null, { rootAlive: false, rootStart: 999 }).bytes, 0);
   // A live process holding the root's pid means reuse: nothing is claimed.
-  assert.deepEqual(orphanGroupMembers(50, 999, [...table, { pid: 50, ppid: 1, pgid: 50, rssBytes: 1, start: 2000 }]), []);
+  assert.deepEqual(orphanGroupMembers(50, 999, [...table, { pid: 50, ppid: 1, pgid: 50, rssBytes: 1, start: 2000 }], m), []);
   // A member older than the root cannot be its child.
-  assert.deepEqual(orphanGroupMembers(50, 5000, table), []);
+  assert.deepEqual(orphanGroupMembers(50, 5000, table, m), []);
   // Without a known root identity nothing is claimed.
-  assert.deepEqual(orphanGroupMembers(50, null, table), []);
+  assert.deepEqual(orphanGroupMembers(50, null, table, m), []);
 });
 
 test('a cgroup-mode monitor still samples and limits PID-based runs of a mixed fleet (#565 review)', async () => {

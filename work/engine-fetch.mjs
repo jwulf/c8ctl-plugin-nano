@@ -1,6 +1,7 @@
 // Engine auth resolution, transient fetch retry, auth-failure detection and engine base URLs. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { join } from 'node:path';
+import { lookup as dnsLookup } from 'node:dns/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createDiskXmlCache, withDiskXmlCache, xmlCacheDirFor } from '../xml-cache.mjs';
 import { DEFAULT_NANO_URL, getStateHome } from '../lib/paths.mjs';
@@ -17,7 +18,10 @@ import { readConfig } from '../lib/config.mjs';
 export function sameOrigin(a, b) {
   if (!a || !b) return false;
   try {
-    return new URL(a).origin === new URL(b).origin;
+    // Compare with any FQDN trailing dot removed (`h.example.` and `h.example`
+    // name the same host, issue #408) so a dotted profile keeps its credentials
+    // while a genuinely different host still mismatches.
+    return new URL(stripTrailingDotHost(a)).origin === new URL(stripTrailingDotHost(b)).origin;
   } catch {
     return false;
   }
@@ -311,11 +315,62 @@ export function withXmlCacheRoot(reader, xmlCacheRoot, engineUrl) {
   return withDiskXmlCache(reader, createDiskXmlCache(xmlCacheDirFor(xmlCacheRoot, engineUrl)));
 }
 
+// Strip a trailing dot from the host of a URL (an absolute FQDN such as
+// `engine.example.com.`). On a non-VPN resolver the dotted name can resolve to a
+// foreign (captive-portal) gateway and fail TLS altname checks (issue #408).
+// Non-URL strings are returned unchanged.
+export function stripTrailingDotHost(url) {
+  const s = String(url ?? '');
+  return s.replace(/^([a-z][a-z0-9+.-]*:\/\/(?:[^@/?#]*@)?)([^/?#:\[\]]+?)\.+(?=[:/?#]|$)/i, '$1$2');
+}
+
+const TLS_ERROR_CODE = /^(ERR_TLS_|ERR_SSL_|CERT_|UNABLE_TO_|SELF_SIGNED|DEPTH_ZERO|UNABLE_TO_VERIFY)/;
+
+// True when a fetch error (or any cause) is a TLS / certificate failure.
+export function isTlsFetchError(err) {
+  for (let cur = err, i = 0; cur && i < 6; i++, cur = cur.cause) {
+    if (cur.code && TLS_ERROR_CODE.test(String(cur.code))) return true;
+    if (/altnames|certificate/i.test(String(cur.message || cur.reason || ''))) return true;
+  }
+  return false;
+}
+
+// On a TLS/cert error, describe the failure naming the host and the address it
+// resolved to, so an operator can spot a DNS hijack (issue #408). Returns null
+// when the error is not TLS-related. `lookup` is injectable for tests.
+// `signal` bounds the diagnostic lookup: when it aborts (the caller's fetch
+// budget expired) the lookup is abandoned and reported as timed out.
+export async function describeTlsFetchFailure(err, url, { lookup = dnsLookup, signal } = {}) {
+  if (!isTlsFetchError(err)) return null;
+  let host = '';
+  try { host = new URL(String(url)).hostname; } catch { return null; }
+  let resolved;
+  try {
+    if (signal && signal.aborted) throw Object.assign(new Error('aborted'), { code: 'ETIMEOUT' });
+    let onAbort;
+    const aborted = signal ? new Promise((_, rej) => {
+      onAbort = () => rej(Object.assign(new Error('aborted'), { code: 'ETIMEOUT' }));
+      signal.addEventListener('abort', onAbort, { once: true });
+    }) : null;
+    let r;
+    try {
+      r = await (aborted ? Promise.race([lookup(host, { all: true }), aborted]) : lookup(host, { all: true }));
+    } finally {
+      if (onAbort) signal.removeEventListener('abort', onAbort);
+    }
+    const addrs = (Array.isArray(r) ? r : [r]).map((a) => (a && a.address) || a).filter(Boolean);
+    resolved = addrs.length ? addrs.join(', ') : 'no address';
+  } catch (e) {
+    resolved = `lookup failed: ${e && e.code ? e.code : (e && e.message) || e}`;
+  }
+  return `TLS error for host ${host} (resolved to ${resolved}): ${describeFetchError(err)} — check DNS: the host may resolve to a foreign gateway`;
+}
+
 // Build the content endpoint. Per issue #63 / nano-bpm #759 the non-binary
 // `/content` variant is deprecated for non-RPA types (Markdown → 406), so the
 // worker always fetches `/content/binary`.
 export function resourceContentUrl(baseUrl, resourceKey) {
-  const base = String(baseUrl || '').replace(/\/+$/, '');
+  const base = stripTrailingDotHost(String(baseUrl || '').replace(/\/+$/, ''));
   return `${base}/v2/resources/${encodeURIComponent(String(resourceKey))}/content/binary`;
 }
 
@@ -324,7 +379,7 @@ export function resourceContentUrl(baseUrl, resourceKey) {
 // prefix (CAMUNDA_REST_ADDRESS accepts either); resourceContentUrl re-adds it,
 // so strip a trailing `/v2` (and any trailing slashes) to avoid a double `/v2`.
 export function normalizeRestBase(addr) {
-  return String(addr || '').replace(/\/+$/, '').replace(/\/v2$/i, '');
+  return stripTrailingDotHost(String(addr || '')).replace(/\/+$/, '').replace(/\/v2$/i, '');
 }
 
 // The ONE place that answers "what engine base does this worker use?" — the

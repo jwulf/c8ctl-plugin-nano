@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
-  MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, intentionalTermination, parsePsTable, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
+  MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, intentionalTermination, parsePsTable, parseEtime, sameStart, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
   claimPoolKillSlot,
 } from './lib/memory-limits.mjs';
 
@@ -126,10 +126,32 @@ test('watchdog kills a runaway run tree and reports a clear failure', async () =
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('parsePsTable keeps the lstart identity token', () => {
-  const t = parsePsTable(' 10  1 10 2048 Thu Dec 17 10:00:00 2026\n 11 10 10 1024\n');
-  assert.equal(t[0].start, 'Thu Dec 17 10:00:00 2026');
+test('parsePsTable derives a numeric, timezone-free start token from etime', () => {
+  const now = Date.UTC(2026, 11, 17, 12, 0, 0);
+  const t = parsePsTable(' 10  1 10 2048 01:02:03\n 11 10 10 1024\n 12 1 12 4 2-00:00:05\n', now);
+  assert.equal(t[0].start, now / 1000 - 3723);
   assert.equal(t[1].start, null);
+  assert.equal(t[2].start, now / 1000 - 172805);
+  assert.equal(parseEtime('05:07'), 307);
+  assert.equal(parseEtime('Thu Dec 17 10:00:00 2026'), null);
+});
+
+test('start tokens survive a non-UTC TZ: a live worker registration is never swept', () => {
+  const script = `import { processStartToken, parsePsTable, sameStart } from ${JSON.stringify(new URL('./lib/memory-limits.mjs', import.meta.url).href)};
+import { execFileSync } from 'node:child_process';
+const reg = processStartToken(process.pid);
+const row = parsePsTable(execFileSync('ps', ['-A', '-o', 'pid=,ppid=,pgid=,rss=,etime='], { encoding: 'utf8' })).find((p) => p.pid === process.pid);
+process.stdout.write(JSON.stringify({ reg, row: row?.start ?? null, same: sameStart(row?.start ?? null, reg) }));`;
+  const tokens = ['UTC', 'Australia/Sydney', 'America/Los_Angeles'].map((TZ) => {
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, TZ } });
+    assert.equal(r.status, 0, r.stderr);
+    const o = JSON.parse(r.stdout);
+    assert.equal(typeof o.reg, 'number', TZ);
+    assert.ok(o.same, `${TZ}: sampled start token matches the registration`);
+    return o.reg;
+  });
+  assert.ok(sameStart(tokens[0], tokens[0]));
+  assert.equal(sameStart(1000, 1010), false);
 });
 
 test('treeRssBytes keeps a detached descendant after its parent exits (reparented to PID 1)', () => {

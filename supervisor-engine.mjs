@@ -316,15 +316,26 @@ export function createRawEngineClient(opts = {}) {
           // interruption signal (fiber lost the race) and the client-side abort
           // budget (a hung connection past the server window). `cancel()` aborts the
           // SDK's own AbortController, ending the long-poll.
-          const cancel = typeof p?.cancel === "function" ? () => p.cancel() : () => {};
-          const timer = abortAfterMs > 0 ? setTimeout(cancel, abortAfterMs) : null;
-          const onExtAbort = () => cancel();
+          // An SDK promise without `.cancel()` cannot be stopped, so the budget and the
+          // signal also REJECT our wait (`stop`): the caller and the pool entry then settle
+          // instead of every later poll adopting a request that may never answer.
+          let stop = () => {};
+          const stopped = new Promise((_r, reject) => {
+            stop = (why) => reject(Object.assign(new Error(`activate ${req.type}: ${why}`), { name: "AbortError" }));
+          });
+          stopped.catch(() => {});
+          const cancel = (why) => {
+            if (typeof p?.cancel === "function") p.cancel();
+            stop(why);
+          };
+          const timer = abortAfterMs > 0 ? setTimeout(() => cancel(`aborted after ${abortAfterMs}ms budget`), abortAfterMs) : null;
+          const onExtAbort = () => cancel("aborted");
           if (signal) {
-            if (signal.aborted) cancel();
+            if (signal.aborted) onExtAbort();
             else signal.addEventListener("abort", onExtAbort, { once: true });
           }
           try {
-            const result = await p;
+            const result = await Promise.race([p, stopped]);
             const jobs = Array.isArray(result?.jobs) ? result.jobs : Array.isArray(result) ? result : [];
             return jobs.map(mapJob);
           } catch (err) {

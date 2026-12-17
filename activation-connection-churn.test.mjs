@@ -330,8 +330,8 @@ test("close() aborts detached pooled activations so the process exits within the
       await p;
       if (client.activationStats().inFlight !== 1) { console.error("expected a detached in-flight request"); process.exit(3); }
       client.close();
-      // Shut down the test server too; anything left alive is the pool's.
-      for (const r of held) r.socket?.destroy();
+      // Stop accepting connections but leave the held one OPEN: only the client's
+      // own cancellation can end it, so the exit deadline verifies close() really aborts.
       server.close();
     });
   `;

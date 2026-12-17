@@ -133,3 +133,18 @@ test("a raw-allowlisted method does NOT smuggle in an ad-hoc SDK preference with
     );
   }
 });
+
+test("SDK activateJobs without cancel(): the abort budget still settles the request, so the pool issues a fresh poll", async () => {
+  const { createRawEngineClient } = await import("./supervisor-engine.mjs");
+  let calls = 0;
+  const camunda = {
+    activateJobs: () => {
+      calls++;
+      return calls === 1 ? new Promise(() => {}) : Promise.resolve({ jobs: [] });
+    },
+  };
+  const engine = createRawEngineClient({ baseUrl: "http://x/v2", camunda, requestTimeoutSlackMs: 10 });
+  await assert.rejects(engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 10, lockMs: 1000 }), /abort/i);
+  assert.deepEqual(await engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 10, lockMs: 1000 }), []);
+  assert.equal(calls, 2);
+});

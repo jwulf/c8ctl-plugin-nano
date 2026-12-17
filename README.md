@@ -1407,6 +1407,37 @@ touches containers it didn't create and never `system prune`s. A **disk-budget
 admission shed** fails (retryable) new jobs when the engine data root has less
 than `--min-free-mb` MB free (default `1024`).
 
+#### Graceful cancel and the job process sweep
+
+Commands an agent starts can outlive their job (`setsid`, `nohup`, daemonizing
+tools escape the harness's process group). For **host** jobs the worker:
+
+- **Cancels gracefully.** A timeout, idle kill or force-stop sends `SIGTERM` to
+  the harness's process group, waits a grace period, then sends `SIGKILL` to
+  whatever is left. A harness that exits on `SIGTERM` is never sent `SIGKILL`.
+  The grace period is `NANO_KILL_GRACE_MS` (milliseconds, default `10000`, max
+  `300000`; `0` kills at once).
+- **Tags every job.** The harness gets `NANO_JOB_RUN=<run id>` and
+  `NANO_JOB_OWNER=<worker pid>`; every descendant inherits them, including
+  through `setsid` and `nohup`.
+- **Sweeps when a job ends** (success, failure, cancel, timeout or crash), before
+  the workspace is deleted: every process whose `NANO_JOB_RUN` equals the run id
+  exactly, or whose working directory is the run workspace or below it (compared
+  as a path with a separator, never a string prefix), gets `SIGTERM`, the grace
+  period, then `SIGKILL`. The worker and its own untagged helpers (checkpoint
+  git, the JS deps installer) are never touched. On Linux the tags and working
+  directories come from `/proc`; on macOS from `ps eww` and `lsof`. What it
+  killed is logged (pids and command names) and recorded in
+  `io.nanobpm.agentResult.leakedProcesses` (`{ count, forced, processes }`).
+- **Sweeps at startup.** When a worker starts (also when the daemon starts its
+  workers) it kills processes left by earlier runs: tagged processes whose
+  owning worker is no longer alive, and processes whose working directory is a
+  `run-*` workspace under the agent-runs directory that no longer exists.
+
+Container jobs are not swept (the container is removed). **Windows:** there are
+no process groups or POSIX signals, so a cancel kills the harness process
+directly and both sweeps are skipped; jobs run as before.
+
 > Container-side git provisioning (strong isolation) and the
 > Vercel/Sandcastle provider are **later increments** — the envelope names above
 > are frozen so the [nano-ide element-template pack](https://github.com/jwulf/nano-ide/issues/37)

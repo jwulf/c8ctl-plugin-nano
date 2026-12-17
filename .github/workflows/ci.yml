@@ -40,6 +40,26 @@ jobs:
       - name: Test
         run: npm test
 
+  # Issue #560: the end-of-job/startup process sweeps use `ps eww` + `lsof` on
+  # macOS (and /proc on Linux, covered by the job above), so run them on macOS too.
+  process-sweep-macos:
+    name: Process sweep (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          cache: 'npm'
+
+      - name: Install deps
+        run: npm ci
+
+      - name: Test
+        run: node --test job-sweep.test.mjs
+
   # Issue #371: the daemon handover (upgrade/stop races) against a REAL
   # `systemd --user` manager — not the modelled tests. Enables lingering so the
   # runner user has a user manager, then runs the opt-in integration test.

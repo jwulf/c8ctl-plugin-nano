@@ -1,0 +1,195 @@
+// Issue #560: graceful cancel + end-of-job and startup process sweeps.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { killTree, resolveKillGraceMs, DEFAULT_KILL_GRACE_MS } from './work/liveness.mjs';
+import {
+  JOB_RUN_ENV, jobRunEnv, parsePsEnvTags, selectJobProcesses, selectStaleProcesses,
+  sweepJobProcesses, sweepStaleJobProcesses, sweepSupported, describeSweep, listProcesses,
+} from './work/job-sweep.mjs';
+
+// Skip the live tests where process listing is not permitted (e.g. a sandbox that blocks `ps`).
+const supported = sweepSupported() && Array.isArray(listProcesses()) && listProcesses().length > 1;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const alive = (pid) => {
+  try { process.kill(pid, 0); } catch (e) { return e.code === 'EPERM'; }
+  // A zombie (killed, not yet reaped by its parent) is gone for our purposes.
+  try { return !/\)\s+Z\s/.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return true; }
+};
+async function waitFor(fn, ms = 5000) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) { if (fn()) return true; await sleep(50); }
+  return fn();
+}
+const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'nano-sweep-')));
+
+// A harness that ignores SIGTERM, starts a setsid (detached) grandchild that
+// sleeps, and a nohup background sleep; writes all pids to pids.json.
+const HARNESS = `
+const { spawn, execSync } = require('node:child_process');
+const fs = require('node:fs');
+process.on('SIGTERM', () => {});
+const g = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{}); setInterval(()=>{},1000)'], { detached: true, stdio: 'ignore' });
+g.unref();
+const n = execSync('nohup sleep 300 >/dev/null 2>&1 & echo $!', { shell: '/bin/sh' }).toString().trim();
+fs.writeFileSync('pids.json', JSON.stringify({ harness: process.pid, setsid: g.pid, nohup: Number(n) }));
+setInterval(() => {}, 1000);
+`;
+
+function startHarness(dir, runId) {
+  const child = spawn(process.execPath, ['-e', HARNESS], { cwd: dir, detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv(runId) } });
+  return child;
+}
+
+test('resolveKillGraceMs: default, override, invalid', () => {
+  assert.equal(resolveKillGraceMs({}), DEFAULT_KILL_GRACE_MS);
+  assert.equal(resolveKillGraceMs({ NANO_KILL_GRACE_MS: '2500' }), 2500);
+  assert.equal(resolveKillGraceMs({ NANO_KILL_GRACE_MS: '0' }), 0);
+  assert.equal(resolveKillGraceMs({ NANO_KILL_GRACE_MS: 'x' }), DEFAULT_KILL_GRACE_MS);
+});
+
+test('killTree sends SIGTERM to the group first, SIGKILL only after the grace', async () => {
+  const calls = [];
+  const child = { pid: 4242, exitCode: null, signalCode: null, kill: () => {} };
+  killTree(child, { graceMs: 50, kill: (pid, sig) => calls.push([pid, sig]), platform: 'linux' });
+  assert.deepEqual(calls, [[-4242, 'SIGTERM']]);
+  await sleep(100);
+  assert.deepEqual(calls, [[-4242, 'SIGTERM'], [-4242, 'SIGKILL']]);
+});
+
+test('killTree never sends SIGKILL to a harness that exited on SIGTERM', { skip: !supported }, async () => {
+  const dir = tmp();
+  const child = spawn('/bin/sh', ['-c', 'trap "echo TERM > got-term; exit 0" TERM; while :; do sleep 0.05; done'], { cwd: dir, detached: true, stdio: 'ignore' });
+  await sleep(300);
+  const sigs = [];
+  killTree(child, { graceMs: 300, kill: (pid, sig) => { sigs.push(sig); process.kill(pid, sig); } });
+  await waitFor(() => child.exitCode != null || child.signalCode != null);
+  await sleep(500);
+  assert.equal(readFileSync(join(dir, 'got-term'), 'utf8').trim(), 'TERM');
+  assert.equal(child.signalCode, null, 'exited by itself, not killed');
+  // The final group SIGKILL finds no process (ESRCH): nothing received it.
+  assert.equal(sigs[0], 'SIGTERM');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('end-of-job sweep kills setsid, nohup and SIGTERM-ignoring processes; outsiders untouched', { skip: !supported, timeout: 30000 }, async () => {
+  const root = tmp();
+  const ws = join(root, 'run-abc');
+  const sibling = join(root, 'run-abc-sibling');
+  mkdirSync(ws); mkdirSync(sibling);
+  const runId = 'run-1234';
+  const harness = startHarness(ws, runId);
+  assert.ok(await waitFor(() => existsSync(join(ws, 'pids.json'))), 'harness started');
+  await sleep(200);
+  const pids = JSON.parse(readFileSync(join(ws, 'pids.json'), 'utf8'));
+  // Outsiders: a similar tag, and a cwd sharing the workspace path prefix (orphaned, untagged).
+  const outTag = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: `${runId}0` } });
+  const outCwd = spawn('sleep', ['300'], { cwd: sibling, detached: true, stdio: 'ignore' });
+  // An untagged orphan working INSIDE the workspace: matched by cwd.
+  spawn('/bin/sh', ['-c', '(sleep 300 &) ; exit 0'], { cwd: ws, detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: '' } });
+  await sleep(300);
+
+  const started = Date.now();
+  const sweep = await sweepJobProcesses({ runId, workspaceDirs: [ws], graceMs: 500 });
+  for (const pid of [pids.harness, pids.setsid, pids.nohup]) {
+    assert.ok(await waitFor(() => !alive(pid), 2000), `pid ${pid} gone`);
+  }
+  assert.ok(Date.now() - started < 500 * 3 + 3000, 'within the grace period plus a margin');
+  const killed = sweep.killed.map((k) => k.pid);
+  assert.ok(killed.includes(pids.setsid), 'setsid grandchild reported');
+  assert.ok(killed.includes(pids.nohup), 'nohup process reported');
+  assert.ok(killed.includes(pids.harness), 'SIGTERM-ignoring harness reported');
+  assert.ok(sweep.killed.length >= 4, 'cwd-matched orphan reported too');
+  assert.ok(sweep.forced >= 1, 'the SIGTERM-ignoring grandchild needed SIGKILL');
+  assert.match(describeSweep(sweep, 'job 1:'), /process sweep killed/);
+  assert.ok(alive(outTag.pid), 'similar tag untouched');
+  assert.ok(alive(outCwd.pid), 'prefix-sharing cwd untouched');
+  assert.ok(alive(process.pid));
+  outTag.kill('SIGKILL'); outCwd.kill('SIGKILL');
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('cancel (killTree) + sweep kill setsid, nohup and SIGTERM-ignoring processes; outsiders untouched', { skip: !supported, timeout: 30000 }, async () => {
+  const root = tmp();
+  const ws = join(root, 'run-abc');
+  const sibling = join(root, 'run-abc-sibling');
+  mkdirSync(ws); mkdirSync(sibling);
+  const runId = 'run-1234';
+  const harness = startHarness(ws, runId);
+  assert.ok(await waitFor(() => existsSync(join(ws, 'pids.json'))), 'harness started');
+  await sleep(200);
+  const pids = JSON.parse(readFileSync(join(ws, 'pids.json'), 'utf8'));
+  // Outsiders: a similar tag, and a cwd sharing the workspace path prefix (orphaned, untagged).
+  const outTag = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: `${runId}0` } });
+  const outCwd = spawn('sleep', ['300'], { cwd: sibling, detached: true, stdio: 'ignore' });
+  // An untagged orphan working INSIDE the workspace: matched by cwd.
+  spawn('/bin/sh', ['-c', '(sleep 300 &) ; exit 0'], { cwd: ws, detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: '' } });
+  await sleep(300);
+
+  const started = Date.now();
+  killTree(harness, { graceMs: 500 });
+  const sweep = await sweepJobProcesses({ runId, workspaceDirs: [ws], graceMs: 500 });
+  for (const pid of [pids.harness, pids.setsid, pids.nohup]) {
+    assert.ok(await waitFor(() => !alive(pid), 2000), `pid ${pid} gone`);
+  }
+  assert.ok(Date.now() - started < 500 * 3 + 3000, 'within the grace period plus a margin');
+  const killed = sweep.killed.map((k) => k.pid);
+  assert.ok(killed.includes(pids.setsid), 'setsid grandchild reported');
+      assert.ok(sweep.forced >= 1, 'the SIGTERM-ignoring grandchild needed SIGKILL');
+  assert.match(describeSweep(sweep, 'job 1:'), /process sweep killed/);
+  assert.ok(alive(outTag.pid), 'similar tag untouched');
+  assert.ok(alive(outCwd.pid), 'prefix-sharing cwd untouched');
+  assert.ok(alive(process.pid));
+  outTag.kill('SIGKILL'); outCwd.kill('SIGKILL');
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('startup sweep kills a tagged leftover whose worker is gone', { skip: !supported, timeout: 30000 }, async () => {
+  const dead = spawn(process.execPath, ['-e', '0']);
+  await new Promise((r) => dead.on('exit', r));
+  const root = tmp();
+  const left = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('old-run', dead.pid) } });
+  const keep = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('other-live-run', process.pid) } });
+  await sleep(300);
+  const r = await sweepStaleJobProcesses({ runsRoot: root, activeRunIds: new Set(['other-live-run']), graceMs: 500 });
+  assert.ok(await waitFor(() => !alive(left.pid), 3000), 'leftover killed');
+  assert.ok(r.killed.some((k) => k.pid === left.pid));
+  assert.ok(alive(keep.pid), 'an active run is kept');
+  keep.kill('SIGKILL');
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('selection is exact: tag and path-prefix collisions do not match', () => {
+  const procs = [
+    { pid: 10, ppid: 1, comm: 'a', cwd: '/r/run-1', runTag: null },
+    { pid: 11, ppid: 1, comm: 'b', cwd: '/r/run-10', runTag: null },
+    { pid: 12, ppid: 1, comm: 'c', cwd: '/x', runTag: 'id' },
+    { pid: 13, ppid: 1, comm: 'd', cwd: '/x', runTag: 'id2' },
+    { pid: 14, ppid: 1, comm: 'e', cwd: '/r/run-1/sub', runTag: null },
+    { pid: 99, ppid: 1, comm: 'worker', cwd: '/r/run-1', runTag: null },
+    { pid: 100, ppid: 99, comm: 'git', cwd: '/r/run-1', runTag: null },
+  ];
+  const got = selectJobProcesses(procs, { runId: 'id', workspaceDirs: ['/r/run-1'], selfPid: 99, realpath: (p) => p }).map((p) => p.pid);
+  assert.deepEqual(got.sort(), [10, 12, 14]);
+  const stale = selectStaleProcesses([
+    { pid: 20, ppid: 1, cwd: '/root/w/run-gone/ws', runTag: null },
+    { pid: 21, ppid: 1, cwd: '/root/w/run-here', runTag: null },
+    { pid: 22, ppid: 1, cwd: '/rootx/w/run-gone', runTag: null },
+  ], { runsRoot: '/root', selfPid: 5, exists: (p) => p === '/root/w/run-here' }).map((p) => p.pid);
+  assert.deepEqual(stale, [20]);
+});
+
+test('parsePsEnvTags reads exact values only', () => {
+  const m = parsePsEnvTags(`  1 sleep 300 FOO=1 ${JOB_RUN_ENV}=abc NANO_JOB_OWNER=7\n  2 sleep X${JOB_RUN_ENV}=abc\n`);
+  assert.deepEqual(m.get(1), { runTag: 'abc', owner: '7' });
+  assert.equal(m.has(2), false);
+});
+
+test('sweep is a no-op on unsupported platforms', async () => {
+  const r = await sweepJobProcesses({ runId: 'x', platform: 'win32' });
+  assert.deepEqual(r.killed, []);
+  assert.equal(r.supported, false);
+});

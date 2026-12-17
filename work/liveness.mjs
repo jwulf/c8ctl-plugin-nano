@@ -25,12 +25,43 @@ export function joinCapped(chunks) {
   return buf.toString('utf8');
 }
 
-export function killTree(child) {
-  const pid = child.pid;
-  if (process.platform !== 'win32' && typeof pid === 'number') {
-    try { process.kill(-pid, 'SIGKILL'); return; } catch { /* fall through */ }
+// Issue #560: graceful cancel. The harness gets SIGTERM first (so it can run its
+// own cleanup, e.g. nano-coder's procreap), then SIGKILL after a bounded grace
+// period to whatever is left of its process group. A harness that exits on
+// SIGTERM is never sent SIGKILL (the group signal finds no leader; ESRCH).
+export const DEFAULT_KILL_GRACE_MS = 10_000;
+export const MAX_KILL_GRACE_MS = 300_000;
+
+export function resolveKillGraceMs(env = process.env) {
+  const raw = env?.NANO_KILL_GRACE_MS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return DEFAULT_KILL_GRACE_MS;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return DEFAULT_KILL_GRACE_MS;
+  return Math.min(Math.floor(n), MAX_KILL_GRACE_MS);
+}
+
+export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, sig) => process.kill(pid, sig), platform = process.platform } = {}) {
+  const pid = child?.pid;
+  const exited = () => child.exitCode != null || child.signalCode != null;
+  if (platform === 'win32' || typeof pid !== 'number') {
+    // Windows has no process groups or SIGTERM delivery: kill the child directly.
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+    return;
   }
-  try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  let group = true;
+  try { kill(-pid, 'SIGTERM'); } catch {
+    group = false;
+    try { if (!exited()) child.kill('SIGTERM'); } catch { /* already gone */ }
+  }
+  const final = () => {
+    if (group) {
+      try { kill(-pid, 'SIGKILL'); return; } catch { /* group empty */ }
+    }
+    try { if (!exited()) child.kill('SIGKILL'); } catch { /* already gone */ }
+  };
+  if (!(graceMs > 0)) { final(); return; }
+  const timer = setTimeout(final, graceMs);
+  timer.unref?.();
 }
 
 export function parsePsTime(token) {

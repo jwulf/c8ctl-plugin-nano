@@ -347,6 +347,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   and re-hydrates afterwards (`brokeredFetchAndHydrate`). `git pull` is not brokered (git runs its
   internal fetch from the exec path, bypassing the shim). Tests: `partial-clone.test.mjs`,
   `git-fetch-broker.test.mjs`.
+- **Graceful cancel + job process sweep (issue #560, `work/job-sweep.mjs`).** `killTree` sends
+  SIGTERM to the harness group, then SIGKILL after `NANO_KILL_GRACE_MS` (default 10000). Host
+  harnesses get `NANO_JOB_RUN`/`NANO_JOB_OWNER` (`jobRunEnv`, via `lockedEnv`); the job finally runs
+  `sweepJobProcesses` (exact tag, or cwd inside the run workspace; never the worker or its untagged
+  descendants) BEFORE the workspace goes, logs it and sets `result.processSweep` →
+  `io.nanobpm.agentResult.leakedProcesses`. Worker startup runs `sweepStaleJobProcesses` (dead owner,
+  or a deleted `run-*` cwd). Linux `/proc`, macOS `ps eww` + `lsof`, no-op on Windows. Tests:
+  `job-sweep.test.mjs` (CI runs it on macOS too).
 - **Engine reachability (issue #543, `work/engine-health.mjs`).** Every raw `activate` outcome
   feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
   `engine.unreachableFailures`, default 5) or failures with no successful poll for

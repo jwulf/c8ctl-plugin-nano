@@ -29,7 +29,8 @@ import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identi
 import { SETTLEMENT_PENDING_GHOST_TTL_MS } from '../lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from '../lib/provider-timeout.mjs';
 import { agentCliProbeEnv, agenticInstanceName, buildAgentCommandLine, jobTypeMatrix, parseEnvPairs, parseJobTypeFlags, probeAgentCliVersion, resolveAgenticSetting } from './agent-command.mjs';
-import { resolveLivenessOverrides } from './liveness.mjs';
+import { resolveKillGraceMs, resolveLivenessOverrides } from './liveness.mjs';
+import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
 import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
@@ -457,6 +458,15 @@ export async function workAgent(req, flags, ctx) {
   } catch (err) {
     logger.error(`Could not allocate the worker run/result namespace under ${agentRunsRoot()}: ${err.message}`);
     process.exit(1);
+  }
+  // #560: startup sweep — kill processes left by earlier runs (a dead worker's
+  // tagged job processes, or anything still working in a deleted run workspace).
+  // Async and best-effort; this worker has no active runs yet.
+  if (!isContainer && sweepSupported()) {
+    sweepStaleJobProcesses({ runsRoot: agentRunsRoot() }).then((r) => {
+      const line = describeSweep(r, 'Startup');
+      if (line) logger.warn(line);
+    }, () => { /* best effort */ });
   }
 
   // Run-dir hygiene runs regardless of sandbox: any sandbox=none job that carries
@@ -2409,7 +2419,7 @@ export async function workAgent(req, flags, ctx) {
             fenceEnv,
             tmpEnv: { ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
-            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
+            lockedEnv: { ...(isContainer ? {} : jobRunEnv(runId)), ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is
             // on (not only when this job's broker started), and values are matched too.
             ...(() => {
@@ -2933,6 +2943,16 @@ export async function workAgent(req, flags, ctx) {
           runCompleted = !gitFinalizeFailed;
         } finally {
           if (fenceToken) fences.unregister(fenceToken);
+          // #560: kill every process left from this job (tagged with its run id, or
+          // working inside its workspace) BEFORE the workspace goes, and report it.
+          if (!isContainer && sweepSupported()) {
+            const grace = forceStopping ? Math.max(0, Math.min(resolveKillGraceMs(), forceStopDeadline - Date.now() - 1_000)) : resolveKillGraceMs();
+            const sweep = await sweepJobProcesses({ runId, workspaceDirs: [runDir || cwd].filter(Boolean), graceMs: grace });
+            const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
+            if (line) logger.warn(line);
+            if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
+            if (result && sweep.killed.length) result.processSweep = { killed: sweep.killed, forced: sweep.forced };
+          }
           // #431: drain checkpoint git FIRST — its runners use the private
           // C8CTL_DATA_DIR, which releaseJobBuildEnv removes (and then tamper-checks).
           if (checkpointing) {

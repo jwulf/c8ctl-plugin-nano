@@ -41,6 +41,10 @@ export function pushScanEnv(baseEnv = process.env, secretValues = []) {
   const leaks = values.length ? findSecretLeaks(base, values) : [];
   if (leaks.some((k) => CONFIG_ENV_RE.test(k))) for (const k of Object.keys(base)) if (CONFIG_ENV_RE.test(k)) delete base[k];
   for (const k of leaks) delete base[k];
+  // Diff-shaping env must not override the scan's own flags (GIT_DIFF_OPTS=--unified=0 would drop
+  // the context a multi-line secret match needs; an external diff/pager must never run).
+  for (const k of Object.keys(base)) if (/^GIT_(DIFF_OPTS|DIFF_PATH_|EXTERNAL_DIFF|PAGER$)/.test(k)) delete base[k];
+  delete base.PAGER;
   const env = { ...brokerPushEnv(base, SCAN_CONFIG), GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' };
   for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', ...GH_TOKEN_ENV_NAMES]) delete env[k];
   return env;

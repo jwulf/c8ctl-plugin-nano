@@ -16,6 +16,20 @@ import { commitMessagesOf, openRecoveredPr, postAgentAttribution, reconcileAgent
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
 
+/**
+ * #439: add the coverage guard's config pins (counted GIT_CONFIG_* pairs, appended after any
+ * existing ones so they win) and env to `env`. Pure.
+ */
+export function withCoverageGuard(env, guard) {
+  if (!guard) return env;
+  const out = { ...env, ...(guard.env || {}) };
+  let n = Number.parseInt(String(out.GIT_CONFIG_COUNT ?? '0'), 10);
+  if (!Number.isFinite(n) || n < 0) n = 0;
+  for (const [k, v] of guard.pins || []) { out[`GIT_CONFIG_KEY_${n}`] = k; out[`GIT_CONFIG_VALUE_${n}`] = v; n += 1; }
+  out.GIT_CONFIG_COUNT = String(n);
+  return out;
+}
+
 // After the harness runs: enumerate new commits, push the branch (when
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
 // failure is reported (pushError) rather than thrown — the process model decides
@@ -681,11 +695,40 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     // agent's brokered mid-job `git push` both run `pushWithAuthRecovery` (askpass +
     // token, credential helpers disabled, the #293 fresh-token retry). finalizeGit
     // drives it synchronously; the broker drives the same generator asynchronously.
-    const pushOutcome = runPushSync(pushWithAuthRecovery({
-      pushArgs: ['--set-upstream', '--no-follow-tags', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
-      workspaceDir, gitEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
-      prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
-    }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
+    // #439: like the brokered push, bind the scan verdict to the objects git actually sends: the
+    // scan writes its coverage and a pre-push hook refuses any outgoing commit it did not cover, so
+    // a process that advances the branch after the scan cannot publish an unscanned commit.
+    const scanCovered = pushSecretScanEnabled(process.env);
+    let finGuardDir = null; let finCoverage = null; let finPushEnv = gitEnv;
+    if (scanCovered) {
+      try {
+        finGuardDir = mkdtempSync(join(tmpdir(), 'nano-guard-'));
+        finCoverage = join(finGuardDir, 'scan-coverage.json');
+        finPushEnv = withCoverageGuard(gitEnv, installProtectedRefGuard(finGuardDir, [], process.execPath, { coverageFile: finCoverage }));
+      } catch (e) {
+        if (finGuardDir) try { rmSync(finGuardDir, { recursive: true, force: true }); } catch { /* best effort */ }
+        finGuardDir = null; finCoverage = null;
+        finPushEnv = null;
+        log.warn?.(`finalizeGit${cs}: could not install the secret-scan coverage guard (${e?.message || e}) — refusing the push`);
+      }
+    }
+    let pushOutcome;
+    try {
+      pushOutcome = finPushEnv === null
+        ? { push: { status: 1, stdout: '', stderr: 'git (nano): push refused — could not install the secret-scan coverage guard\n', refused: 'could not install the secret-scan coverage guard' }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 }
+        : runPushSync(pushWithAuthRecovery({
+          pushArgs: ['--set-upstream', '--no-follow-tags', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
+          workspaceDir, gitEnv: finPushEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
+          prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
+        }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
+    } finally {
+      if (finGuardDir) try { rmSync(finGuardDir, { recursive: true, force: true }); } catch { /* best effort */ }
+    }
+    // Later git calls must not inherit the (now removed) guard: keep only a re-read token.
+    if (finPushEnv && finPushEnv !== gitEnv) {
+      const after = pushOutcome.gitEnv;
+      pushOutcome.gitEnv = after && after !== finPushEnv && after.GIT_TOKEN !== gitEnv.GIT_TOKEN ? { ...gitEnv, GIT_TOKEN: after.GIT_TOKEN } : gitEnv;
+    }
     let push = pushOutcome.push;
     gitEnv = pushOutcome.gitEnv;
     token = pushOutcome.token;

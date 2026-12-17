@@ -293,3 +293,33 @@ test('#439 pushScanEnv: credentials are removed by name and by value, config pai
   for (let i = 0; i < n; i++) { assert.ok(env[`GIT_CONFIG_KEY_${i}`]); assert.ok(`GIT_CONFIG_VALUE_${i}` in env); }
   assert.equal(env.PATH, '/bin');
 });
+
+test('#439 r7: an inherited GIT_DIFF_OPTS=--unified=0 cannot drop the context a multi-line match needs', () => {
+  const sec = 'line-one-SECRET\nline-two-SECRET';
+  const ws = mkdtempSync(join(tmpdir(), 'nano-pss-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', ws]);
+    writeFileSync(join(ws, 'a.txt'), 'a\nline-one-SECRET\n');
+    git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'base');
+    git(ws, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+    writeFileSync(join(ws, 'a.txt'), 'a\nline-one-SECRET\nline-two-SECRET\n');
+    git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'leak');
+    const gitEnv = { ...process.env, GIT_DIFF_OPTS: '--unified=0', GIT_EXTERNAL_DIFF: 'false' };
+    assert.match(scanPushForSecrets({ workspaceDir: ws, gitEnv, secretValues: [sec] }) || '', /secret value/);
+  } finally { rmSync(ws, { recursive: true, force: true }); }
+});
+
+test('#439 r7: pushScanEnv strips diff-shaping env', async () => {
+  const { pushScanEnv } = await import('./work/push-secret-scan.mjs');
+  const env = pushScanEnv({ PATH: '/bin', GIT_DIFF_OPTS: '-u0', GIT_EXTERNAL_DIFF: 'x', GIT_DIFF_PATH_COUNTER: '1', GIT_PAGER: 'x', PAGER: 'x' });
+  for (const k of ['GIT_DIFF_OPTS', 'GIT_EXTERNAL_DIFF', 'GIT_DIFF_PATH_COUNTER', 'GIT_PAGER', 'PAGER']) assert.equal(env[k], undefined, k);
+});
+
+test('#439 r7: withCoverageGuard appends the hook pin after existing config pairs', async () => {
+  const { withCoverageGuard } = await import('./work/finalize.mjs');
+  const env = withCoverageGuard({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c' }, { pins: [['core.hooksPath', '/g']], env: { NANO_SCAN_COVERAGE: '/g/c.json' } });
+  assert.equal(env.GIT_CONFIG_COUNT, '2');
+  assert.equal(env.GIT_CONFIG_KEY_1, 'core.hooksPath');
+  assert.equal(env.NANO_SCAN_COVERAGE, '/g/c.json');
+  assert.equal(withCoverageGuard({ X: '1' }, null).X, '1');
+});

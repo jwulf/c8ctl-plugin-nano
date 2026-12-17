@@ -156,3 +156,11 @@ test("a partial pass reports a WRAPPED 403 over an earlier 404 as its representa
   const res = await Effect.runPromise(reconcile(reader, scan, emptyCache, "", 1));
   assert.ok(res.error && isAuthError(res.error));
 });
+
+test("isAuthError walks the whole cause chain, past an intermediate diagnostic (PR #564 review)", () => {
+  const deep = new SupervisorError("fetch failed", new Error("request rejected", { cause: new Error("403 Forbidden") }));
+  assert.ok(isAuthError(deep));
+  const deeper = new Error("fetch failed", { cause: new Error("a", { cause: new Error("b", { cause: Object.assign(new Error("c"), { status: 401 }) }) }) });
+  assert.ok(isAuthError(deeper));
+  assert.ok(!isAuthError(new Error("fetch failed", { cause: new Error("request rejected", { cause: new Error("ECONNRESET") }) })));
+});

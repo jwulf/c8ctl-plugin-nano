@@ -75,8 +75,21 @@ export function describeErrorWithCause(err: unknown): string {
  * cause chain renders it, so a generic wrapper (`fetch failed`) cannot hide a 403.
  * Shared by reconcile's representative-error pick and the supervisor's backoff.
  */
-export const isAuthError = (err: unknown): boolean =>
-  err instanceof Error ? AUTH_STATUS.test(err.message) || AUTH_STATUS.test(describeErrorWithCause(err)) : false;
+export const isAuthError = (err: unknown): boolean => {
+  if (!(err instanceof Error)) return false;
+  // Walk the bounded cause chain directly (independent of diagnostic rendering,
+  // which stops at the first fresh cause), so `fetch failed` → `request rejected`
+  // → `403 Forbidden` is still auth (PR #564 review).
+  let cur: unknown = err;
+  for (let i = 0; cur && i < 7; i++) {
+    const c = cur as { code?: unknown; message?: unknown; status?: unknown; statusCode?: unknown; cause?: unknown };
+    for (const v of [c.message, c.code, c.status, c.statusCode]) {
+      if (v !== undefined && v !== null && AUTH_STATUS.test(String(v))) return true;
+    }
+    cur = c.cause;
+  }
+  return false;
+};
 
 export const DEFAULT_RECONCILE_CONCURRENCY = 8;
 

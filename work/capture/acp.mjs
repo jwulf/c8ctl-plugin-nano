@@ -557,7 +557,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
         }, timeoutMs)
       : null;
 
-    const armIdle = () => idleMon.arm();
+    const armIdle = () => { if (!forcedReapStarted) idleMon.arm(); };
     idleMon = createIdleLivenessMonitor({
       getPid: () => child?.pid,
       idleTimeoutMs,
@@ -774,6 +774,10 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
           settleTimer = null;
           if (!child || childClosed !== null) return;
           forcedReapStarted = true;
+          // The turn is complete: a hard-cap or idle firing during this graceful
+          // reap must not settle a delivered turn as a timeout. Abort still wins.
+          if (timer) { clearTimeout(timer); timer = null; }
+          if (idleMon) idleMon.stop();
           try { reaping = killTreeFor(child, abortSignal); } catch { /* best effort */ }
           // The turn completed and the result file is already written, so this
           // is still a success — but the child did NOT exit on its own; we

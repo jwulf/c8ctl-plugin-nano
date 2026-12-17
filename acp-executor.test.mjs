@@ -1587,3 +1587,26 @@ test('#509 r17: spawnCaptureAcp masks the outcome summary before the 8,000-char 
   assert.equal(r.ok, true, r.error || r.stderr);
   assert.ok(!r.acpOutcome.summary.includes(secret.slice(0, 5)), r.acpOutcome.summary.slice(-40));
 });
+
+test('spawnCaptureAcp: the hard cap firing during a post-turn reap does not turn a completed turn into a timeout (#560 review)', async () => {
+  const resDir = mkdtempSync(join(tmpdir(), 'acp-res-'));
+  const resultFile = join(resDir, 'result.json');
+  const prev = { g: process.env.NANO_ACP_POST_TURN_GRACE_MS, k: process.env.NANO_KILL_GRACE_MS };
+  process.env.NANO_ACP_POST_TURN_GRACE_MS = '100';
+  process.env.NANO_KILL_GRACE_MS = '1500';
+  try {
+    const result = await spawnCaptureAcp({
+      command: 'node', args: [FAKE_AGENT], cwd: workRoot,
+      env: { ...baseEnv(), AGENT_RESULT_FILE: resultFile, FAKE_HANG_AFTER_TURN: '1', FAKE_IGNORE_SIGTERM: '1' },
+      stdinData: JSON.stringify({ prompt: 'do the thing' }),
+      timeoutMs: 600, idleTimeoutMs: 300,
+      permission: 'yolo',
+    });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.forcedReap, true);
+    assert.notEqual(result.timedOut, true);
+  } finally {
+    for (const [k, v] of [['NANO_ACP_POST_TURN_GRACE_MS', prev.g], ['NANO_KILL_GRACE_MS', prev.k]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    rmSync(resDir, { recursive: true, force: true });
+  }
+});

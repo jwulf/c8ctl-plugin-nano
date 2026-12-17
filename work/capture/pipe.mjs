@@ -9,6 +9,13 @@ import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
 // Spawn a child, pipe `stdinData`, capture byte-capped stdout/stderr, enforce a
 // timeout (invoking `onTimeout(child)` to tear the child down), and resolve to a
 // uniform result. Used by both the host and container executors.
+// Grace between the leader's exit and its pipes closing before escaped
+// pipe holders are reaped (#560). NANO_EXIT_CLOSE_GRACE_MS overrides.
+export function exitCloseGraceMs() {
+  const n = Number(process.env.NANO_EXIT_CLOSE_GRACE_MS);
+  return Number.isFinite(n) && n >= 0 ? n : 2000;
+}
+
 export function spawnCaptureOneShot({ command, args = [], shell = false, detached = false, cwd, env, stdinData, timeoutMs, idleTimeoutMs, recoveryWindowMs, onTimeout, stream = false, streamPrefix = '', onStreamOut, onStreamErr, relayTap = null, abortSignal = null, onSpawn = null }) {
   return new Promise((resolve) => {
     let child;
@@ -155,7 +162,24 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
     child.on('error', (err) => {
       finish({ ok: false, exitCode: null, stdout: joinCapped(stdoutChunks), stderr: joinCapped(stderrChunks), error: err.message, truncated: stdoutTruncated, stderrTruncated });
     });
+    // #560: an escaped descendant that inherited stdout/stderr holds the pipes
+    // open, so 'close' never fires after the leader exits. Bound that wait from
+    // the leader's own 'exit': after a short grace, reap the group, drop the
+    // pipes and settle with the leader's real exit status.
+    let exitTimer = null;
+    child.on('exit', (code, signal) => {
+      if (settled) return;
+      exitTimer = setTimeout(() => {
+        if (settled) return;
+        reap();
+        try { child.stdout.destroy(); } catch { /* best effort */ }
+        try { child.stderr.destroy(); } catch { /* best effort */ }
+        finish({ ok: code === 0, exitCode: code, signal: signal ?? null, stdout: joinCapped(stdoutChunks), stderr: joinCapped(stderrChunks), truncated: stdoutTruncated, stderrTruncated, leftoverPipeHolders: true });
+      }, exitCloseGraceMs());
+      exitTimer.unref?.();
+    });
     child.on('close', (code, signal) => {
+      if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
       finish({ ok: code === 0, exitCode: code, signal: signal ?? null, stdout: joinCapped(stdoutChunks), stderr: joinCapped(stderrChunks), truncated: stdoutTruncated, stderrTruncated });
     });
 

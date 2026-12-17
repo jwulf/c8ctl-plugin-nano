@@ -465,3 +465,23 @@ test('selectStaleProcesses: a flattened-env (ps -E) tag alone never marks a proc
   assert.equal(selectStaleProcesses([{ ...base, cwd: '/r/ns/run-x' }], { runsRoot: '/r', selfPid: 5, kill, exists: () => true }).length, 1);
   assert.equal(selectStaleProcesses([{ ...base, tagExact: undefined, cwd: '/home/u' }], { runsRoot: '/r', selfPid: 5, kill }).length, 1);
 });
+
+test('spawnCaptureOneShot settles after the leader exits even when an escaped child holds the pipes (#560 review)', { skip: process.platform === 'win32' }, async () => {
+  const { spawnCaptureOneShot } = await import('./work/capture/pipe.mjs');
+  const prev = process.env.NANO_EXIT_CLOSE_GRACE_MS;
+  process.env.NANO_EXIT_CLOSE_GRACE_MS = '200';
+  try {
+    const started = Date.now();
+    const r = await spawnCaptureOneShot({
+      command: 'sh', args: ['-c', 'sleep 30 & echo done; exit 0'], detached: true,
+      onTimeout: (child) => killTree(child, { graceMs: 200 }),
+    });
+    assert.equal(r.ok, true);
+    assert.equal(r.exitCode, 0);
+    assert.equal(r.leftoverPipeHolders, true);
+    assert.match(r.stdout, /done/);
+    assert.ok(Date.now() - started < 10_000);
+  } finally {
+    if (prev === undefined) delete process.env.NANO_EXIT_CLOSE_GRACE_MS; else process.env.NANO_EXIT_CLOSE_GRACE_MS = prev;
+  }
+});

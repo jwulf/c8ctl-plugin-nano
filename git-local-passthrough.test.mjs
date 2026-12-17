@@ -2,7 +2,7 @@
 // shim, whatever the cwd; a network remote outside the workspace is still brokered and refused.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -93,6 +93,12 @@ test('e2e: temp-dir repo with a local remote outside the workspace: init, commit
     ok(await sb(tmp, 'fetch', '-q', 'origin'));
     ok(await sb(tmp, 'fetch', '-q', `file://${join(root, 'up.git')}`, 'main'));
     ok(await sb(root, '-C', tmp, 'push', '-q', '../up.git', 'main:other'));
+    // Review round 6: the direct local push runs with lazy (promisor) fetching disabled, so a
+    // partial clone's missing objects can never trigger an unbrokered network fetch.
+    const hooks = join(root, 'hooks'); mkdirSync(hooks);
+    writeFileSync(join(hooks, 'pre-push'), `#!/bin/sh\nprintf '%s' "$GIT_NO_LAZY_FETCH" > '${join(root, 'lazy.txt')}'\n`, { mode: 0o755 });
+    ok(await sb(tmp, '-c', `core.hooksPath=${hooks}`, 'push', '-q', 'origin', 'main:lazy'));
+    assert.equal(readFileSync(join(root, 'lazy.txt'), 'utf8'), '1');
     assert.equal(calls.length, 0, 'local operations never reach the broker');
     ok(await sb(tmp, 'remote', 'add', 'gh', 'https://github.com/acme/app.git'));
     const bad = await sb(tmp, 'fetch', 'gh');
@@ -125,7 +131,7 @@ test('gitDestinationIsLocal: review round 2 — option values, remote groups, fe
     ['-c', 'fetch.recurseSubmodules=true', '-C', 'd', ...GIT_LOCAL_PASSTHROUGH_CONFIG, 'fetch', 'loc']);
 });
 
-test('gitDestinationIsLocal: review round 5 — fetch -u takes a value, bundle URIs stay brokered, --porcelain is a flag', () => {
+test('gitDestinationIsLocal: review rounds 5-6 — fetch -u stays brokered, bundle URIs stay brokered, --porcelain is a flag', () => {
   const cfg = { 'remote.origin.url': 'https://github.com/a/b.git', 'remote.loc.url': '/srv/r.git' };
   let bundle = null;
   const git = (a) => {
@@ -139,6 +145,14 @@ test('gitDestinationIsLocal: review round 5 — fetch -u takes a value, bundle U
   assert.equal(gitDestinationIsLocal(['fetch', '-u', '/usr/bin/git-upload-pack', 'origin'], git), false);
   assert.equal(gitDestinationIsLocal(['fetch', '-qu', '/usr/bin/git-upload-pack', 'origin'], git), false);
   assert.equal(gitDestinationIsLocal(['push', '-u', 'loc', 'main'], git), true);
+  // Round 6: fetch's `-u` is the --update-head-ok flag, so `fetch -u net` names `net` as the
+  // destination; it must never be skipped into a local default — any fetch `-u` stays brokered.
+  const local = (a) => (a[0] === 'config' && a[2] === 'remote.origin.url' ? '/srv/r.git' : a[0] === 'remote' && a.at(-1) === 'origin' ? '/srv/r.git' : git(a));
+  cfg['remote.net.url'] = 'https://github.com/a/b.git';
+  assert.equal(gitDestinationIsLocal(['fetch', '-u', 'net'], local), false);
+  assert.equal(gitDestinationIsLocal(['fetch', '-qu', 'net'], local), false);
+  assert.equal(gitDestinationIsLocal(['fetch', '-u', 'loc'], local), false);
+  assert.equal(gitDestinationIsLocal(['fetch', 'loc'], local), true);
   assert.equal(gitDestinationIsLocal(['fetch', 'loc'], git), true);
   bundle = 'https://example.com/b.bundle';
   assert.equal(gitDestinationIsLocal(['fetch', 'loc'], git), false);

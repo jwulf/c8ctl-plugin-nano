@@ -1783,9 +1783,11 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
     }
     if (!endOpts && a.startsWith('-') && a.length > 1) {
       // Short cluster: the first value letter takes the rest, or the next word when last (`-qo v`).
-      // fetch: `-o`, `-j`, `-u <upload-pack>`; push: `-o` only (push's `-u` is --set-upstream, a flag).
-      const v = a.slice(1).search(sub === 'fetch' ? /[oju]/ : /[o]/);
-      if (sub === 'fetch' && a.slice(1, v < 0 ? undefined : v + 1).includes('m')) return false;
+      // fetch: `-o`, `-j`; push: `-o` only (push's `-u` is --set-upstream, a flag).
+      const v = a.slice(1).search(sub === 'fetch' ? /[oj]/ : /[o]/);
+      // fetch's `-u` is --update-head-ok (a flag), but older docs/agents use it as --upload-pack:
+      // either way the operand meaning is ambiguous, so a fetch with `-u` stays brokered (fail closed).
+      if (sub === 'fetch' && /[mu]/.test(a.slice(1, v < 0 ? undefined : v + 1))) return false;
       if (v >= 0 && v + 2 === a.length) j++;
       continue;
     }

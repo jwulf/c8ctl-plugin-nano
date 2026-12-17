@@ -11,12 +11,15 @@ const realGit = process.env.NANO_REAL_GIT;
 {
   // Issue #617: a push/fetch between LOCAL repositories needs no credentials or network, so it
   // runs the real git directly (still inside the agent's sandbox), whatever the cwd.
+  // GIT_NO_LAZY_FETCH: a partial clone's missing promisor objects must never trigger an
+  // unbrokered fetch from the (network) promisor remote, neither in the probes nor the push/fetch.
+  const env = { ...process.env, GIT_NO_LAZY_FETCH: '1' };
   const n = shimGitArgv(process.argv.slice(2), process.cwd());
-  const run = (args) => { const r = spawnSync(realGit, args, { cwd: n.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); return r.status === 0 ? r.stdout : null; };
+  const run = (args) => { const r = spawnSync(realGit, args, { cwd: n.cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); return r.status === 0 ? r.stdout : null; };
   let local = false;
   try { local = !!realGit && gitDestinationIsLocal(n.argv, run, (p) => existsSync(resolve(n.cwd, p))); } catch { local = false; }
   if (local) {
-    const r = spawnSync(realGit, withLocalPassthroughPins(process.argv.slice(2)), { stdio: 'inherit' });
+    const r = spawnSync(realGit, withLocalPassthroughPins(process.argv.slice(2)), { stdio: 'inherit', env });
     process.exit(r.status ?? 1);
   }
 }

@@ -457,7 +457,7 @@ test('provisioning and the store lookup run with the HOME-independent env', asyn
   const d = tmp(); writeFileSync(join(d, 'rust-toolchain'), 'stable\n');
   seen.length = 0;
   await provisionPinnedToolchains(d, { run, logger: { info() {}, warn() {} } });
-  assert.ok(seen.length > 0 && seen.every((v) => typeof v === 'string' && v.endsWith('.rustup')), String(seen));
+  assert.ok(seen.length > 0 && seen.every((v) => v === toolchainHostEnv(process.env).RUSTUP_HOME), String(seen));
   const r = await toolchainStoreLock([{ provider: 'rust', file: 'f', label: 'rust', status: 'present' }], { env: { RUSTUP_HOME: '/pinned' }, run: async (c, a, o) => ({ code: 0, stdout: `${o.env.RUSTUP_HOME}\n` }), logger: { warn() {} }, canRead: () => true });
   assert.equal(r.lockedEnv.RUSTUP_HOME, '/pinned');
 });

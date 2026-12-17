@@ -230,3 +230,34 @@ test('#439 r3: real git — context-completed multi-line value and custom diff i
     } finally { rmSync(ws, { recursive: true, force: true }); }
   }
 });
+
+test('#439 r5: a git log failure is refused even when stderr says "unknown revision"', () => {
+  const runGit = (args) => {
+    if (args.includes('rev-parse') && args.includes('HEAD')) return { status: 0, stdout: 'a'.repeat(40) + '\n', stderr: '' };
+    if (args.includes('rev-parse')) return { status: 0, stdout: '', stderr: '' };
+    if (args.includes('log')) return { status: 128, stdout: '', stderr: "fatal: ambiguous argument 'HEAD': unknown revision" };
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const reason = scanPushForSecrets({ workspaceDir: '/x', secretValues: ['s3cr3tVALUE99'], _runGit: runGit });
+  assert.match(String(reason), /could not complete/);
+});
+
+test('#439 r5: an empty repository (no HEAD, no local refs) is clean without running git log', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pss-empty-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    assert.equal(scanPushForSecrets({ workspaceDir: dir, secretValues: ['s3cr3tVALUE99'] }), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#439 r5: async git runner decodes UTF-8 split across chunks', async () => {
+  const { runGitAsyncForPush } = await import('./work/git-exec.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'pss-utf8-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    const val = 'é'.repeat(100000);
+    execFileSync('git', ['-C', dir, 'config', 'x.y', val]);
+    const r = await runGitAsyncForPush(['config', 'x.y'], { cwd: dir });
+    assert.equal(r.stdout.trim(), val);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

@@ -158,13 +158,18 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
     if (rr.status !== 0) return 'the pre-push secret scan could not complete (listing remote-tracking refs failed); refusing to publish unscanned commits';
     exclude = String(rr.stdout || '').split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{40,64}$/.test(x));
   }
+  // Nothing to publish only when there is provably no tip at all (unborn HEAD, no local ref, no
+  // explicit source); never inferred from git log's stderr, so any log failure fails closed.
+  if (head.status !== 0 && tips.length === 2) {
+    const refs = yield step(['for-each-ref', '--format=%(refname)'], 10_000);
+    if (refs.status !== 0) return 'the pre-push secret scan could not complete (listing local refs failed); refusing to publish unscanned commits';
+    if (!String(refs.stdout || '').split('\n').some((x) => x.trim() && !x.trim().startsWith('refs/remotes/'))) { onCoverage?.({ commits: [], exclude }); return null; }
+  }
   const nonce = randomBytes(12).toString('hex');
   // Enough context that every line of a multi-line known value adjoining an addition is visible.
   const ctx = Math.max(3, ...normalizeSecretValues(secretValues).map((v) => v.split('\n').length));
   const r = yield step(['-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   if (r.status !== 0) {
-    // An unborn HEAD (no commit at all) has nothing to publish.
-    if (/does not have any commits|bad default revision|unknown revision/i.test(String(r.stderr || ''))) { onCoverage?.({ commits: [], exclude }); return null; }
     return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}); refusing to publish unscanned commits`;
   }
   const hit = findSecretInLog(r.stdout, secretValues, nonce);

@@ -42,23 +42,39 @@ export function findSecretInLog(text, secretValues = [], nonce = '') {
   const values = normalizeSecretValues(secretValues);
   const commitRe = new RegExp(`^\\x1enano-commit${nonce ? `-${nonce}` : ''} ([0-9a-f]{7,64})$`);
   const patchMark = `\x1enano-patch${nonce ? `-${nonce}` : ''}`;
+  // A multi-line value can only match a reconstructed block: the whole commit message, or a run
+  // of contiguous added lines (removed/context lines end the run, so removals never count).
+  const multi = values.filter((v) => v.includes('\n'));
   let commit = null;
   let state = 'message'; // message | header | hunk
+  let block = []; let blockCommit = null;
+  const flush = () => {
+    const text = block.join('\n'); const c = blockCommit; block = [];
+    return multi.length && text && multi.some((v) => text.includes(v)) ? { commit: c, kind: 'a secret value given to this job' } : null;
+  };
   for (const line of String(text ?? '').split('\n')) {
     const m = commitRe.exec(line);
-    if (m) { commit = m[1]; state = 'message'; continue; }
+    if (m) { const h = flush(); if (h) return h; commit = m[1]; blockCommit = commit; state = 'message'; continue; }
+    let added = line;
     if (state === 'message') {
-      if (line === patchMark) { state = 'header'; continue; }
-      if (!nonce && line.startsWith('diff --git ')) { state = 'header'; continue; } // legacy unframed input
-    } else if (line.startsWith('@@')) { state = 'hunk'; continue; } else if (state === 'hunk') {
-      if (line.startsWith(' ') || line.startsWith('-') || line.startsWith('\\') || line === '') continue;
-      if (!line.startsWith('+')) { state = 'header'; continue; }
+      if (line === patchMark || (!nonce && line.startsWith('diff --git '))) { const h = flush(); if (h) return h; state = 'header'; continue; } // legacy unframed input
+    } else if (line.startsWith('@@')) { const h = flush(); if (h) return h; state = 'hunk'; continue; } else if (state === 'hunk') {
+      if (line.startsWith(' ') || line.startsWith('-') || line.startsWith('\\') || line === '') { if (!line.startsWith('\\')) { const h = flush(); if (h) return h; } continue; }
+      if (!line.startsWith('+')) { const h = flush(); if (h) return h; state = 'header'; continue; }
+      added = line.slice(1);
     } else continue; // file headers (diff --git, ---/+++, index, mode)
+    if (multi.length) { if (!block.length) blockCommit = commit; block.push(added); }
     if (values.some((v) => line.includes(v))) return { commit, kind: 'a secret value given to this job' };
     const i = SECRET_CONTENT_PATTERNS.findIndex((re) => re.test(line));
     if (i >= 0) return { commit, kind: PATTERN_NAMES[i] || 'a credential pattern' };
   }
-  return null;
+  return flush();
+}
+
+/** Pure: every commit id the scan's framed `git log` output inspected. */
+export function scannedCommitsOf(text, nonce) {
+  const re = new RegExp(`^\\x1enano-commit-${nonce} ([0-9a-f]{7,64})$`, 'gm');
+  return [...new Set([...String(text ?? '').matchAll(re)].map((m) => m[1]))];
 }
 
 // Options of `git push` that take a separate value (so the value is not a remote/refspec).
@@ -92,7 +108,7 @@ export function pushSources(pushArgs = []) {
  * agent-writable ref namespace). Remote-tracking refs are agent-writable, so they are only
  * trusted when the caller has no host-recorded tip.
  */
-export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, timeoutMs = null } = {}) {
+export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, timeoutMs = null, onCoverage = null } = {}) {
   if (!pushSecretScanEnabled(env) || !workspaceDir) return null;
   const env0 = pushScanEnv(gitEnv);
   const budget = (cap) => Math.max(1, Math.min(cap, typeof timeoutMs === 'function' ? timeoutMs() : (timeoutMs || cap)));
@@ -117,16 +133,23 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
     const r = yield step(['rev-parse', '--verify', '--quiet', '--end-of-options', `${t}^{commit}`], 10_000);
     if (r.status === 0) trusted.push(String(r.stdout).trim());
   }
-  const exclude = trustedTips ? trusted : ['--remotes'];
+  // Resolve the exclusions to object ids now, so the push-time guard (onCoverage) checks against
+  // exactly what this scan excluded, not refs the agent may move in between.
+  let exclude = trusted;
+  if (!trustedTips) {
+    const rr = yield step(['rev-parse', '--remotes'], 10_000);
+    if (rr.status !== 0) return 'the pre-push secret scan could not complete (listing remote-tracking refs failed); refusing to publish unscanned commits';
+    exclude = String(rr.stdout || '').split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{40,64}$/.test(x));
+  }
   const nonce = randomBytes(12).toString('hex');
-  const r = yield step(['log', '-p', '-m', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+  const r = yield step(['log', '-p', '-m', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   if (r.status !== 0) {
     // An unborn HEAD (no commit at all) has nothing to publish.
-    if (/does not have any commits|bad default revision|unknown revision/i.test(String(r.stderr || ''))) return null;
+    if (/does not have any commits|bad default revision|unknown revision/i.test(String(r.stderr || ''))) { onCoverage?.({ commits: [], exclude }); return null; }
     return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}); refusing to publish unscanned commits`;
   }
   const hit = findSecretInLog(r.stdout, secretValues, nonce);
-  if (!hit) return null;
+  if (!hit) { onCoverage?.({ commits: scannedCommitsOf(r.stdout, nonce), exclude }); return null; }
   return `pre-push secret scan: commit ${hit.commit ? hit.commit.slice(0, 12) : '(unknown)'} adds ${hit.kind}; remove it from the branch history (e.g. amend or rebase) before pushing`;
 }
 

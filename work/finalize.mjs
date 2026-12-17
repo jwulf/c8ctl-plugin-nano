@@ -14,7 +14,7 @@ import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { isGitAuthFailure } from './git-identity.mjs';
 import { commitMessagesOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
-import { scanPushForSecretsSteps } from './push-secret-scan.mjs';
+import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
 
 // After the harness runs: enumerate new commits, push the branch (when
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
@@ -194,7 +194,10 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     }
   }
   let guardDir = null; let guard = null; // issue #523: exact protected-branch guard (pre-push hook)
-  try { if (protectedBranches?.length) { guardDir = mkdtempSync(join(tmpdir(), 'nano-guard-')); guard = installProtectedRefGuard(guardDir, protectedBranches); } } catch (e) { for (const d of [guardDir, credDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } return refuse(`could not install the protected-branch guard (${e?.message || e})`); }
+  // #439: the scan's coverage file binds its verdict to the objects git sends (checked by the hook).
+  const scanOn = verb === 'push' && pushSecretScanEnabled(process.env); // the same switch the scan reads
+  let coverageFile = null;
+  try { if (protectedBranches?.length || scanOn) { guardDir = mkdtempSync(join(tmpdir(), 'nano-guard-')); coverageFile = scanOn ? join(guardDir, 'scan-coverage.json') : null; guard = installProtectedRefGuard(guardDir, protectedBranches, process.execPath, { coverageFile }); } } catch (e) { for (const d of [guardDir, credDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ } return refuse(`could not install the protected-branch guard (${e?.message || e})`); }
   const pushEnv = { ...brokerPushEnv(baseEnv, [...pins, ...(guard?.pins || [])]), ...(guard?.env || {}) };
   if (credScope) {
     Object.assign(pushEnv, credEnv);
@@ -237,7 +240,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     // steps of the push generator, so runPushAsync drives it off the event loop with `signal`.
     let scanned; // undefined = not yet scanned
     const pushScan = () => (scanned !== undefined ? scanned : (function* () {
-      scanned = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
+      scanned = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
       return scanned;
     })());
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({

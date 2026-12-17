@@ -1,7 +1,8 @@
 // Issue #439: pre-push secret scan on the shared push path.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { scanCoverageViolation, installProtectedRefGuard } from './gh-broker.mjs';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -134,4 +135,61 @@ test('#439 review: scan steps are bounded by the shared deadline', async () => {
   assert.equal(s.value.opts.timeoutMs, 7);
   assert.equal(s.value.opts.scan, true);
   assert.ok(s.value.args.includes('log.showSignature=false') && s.value.args.includes('--no-replace-objects'));
+});
+
+test('#439 r2: multi-line secret values match whole messages and contiguous added blocks, not removals', () => {
+  const sec = 'line-one-SECRET\nline-two-SECRET';
+  const c = 'c'.repeat(40);
+  const n = 'nn';
+  const frame = (msg, patch) => `\x1enano-commit-${n} ${c}\n${msg}\n\x1enano-patch-${n}\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n${patch}\n`;
+  assert.equal(findSecretInLog(frame('m', '+line-one-SECRET\n+line-two-SECRET'), [sec], n)?.kind, 'a secret value given to this job');
+  assert.equal(findSecretInLog(frame('subject\nline-one-SECRET\nline-two-SECRET', '+x'), [sec], n)?.commit, c);
+  assert.equal(findSecretInLog(frame('m', '-line-one-SECRET\n-line-two-SECRET'), [sec], n), null, 'removal');
+  assert.equal(findSecretInLog(frame('m', '+line-one-SECRET\n ctx\n+line-two-SECRET'), [sec], n), null, 'not contiguous');
+});
+
+test('#439 r2: log.showRoot=false cannot hide a root commit; coverage lists the inspected commits', () => {
+  const ws = mkdtempSync(join(tmpdir(), 'nano-pss-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', ws]);
+    git(ws, 'config', 'log.showRoot', 'false');
+    writeFileSync(join(ws, 'a.txt'), `${GH}\n`);
+    git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'root');
+    assert.match(scanPushForSecrets({ workspaceDir: ws }) || '', /GitHub token/);
+    writeFileSync(join(ws, 'a.txt'), 'clean\n');
+    git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'scrub');
+    git(ws, 'update-ref', 'refs/remotes/origin/main', 'HEAD~1');
+    let cov = null;
+    assert.equal(scanPushForSecrets({ workspaceDir: ws, onCoverage: (c) => { cov = c; } }), null);
+    assert.deepEqual(cov.commits, [git(ws, 'rev-parse', 'HEAD').trim()]);
+    assert.deepEqual(cov.exclude, [git(ws, 'rev-parse', 'HEAD~1').trim()]);
+  } finally { rmSync(ws, { recursive: true, force: true }); }
+});
+
+test('#439 r2: scanCoverageViolation binds the verdict to the commits git sends', () => {
+  const A = 'a'.repeat(40); const B = 'b'.repeat(40); const Z = '0'.repeat(40);
+  const cov = { commits: [A], exclude: [] };
+  const commit = () => 'commit';
+  assert.equal(scanCoverageViolation([`refs/heads/x ${A} refs/heads/x ${Z}`], cov, () => [A], commit), null);
+  assert.match(scanCoverageViolation([`refs/heads/x ${B} refs/heads/x ${Z}`], cov, () => [B, A], commit), /did not inspect/);
+  assert.match(scanCoverageViolation([`refs/remotes/origin/y ${B} refs/heads/y ${Z}`], cov, () => [B], commit), /did not inspect/);
+  assert.equal(scanCoverageViolation([`(delete) ${Z} refs/heads/x ${A}`], cov, () => null, commit), null);
+  assert.match(scanCoverageViolation([`refs/tags/t ${A} refs/tags/t ${Z}`], cov, () => [], () => 'tag'), /not a commit/);
+  assert.match(scanCoverageViolation([`refs/heads/x ${A} refs/heads/x ${Z}`], cov, () => null, commit), /could not list/);
+  assert.match(scanCoverageViolation([], null, () => [], commit), /unreadable/);
+});
+
+test('#439 r2: the installed pre-push hook refuses a branch advanced after the scan', () => {
+  const ws = repo(); const hooks = mkdtempSync(join(tmpdir(), 'nano-pss-h-'));
+  try {
+    writeFileSync(join(ws, 'b.txt'), 'ok\n'); git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'work');
+    const covFile = join(hooks, 'cov.json');
+    assert.equal(scanPushForSecrets({ workspaceDir: ws, onCoverage: (c) => writeFileSync(covFile, JSON.stringify(c)) }), null);
+    const g = installProtectedRefGuard(hooks, [], process.execPath, { coverageFile: covFile });
+    const hook = (sha) => spawnSync(join(hooks, 'pre-push'), ['origin', 'x'], { cwd: ws, input: `refs/heads/main ${sha} refs/heads/main ${'0'.repeat(40)}\n`, env: { ...process.env, ...g.env }, encoding: 'utf8' });
+    assert.equal(hook(git(ws, 'rev-parse', 'HEAD').trim()).status, 0);
+    writeFileSync(join(ws, 'c.txt'), `${GH}\n`); git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'late');
+    const r = hook(git(ws, 'rev-parse', 'HEAD').trim());
+    assert.equal(r.status, 1); assert.match(r.stderr, /did not inspect/);
+  } finally { rmSync(ws, { recursive: true, force: true }); rmSync(hooks, { recursive: true, force: true }); }
 });

@@ -52,13 +52,27 @@ export function resolveWorkerTransport({ flags, profile, env = process.env } = {
  * `rest` is the REST client used for `extendLock` and as the settle fallback for a job this
  * stream did not deliver.
  */
-export function createFalconEngineClient({ stream, rest, worker, withLease = true } = {}) {
+export function createFalconEngineClient({ stream, rest, worker, withLease = true, maxPushed = 1024 } = {}) {
   if (!stream || typeof stream.subscribe !== 'function') throw new TypeError('createFalconEngineClient: `stream` must be a job stream');
   if (!rest) throw new TypeError('createFalconEngineClient: `rest` (the REST engine client) is required');
   /** type -> { sub, buffer: rawJob[], waiters: Set<() => void>, lockMs } */
   const types = new Map();
-  /** jobKey -> pushed SDK job object (settled through it) */
+  /** jobKey -> { raw, leaseToken } pushed SDK job (settled through it). Bounded: an activation
+   * that never settles (initial extend failed, lease lost) is evicted oldest-first. */
   const pushed = new Map();
+  const remember = (jobKey, raw, leaseToken) => {
+    pushed.delete(jobKey);
+    pushed.set(jobKey, { raw, leaseToken });
+    while (pushed.size > maxPushed) pushed.delete(pushed.keys().next().value);
+  };
+  /** The cached SDK job for (jobKey, leaseToken), or null when absent or a different activation. */
+  const entryOf = (jobKey, leaseToken) => {
+    const ent = pushed.get(String(jobKey));
+    if (!ent) return null;
+    if (leaseToken !== undefined && leaseToken !== null && ent.leaseToken !== undefined && String(leaseToken) !== ent.leaseToken) return null;
+    return ent;
+  };
+  const forget = (jobKey, ent) => { if (pushed.get(String(jobKey)) === ent) pushed.delete(String(jobKey)); };
   let closed = false;
 
   const entryFor = (type, lockMs) => {
@@ -82,7 +96,7 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
       // re-activates it, and handing out the stale activation would only fail its fence.
       if (Number.isFinite(e.lockMs) && e.lockMs > 0 && Date.now() - at > e.lockMs * 0.8) continue;
       const job = mapActivatedJob(raw);
-      pushed.set(job.jobKey, raw);
+      remember(job.jobKey, raw, job.leaseToken);
       out.push(job);
     }
     return out;
@@ -103,19 +117,19 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
         return signal?.aborted ? [] : take(e, max);
       }
       if (signal?.aborted) return [];
-      await new Promise((resolve) => {
+      await new Promise((resolve, reject) => {
         let timer;
-        const done = () => {
+        const cleanup = () => {
           clearTimeout(timer);
           e.waiters.delete(done);
           if (signal) signal.removeEventListener('abort', done);
-          resolve();
         };
+        const done = () => { cleanup(); resolve(); };
         e.waiters.add(done);
         if (signal) signal.addEventListener('abort', done, { once: true });
         const waitMs = Number(req.requestTimeoutMs);
         timer = setTimeout(done, Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 10_000);
-        try { e.sub.grant(max); } catch (err) { done(); throw err; }
+        try { e.sub.grant(max); } catch (err) { cleanup(); reject(err); }
       }).finally(() => {
         // No credit outlives the request: the scheduler re-grants on its next round.
         try { e.sub.revoke(); } catch { /* stream closing */ }
@@ -130,26 +144,28 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
     },
     extendLock: (jobKey, ms, leaseToken, signal) => rest.extendLock(jobKey, ms, leaseToken, signal),
     async complete(jobKey, variables, leaseToken) {
-      const raw = pushed.get(String(jobKey));
-      if (closed || !raw || typeof raw.complete !== 'function') return rest.complete(jobKey, variables, leaseToken);
+      const ent = closed ? null : entryOf(jobKey, leaseToken);
+      if (!ent || typeof ent.raw.complete !== 'function') return rest.complete(jobKey, variables, leaseToken);
       try {
-        await raw.complete(variables);
-        pushed.delete(String(jobKey));
+        await ent.raw.complete(variables);
+        forget(jobKey, ent);
       } catch (err) {
-        throw new Error(`complete ${jobKey}: Falcon complete failed: ${err?.message ?? err}`, { cause: err });
+        throw settleError('complete', jobKey, err);
       }
     },
     async fail(jobKey, opts = {}) {
-      const raw = pushed.get(String(jobKey));
-      if (closed || !raw || typeof raw.fail !== 'function') return rest.fail(jobKey, opts);
-      const { leaseToken: _lease, ...rest2 } = opts || {};
+      const { leaseToken, ...failOpts } = opts || {};
+      const ent = closed ? null : entryOf(jobKey, leaseToken);
+      if (!ent || typeof ent.raw.fail !== 'function') return rest.fail(jobKey, opts);
       try {
-        await raw.fail(rest2);
-        pushed.delete(String(jobKey));
+        await ent.raw.fail(failOpts);
+        forget(jobKey, ent);
       } catch (err) {
-        throw new Error(`fail ${jobKey}: Falcon fail failed: ${err?.message ?? err}`, { cause: err });
+        throw settleError('fail', jobKey, err);
       }
     },
+    /** Drop the cached SDK job of an activation that will not be settled here. */
+    releaseJob(jobKey, leaseToken) { const ent = entryOf(jobKey, leaseToken); if (ent) forget(jobKey, ent); },
     close() {
       closed = true;
       for (const e of types.values()) for (const w of [...e.waiters]) w();
@@ -158,6 +174,22 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
     },
   };
   return client;
+}
+
+/** True when `err` (or any error in its `cause` chain) says the command's outcome is unknown. */
+export function isOutcomeUnknown(err) {
+  for (let e = err, i = 0; e && i < 10; e = e.cause, i++) {
+    if (e.outcomeUnknown === true) return true;
+    const tag = `${e.code ?? ''} ${e.name ?? ''}`;
+    if (/outcome[_ -]?unknown/i.test(tag) || /outcome[ -]unknown/i.test(String(e.message ?? ''))) return true;
+  }
+  return false;
+}
+
+function settleError(verb, jobKey, err) {
+  const out = new Error(`${verb} ${jobKey}: Falcon ${verb} failed: ${err?.message ?? err}`, { cause: err });
+  if (isOutcomeUnknown(err)) out.outcomeUnknown = true;
+  return out;
 }
 
 /**

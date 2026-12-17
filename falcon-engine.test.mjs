@@ -2,7 +2,9 @@
 // over both transports.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createFalconEngineClient, resolveWorkerTransport, selectEngineTransport } from './work/falcon-engine.mjs';
+import { createFalconEngineClient, isOutcomeUnknown, resolveWorkerTransport, selectEngineTransport } from './work/falcon-engine.mjs';
+import { settleRunError } from './work/git-exec.mjs';
+import { normalizeStoredProfile } from './lib/hires.mjs';
 import { buildActivityPayload } from './work/agentic.mjs';
 import { supervisorEngineCell } from './supervisor/js/status.mjs';
 
@@ -231,4 +233,75 @@ test('status: the transport is on the activity marker and in the ENGINE cell', (
   assert.equal(supervisorEngineCell(w), 'localhost:8080 [falcon]');
   assert.equal(supervisorEngineCell({ ...w, transport: 'rest' }), 'localhost:8080 [rest]');
   assert.equal(supervisorEngineCell({ ...w, transport: null }), 'localhost:8080');
+});
+
+// Review round 2 (PR 633): settlement classes.
+const oneJobStream = (makeJob) => {
+  let onJob;
+  return { transport: 'falcon', leaseSupported: true, subscribe(o) { onJob = o.onJob; return { closed: false, credits: 0, grant() { onJob(makeJob()); }, revoke() {} }; }, close() {} };
+};
+
+test('outcome-unknown settle errors keep the classification and suppress the fallback fail', async () => {
+  for (const cause of [Object.assign(new Error('x'), { outcomeUnknown: true }), Object.assign(new Error('x'), { code: 'OUTCOME_UNKNOWN' }), new Error('outcome unknown')]) {
+    for (const op of ['complete', 'fail']) {
+      const c = createFalconEngineClient({ stream: oneJobStream(() => ({ jobKey: '7', type: 'a', jobLeaseToken: 'l', complete: async () => { throw cause; }, fail: async () => { throw cause; } })), rest: fakeRest() });
+      const [k] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+      const err = await (op === 'complete' ? c.complete(k.jobKey, {}, k.leaseToken) : c.fail(k.jobKey, { leaseToken: k.leaseToken })).catch((e) => e);
+      assert.equal(err.outcomeUnknown, true);
+      assert.equal(isOutcomeUnknown(new Error('wrapped', { cause: err })), true);
+      let failed = 0;
+      const logger = { warn() {}, error() {} };
+      await settleRunError({ err: new Error('wrapped', { cause: err }), settleJob: { fail: async () => { failed++; } }, profileName: 'p', jobType: 't', jobKey: '7', retries: 1, logger });
+      assert.equal(failed, 0);
+    }
+  }
+  // A known rejection still gets the fallback fail.
+  let failed = 0;
+  await settleRunError({ err: new Error('boom'), settleJob: { fail: async () => { failed++; } }, profileName: 'p', jobType: 't', jobKey: '7', retries: 1, logger: { warn() {}, error() {} } });
+  assert.equal(failed, 1);
+});
+
+test('a stale activation settles over REST with its own token after same-key redelivery', async () => {
+  let n = 0;
+  const viaSocket = [];
+  const c = createFalconEngineClient({ stream: oneJobStream(() => { n++; const t = `l${n}`; return { jobKey: '7', type: 'a', jobLeaseToken: t, complete: async () => { viaSocket.push(['complete', t]); }, fail: async () => { viaSocket.push(['fail', t]); } }; }), rest: fakeRest((globalThis.__rl = [])) });
+  const log = globalThis.__rl;
+  const [old] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  const [fresh] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  await c.complete(old.jobKey, {}, old.leaseToken);
+  await c.fail(old.jobKey, { leaseToken: old.leaseToken });
+  assert.deepEqual(log.map((l) => l[0]), ['complete', 'fail']);
+  assert.equal(log[0][3], old.leaseToken);
+  // The newer activation is still cached and settles over the socket with its own job.
+  await c.complete(fresh.jobKey, {}, fresh.leaseToken);
+  assert.deepEqual(viaSocket, [['complete', fresh.leaseToken]]);
+});
+
+test('unsettled activations are bounded and releasable', async () => {
+  let n = 0;
+  const viaSocket = [];
+  const log = [];
+  const c = createFalconEngineClient({ maxPushed: 2, stream: oneJobStream(() => { n++; const k = String(n); return { jobKey: k, type: 'a', jobLeaseToken: `l${k}`, complete: async () => { viaSocket.push(k); } }; }), rest: fakeRest(log) });
+  const jobs = [];
+  for (let i = 0; i < 3; i++) jobs.push(...await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 }));
+  await c.complete(jobs[0].jobKey, {}, jobs[0].leaseToken); // evicted → REST
+  c.releaseJob(jobs[1].jobKey, jobs[1].leaseToken);
+  await c.complete(jobs[1].jobKey, {}, jobs[1].leaseToken); // released → REST
+  await c.complete(jobs[2].jobKey, {}, jobs[2].leaseToken);
+  assert.deepEqual(log.map((l) => l[1]), ['1', '2']);
+  assert.deepEqual(viaSocket, ['3']);
+});
+
+test('a failed credit grant rejects activate instead of returning an empty batch', async () => {
+  let revoked = 0;
+  const stream = { transport: 'falcon', leaseSupported: true, subscribe() { return { closed: false, credits: 0, grant() { throw new Error('grant refused'); }, revoke() { revoked++; } }; }, close() {} };
+  const c = createFalconEngineClient({ stream, rest: fakeRest() });
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 }), /grant refused/);
+  assert.equal(revoked, 1);
+});
+
+test('a stored profile keeps its transport through normalization', () => {
+  const { profile } = normalizeStoredProfile('w', { rank: 'senior', command: 'x', transport: 'rest' });
+  assert.equal(profile.transport, 'rest');
+  assert.equal(resolveWorkerTransport({ profile, env: { NANO_WORKER_TRANSPORT: 'falcon' } }), 'rest');
 });

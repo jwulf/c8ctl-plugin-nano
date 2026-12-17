@@ -104,12 +104,23 @@ function maskFull(text, masker) {
   try { return masker.mask(text); } catch { return text; }
 }
 
+function isOutcomeUnknownError(err) {
+  for (let e = err, i = 0; e && typeof e === 'object' && i < 10; e = e.cause, i++) if (e.outcomeUnknown === true) return true;
+  return false;
+}
+
 export async function settleRunError({ err, abortSignal, settleJob, profileName, jobType, jobKey, retries, logger, secretMasker = null }) {
   // An ABORTED run (force-stop / lock-loss) must NOT be failed here: its lease is
   // already being yielded/transferred, so return WITHOUT settling and let the
   // force-stop yield win — exactly as the setup-abort gates do.
   if (abortSignal?.aborted === true) {
     logger.warn(`[${jobType}] job ${jobKey} aborted mid-settlement — lease loss/force-stop won the race; stopping without a settle (the job is being yielded for retry).`);
+    return undefined;
+  }
+  // #548: an outcome-unknown settlement (the complete/fail may already have taken effect)
+  // must not be followed by a fallback fail; the engine re-delivers if it did not.
+  if (isOutcomeUnknownError(err)) {
+    logger.warn(`[${jobType}] job ${jobKey}: settlement outcome unknown — not sending a fallback fail (the engine re-delivers if it did not apply) — ${oneLineLog(maskFull(String(err?.message || err), secretMasker))}`);
     return undefined;
   }
   const errMsg = err instanceof Error ? (err.stack || err.message) : String(err);

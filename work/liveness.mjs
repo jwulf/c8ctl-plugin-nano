@@ -86,6 +86,7 @@ export function killTree(child, { graceMs = killGraceMs(), _kill = (pid, sig) =>
       if (settleTimer) clearTimeout(settleTimer);
       if (poll) clearInterval(poll);
       try { child.removeListener?.('exit', onExit); } catch { /* */ }
+      if (!groupAlive()) untrackProcessGroup(child);
       resolve();
     };
     const startPolling = () => {
@@ -113,6 +114,52 @@ export function killTree(child, { graceMs = killGraceMs(), _kill = (pid, sig) =>
   });
   pendingKills.set(child, done);
   return done;
+}
+
+// Issue #393: every harness started in its own process group is tracked here
+// until it exits, so a worker that exits before a (stuck) force abort completes
+// can still SIGKILL each whole group synchronously on the way out.
+const liveGroups = new Map(); // pgid -> child
+let exitHookInstalled = false;
+
+export function trackProcessGroup(child, { detached = true } = {}) {
+  if (!detached || process.platform === 'win32' || !child || typeof child.pid !== 'number') return;
+  const pid = child.pid;
+  liveGroups.set(pid, child);
+  // The group may outlive its leader, so forget it only once the leader has exited
+  // AND the group is gone, so a recycled pid is never signalled later.
+  const groupGone = () => { try { process.kill(-pid, 0); return false; } catch (err) { return err?.code !== 'EPERM'; } };
+  const forget = () => { if (liveGroups.get(pid) === child) liveGroups.delete(pid); };
+  try {
+    child.once?.('exit', () => {
+      if (groupGone()) { forget(); return; }
+      const t = setInterval(() => { if (groupGone() || liveGroups.get(pid) !== child) { clearInterval(t); forget(); } }, 1000);
+      t.unref?.();
+    });
+  } catch { /* best effort */ }
+  if (!exitHookInstalled) {
+    exitHookInstalled = true;
+    try { process.once('exit', () => { killAllProcessGroupsSync(); }); } catch { /* best effort */ }
+  }
+}
+
+export function liveProcessGroups() { return [...liveGroups.keys()]; }
+
+// SIGKILL every tracked process group (synchronous; safe in an exit handler).
+// Returns the pgids that were signalled. Groups that are already gone are dropped.
+export function killAllProcessGroupsSync({ _kill = (pid, sig) => process.kill(pid, sig) } = {}) {
+  const killed = [];
+  for (const [pgid, child] of liveGroups) {
+    try { _kill(-pgid, 'SIGKILL'); killed.push(pgid); } catch {
+      try { if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); } catch { /* gone */ }
+    }
+    liveGroups.delete(pgid);
+  }
+  return killed;
+}
+
+export function untrackProcessGroup(child) {
+  if (child && typeof child.pid === 'number') liveGroups.delete(child.pid);
 }
 
 export function parsePsTime(token) {

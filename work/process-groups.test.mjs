@@ -1,0 +1,43 @@
+// Issue #393: harness process groups are killed when the worker exits.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { killAllProcessGroupsSync, liveProcessGroups, trackProcessGroup } from './liveness.mjs';
+
+const skip = process.platform === 'win32';
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const waitDead = async (pid, ms = 3000) => { const end = Date.now() + ms; while (alive(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 50)); return !alive(pid); };
+
+test('killAllProcessGroupsSync SIGKILLs every tracked group, descendants included', { skip }, async () => {
+  const child = spawn('sh', ['-c', 'sleep 30 & echo $!; wait'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  trackProcessGroup(child);
+  const grandchild = await new Promise((r) => child.stdout.once('data', (d) => r(Number(String(d).trim()))));
+  assert.ok(liveProcessGroups().includes(child.pid));
+  const killed = killAllProcessGroupsSync();
+  assert.deepEqual(killed, [child.pid]);
+  assert.ok(await waitDead(grandchild), 'descendant must not outlive the worker');
+  assert.equal(liveProcessGroups().length, 0);
+});
+
+test('a group whose processes all exited is forgotten (no recycled-pid kill)', { skip }, async () => {
+  const child = spawn('sh', ['-c', 'exit 0'], { detached: true, stdio: 'ignore' });
+  trackProcessGroup(child);
+  await new Promise((r) => child.once('exit', r));
+  await new Promise((r) => setImmediate(r));
+  assert.ok(!liveProcessGroups().includes(child.pid));
+});
+
+test('process exit (e.g. a stuck force abort) kills the harness tree', { skip }, async () => {
+  const mod = fileURLToPath(new URL('./liveness.mjs', import.meta.url));
+  const script = `import(${JSON.stringify(mod)}).then(({ trackProcessGroup }) => {
+    const { spawn } = require('node:child_process');
+    const c = spawn('sh', ['-c', 'sleep 30 & echo $!; wait'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    trackProcessGroup(c);
+    c.stdout.once('data', (d) => { process.stdout.write(String(d)); process.exit(0); });
+  });`;
+  const r = spawnSync(process.execPath, ['-e', script], { encoding: 'utf8', timeout: 10_000 });
+  const grandchild = Number(r.stdout.trim());
+  assert.ok(grandchild > 0, r.stderr);
+  assert.ok(await waitDead(grandchild), 'descendant survived the worker exit');
+});

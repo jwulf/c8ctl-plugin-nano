@@ -2,7 +2,7 @@
 
 import { spawn } from 'node:child_process';
 import { getLogger } from '../../lib/paths.mjs';
-import { awaitKill, joinCapped, sampleWorkspaceCpu } from '../liveness.mjs';
+import { awaitKill, joinCapped, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
 import { MAX_CAPTURE_BYTES, loadPtyModule, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
 
@@ -69,6 +69,7 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
 
     try {
       child = spawn(command, args, { shell, detached, cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
+      trackProcessGroup(child, { detached: !!detached });
     } catch (err) {
       finish({ ok: false, exitCode: null, stdout: '', stderr: '', error: err.message, truncated: false, stderrTruncated: false });
       return;

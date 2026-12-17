@@ -6,7 +6,7 @@ import { sessionAcp as agenticSessionAcp } from '../../agentic.mjs';
 import { acpUpdateToDisplayChunk } from '../../acp-transcript-producer.mjs';
 import { getLogger } from '../../lib/paths.mjs';
 import { shQuote } from '../agent-command.mjs';
-import { awaitKill, joinCapped, killTree, sampleWorkspaceCpu } from '../liveness.mjs';
+import { awaitKill, joinCapped, killTree, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from '../agent-result.mjs';
 import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createSandboxLineScanner, resultRootFor } from '../agent-result-path.mjs';
@@ -541,6 +541,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
     // --- spawn ---------------------------------------------------------------
     try {
       child = spawn(command, args, { cwd, stdio: ['pipe', 'pipe', 'pipe'], env, detached: process.platform !== 'win32', shell });
+      trackProcessGroup(child);
     } catch (err) {
       finish({ ok: false, exitCode: null, stdout: '', stderr: '', error: err.message, truncated: false, stderrTruncated: false });
       return;

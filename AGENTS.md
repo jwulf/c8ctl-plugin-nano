@@ -339,6 +339,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   and re-hydrates afterwards (`brokeredFetchAndHydrate`). `git pull` is not brokered (git runs its
   internal fetch from the exec path, bypassing the shim). Tests: `partial-clone.test.mjs`,
   `git-fetch-broker.test.mjs`.
+- **Harness process groups at worker exit (issue #393, `work/liveness.mjs`).** Every detached harness
+  spawn (pipe + ACP capture) is registered with `trackProcessGroup` until its whole group is gone;
+  the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
+  `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
+  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
 - **Engine reachability (issue #543, `work/engine-health.mjs`).** Every raw `activate` outcome
   feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
   `engine.unreachableFailures`, default 5) or failures with no successful poll for

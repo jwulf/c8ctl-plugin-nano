@@ -3,7 +3,9 @@
 // sends only `git push` and `git fetch` here; argv + cwd go over the per-job broker socket, and the
 // supervisor runs the policy-checked push on the host, relaying stdout/stderr/exit.
 import { spawnSync } from 'node:child_process';
-import { shimGitArgv, gitDestinationIsLocal, ghBrokerRequest, GIT_PUSH_REQUEST, GIT_FETCH_REQUEST, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+import { existsSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { shimGitArgv, gitDestinationIsLocal, GIT_LOCAL_PASSTHROUGH_CONFIG, ghBrokerRequest, GIT_PUSH_REQUEST, GIT_FETCH_REQUEST, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
 
 const realGit = process.env.NANO_REAL_GIT;
 {
@@ -12,9 +14,9 @@ const realGit = process.env.NANO_REAL_GIT;
   const n = shimGitArgv(process.argv.slice(2), process.cwd());
   const run = (args) => { const r = spawnSync(realGit, args, { cwd: n.cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); return r.status === 0 ? r.stdout : null; };
   let local = false;
-  try { local = !!realGit && gitDestinationIsLocal(n.argv, run); } catch { local = false; }
+  try { local = !!realGit && gitDestinationIsLocal(n.argv, run, (p) => existsSync(resolve(n.cwd, p))); } catch { local = false; }
   if (local) {
-    const r = spawnSync(realGit, process.argv.slice(2), { stdio: 'inherit' });
+    const r = spawnSync(realGit, [...GIT_LOCAL_PASSTHROUGH_CONFIG, ...process.argv.slice(2)], { stdio: 'inherit' });
     process.exit(r.status ?? 1);
   }
 }

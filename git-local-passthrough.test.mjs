@@ -33,6 +33,38 @@ test('gitDestinationIsLocal: remote names resolve through git, unknown names and
   assert.equal(gitDestinationIsLocal(['fetch'], git), false); // default origin not configured
 });
 
+test('gitDestinationIsLocal: review round 1 bypass classes fail closed; relative paths and slash names resolve', () => {
+  const cfg = { 'remote.loc.url': '/srv/r.git', 'remote.origin.url': 'https://github.com/a/b.git', 'remote.team/up.url': '/srv/t.git' };
+  let pushRewrite = '';
+  const git = (a) => {
+    if (a[0] === 'config' && a[1] === '--get-regexp') return pushRewrite || null;
+    if (a[0] === 'config') return cfg[a[2]] ?? null;
+    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
+    if (a[0] === 'ls-remote') return a.at(-1);
+    return null;
+  };
+  // multi-remote fetch forms, anywhere in argv, abbreviated or clustered
+  for (const argv of [['fetch', '-m', 'loc', 'origin'], ['fetch', 'loc', '--multiple', 'origin'], ['fetch', 'loc', '--mult', 'origin'], ['fetch', '-qm', 'loc', 'origin'], ['fetch', 'loc', '--al'], ['fetch', 'loc', '--stdin'], ['push', 'loc', '--rep=origin']])
+    assert.equal(gitDestinationIsLocal(argv, git), false, argv.join(' '));
+  // explicit submodule recursion
+  for (const argv of [['fetch', '--recurse-submodules=yes', 'loc'], ['fetch', '--recurse-submodules', 'loc'], ['push', '--recurse-submodules=on-demand', 'loc'], ['fetch', '--recurse', 'loc']])
+    assert.equal(gitDestinationIsLocal(argv, git), false, argv.join(' '));
+  assert.equal(gitDestinationIsLocal(['fetch', '--recurse-submodules=no', 'loc'], git), true);
+  // pushInsteadOf rewrites stay brokered for push
+  pushRewrite = 'url.https://example.com/app.git.pushinsteadof /tmp/up.git';
+  assert.equal(gitDestinationIsLocal(['push', '/tmp/up.git', 'HEAD'], git), false);
+  assert.equal(gitDestinationIsLocal(['fetch', '/tmp/up.git'], git), true);
+  pushRewrite = '';
+  // relative paths that exist, and remote names containing '/'
+  const exists = (p) => p === 'up.git' || p === 'fixtures/up.git';
+  assert.equal(gitDestinationIsLocal(['push', 'up.git', 'main'], git, exists), true);
+  assert.equal(gitDestinationIsLocal(['fetch', 'fixtures/up.git'], git, exists), true);
+  assert.equal(gitDestinationIsLocal(['fetch', 'nosuch'], git, exists), false);
+  assert.equal(gitDestinationIsLocal(['fetch', 'host:path'], git, () => true), false);
+  assert.equal(gitDestinationIsLocal(['fetch', 'team/up'], git), true);
+});
+
 test('e2e: temp-dir repo with a local remote outside the workspace: init, commit, fetch, push work; https is refused', { skip: process.platform === 'win32' }, async () => {
   const root = mkdtempSync(join(tmpdir(), 'nano-617-'));
   const ws = join(root, 'ws'); const bin = join(root, 'bin'); const sock = join(root, 's.sock');

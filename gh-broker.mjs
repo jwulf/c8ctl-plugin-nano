@@ -1757,41 +1757,61 @@ const GIT_VALUE_OPTS = new Set(['-o', '--push-option', '--server-option', '--rec
  * goes to the broker as before. `git(args)` runs the real git in the request cwd and returns
  * stdout, or null on failure.
  */
-export function gitDestinationIsLocal(argv, git) {
+export function gitDestinationIsLocal(argv, git, exists = null) {
   const cfg = []; let i = 0;
   while (i < argv.length && (argv[i] === '-c' || /^-c./.test(argv[i]))) { if (argv[i] === '-c') { cfg.push('-c', argv[i + 1]); i += 2; } else { cfg.push(argv[i]); i += 1; } }
   const sub = argv[i];
   if (sub !== 'push' && sub !== 'fetch') return false;
-  let dest = null;
+  // Options that can reach MORE than the one destination (any position, abbreviations included):
+  // --multiple/--all/--stdin/--repo and fetch's `-m` (also inside a short cluster); submodule recursion.
+  const reaches = (a, name) => a.length >= 4 && name.startsWith(a.split('=')[0]);
+  let dest = null; let endOpts = false;
   for (let j = i + 1; j < argv.length; j++) {
     const a = argv[j];
-    if (a === '--') { dest = argv[j + 1] ?? null; break; }
-    if (/^--(repo|all|multiple|stdin)(=|$)/.test(a) && !(sub === 'push' && a === '--all')) return false;
-    if (GIT_VALUE_OPTS.has(a)) { j++; continue; }
-    if (a.startsWith('-')) continue;
-    dest = a; break;
+    if (!endOpts && a === '--') { endOpts = true; continue; }
+    if (!endOpts && a.startsWith('--')) {
+      if (reaches(a, '--multiple') || reaches(a, '--stdin') || reaches(a, '--repo') || (sub === 'fetch' && reaches(a, '--all'))) return false;
+      if (reaches(a, '--recurse-submodules') && !/^--recurse-submodules=no$/.test(a) && !a.startsWith('--recurse-submodules-')) return false;
+      if (GIT_VALUE_OPTS.has(a)) j++;
+      continue;
+    }
+    if (!endOpts && a.startsWith('-') && a.length > 1) {
+      if (sub === 'fetch' && /^-[^-]*m/.test(a) && !/^-[jo]/.test(a)) return false;
+      if (GIT_VALUE_OPTS.has(a)) j++;
+      continue;
+    }
+    if (dest == null) dest = a; // later positionals are refspecs
   }
   const g = (args) => git([...cfg, ...args]);
   const val = (k) => { const out = g(['config', '--get', k]); return out == null ? '' : String(out).trim(); };
+  // A push-only rewrite (url.*.pushInsteadOf) is not applied by `ls-remote --get-url`: stay brokered.
+  if (sub === 'push' && String(g(['config', '--get-regexp', '^url\\..*\\.pushinsteadof$']) ?? '').trim()) return false;
   if (dest == null) {
     const branch = String(g(['symbolic-ref', '--quiet', '--short', 'HEAD']) ?? '').trim();
     dest = (sub === 'push' && ((branch && val(`branch.${branch}.pushRemote`)) || val('remote.pushDefault')))
       || (branch && val(`branch.${branch}.remote`)) || 'origin';
   }
+  if (!dest || dest.startsWith('-')) return false;
   let urls;
-  if (/^[A-Za-z0-9._-]+$/.test(dest) && val(`remote.${dest}.url`)) {
+  if (val(`remote.${dest}.url`)) {
     if (val(`remote.${dest}.vcs`)) return false;
     const out = g(['remote', 'get-url', ...(sub === 'push' ? ['--push'] : []), '--all', dest]);
     if (out == null) return false;
     urls = String(out).split('\n').map((u) => u.trim()).filter(Boolean);
   } else {
-    if (!/^(file:\/\/|\/|\.\.?\/|\.\.?$)/i.test(dest)) return false; // an unknown name: let the broker answer
+    // A path: explicit (`/`, `./`, `../`, file://) or a relative one that exists; an unknown name goes to the broker.
+    const explicit = /^(file:\/\/|\/|\.\.?\/|\.\.?$)/i.test(dest);
+    if (!explicit && !(isLocalGitUrl(dest) && typeof exists === 'function' && exists(dest))) return false;
     const out = g(['ls-remote', '--get-url', dest]); // applies url.*.insteadOf
     if (out == null) return false;
     urls = [String(out).trim()];
   }
   return urls.length > 0 && urls.every(isLocalGitUrl);
 }
+
+// Issue #617: config pinned on the direct (local) run so submodule recursion configured in the repo
+// cannot reach a network submodule remote; explicit recursion flags are refused by the classifier.
+export const GIT_LOCAL_PASSTHROUGH_CONFIG = ['-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false', '-c', 'push.recurseSubmodules=no'];
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).

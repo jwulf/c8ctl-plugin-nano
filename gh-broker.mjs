@@ -1750,6 +1750,9 @@ export function isLocalGitUrl(url) {
 const GIT_VALUE_OPTS = new Set(['-o', '--push-option', '--server-option', '--receive-pack', '--exec', '--upload-pack', '--depth', '--deepen',
   '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--refmap', '-j', '--jobs', '--filter', '--recurse-submodules-default', '--submodule-prefix', '--porcelain-v']);
 
+// Complete flags that happen to prefix a value option (`--porcelain` vs `--porcelain-v`).
+const GIT_FULL_FLAGS = new Set(['--porcelain']);
+
 /**
  * Issue #617: does this (shim-normalized) `git push|fetch` reach ONLY local repositories? Then it
  * needs no credentials and no network and the shim runs the real git directly (still inside the
@@ -1774,12 +1777,14 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
       if (reaches(a, '--recurse-submodules') && !/^--recurse-submodules=no$/.test(a) && !a.startsWith('--recurse-submodules-')) return false;
       if (GIT_VALUE_OPTS.has(a)) { j++; continue; }
       // An abbreviation of a value option (`--server-opt v`) would take the next word: refuse.
+      if (GIT_FULL_FLAGS.has(a)) continue; // a complete flag, not an abbreviation (`--porcelain`)
       if (!a.includes('=') && [...GIT_VALUE_OPTS].some((o) => o.startsWith('--') && o.startsWith(a))) return false;
       continue;
     }
     if (!endOpts && a.startsWith('-') && a.length > 1) {
-      // Short cluster: the first value letter (`o`/`j`) takes the rest, or the next word when last (`-qo v`).
-      const v = a.slice(1).search(/[oj]/);
+      // Short cluster: the first value letter takes the rest, or the next word when last (`-qo v`).
+      // fetch: `-o`, `-j`, `-u <upload-pack>`; push: `-o` only (push's `-u` is --set-upstream, a flag).
+      const v = a.slice(1).search(sub === 'fetch' ? /[oju]/ : /[o]/);
       if (sub === 'fetch' && a.slice(1, v < 0 ? undefined : v + 1).includes('m')) return false;
       if (v >= 0 && v + 2 === a.length) j++;
       continue;
@@ -1797,6 +1802,8 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   }
   if (!dest || dest.startsWith('-')) return false;
   if (val(`remotes.${dest}`)) return false; // a remote group fetches several remotes
+  // A bundle URI makes fetch download over the network even from a local remote: stay brokered.
+  if (sub === 'fetch' && (val('fetch.bundleURI') || val('transfer.bundleURI'))) return false;
   let urls;
   if (val(`remote.${dest}.url`)) {
     if (val(`remote.${dest}.vcs`)) return false;

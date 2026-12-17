@@ -124,3 +124,24 @@ test('gitDestinationIsLocal: review round 2 — option values, remote groups, fe
   assert.deepEqual(withLocalPassthroughPins(['-c', 'fetch.recurseSubmodules=true', '-C', 'd', 'fetch', 'loc']),
     ['-c', 'fetch.recurseSubmodules=true', '-C', 'd', ...GIT_LOCAL_PASSTHROUGH_CONFIG, 'fetch', 'loc']);
 });
+
+test('gitDestinationIsLocal: review round 5 — fetch -u takes a value, bundle URIs stay brokered, --porcelain is a flag', () => {
+  const cfg = { 'remote.origin.url': 'https://github.com/a/b.git', 'remote.loc.url': '/srv/r.git' };
+  let bundle = null;
+  const git = (a) => {
+    if (a[0] === 'config' && a[1] === '--get-regexp') return null;
+    if (a[0] === 'config') return (a[2] === 'fetch.bundleURI' ? bundle : cfg[a[2]]) ?? null;
+    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
+    if (a[0] === 'ls-remote') return a.at(-1);
+    return null;
+  };
+  assert.equal(gitDestinationIsLocal(['fetch', '-u', '/usr/bin/git-upload-pack', 'origin'], git), false);
+  assert.equal(gitDestinationIsLocal(['fetch', '-qu', '/usr/bin/git-upload-pack', 'origin'], git), false);
+  assert.equal(gitDestinationIsLocal(['push', '-u', 'loc', 'main'], git), true);
+  assert.equal(gitDestinationIsLocal(['fetch', 'loc'], git), true);
+  bundle = 'https://example.com/b.bundle';
+  assert.equal(gitDestinationIsLocal(['fetch', 'loc'], git), false);
+  assert.equal(gitDestinationIsLocal(['push', '--porcelain', '/tmp/up.git', 'HEAD'], git), true);
+  assert.equal(gitDestinationIsLocal(['push', '--porcel', '/tmp/up.git', 'HEAD'], git), false);
+});

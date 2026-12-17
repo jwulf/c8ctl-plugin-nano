@@ -323,7 +323,7 @@ async function rustState(pin, run) {
 }
 
 /** Is `channel` installed (with every component/target)? */
-async function rustInstalled(pin, run) {
+export async function rustInstalled(pin, run) {
   const st = await rustState(pin, run);
   return !!st && st.present && !st.missingComponents.length && !st.missingTargets.length;
 }

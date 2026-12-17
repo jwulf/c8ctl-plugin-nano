@@ -210,7 +210,7 @@ test('#618: crate only in a subdir gets the env; deps fetched per crate dir', as
   assert.deepEqual(alireEnv(r), { ALIRE_SETTINGS_DIR: join(jt, 'alire-settings'), XDG_RUNTIME_DIR: join(jt, 'xdg-runtime') });
   assert.deepEqual(calls.filter(([s]) => s === 'update' || s === 'build').map(([, cwd]) => cwd), [join(ws, 'adapters', 'ada'), join(ws, 'adapters', 'ada')]);
   const d = await provisionAlire(ws, { jobTmpDir: tmp(), run: async () => ({ code: 0 }), logger: quiet, env: {}, hostSettingsDir: tmp(), shm: () => true, onPath: () => false });
-  assert.match(withAlireNote({ task: { prompt: 'p' } }, d).task.prompt, /each crate dir \(adapters\/ada\)/);
+  assert.ok(withAlireNote({ task: { prompt: 'p' } }, d).task.prompt.includes(`each crate dir (${join('adapters', 'ada')})`));
 });
 
 test('#618: no crate but alr on PATH → env exported, no dependency steps', async () => {

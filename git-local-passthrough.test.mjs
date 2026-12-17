@@ -2,7 +2,7 @@
 // shim, whatever the cwd; a network remote outside the workspace is still brokered and refused.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
@@ -105,6 +105,16 @@ test('e2e: temp-dir repo with a local remote outside the workspace: init, commit
     assert.notEqual(bad.status, 0);
     assert.match(bad.stderr, /outside the job workspace/);
     assert.equal(calls.length, 0);
+    // Review round 8: `-C alias/..` follows the symlink like git's chdir. `alias` -> real/sub, so
+    // git runs in `real` (https origin), not lexically in `start` (local origin): stay brokered.
+    const start = join(root, 'start'); const real = join(root, 'real');
+    ok(await sb(root, 'init', '-q', start)); ok(await sb(start, 'remote', 'add', 'origin', join(root, 'up.git')));
+    ok(await sb(root, 'init', '-q', real)); ok(await sb(real, 'remote', 'add', 'origin', 'https://github.com/acme/app.git'));
+    mkdirSync(join(real, 'sub')); symlinkSync(join(real, 'sub'), join(start, 'alias'));
+    const sym = await sb(start, '-C', 'alias/..', 'fetch', 'origin');
+    assert.notEqual(sym.status, 0);
+    assert.match(sym.stderr, /outside the job workspace/);
+    ok(await sb(real, '-C', '../start', 'fetch', '-q', 'origin'));
   } finally { await broker.close(); rmSync(root, { recursive: true, force: true }); }
 });
 

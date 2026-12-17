@@ -1723,11 +1723,18 @@ exec "$real" "$@"
 }
 
 /** Shim-side: strip `-C <dir>` globals from the `-c`/`-C` prefix (resolving the cwd); other globals stay (policy denies). */
-export function shimGitArgv(argv, cwd) {
+export function shimGitArgv(argv, cwd, realpath = null) {
   // `-C <dir>` anywhere in the `-c`/`-C` global prefix (git applies -C in order); `-c` stays.
+  // With `realpath` (issue #617) each -C is resolved with FILESYSTEM semantics, as git's chdir does
+  // (`alias/..` is the parent of the symlink TARGET, not lexically the start dir); it throws when a
+  // directory cannot be resolved, so the caller can fail closed.
   let dir = cwd; const out = []; let i = 0;
   while (i < argv.length) {
-    if (argv[i] === '-C' && i + 1 < argv.length) { dir = resolve(dir, argv[i + 1]); i += 2; continue; }
+    if (argv[i] === '-C' && i + 1 < argv.length) {
+      const d = argv[i + 1];
+      dir = realpath ? (d === '' ? realpath(dir) : realpath(isAbsolute(d) ? d : `${dir}${sep}${d}`)) : resolve(dir, d);
+      i += 2; continue;
+    }
     if (argv[i] === '-c' && i + 1 < argv.length) { out.push(argv[i], argv[i + 1]); i += 2; continue; }
     if (typeof argv[i] === 'string' && /^-c[^-]/.test(argv[i])) { out.push(argv[i]); i += 1; continue; }
     break;

@@ -100,6 +100,9 @@ test('shimGitArgv resolves -C and leaves other globals for the policy', () => {
   assert.deepEqual(shimGitArgv(['-C', 'sub', '-C', 'deeper', 'push'], '/a'), { argv: ['push'], cwd: '/a/sub/deeper' });
   assert.deepEqual(shimGitArgv(['-c', 'k=v', 'push'], '/a'), { argv: ['-c', 'k=v', 'push'], cwd: '/a' });
   assert.deepEqual(shimGitArgv(['-c', 'k=v', '-C', 'sub', 'push', '-C', 'x'], '/a'), { argv: ['-c', 'k=v', 'push', '-C', 'x'], cwd: '/a/sub' });
+  const rp = (p) => p.replace('/a/alias/..', '/real');
+  assert.deepEqual(shimGitArgv(['-C', 'alias/..', 'fetch'], '/a', rp), { argv: ['fetch'], cwd: '/real' });
+  assert.throws(() => shimGitArgv(['-C', 'gone', 'fetch'], '/a', () => { throw new Error('ENOENT'); }));
   assert.deepEqual(shimGitArgv(['-ck=v', '-C', 'sub', '--git-dir=/x', '-C', 'y', 'push'], '/a'), { argv: ['-ck=v', '--git-dir=/x', '-C', 'y', 'push'], cwd: '/a/sub' });
 });
 test('push pins: repository push.followTags/push.pushOption are honored; credential.useHttpPath pinned off (askpass prompt match)', () => {

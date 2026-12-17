@@ -8,7 +8,7 @@
 // inferred from the cwd's git remote (still scope-checked by the broker) — #443.
 import { connect } from 'node:net';
 import { readFileSync } from 'node:fs';
-import { shimPrepare, cwdGitRepo, applyShimFilter, lineReader } from './gh-broker.mjs';
+import { shimPrepare, cwdGitRepo, applyShimFilter, lineReader, viewCommentsNote } from './gh-broker.mjs';
 
 const sock = process.env.NANO_GH_BROKER_SOCK;
 const fail = (msg) => { process.stderr.write(`gh (nano broker): ${msg}\n`); process.exit(1); };
@@ -46,5 +46,7 @@ s.on('close', () => {
   if (rw.filter && exitCode === 0) {
     try { body = applyShimFilter(body, rw.filter); } catch (e) { process.stderr.write(`gh (nano broker): ${e.message}\n`); exitCode = 1; body = Buffer.alloc(0); }
   }
+  const note = viewCommentsNote(process.argv.slice(2), { exitCode, stdoutBytes: body.length });
+  if (note) process.stderr.write(note);
   process.stdout.write(body, () => process.exit(exitCode));
 });

@@ -915,3 +915,18 @@ test('#510: broker decodes base64 stdin before policy', () => {
   assert.equal(_decodeStdin(Buffer.from('mutation { addDeployKey }').toString('base64')), 'mutation { addDeployKey }');
   assert.equal(_decodeStdin(undefined), undefined);
 });
+
+import { viewCommentsNote, brokerExecEnv as _execEnv556 } from './gh-broker.mjs';
+test('issue #556: brokered gh never pages', () => {
+  const e = _execEnv556({ GH_PAGER: 'less', PAGER: 'less' });
+  assert.equal(e.GH_PAGER, 'cat'); assert.equal(e.PAGER, 'cat'); assert.equal(e.GH_PROMPT_DISABLED, '1');
+});
+test('issue #556: empty non-TTY `view --comments` gets a stderr note, stdout untouched', () => {
+  assert.match(viewCommentsNote(['issue', 'view', '556', '-R', 'o/r', '--comments'], { exitCode: 0, stdoutBytes: 0 }), /has no comments.*without --comments/);
+  assert.match(viewCommentsNote(['-R', 'o/r', 'pr', 'view', '1', '-c'], { exitCode: 0, stdoutBytes: 0 }), /pull request has no comments/);
+  assert.match(viewCommentsNote(['issue', 'view', '5', '--comments'], { exitCode: 0, stdoutBytes: 40 }), /prints only the comments/);
+  assert.equal(viewCommentsNote(['issue', 'view', '5'], { exitCode: 0, stdoutBytes: 0 }), null);
+  assert.equal(viewCommentsNote(['issue', 'view', '5', '--comments', '--json', 'comments'], { exitCode: 0, stdoutBytes: 0 }), null);
+  assert.equal(viewCommentsNote(['issue', 'view', '5', '--comments'], { exitCode: 1, stdoutBytes: 0 }), null);
+  assert.equal(viewCommentsNote(['issue', 'list', '--comments'], { exitCode: 0, stdoutBytes: 0 }), null);
+});

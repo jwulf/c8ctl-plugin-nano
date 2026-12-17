@@ -1193,7 +1193,7 @@ const GIT_SAFE_CONFIG = [['core.fsmonitor', 'false'], ['core.hooksPath', '/dev/n
 
 /** The credentialed gh env: caller-controlled host/repo/git-dir vars removed, git config neutralized. */
 export function brokerExecEnv(env) {
-  const out = { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', NO_COLOR: env.NO_COLOR ?? '1' };
+  const out = { ...env, GH_PROMPT_DISABLED: '1', GH_NO_UPDATE_NOTIFIER: '1', GH_PAGER: 'cat', PAGER: 'cat', NO_COLOR: env.NO_COLOR ?? '1' };
   for (const k of ['GH_REPO', 'GH_HOST', GH_BROKER_SOCKET_ENV, 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_CONFIG', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_SYSTEM', 'GIT_EXEC_PATH']) delete out[k];
   for (const k of Object.keys(out)) if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k)) delete out[k];
   out.GH_HOST = 'github.com'; // gh would otherwise default to a sole configured enterprise host
@@ -1998,4 +1998,31 @@ export function brokerCredentialHelperScript() {
     + `  if (!tok || /[\\r\\n]/.test(tok)) { process.stderr.write('nano credential helper: no usable GIT_TOKEN for ' + JSON.stringify(where) + '\\n'); process.exit(0); }\n`
     + `  process.stdout.write('username=x-access-token\\npassword=' + tok + '\\n');\n`
     + `});\n`;
+}
+
+/**
+ * Issue #556: with a non-TTY stdout (every sandbox), `gh issue|pr view --comments` prints ONLY the
+ * comments in gh's raw format — no title or body — so an item with no comments prints nothing and
+ * exits 0. That is gh's own behaviour (the brokered stdout is byte-identical), but agents read it as a
+ * lost output. Returns a stderr note for that case (stdout is left untouched), else null.
+ */
+export function viewCommentsNote(argv, { exitCode, stdoutBytes } = {}) {
+  if (!Array.isArray(argv) || exitCode !== 0) return null;
+  const args = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === '-R' || argv[i] === '--repo') { i++; continue; }
+    if (typeof argv[i] === 'string' && /^(--repo=|-R.)/.test(argv[i])) continue;
+    args.push(argv[i]);
+  }
+  const cmd = args[0];
+  const sub = typeof args[1] === 'string' && Object.hasOwn(SUB_ALIASES, args[1]) ? SUB_ALIASES[args[1]] : args[1];
+  if ((cmd !== 'issue' && cmd !== 'pr') || sub !== 'view') return null;
+  const rest = args.slice(2);
+  if (!rest.some((a) => a === '--comments' || a === '-c')) return null;
+  if (rest.some((a) => /^(--json|--jq|-q|--template|-t|--web|-w)(=|$)/.test(a))) return null;
+  const what = cmd === 'pr' ? 'pull request' : 'issue';
+  if (stdoutBytes === 0) {
+    return `gh (nano broker): this ${what} has no comments. Without a terminal, \`gh ${cmd} view --comments\` prints only the comments (no title or body); run \`gh ${cmd} view\` without --comments for the body.\n`;
+  }
+  return `gh (nano broker): without a terminal, \`gh ${cmd} view --comments\` prints only the comments (no title or body); run \`gh ${cmd} view\` without --comments for the body.\n`;
 }

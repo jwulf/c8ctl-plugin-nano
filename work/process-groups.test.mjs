@@ -108,3 +108,38 @@ async function spawnCapturePtyGrace(script) {
   const { spawnCapturePty } = await import('./capture/pipe.mjs');
   return spawnCapturePty({ command: 'sh', ptyFactory: fakePty(script), timeoutMs: 500 });
 }
+
+// An abort that lands while a timed-out run is still shutting down (inside the
+// SIGTERM grace) must settle as aborted, not as a retry-consuming timeout.
+test('spawnCapturePty: an abort during timeout shutdown settles as aborted', { skip }, async () => {
+  const { spawnCapturePty } = await import('./capture/pipe.mjs');
+  const ac = new AbortController();
+  const p = spawnCapturePty({ command: 'sh', ptyFactory: fakePty('trap "" TERM HUP; echo up; while :; do sleep 0.1; done'), timeoutMs: 300, abortSignal: ac.signal });
+  setTimeout(() => ac.abort(), 700); // after the timeout fired, inside the 3s grace
+  const res = await p;
+  assert.equal(res.aborted, true);
+  assert.equal(res.error, 'aborted');
+  assert.equal(res.ok, false);
+});
+
+test('spawnCaptureOneShot: an abort during timeout shutdown settles as aborted', { skip }, async () => {
+  const { spawnCaptureOneShot } = await import('./capture/pipe.mjs');
+  const { killTree } = await import('./liveness.mjs');
+  const ac = new AbortController();
+  const p = spawnCaptureOneShot({ command: 'sh', args: ['-c', 'trap "" TERM; while :; do sleep 0.1; done'], detached: true, timeoutMs: 300, onTimeout: (c) => { killTree(c); }, abortSignal: ac.signal });
+  setTimeout(() => ac.abort(), 700);
+  const res = await p;
+  assert.equal(res.aborted, true);
+  assert.equal(res.error, 'aborted');
+});
+
+test('reflectAbort leaves a clean success and an un-aborted failure alone', async () => {
+  const { reflectAbort } = await import('./liveness.mjs');
+  const ac = new AbortController();
+  const fail = { ok: false, timedOut: true, error: 'timed out' };
+  assert.equal(reflectAbort(fail, ac.signal), fail);
+  ac.abort();
+  const ok = { ok: true, exitCode: 0 };
+  assert.equal(reflectAbort(ok, ac.signal), ok);
+  assert.equal(reflectAbort(fail, ac.signal).aborted, true);
+});

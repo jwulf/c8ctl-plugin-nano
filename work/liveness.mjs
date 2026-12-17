@@ -44,6 +44,15 @@ function childExited(child) {
     || child.signalCode !== null && child.signalCode !== undefined;
 }
 
+// #393: an abort that lands while a timed-out/idle/failed run is still shutting
+// down (inside the SIGTERM grace) must still settle as aborted, so aborted-run
+// recovery and cleanup deadlines apply and no retry is consumed. A clean success
+// is left alone.
+export function reflectAbort(result, abortSignal) {
+  if (!abortSignal || !abortSignal.aborted || !result || result.ok || result.aborted) return result;
+  return { ...result, ok: false, error: 'aborted', aborted: true };
+}
+
 export function awaitKill(child) {
   return (child && pendingKills.get(child)) || Promise.resolve();
 }

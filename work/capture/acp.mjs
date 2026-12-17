@@ -6,7 +6,7 @@ import { sessionAcp as agenticSessionAcp } from '../../agentic.mjs';
 import { acpUpdateToDisplayChunk } from '../../acp-transcript-producer.mjs';
 import { getLogger } from '../../lib/paths.mjs';
 import { shQuote } from '../agent-command.mjs';
-import { awaitKill, joinCapped, killTree, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
+import { awaitKill, joinCapped, reflectAbort, killTree, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from '../agent-result.mjs';
 import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createSandboxLineScanner, resultRootFor } from '../agent-result-path.mjs';
@@ -278,7 +278,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
         if ((code === null || code === undefined) && (sig === null || sig === undefined)) return resolved;
         return { ...resolved, exitCode: code ?? null, signal: sig ?? null };
       };
-      awaitKill(child).then(() => resolve(withActualExit()), () => resolve(withActualExit()));
+      awaitKill(child).then(() => resolve(reflectAbort(withActualExit(), abortSignal)), () => resolve(reflectAbort(withActualExit(), abortSignal)));
     };
 
     // --- JSON-RPC 2.0 plumbing (newline-delimited framing) -------------------

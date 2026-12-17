@@ -2,7 +2,7 @@
 
 import { spawn } from 'node:child_process';
 import { getLogger } from '../../lib/paths.mjs';
-import { awaitKill, joinCapped, killTree, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
+import { awaitKill, joinCapped, reflectAbort, killTree, sampleWorkspaceCpu, trackProcessGroup } from '../liveness.mjs';
 import { MAX_CAPTURE_BYTES, loadPtyModule, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
 
@@ -64,7 +64,7 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
       if (teeErr) teeErr('', true);
       // #407: wait for a SIGTERM'd harness to exit (or be SIGKILLed) before the
       // caller reaps its workspace.
-      awaitKill(child).then(() => resolve(result), () => resolve(result));
+      awaitKill(child).then(() => resolve(reflectAbort(result, abortSignal)), () => resolve(reflectAbort(result, abortSignal)));
     };
 
     try {
@@ -239,7 +239,7 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       // killTree signals the whole group; no term.kill() here, its SIGHUP would
       // end the leader before its SIGTERM cleanup could run.
       const done = groupHandle ? killTree(groupHandle) : (() => { try { term?.kill(); } catch { /* gone */ } return Promise.resolve(); })();
-      done.then(() => finish(result), () => finish(result));
+      done.then(() => finish(reflectAbort(result, abortSignal)), () => finish(reflectAbort(result, abortSignal)));
     };
 
     const finish = (result) => {

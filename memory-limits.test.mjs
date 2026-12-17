@@ -359,7 +359,8 @@ test('wrapHost: systemd-run uses the worker XDG_RUNTIME_DIR, the harness keeps i
   const line = c.wrapHost('echo "$XDG_RUNTIME_DIR"', 'r');
   assert.match(line, /^env __NANO_HX="\$\{XDG_RUNTIME_DIR-\}" __NANO_HXS="\$\{XDG_RUNTIME_DIR\+1\}" XDG_RUNTIME_DIR='\/run\/user\/1' systemd-run /);
   const none = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }), launcherEnv: {} });
-  assert.match(none.wrapHost('x', 'r'), / -u XDG_RUNTIME_DIR systemd-run /);
+  // `-u` must precede every assignment: after one, `env` would exec `-u` (exit 127).
+  assert.match(none.wrapHost('x', 'r'), /^env -u XDG_RUNTIME_DIR __NANO_HX=/);
   // Execute it with a fake systemd-run that records its own XDG_RUNTIME_DIR and runs the command.
   const bin = mkdtempSync(join(tmpdir(), 'memlim-bin-'));
   try {
@@ -369,7 +370,36 @@ test('wrapHost: systemd-run uses the worker XDG_RUNTIME_DIR, the harness keeps i
       const out = spawnSync('sh', ['-c', `${pre} ${cmd}`], { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}` } }).stdout.trim().split('\n');
       assert.deepEqual(out, ['launcher=/run/user/1', expect]);
     }
+    // No worker XDG_RUNTIME_DIR (user manager reached via D-Bus): the branch must execute too.
+    const cmdNone = none.wrapHost('echo "harness=${XDG_RUNTIME_DIR-UNSET}"', 'r');
+    for (const [pre, expect] of [['export XDG_RUNTIME_DIR=/private;', 'harness=/private'], ['unset XDG_RUNTIME_DIR;', 'harness=UNSET']]) {
+      const r = spawnSync('sh', ['-c', `${pre} ${cmdNone}`], { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}` } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(r.stdout.trim().split('\n'), ['launcher=UNSET', expect]);
+    }
   } finally { rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('container stats: one globally bounded collector; slow samples land in a later tick', async () => {
+  const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+  let active = 0; let maxActive = 0; let calls = 0;
+  const pending = [];
+  const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), sample: async () => [],
+    isLocalEngine: () => true, statsDeadlineMs: 10, statsConcurrency: 2,
+    containerUsage: () => { calls++; active++; maxActive = Math.max(maxActive, active); return new Promise((res) => pending.push(() => { active--; res(3 * G); })); } });
+  const hs = ['a', 'b', 'c', 'd', 'e', 'f'].map((n) => l.trackContainer(n, { name: `nano-${n}` }));
+  for (let i = 0; i < 3; i++) await l.tick(); // every tick times out; no new collectors pile up
+  assert.equal(maxActive, 2);
+  assert.equal(calls, 2, 'queued samples are not re-launched by later ticks');
+  // Release the slow calls one by one: the queue drains at the bound, every container sampled.
+  while (pending.length) { pending.shift()(); await new Promise((r) => setImmediate(r)); }
+  assert.equal(calls, 6);
+  assert.equal(maxActive, 2);
+  // The late results are usable: 6 x 3G over a 10G pool kills the largest runs.
+  const kills = await l.tick();
+  assert.ok(kills.some((k) => k.reason !== 'run ceiling'), JSON.stringify(kills));
+  for (const h of hs) h.release();
+  l.stop();
 });
 
 test('remote container daemons are not accounted in the local pool', async () => {

@@ -104,6 +104,12 @@ test('spawnCapturePty timeout SIGTERMs the group first and waits for its cleanup
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('spawnCapturePty: output written during the SIGTERM grace reaches the timeout result', { skip }, async () => {
+  const res = await spawnCapturePtyGrace(`trap 'echo final-sentinel; exit 0' TERM; sleep 30 & wait`);
+  assert.equal(res.timedOut, true);
+  assert.match(res.stdout, /final-sentinel/);
+});
+
 async function spawnCapturePtyGrace(script) {
   const { spawnCapturePty } = await import('./capture/pipe.mjs');
   return spawnCapturePty({ command: 'sh', ptyFactory: fakePty(script), timeoutMs: 500 });

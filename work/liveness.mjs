@@ -215,7 +215,12 @@ export function trackProcessGroup(child, { detached = true } = {}) {
   liveGroups.set(pid, child);
   // The group may outlive its leader, so forget it only once the leader has exited
   // AND the group is gone, so a recycled pid is never signalled later.
-  const groupGone = () => { try { process.kill(-pid, 0); return false; } catch (err) { return err?.code !== 'EPERM'; } };
+  // A zombie-only group still answers signal 0 on Linux; groupHasLiveMember
+  // (false = only zombies) lets it be forgotten instead of polled forever.
+  const groupGone = () => {
+    try { process.kill(-pid, 0); } catch (err) { return err?.code !== 'EPERM'; }
+    try { return groupHasLiveMember(pid) === false; } catch { return false; }
+  };
   const forget = () => { if (liveGroups.get(pid) === child) liveGroups.delete(pid); };
   try {
     child.once?.('exit', () => {

@@ -265,7 +265,10 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       // killTree signals the whole group; no term.kill() here, its SIGHUP would
       // end the leader before its SIGTERM cleanup could run.
       const done = groupHandle ? killTreeFor(groupHandle, abortSignal) : (() => { try { term?.kill(); } catch { /* gone */ } return Promise.resolve(); })();
-      done.then(() => finish(reflectAbort(result, abortSignal)), () => finish(reflectAbort(result, abortSignal)));
+      // Output captured during the grace period (cleanup diagnostics, a final result
+      // sentinel) must reach the result, so refresh the snapshot once shutdown settles.
+      const settle = () => finish(reflectAbort({ ...result, stdout: joinCapped(chunks), truncated }, abortSignal));
+      done.then(settle, settle);
     };
 
     const finish = (result) => {

@@ -974,6 +974,8 @@ test('#454 a failing local filter on a successful write keeps the exit status an
   assert.equal(isGhWriteCommand(['api', 'repos/o/r/issues/1/comments', '-f', 'body=x']), true);
   assert.equal(isGhWriteCommand(['api', 'repos/o/r/pulls']), false);
   assert.equal(isGhWriteCommand(['pr', 'view', '1']), false);
+  assert.equal(isGhWriteCommand(['attestation', 'trusted-root']), false);
+  assert.equal(isGhWriteCommand(['attestation', 'trusted-root', '--verify-only']), false);
   const raw = Buffer.from('{"id":7}');
   const filter = { kind: 'template', expr: '{{nope .}}' };
   const w = settleShimFilter(raw, filter, 0, { write: true });

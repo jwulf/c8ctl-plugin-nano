@@ -895,9 +895,9 @@ export function applyShimFilter(stdout, filter, opts = {}) {
 }
 
 const READ_SUBS = new Set(['view', 'list', 'status', 'diff', 'checks', 'search', 'ls', 'watch', 'download', 'browse',
-  'get', 'item-list', 'field-list', 'check', 'verify']);
+  'get', 'item-list', 'field-list', 'check', 'verify', 'trusted-root']);
 // Command groups nested one level deeper (`gh repo autolink list`): the read verb is argv[2].
-const NESTED_GROUPS = { repo: new Set(['autolink', 'deploy-key', 'gitignore', 'license']), attestation: new Set(['trusted-root']) };
+const NESTED_GROUPS = { repo: new Set(['autolink', 'deploy-key', 'gitignore', 'license']) };
 
 /**
  * Whether a (shim-rewritten) gh argv may change remote state (issue #454): `gh api` with a method

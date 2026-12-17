@@ -486,6 +486,28 @@ test('pool-kill slot claims never reclaim another worker\'s lock (concurrent exp
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a rejected pool-kill claim does not block the next hold window (sustained pressure)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const hold = 1000;
+    // Slot 0 wins; each later window alternates rejected/won instead of starving.
+    const seq = [0, 1, 2, 3, 4, 5].map((n) => claimPoolKillSlot({ dir, at: n * hold + 1, holdMs: hold }));
+    assert.deepEqual(seq, [true, false, true, false, true, false]);
+    // Two adjacent claims that both see the other pending both decline (never both win),
+    // and neither then blocks the following window.
+    const d2 = mkdtempSync(join(tmpdir(), 'memlim-'));
+    try {
+      writeFileSync(join(d2, '_pool-kill.11.lock'), '{}');
+      assert.equal(claimPoolKillSlot({ dir: d2, at: 10 * hold, holdMs: hold }), false);
+      writeFileSync(join(d2, '_pool-kill.11.lock'), JSON.stringify({ rejected: true }));
+      assert.equal(claimPoolKillSlot({ dir: d2, at: 12 * hold, holdMs: hold }), true);
+      // A partial/unreadable neighbour counts as live (conservative).
+      writeFileSync(join(d2, '_pool-kill.21.lock'), '');
+      assert.equal(claimPoolKillSlot({ dir: d2, at: 20 * hold, holdMs: hold }), false);
+    } finally { rmSync(d2, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('intentional terminations are never inferred as OOM (force-reap, timeout, idle, abort)', () => {
   const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), mode: 'watchdog' }, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }) });
   for (const r of [

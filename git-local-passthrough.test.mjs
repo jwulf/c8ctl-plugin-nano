@@ -2,11 +2,11 @@
 // shim, whatever the cwd; a network remote outside the workspace is still brokered and refused.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, readFileSync, symlinkSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
-import { installGitShim, startGhBroker, buildGhScope, isLocalGitUrl, gitDestinationIsLocal, withLocalPassthroughPins, GIT_LOCAL_PASSTHROUGH_CONFIG, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+import { installGitShim, startGhBroker, buildGhScope, isLocalGitUrl, gitDestinationIsLocal, gitLocalPathExists, withLocalPassthroughPins, GIT_LOCAL_PASSTHROUGH_CONFIG, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
 
 test('isLocalGitUrl: paths and file:// only', () => {
   for (const u of ['/tmp/r.git', './r', '../r', 'r.git', 'file:///tmp/r.git', 'a/b:c']) assert.equal(isLocalGitUrl(u), true, u);
@@ -115,6 +115,18 @@ test('e2e: temp-dir repo with a local remote outside the workspace: init, commit
     assert.notEqual(sym.status, 0);
     assert.match(sym.stderr, /outside the job workspace/);
     ok(await sb(real, '-C', '../start', 'fetch', '-q', 'origin'));
+    // Review round 12: a relative path operand `lnk/../up.git` follows the symlink (lnk -> real/sub,
+    // so it names real/up.git, a valid local repo): run locally, never brokered and refused.
+    ok(await sb(root, 'init', '-q', '--bare', join(real, 'up.git')));
+    symlinkSync(join(real, 'sub'), join(tmp, 'lnk'));
+    ok(await sb(tmp, 'push', '-q', 'lnk/../up.git', 'main:viasym'));
+    ok(await sb(tmp, 'fetch', '-q', 'lnk/../up.git', 'viasym'));
+    assert.equal(calls.length, 0, 'symlinked local path never reaches the broker');
+    // A path that exists only LEXICALLY (tmp/lex.git; real/lex.git does not) is not local: brokered and refused.
+    ok(await sb(root, 'init', '-q', '--bare', join(tmp, 'lex.git')));
+    const esc = await sb(tmp, 'fetch', 'lnk/../lex.git');
+    assert.notEqual(esc.status, 0);
+    assert.match(esc.stderr, /outside the job workspace/);
   } finally { await broker.close(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -209,4 +221,19 @@ test('e2e: a trailing EMPTY pushurl/url value does not hide a network url (real 
       if (key === 'url') assert.equal(gitDestinationIsLocal(['fetch', '../up.git'], git), false, key);
     } finally { rmSync(d, { recursive: true, force: true }); }
   }
+});
+
+test('gitLocalPathExists: symlinks are followed before .. (filesystem, not lexical, semantics)', { skip: process.platform === 'win32' }, () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'nano-617p-')));
+  try {
+    mkdirSync(join(root, 'real', 'sub'), { recursive: true }); mkdirSync(join(root, 'real', 'r.git'));
+    mkdirSync(join(root, 'cwd')); mkdirSync(join(root, 'cwd', 'lex.git'));
+    symlinkSync(join(root, 'real', 'sub'), join(root, 'cwd', 'lnk'));
+    const cwd = join(root, 'cwd');
+    assert.equal(gitLocalPathExists(cwd, 'lnk/../r.git'), true, 'real/r.git via the symlink');
+    assert.equal(gitLocalPathExists(cwd, 'lnk/../lex.git'), false, 'lexical cwd/lex.git is not what git opens');
+    assert.equal(gitLocalPathExists(cwd, 'nosuch'), false);
+    assert.equal(gitLocalPathExists(cwd, join(root, 'real', 'r.git')), true);
+    assert.equal(gitLocalPathExists(cwd, ''), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

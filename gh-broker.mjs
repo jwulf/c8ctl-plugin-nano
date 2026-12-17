@@ -1767,6 +1767,17 @@ const GIT_FULL_FLAGS = new Set(['--porcelain']);
  * goes to the broker as before. `git(args)` runs the real git in the request cwd and returns
  * stdout, or null on failure.
  */
+/**
+ * Issue #617: does the path operand `p` (relative to `cwd`) exist, resolved with FILESYSTEM semantics
+ * as git does: symlinks are followed before `..` (realpath of the un-normalized join), never the lexical
+ * `path.resolve`, which would drop `link/..` and miss a valid local repository behind a symlink.
+ */
+export function gitLocalPathExists(cwd, p, realpath = realpathSync.native) {
+  if (typeof p !== 'string' || !p || p.includes('\0')) return false;
+  const joined = p.startsWith('/') ? p : `${String(cwd).replace(/\/+$/, '')}/${p}`;
+  try { realpath(joined); return true; } catch { return false; }
+}
+
 export function gitDestinationIsLocal(argv, git, exists = null) {
   const cfg = []; let i = 0;
   while (i < argv.length && (argv[i] === '-c' || /^-c./.test(argv[i]))) { if (argv[i] === '-c') { cfg.push('-c', argv[i + 1]); i += 2; } else { cfg.push(argv[i]); i += 1; } }

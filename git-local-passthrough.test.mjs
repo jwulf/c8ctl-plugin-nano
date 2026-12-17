@@ -17,7 +17,7 @@ test('gitDestinationIsLocal: remote names resolve through git, unknown names and
   const cfg = { 'remote.loc.url': '/srv/r.git', 'remote.net.url': 'https://github.com/a/b.git', 'remote.vcs.url': '/x', 'remote.vcs.vcs': 'hg' };
   const git = (a) => {
     if (a[0] === 'config') return cfg[a[2]] ?? null;
-    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'symbolic-ref') return 'refs/heads/main\n';
     if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
     if (a[0] === 'ls-remote') return a.at(-1);
     return null;
@@ -39,7 +39,7 @@ test('gitDestinationIsLocal: review round 1 bypass classes fail closed; relative
   const git = (a) => {
     if (a[0] === 'config' && a[1] === '--get-regexp') return pushRewrite || null;
     if (a[0] === 'config') return cfg[a[2]] ?? null;
-    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'symbolic-ref') return 'refs/heads/main\n';
     if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
     if (a[0] === 'ls-remote') return a.at(-1);
     if (a[0] === 'rev-parse') return `.git/${a.at(-1)}\n`;
@@ -136,7 +136,7 @@ test('gitDestinationIsLocal: review round 2 — option values, remote groups, fe
   const git = (a) => {
     if (a[0] === 'config' && a[1] === '--get-regexp') return null;
     if (a[0] === 'config') return cfg[a[2]] ?? null;
-    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'symbolic-ref') return 'refs/heads/main\n';
     if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
     if (a[0] === 'ls-remote') return a.at(-1);
     return null;
@@ -162,7 +162,7 @@ test('gitDestinationIsLocal: review rounds 5-6 — fetch -u stays brokered, bund
   const git = (a) => {
     if (a[0] === 'config' && a[1] === '--get-regexp') return null;
     if (a[0] === 'config') return (a[2] === 'fetch.bundleURI' ? bundle : cfg[a[2]]) ?? null;
-    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'symbolic-ref') return 'refs/heads/main\n';
     if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
     if (a[0] === 'ls-remote') return a.at(-1);
     return null;
@@ -190,7 +190,7 @@ test('gitDestinationIsLocal: review round 9 — three-character abbreviations an
   const git = (a) => {
     if (a[0] === 'config' && a[1] === '--get-regexp') return null;
     if (a[0] === 'config') return cfg[a[2]] ?? null;
-    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'symbolic-ref') return 'refs/heads/main\n';
     if (a[0] === 'remote') return a.includes('--push') ? (cfg[`remote.${a.at(-1)}.pushurl`] ?? cfg[`remote.${a.at(-1)}.url`]) : (cfg[`remote.${a.at(-1)}.url`] ?? a.at(-1));
     if (a[0] === 'ls-remote') return a.at(-1);
     return null;
@@ -308,4 +308,22 @@ test('gitDestinationIsLocal: review round 11 — a named remote whose url/pushur
     execFileSync('git', ['-C', d, 'config', '--add', 'remote.origin.url', '']);
     assert.equal(gitDestinationIsLocal(['fetch', 'origin'], git, exists), false);
   } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
+test('gitDestinationIsLocal: review round 7 — a tag named like the branch does not hide branch.<b>.remote', () => {
+  const cfg = { 'remote.origin.url': '/srv/r.git', 'remote.net.url': 'https://github.com/a/b.git', 'branch.main.remote': 'net', 'branch.main.pushRemote': 'net' };
+  const git = (a) => {
+    if (a[0] === 'config' && a[1] === '--get-regexp') return null;
+    if (a[0] === 'config') return cfg[a[2]] ?? null;
+    // `--short` would answer `heads/main` here; the full ref must be read and stripped.
+    if (a[0] === 'symbolic-ref') return a.includes('--short') ? 'heads/main\n' : 'refs/heads/main\n';
+    if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
+    if (a[0] === 'ls-remote') return a.at(-1);
+    return null;
+  };
+  assert.equal(gitDestinationIsLocal(['fetch'], git), false);
+  assert.equal(gitDestinationIsLocal(['push'], git), false);
+  // Detached HEAD (symbolic-ref fails): default origin.
+  const detached = (a) => (a[0] === 'symbolic-ref' ? null : git(a));
+  assert.equal(gitDestinationIsLocal(['fetch'], detached), true);
 });

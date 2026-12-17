@@ -1002,7 +1002,7 @@ export async function cwdContext(cwd, roots, { deadlineMs = CWD_CONTEXT_DEADLINE
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), deadlineMs);
   try {
-    const [remoteV, b] = await Promise.all([gitOut(cwd, ['remote', '-v'], ac.signal), gitOut(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'], ac.signal)]);
+    const [remoteV, b] = await Promise.all([gitOut(cwd, ['remote', '-v'], ac.signal), gitOut(cwd, ['symbolic-ref', '-q', 'HEAD'], ac.signal)]);
     if (ac.signal.aborted) return empty;
     const names = []; const urls = new Map();
     for (const line of remoteV.split('\n')) {
@@ -1012,7 +1012,9 @@ export async function cwdContext(cwd, roots, { deadlineMs = CWD_CONTEXT_DEADLINE
     const cwdRepos = names.map((r) => normalizeRepo(urls.get(r)) || `!foreign:${r}`);
     const origin = names.indexOf('origin');
     if (origin > 0) cwdRepos.unshift(cwdRepos.splice(origin, 1)[0]);
-    return { cwdRepos, cwdBranch: b || null, cwd };
+    // Full ref, not `--short`: a tag named like the branch makes `--short` answer `heads/<b>`.
+    const branchName = String(b || '').trim().replace(/^refs\/heads\//, '');
+    return { cwdRepos, cwdBranch: branchName || null, cwd };
   } finally { clearTimeout(timer); }
 }
 
@@ -1861,7 +1863,9 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   // A push-only rewrite (url.*.pushInsteadOf) is not applied by `ls-remote --get-url`: stay brokered.
   if (sub === 'push' && String(g(['config', '--get-regexp', '^url\\..*\\.pushinsteadof$']) ?? '').trim()) return false;
   if (dest == null) {
-    const branch = String(g(['symbolic-ref', '--quiet', '--short', 'HEAD']) ?? '').trim();
+    // Full ref, not `--short`: a tag named like the branch makes `--short` answer `heads/<b>`.
+    const head = String(g(['symbolic-ref', '--quiet', 'HEAD']) ?? '').trim();
+    const branch = head.startsWith('refs/heads/') ? head.slice('refs/heads/'.length) : '';
     dest = (sub === 'push' && ((branch && val(`branch.${branch}.pushRemote`)) || val('remote.pushDefault')))
       || (branch && val(`branch.${branch}.remote`)) || 'origin';
   }

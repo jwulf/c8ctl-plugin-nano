@@ -323,3 +323,21 @@ test('#439 r7: withCoverageGuard appends the hook pin after existing config pair
   assert.equal(env.NANO_SCAN_COVERAGE, '/g/c.json');
   assert.equal(withCoverageGuard({ X: '1' }, null).X, '1');
 });
+
+test('#439 r8: withoutCoverageGuard keeps the auth-retry env and drops only the guard keys', async () => {
+  const { withCoverageGuard, withoutCoverageGuard } = await import('./work/finalize.mjs');
+  const base = { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c', PATH: '/bin' };
+  const guarded = withCoverageGuard(base, { pins: [['core.hooksPath', '/g']], env: { NANO_SCAN_COVERAGE: '/g/c.json' } });
+  const retry = { ...guarded, GIT_TOKEN: 'fresh', GIT_ASKPASS: '/a/askpass' };
+  delete retry.GIT_CONFIG_GLOBAL;
+  const out = withoutCoverageGuard(retry, base, guarded);
+  assert.equal(out.GIT_TOKEN, 'fresh');
+  assert.equal(out.GIT_ASKPASS, '/a/askpass');
+  assert.equal('GIT_CONFIG_GLOBAL' in out, false);
+  assert.equal(out.GIT_CONFIG_COUNT, '1');
+  assert.equal('GIT_CONFIG_KEY_1' in out, false);
+  assert.equal('GIT_CONFIG_VALUE_1' in out, false);
+  assert.equal('NANO_SCAN_COVERAGE' in out, false);
+  assert.equal(out.GIT_CONFIG_KEY_0, 'a.b');
+  assert.equal(out.PATH, '/bin');
+});

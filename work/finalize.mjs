@@ -30,6 +30,20 @@ export function withCoverageGuard(env, guard) {
   return out;
 }
 
+/**
+ * #439: undo `withCoverageGuard` on an env derived from the guarded one (e.g. the #293 retry env,
+ * which adds GIT_TOKEN/GIT_ASKPASS and drops GIT_CONFIG_GLOBAL). Only keys the guard injected or
+ * changed (guarded[k] !== base[k]) are restored to `base`; every change the caller made survives. Pure.
+ */
+export function withoutCoverageGuard(after, base, guarded) {
+  const out = { ...after };
+  for (const k of Object.keys(guarded)) {
+    if (guarded[k] === base[k]) continue;
+    if (Object.prototype.hasOwnProperty.call(base, k)) out[k] = base[k]; else delete out[k];
+  }
+  return out;
+}
+
 // After the harness runs: enumerate new commits, push the branch (when
 // branch.push), and reconcile the agent-opened PR (when task.allowPr). A push
 // failure is reported (pushError) rather than thrown — the process model decides
@@ -724,10 +738,11 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     } finally {
       if (finGuardDir) try { rmSync(finGuardDir, { recursive: true, force: true }); } catch { /* best effort */ }
     }
-    // Later git calls must not inherit the (now removed) guard: keep only a re-read token.
+    // Later git calls must not inherit the (now removed) guard, but must keep the #293 retry's
+    // credential setup (GIT_TOKEN, GIT_ASKPASS, dropped GIT_CONFIG_GLOBAL) for remote-tip verification.
     if (finPushEnv && finPushEnv !== gitEnv) {
       const after = pushOutcome.gitEnv;
-      pushOutcome.gitEnv = after && after !== finPushEnv && after.GIT_TOKEN !== gitEnv.GIT_TOKEN ? { ...gitEnv, GIT_TOKEN: after.GIT_TOKEN } : gitEnv;
+      pushOutcome.gitEnv = after && after !== finPushEnv ? withoutCoverageGuard(after, gitEnv, finPushEnv) : gitEnv;
     }
     let push = pushOutcome.push;
     gitEnv = pushOutcome.gitEnv;

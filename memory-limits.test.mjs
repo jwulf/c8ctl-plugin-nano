@@ -457,6 +457,29 @@ test('wrapHost: systemd-run uses the worker XDG_RUNTIME_DIR, the harness keeps i
   } finally { rmSync(bin, { recursive: true, force: true }); }
 });
 
+test('a host run that exits while container stats are awaited no longer counts toward the pool', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+    let table = [
+      { pid: 5001, ppid: 1, pgid: 5001, rssBytes: 5 * G, start: 'big' },
+      { pid: 5002, ppid: 1, pgid: 5002, rssBytes: 2 * G, start: 'small' },
+    ];
+    const killed = [];
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir,
+      sample: async () => table, startToken: (p) => table.find((x) => x.pid === p)?.start, isLocalEngine: () => true,
+      kill: (pid) => killed.push(pid), containerKill: (_e, n) => killed.push(n), statsDeadlineMs: 1000,
+      // The 2 GiB run exits while stats are in flight; its handle stays registered (deferred release).
+      containerUsage: async () => { table = table.filter((p) => p.pid !== 5002); return 4 * G; } });
+    const hb = l.track('big', 5001); const hs = l.track('small', 5002);
+    const c = l.trackContainer('c', { name: 'nano-c' });
+    const kills = await l.tick();
+    assert.deepEqual(kills, [], 'live usage is 9 GiB of a 10 GiB pool: nothing is killed');
+    assert.deepEqual(killed, []);
+    hb.release(); hs.release(); c.release(); l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('container stats: one globally bounded collector; slow samples land in a later tick', async () => {
   const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
   let active = 0; let maxActive = 0; let calls = 0;

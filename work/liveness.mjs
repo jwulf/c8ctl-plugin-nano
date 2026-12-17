@@ -40,43 +40,83 @@ export function resolveKillGraceMs(env = process.env) {
   return Math.min(Math.floor(n), MAX_KILL_GRACE_MS);
 }
 
-export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000 } = {}) {
-  // Returns a promise that settles once the harness has exited (or, as a
-  // backstop, `settleMs` after the final SIGKILL) so callers can await
-  // termination before acting on the workspace. Never rejects.
+// On an abort (worker force-stop / lease loss) the harness grace is capped so
+// harness termination fits inside the force-stop window: the supervisor SIGKILLs
+// the worker after WORKER_FORCE_STOP_BACKSTOP_MS, and a worker killed before its
+// harness's SIGKILL timer fires would leave the harness alive.
+export const ABORT_KILL_GRACE_MAX_MS = 5_000;
+
+/** The kill grace for a harness, capped while `abortSignal` has fired. */
+export function killGraceFor(abortSignal, env = process.env) {
+  const grace = resolveKillGraceMs(env);
+  return abortSignal?.aborted ? Math.min(grace, ABORT_KILL_GRACE_MAX_MS) : grace;
+}
+
+export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000, pollMs = 100 } = {}) {
+  // Returns a promise that settles once the harness's whole process GROUP is
+  // gone (a `shell: true` runner's shell can exit on SIGTERM while the harness
+  // it started keeps running), or — as a backstop — `settleMs` after the final
+  // SIGKILL, so the wait is bounded by graceMs + settleMs. Never rejects.
+  // The group is polled; once it is empty the escalation timer is retired, so a
+  // later SIGKILL can never hit an unrelated group that reused the id.
   const pid = child?.pid;
   const exited = () => child?.exitCode != null || child?.signalCode != null;
   let resolveDone;
   const done = new Promise((r) => { resolveDone = r; });
   let backstop = null;
-  const settle = () => { if (backstop) clearTimeout(backstop); resolveDone(); };
-  if (!child || exited()) settle();
-  else if (typeof child.once === 'function') child.once('exit', settle);
+  let timer = null;
+  let poller = null;
+  let settled = false;
+  const settle = () => {
+    if (settled) return;
+    settled = true;
+    if (backstop) clearTimeout(backstop);
+    if (timer) clearTimeout(timer);
+    if (poller) clearInterval(poller);
+    resolveDone();
+  };
   const armBackstop = () => {
-    if (backstop) return;
+    if (backstop || settled) return;
     backstop = setTimeout(settle, Math.max(0, settleMs));
     backstop.unref?.();
   };
+  if (!child) { settle(); return done; }
   if (platform === 'win32' || typeof pid !== 'number') {
     // Windows has no process groups or SIGTERM delivery: kill the child directly.
+    if (exited()) { settle(); return done; }
+    if (typeof child.once === 'function') child.once('exit', settle);
     try { child.kill('SIGKILL'); } catch { /* already gone */ }
     armBackstop();
     return done;
   }
+  const groupGone = () => {
+    try { kill(-pid, 0); return false; } catch (err) { return err?.code !== 'EPERM'; }
+  };
   let group = true;
   try { kill(-pid, 'SIGTERM'); } catch {
     group = false;
     try { if (!exited()) child.kill('SIGTERM'); } catch { /* already gone */ }
   }
+  if (group) {
+    poller = setInterval(() => { if (groupGone()) settle(); }, Math.max(1, pollMs));
+    poller.unref?.();
+  } else if (exited()) {
+    settle();
+    return done;
+  } else if (typeof child.once === 'function') {
+    child.once('exit', settle);
+  }
   const final = () => {
+    if (settled) return;
     armBackstop();
     if (group) {
+      if (groupGone()) { settle(); return; }
       try { kill(-pid, 'SIGKILL'); return; } catch { /* group empty */ }
     }
     try { if (!exited()) child.kill('SIGKILL'); } catch { /* already gone */ }
   };
   if (!(graceMs > 0)) { final(); return done; }
-  const timer = setTimeout(final, graceMs);
+  timer = setTimeout(final, graceMs);
   timer.unref?.();
   return done;
 }

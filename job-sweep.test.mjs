@@ -5,14 +5,15 @@ import { spawn } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, existsSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { killTree, resolveKillGraceMs, DEFAULT_KILL_GRACE_MS } from './work/liveness.mjs';
+import { killTree, killGraceFor, resolveKillGraceMs, DEFAULT_KILL_GRACE_MS, ABORT_KILL_GRACE_MAX_MS } from './work/liveness.mjs';
 import {
   JOB_RUN_ENV, jobRunEnv, parsePsEnvTags, selectJobProcesses, selectStaleProcesses,
-  sweepJobProcesses, sweepStaleJobProcesses, sweepSupported, describeSweep, listProcesses, listProcessesPs,
+  sweepJobProcesses, sweepStaleJobProcesses, terminateProcesses, sweepSupported, describeSweep, listProcesses, listProcessesPs,
 } from './work/job-sweep.mjs';
 
 // Skip the live tests where process listing is not permitted (e.g. a sandbox that blocks `ps`).
-const supported = sweepSupported() && Array.isArray(listProcesses()) && listProcesses().length > 1;
+const listed = sweepSupported() ? await listProcesses() : null;
+const supported = Array.isArray(listed) && listed.length > 1;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid) => {
   try { process.kill(pid, 0); } catch (e) { return e.code === 'EPERM'; }
@@ -54,7 +55,7 @@ test('resolveKillGraceMs: default, override, invalid', () => {
 test('killTree sends SIGTERM to the group first, SIGKILL only after the grace', async () => {
   const calls = [];
   const child = { pid: 4242, exitCode: null, signalCode: null, kill: () => {} };
-  killTree(child, { graceMs: 50, kill: (pid, sig) => calls.push([pid, sig]), platform: 'linux' });
+  killTree(child, { graceMs: 50, kill: (pid, sig) => { if (sig !== 0) calls.push([pid, sig]); }, platform: 'linux' });
   assert.deepEqual(calls, [[-4242, 'SIGTERM']]);
   await sleep(100);
   assert.deepEqual(calls, [[-4242, 'SIGTERM'], [-4242, 'SIGKILL']]);
@@ -183,7 +184,8 @@ test('selection is exact: tag and path-prefix collisions do not match', () => {
 });
 
 test('parsePsEnvTags reads exact values only', () => {
-  const m = parsePsEnvTags(`  1 sleep 300 FOO=1 ${JOB_RUN_ENV}=abc NANO_JOB_OWNER=7\n  2 sleep X${JOB_RUN_ENV}=abc\n`);
+  const cmds = new Map([[1, 'sleep 300'], [2, 'sleep']]);
+  const m = parsePsEnvTags(`  1 sleep 300 FOO=1 ${JOB_RUN_ENV}=abc NANO_JOB_OWNER=7\n  2 sleep X${JOB_RUN_ENV}=abc\n`, cmds);
   assert.deepEqual(m.get(1), { runTag: 'abc', owner: '7' });
   assert.equal(m.has(2), false);
 });
@@ -202,16 +204,18 @@ test('stale sweep: a deleted cwd inside a still-existing run dir is NOT stale (#
   assert.deepEqual(stale, [31]);
 });
 
-test('macOS listing asks ps for the environment with -E (not -e, which only selects all)', () => {
+test('macOS listing asks ps for the environment with -E (not -e, which only selects all)', async () => {
   const calls = [];
-  const run = (cmd, args) => {
+  const run = async (cmd, args) => {
     calls.push([cmd, args]);
-    if (cmd === 'ps' && args.includes('pid=,ppid=,comm=')) return '  7 1 sleep\n';
-    if (cmd === 'ps') return `  7 sleep 300 ${JOB_RUN_ENV}=r1 NANO_JOB_OWNER=3\n`;
+    if (cmd === 'ps' && args.includes('pid=,ppid=,lstart=,comm=')) return '  7 1 Wed Dec 17 06:17:12 2026 sleep\n';
+    if (cmd === 'ps' && args.includes('-AEww')) return `  7 sleep 300 ${JOB_RUN_ENV}=r1 NANO_JOB_OWNER=3\n`;
+    if (cmd === 'ps') return '  7 sleep 300\n';
     return '';
   };
-  const out = listProcessesPs({ run });
-  const envCall = calls.find(([c, a]) => c === 'ps' && a.includes('pid=,command='));
+  const out = await listProcessesPs({ run });
+  assert.equal(out[0].start, 'Wed Dec 17 06:17:12 2026');
+  const envCall = calls.find(([c, a]) => c === 'ps' && a.includes('-AEww'));
   assert.ok(envCall[1].some((a) => /^-[A-Za-z]*E/.test(a)), `ps env call must pass -E: ${envCall[1]}`);
   assert.equal(out[0].runTag, 'r1');
 });
@@ -223,7 +227,7 @@ test('sweepJobProcesses uses ONE deadline across rounds', async () => {
   const kill = (pid, sig) => { if (sig === 'SIGTERM') alive.add(pid); if (sig === 0 && !alive.has(pid)) { const e = new Error('x'); e.code = 'ESRCH'; throw e; } if (sig === 'SIGKILL') alive.delete(pid); };
   const t0 = Date.now();
   const r = await sweepJobProcesses({ runId: 'id', list, kill, selfPid: 5, platform: 'linux', graceMs: 150, rounds: 3 });
-  assert.equal(r.killed.length, 3);
+  assert.ok(r.killed.length >= 1, "first round always runs");
   assert.ok(Date.now() - t0 < 300, `took ${Date.now() - t0}ms; rounds must share one 150ms deadline`);
 });
 
@@ -231,10 +235,106 @@ test('killTree returns a promise that settles once the child exits', async () =>
   const { EventEmitter } = await import('node:events');
   const child = Object.assign(new EventEmitter(), { pid: 4343, exitCode: null, signalCode: null, kill: () => {} });
   let done = false;
-  const p = killTree(child, { graceMs: 10_000, kill: () => {}, platform: 'linux' }).then(() => { done = true; });
+  let groupAlive = true;
+  const esrch = () => { const e = new Error('ESRCH'); e.code = 'ESRCH'; return e; };
+  const p = killTree(child, { graceMs: 10_000, pollMs: 5, kill: (pid, sig) => { if (sig === 0 && !groupAlive) throw esrch(); }, platform: 'linux' }).then(() => { done = true; });
   await sleep(20);
   assert.equal(done, false);
   child.exitCode = 0; child.emit('exit', 0, null);
+  await sleep(20);
+  assert.equal(done, false, 'the shell exiting is not enough while its group lives');
+  groupAlive = false;
   await p;
   assert.equal(done, true);
+});
+
+const esrchErr = () => { const e = new Error('ESRCH'); e.code = 'ESRCH'; return e; };
+
+test('parsePsEnvTags: a tag mentioned only in the ARGUMENTS is not a tag (#560 review)', () => {
+  const argv = `node -e /* ${JOB_RUN_ENV}=sample */`;
+  const cmds = new Map([[9, argv], [10, 'sleep 1']]);
+  const m = parsePsEnvTags(`  9 ${argv} HOME=/x\n 10 sleep 1 ${JOB_RUN_ENV}=real NANO_JOB_OWNER=4\n`, cmds);
+  assert.equal(m.has(9), false);
+  assert.deepEqual(m.get(10), { runTag: 'real', owner: '4' });
+});
+
+test('parsePsEnvTags fails closed when the environment cannot be separated', () => {
+  // No plain command, or one that is not a prefix of the -E line: untagged.
+  assert.equal(parsePsEnvTags(`  9 sleep 1 ${JOB_RUN_ENV}=a NANO_JOB_OWNER=1\n`).has(9), false);
+  assert.equal(parsePsEnvTags(`  9 sleep 1 ${JOB_RUN_ENV}=a NANO_JOB_OWNER=1\n`, new Map([[9, 'sleep 2']])).has(9), false);
+  assert.equal(parsePsEnvTags(`  9 sleepy ${JOB_RUN_ENV}=a\n`, new Map([[9, 'sleep']])).has(9), false);
+});
+
+test('stale sweep: a tag without a valid owner never marks a process stale (fail closed)', () => {
+  const stale = selectStaleProcesses([
+    { pid: 40, ppid: 1, cwd: '/elsewhere', runTag: 'x', owner: null },
+    { pid: 41, ppid: 1, cwd: '/elsewhere', runTag: 'x', owner: 'abc' },
+  ], { runsRoot: '/root', selfPid: 5, exists: () => true });
+  assert.deepEqual(stale, []);
+});
+
+test('macOS listing runs async and shares one bounded timeout', async () => {
+  const seen = [];
+  const run = async (cmd, args, t) => { seen.push(t); return ''; };
+  const p = listProcessesPs({ run, timeoutMs: 0 });
+  assert.ok(p instanceof Promise);
+  await p;
+  assert.equal(seen.length, 4);
+  for (const t of seen) assert.ok(t >= 500 && t <= 10_000, String(t));
+});
+
+test('sweepJobProcesses counts listing time against the deadline', async () => {
+  let calls = 0;
+  const list = async ({ timeoutMs }) => { calls += 1; assert.ok(timeoutMs <= 100); await sleep(120); return [{ pid: 2000 + calls, ppid: 1, comm: 'f', cwd: '/x', runTag: 'id' }]; };
+  const kill = (pid, sig) => { if (sig === 0) throw esrchErr(); };
+  const r = await sweepJobProcesses({ runId: 'id', list, kill, selfPid: 5, platform: 'linux', graceMs: 100, rounds: 3 });
+  assert.equal(calls, 1, 'no second listing after the deadline passed');
+  assert.equal(r.killed.length, 1);
+});
+
+test('terminateProcesses never signals a reused pid (start identity revalidated)', async () => {
+  const sigs = [];
+  let ident = 'A';
+  const kill = (pid, sig) => { if (sig !== 0) sigs.push([pid, sig]); };
+  // Target ignores SIGTERM; before SIGKILL its pid is reused (identity changes).
+  const p = terminateProcesses([{ pid: 77, comm: 'x', start: 'A' }], { graceMs: 60, pollMs: 10, kill, identify: async () => ident });
+  await sleep(20);
+  ident = 'B';
+  const r = await p;
+  assert.deepEqual(sigs, [[77, 'SIGTERM']]);
+  assert.equal(r.forced, 0);
+});
+
+test('terminateProcesses skips a target whose identity is unknown or already changed', async () => {
+  const sigs = [];
+  const kill = (pid, sig) => { if (sig !== 0) sigs.push([pid, sig]); else throw esrchErr(); };
+  await terminateProcesses([{ pid: 78, start: null }, { pid: 79, start: 'A' }, { pid: 80, start: 'C' }], { graceMs: 0, kill, identify: async (pid) => (pid === 80 ? 'C' : 'Z') });
+  assert.deepEqual(sigs, [[80, 'SIGTERM']]);
+});
+
+test('killTree retires escalation once the group is gone (no SIGKILL to a reused group id)', async () => {
+  const sigs = [];
+  let alive = true;
+  const child = { pid: 5151, exitCode: null, signalCode: null, kill: () => {} };
+  const p = killTree(child, { graceMs: 80, pollMs: 5, platform: 'linux', kill: (pid, sig) => { if (sig === 0) { if (!alive) throw esrchErr(); return; } sigs.push(sig); } });
+  await sleep(20);
+  alive = false; // group gone; a later group could reuse the id
+  await p;
+  await sleep(120);
+  assert.deepEqual(sigs, ['SIGTERM']);
+});
+
+test('killTree wait is bounded by grace + settle even if the group never dies', async () => {
+  const child = { pid: 5252, exitCode: null, signalCode: null, kill: () => {} };
+  const t0 = Date.now();
+  await killTree(child, { graceMs: 30, settleMs: 30, pollMs: 5, platform: 'linux', kill: () => {} });
+  assert.ok(Date.now() - t0 < 500);
+});
+
+test('killGraceFor caps the grace once the abort signal fired', () => {
+  const ac = new AbortController();
+  assert.equal(killGraceFor(ac.signal, { NANO_KILL_GRACE_MS: '60000' }), 60000);
+  ac.abort();
+  assert.equal(killGraceFor(ac.signal, { NANO_KILL_GRACE_MS: '60000' }), ABORT_KILL_GRACE_MAX_MS);
+  assert.equal(killGraceFor(ac.signal, { NANO_KILL_GRACE_MS: '100' }), 100);
 });

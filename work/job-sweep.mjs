@@ -13,7 +13,7 @@
 // its untagged helper processes (checkpoint git, the JS deps installer) are never
 // touched. Windows: unsupported, every function degrades to a no-op.
 
-import { spawnSync } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { sep } from 'node:path';
 import { cwdInRoots, resolveKillGraceMs, workspaceRoots } from './liveness.mjs';
@@ -56,6 +56,8 @@ export function listProcessesProc({ procRoot = '/proc' } = {}) {
     const tail = stat.slice(rp + 1).trim().split(/\s+/);
     if (tail[0] === 'Z') continue; // zombie: nothing left to kill
     const ppid = Number(tail[1]);
+    // starttime (field 22): with the pid it identifies one process across pid reuse.
+    const start = tail[19] && /^\d+$/.test(tail[19]) ? tail[19] : null;
     let cwd = null;
     let cwdDeleted = false;
     try {
@@ -69,35 +71,63 @@ export function listProcessesProc({ procRoot = '/proc' } = {}) {
       runTag = envValue(entries, JOB_RUN_ENV);
       owner = envValue(entries, JOB_OWNER_ENV);
     } catch { /* other user / gone */ }
-    out.push({ pid, ppid, comm, cwd, cwdDeleted, runTag, owner });
+    out.push({ pid, ppid, comm, cwd, cwdDeleted, runTag, owner, start });
   }
   return out;
 }
 
-/** Parse `ps -Aww -o pid=,ppid=,comm=` lines. */
+// `lstart` under LC_ALL=C: "Wed Dec 17 06:17:12 2026" (fixed five fields).
+const LSTART_RE = '[A-Z][a-z]{2}\\s+[A-Z][a-z]{2}\\s+\\d{1,2}\\s+\\d{2}:\\d{2}:\\d{2}\\s+\\d{4}';
+
+/** Parse `ps -Aww -o pid=,ppid=,lstart=,comm=` lines (lstart optional for old callers). */
 export function parsePsComm(text) {
   const map = new Map();
+  const withStart = new RegExp(`^\\s*(\\d+)\\s+(\\d+)\\s+(${LSTART_RE})\\s+(.*)$`);
   for (const line of String(text || '').split('\n')) {
-    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
+    let m = line.match(withStart);
+    if (m) { map.set(Number(m[1]), { ppid: Number(m[2]), start: m[3].replace(/\s+/g, ' '), comm: m[4].trim().split('/').pop() }); continue; }
+    m = line.match(/^\s*(\d+)\s+(\d+)\s+(.*)$/);
     if (!m) continue;
-    map.set(Number(m[1]), { ppid: Number(m[2]), comm: m[3].trim().split('/').pop() });
+    map.set(Number(m[1]), { ppid: Number(m[2]), start: null, comm: m[3].trim().split('/').pop() });
   }
   return map;
 }
 
-/** Parse `ps -Aeww -o pid=,command=` lines (BSD: env is appended to the command). */
-export function parsePsEnvTags(text) {
+/** Parse `ps -Aww -o pid=,command=` lines into pid → command (arguments only). */
+export function parsePsCommands(text) {
   const map = new Map();
-  const runRe = new RegExp(`(?:^|\\s)${JOB_RUN_ENV}=(\\S+)(?=\\s|$)`, 'g');
-  const ownerRe = new RegExp(`(?:^|\\s)${JOB_OWNER_ENV}=(\\d+)(?=\\s|$)`, 'g');
   for (const line of String(text || '').split('\n')) {
-    const m = line.match(/^\s*(\d+)\s+(.*)$/);
+    const m = line.match(/^\s*(\d+) (.*)$/) || line.match(/^\s*(\d+)\s+(.*)$/);
+    if (m) map.set(Number(m[1]), m[2]);
+  }
+  return map;
+}
+
+/**
+ * Parse `ps -AEww -o pid=,command=` lines (BSD: the environment is appended to
+ * the command). Tags are read ONLY from the environment part, which is what
+ * follows the same pid's plain command (`commands`, from `ps -Aww` without -E):
+ * a process that merely MENTIONS `NANO_JOB_RUN=` in its arguments is never
+ * tagged. When the plain command is unknown or is not a prefix of the -E line,
+ * the environment cannot be separated and the process is left untagged (fail
+ * closed: it can still match by cwd, never by a tag it may not carry).
+ */
+export function parsePsEnvTags(text, commands) {
+  const map = new Map();
+  const runRe = new RegExp(`(?:^|\\s)${JOB_RUN_ENV}=(\\S+)(?=\\s|$)`);
+  const ownerRe = new RegExp(`(?:^|\\s)${JOB_OWNER_ENV}=(\\d+)(?=\\s|$)`);
+  for (const line of String(text || '').split('\n')) {
+    const m = line.match(/^\s*(\d+) (.*)$/);
     if (!m) continue;
-    // The env block follows the arguments, so the LAST occurrence is the real one.
-    const runs = [...m[2].matchAll(runRe)];
-    if (!runs.length) continue;
-    const owners = [...m[2].matchAll(ownerRe)];
-    map.set(Number(m[1]), { runTag: runs[runs.length - 1][1], owner: owners.length ? owners[owners.length - 1][1] : null });
+    const pid = Number(m[1]);
+    const cmd = commands instanceof Map ? commands.get(pid) : undefined;
+    if (typeof cmd !== 'string' || !cmd || !m[2].startsWith(cmd)) continue;
+    const envPart = m[2].slice(cmd.length);
+    if (envPart && !/^\s/.test(envPart)) continue;
+    const run = envPart.match(runRe);
+    if (!run) continue;
+    const owner = envPart.match(ownerRe);
+    map.set(pid, { runTag: run[1], owner: owner ? owner[1] : null });
   }
   return map;
 }
@@ -113,33 +143,74 @@ export function parseLsofCwd(text) {
   return map;
 }
 
-/** macOS: processes via `ps` (tags from `ps -E`, which appends each process's environment) and `lsof` (cwd). */
-export function listProcessesPs({ run = defaultRun } = {}) {
-  const comm = run('ps', ['-Aww', '-o', 'pid=,ppid=,comm=']);
+export const LIST_TIMEOUT_MAX_MS = 10_000;
+export const LIST_TIMEOUT_MIN_MS = 500;
+
+/**
+ * macOS: processes via `ps` (tags from `ps -E`, which appends each process's
+ * environment; the plain command separates it) and `lsof` (cwd). The commands
+ * run ASYNCHRONOUSLY and in parallel, sharing one `timeoutMs`, so a listing
+ * never blocks the worker's event loop (heartbeats, cancellation handlers).
+ */
+export async function listProcessesPs({ run = defaultRun, timeoutMs = LIST_TIMEOUT_MAX_MS } = {}) {
+  const t = Math.max(LIST_TIMEOUT_MIN_MS, Math.min(LIST_TIMEOUT_MAX_MS, Number(timeoutMs) || 0));
+  const [comm, plain, withEnv, lsof] = await Promise.all([
+    run('ps', ['-Aww', '-o', 'pid=,ppid=,lstart=,comm='], t),
+    run('ps', ['-Aww', '-o', 'pid=,command='], t),
+    run('ps', ['-AEww', '-o', 'pid=,command='], t),
+    run('lsof', ['-n', '-P', '-w', '-d', 'cwd', '-Fpn'], t),
+  ]);
   if (typeof comm !== 'string') return null;
   const base = parsePsComm(comm);
-  const tags = parsePsEnvTags(run('ps', ['-AEww', '-o', 'pid=,command=']) || '');
-  const cwds = parseLsofCwd(run('lsof', ['-n', '-P', '-w', '-d', 'cwd', '-Fpn']) || '');
+  const tags = parsePsEnvTags(withEnv || '', parsePsCommands(plain || ''));
+  const cwds = parseLsofCwd(lsof || '');
   const out = [];
   for (const [pid, info] of base) {
     const cwd = cwds.get(pid) ?? null;
     const tag = tags.get(pid);
-    out.push({ pid, ppid: info.ppid, comm: info.comm, cwd, cwdDeleted: false, runTag: tag?.runTag ?? null, owner: tag?.owner ?? null });
+    out.push({ pid, ppid: info.ppid, comm: info.comm, cwd, cwdDeleted: false, runTag: tag?.runTag ?? null, owner: tag?.owner ?? null, start: info.start ?? null });
   }
   return out;
 }
 
-function defaultRun(cmd, args) {
-  try {
-    const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 10_000, maxBuffer: 64 * 1024 * 1024 });
-    if (r.error && !r.stdout) return null;
-    return typeof r.stdout === 'string' ? r.stdout : null;
-  } catch { return null; }
+const C_LOCALE_ENV = () => ({ ...process.env, LC_ALL: 'C', LANG: 'C' });
+
+function defaultRun(cmd, args, timeoutMs = LIST_TIMEOUT_MAX_MS) {
+  return new Promise((resolve) => {
+    try {
+      execFile(cmd, args, { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024 * 1024, env: C_LOCALE_ENV() }, (err, stdout) => {
+        // lsof/ps exit non-zero on partial permission errors / vanished pids: keep usable output.
+        if (typeof stdout === 'string' && stdout) resolve(stdout);
+        else resolve(err ? null : '');
+      });
+    } catch { resolve(null); }
+  });
 }
 
-export function listProcesses({ platform = process.platform } = {}) {
+export async function listProcesses({ platform = process.platform, timeoutMs } = {}) {
   if (platform === 'linux') return listProcessesProc();
-  if (platform === 'darwin') return listProcessesPs();
+  if (platform === 'darwin') return listProcessesPs({ timeoutMs });
+  return null;
+}
+
+/**
+ * The start identity of a live pid, in the format the listing recorded (Linux
+ * starttime ticks, macOS lstart), or null when it cannot be read. Used to make
+ * sure a signal never reaches a process that reused a target's pid.
+ */
+export async function processStartIdentity(pid, { platform = process.platform, procRoot = '/proc', run = defaultRun } = {}) {
+  if (platform === 'linux') {
+    try {
+      const stat = readFileSync(`${procRoot}/${pid}/stat`, 'utf8');
+      const tail = stat.slice(stat.lastIndexOf(')') + 1).trim().split(/\s+/);
+      return tail[19] && /^\d+$/.test(tail[19]) ? tail[19] : null;
+    } catch { return null; }
+  }
+  if (platform === 'darwin') {
+    const out = await run('ps', ['-o', 'lstart=', '-p', String(pid)], 2_000);
+    const v = typeof out === 'string' ? out.trim().replace(/\s+/g, ' ') : '';
+    return new RegExp(`^${LSTART_RE}$`).test(v) ? v : null;
+  }
   return null;
 }
 
@@ -210,9 +281,13 @@ export function selectStaleProcesses(procs, { runsRoot, activeRunIds = new Set()
     if (p.runTag) {
       if (activeRunIds.has(p.runTag)) continue;
       const owner = Number(p.owner);
-      // Our own pid with an inactive run id is a leftover of an earlier process that had this pid.
-      const ownerGone = !(owner > 0) || owner === selfPid || !pidAlive(owner, kill);
-      if (ownerGone) { out.push({ ...p, reason: 'stale-run' }); continue; }
+      // Fail closed: a tag without a valid owner pid is not a job tag we set
+      // (jobRunEnv always sets both), so it never marks a process stale.
+      if (Number.isInteger(owner) && owner > 0) {
+        // Our own pid with an inactive run id is a leftover of an earlier process that had this pid.
+        const ownerGone = owner === selfPid || !pidAlive(owner, kill);
+        if (ownerGone) { out.push({ ...p, reason: 'stale-run' }); continue; }
+      }
     }
     if (rootPrefix && typeof p.cwd === 'string' && p.cwd.startsWith(rootPrefix) && !mine.has(p.pid)) {
       // agent-runs/<worker-ns>/run-*/… : stale when the run dir itself is gone.
@@ -235,10 +310,21 @@ const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
  * Returns `{ killed: [{pid, comm}], terminated, forced }` (terminated = exited on
  * SIGTERM, forced = needed SIGKILL).
  */
-export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs(), kill = (p, s) => process.kill(p, s), pollMs = 100 } = {}) {
+export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs(), kill = (p, s) => process.kill(p, s), pollMs = 100, identify = (pid) => processStartIdentity(pid) } = {}) {
+  // A target listed with a `start` identity is revalidated right before each
+  // signal: a pid that exited and was reused by an unrelated process (the grace
+  // can be minutes) is dropped, never signalled. A target listed WITHOUT an
+  // identity (`start: null`: the listing could not read it) is never signalled
+  // (fail closed). Targets with no `start` key at all carry no identity contract.
+  const sameProcess = async (p) => {
+    if (!('start' in p)) return true;
+    if (p.start == null) return false;
+    try { return (await identify(p.pid)) === p.start; } catch { return false; }
+  };
   const list = (targets || []).filter((p) => Number.isInteger(p.pid) && p.pid > 1);
   const signalled = [];
   for (const p of list) {
+    if (!(await sameProcess(p))) continue;
     try { kill(p.pid, 'SIGTERM'); signalled.push(p); } catch { /* already gone / not ours */ }
   }
   if (!signalled.length) return { killed: [], terminated: 0, forced: 0 };
@@ -250,6 +336,7 @@ export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs
   }
   let forced = 0;
   for (const p of alive) {
+    if (!(await sameProcess(p))) continue; // exited; the pid now names another process
     try { kill(p.pid, 'SIGKILL'); forced += 1; } catch { /* gone */ }
   }
   return {
@@ -264,19 +351,21 @@ export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs
  * is deleted (so the cwd match still works). Repeats while new matches appear
  * (a dying parent may fork), bounded to a few rounds. Never throws.
  */
-export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = resolveKillGraceMs(), list = listProcesses, kill, selfPid = process.pid, platform = process.platform, rounds = 3 } = {}) {
+export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = resolveKillGraceMs(), list = listProcesses, kill, identify, selfPid = process.pid, platform = process.platform, rounds = 3 } = {}) {
   const result = { killed: [], terminated: 0, forced: 0, supported: sweepSupported(platform) };
   if (!result.supported) return result;
   // One deadline for every round: a process forking during shutdown must not
   // stretch the sweep to `rounds × graceMs` past the caller's budget.
   const deadline = Date.now() + Math.max(0, graceMs);
   try {
+    // Listing time counts against the same deadline (the first round always lists).
     for (let i = 0; i < rounds; i += 1) {
-      const procs = list({ platform });
+      if (i > 0 && Date.now() >= deadline) break;
+      const procs = await list({ platform, timeoutMs: deadline - Date.now() });
       const targets = selectJobProcesses(procs, { runId, workspaceDirs, selfPid })
         .filter((p) => !result.killed.some((k) => k.pid === p.pid));
       if (!targets.length) break;
-      const r = await terminateProcesses(targets, { graceMs: Math.max(0, deadline - Date.now()), ...(kill ? { kill } : {}) });
+      const r = await terminateProcesses(targets, { graceMs: Math.max(0, deadline - Date.now()), ...(kill ? { kill } : {}), ...(identify ? { identify } : {}) });
       result.killed.push(...r.killed);
       result.terminated += r.terminated;
       result.forced += r.forced;
@@ -286,12 +375,12 @@ export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = r
 }
 
 /** Startup sweep: kill leftovers of earlier runs (see selectStaleProcesses). Never throws. */
-export async function sweepStaleJobProcesses({ runsRoot, activeRunIds = new Set(), graceMs = resolveKillGraceMs(), list = listProcesses, kill, selfPid = process.pid, platform = process.platform } = {}) {
+export async function sweepStaleJobProcesses({ runsRoot, activeRunIds = new Set(), graceMs = resolveKillGraceMs(), list = listProcesses, kill, identify, selfPid = process.pid, platform = process.platform } = {}) {
   const result = { killed: [], terminated: 0, forced: 0, supported: sweepSupported(platform) };
   if (!result.supported) return result;
   try {
-    const targets = selectStaleProcesses(list({ platform }), { runsRoot, activeRunIds, selfPid, ...(kill ? { kill } : {}) });
-    if (targets.length) Object.assign(result, await terminateProcesses(targets, { graceMs, ...(kill ? { kill } : {}) }));
+    const targets = selectStaleProcesses(await list({ platform }), { runsRoot, activeRunIds, selfPid, ...(kill ? { kill } : {}) });
+    if (targets.length) Object.assign(result, await terminateProcesses(targets, { graceMs, ...(kill ? { kill } : {}), ...(identify ? { identify } : {}) }));
   } catch (err) { result.error = err?.message || String(err); }
   return result;
 }

@@ -2071,6 +2071,11 @@ export async function workAgent(req, flags, ctx) {
         // sweep by one shutdown deadline, so a force-stop never spends the full
         // configured kill grace past the supervisor's backstop.
         let abortSweepDeadline = 0;
+        // The deadline starts when the abort FIRES (not after the harness wait), so
+        // the harness termination (capped by killGraceFor) and the sweep share it.
+        const markAbortDeadline = () => { if (!abortSweepDeadline) abortSweepDeadline = Date.now() + FORCE_STOP_RECOVERY_MS; };
+        if (abortSignal?.aborted) markAbortDeadline();
+        else abortSignal?.addEventListener?.('abort', markAbortDeadline, { once: true });
         // #295: the durable recovery ref (and SHA) a preserveRecovery() pushed on an
         // SLA cancellation / failed run, surfaced in the job outcome (io.nanobpm.agentResult)
         // — but ONLY on the failed/SLA-cancel path, which settles normally and so reaches
@@ -2490,7 +2495,7 @@ export async function workAgent(req, flags, ctx) {
           // that yield. The finally below still runs (container/run-dir/relay
           // cleanup); recordJobEnd fires in the outer finally.
           if (result && result.aborted) {
-            abortSweepDeadline = Date.now() + FORCE_STOP_RECOVERY_MS;
+            markAbortDeadline();
             logger.warn(`[${jobType}] job ${job.jobKey} aborted (worker force-stop or SLA/lease-loss cancellation) — harness killed; releasing the job (the broker re-activates it for retry when the run is still live).`);
             // #264: last-chance WIP checkpoint so the retry can pick up the
             // uncommitted work (bounded; the lease guards a newer owner).
@@ -2957,6 +2962,7 @@ export async function workAgent(req, flags, ctx) {
           runCompleted = !gitFinalizeFailed;
         } finally {
           if (fenceToken) fences.unregister(fenceToken);
+          try { abortSignal?.removeEventListener?.('abort', markAbortDeadline); } catch { /* best effort */ }
           // #560: kill every process left from this job (tagged with its run id, or
           // working inside its workspace) BEFORE the workspace goes, and report it.
           if (!isContainer && sweepSupported()) {

@@ -40,13 +40,28 @@ export function resolveKillGraceMs(env = process.env) {
   return Math.min(Math.floor(n), MAX_KILL_GRACE_MS);
 }
 
-export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, sig) => process.kill(pid, sig), platform = process.platform } = {}) {
+export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000 } = {}) {
+  // Returns a promise that settles once the harness has exited (or, as a
+  // backstop, `settleMs` after the final SIGKILL) so callers can await
+  // termination before acting on the workspace. Never rejects.
   const pid = child?.pid;
-  const exited = () => child.exitCode != null || child.signalCode != null;
+  const exited = () => child?.exitCode != null || child?.signalCode != null;
+  let resolveDone;
+  const done = new Promise((r) => { resolveDone = r; });
+  let backstop = null;
+  const settle = () => { if (backstop) clearTimeout(backstop); resolveDone(); };
+  if (!child || exited()) settle();
+  else if (typeof child.once === 'function') child.once('exit', settle);
+  const armBackstop = () => {
+    if (backstop) return;
+    backstop = setTimeout(settle, Math.max(0, settleMs));
+    backstop.unref?.();
+  };
   if (platform === 'win32' || typeof pid !== 'number') {
     // Windows has no process groups or SIGTERM delivery: kill the child directly.
     try { child.kill('SIGKILL'); } catch { /* already gone */ }
-    return;
+    armBackstop();
+    return done;
   }
   let group = true;
   try { kill(-pid, 'SIGTERM'); } catch {
@@ -54,14 +69,16 @@ export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, s
     try { if (!exited()) child.kill('SIGTERM'); } catch { /* already gone */ }
   }
   const final = () => {
+    armBackstop();
     if (group) {
       try { kill(-pid, 'SIGKILL'); return; } catch { /* group empty */ }
     }
     try { if (!exited()) child.kill('SIGKILL'); } catch { /* already gone */ }
   };
-  if (!(graceMs > 0)) { final(); return; }
+  if (!(graceMs > 0)) { final(); return done; }
   const timer = setTimeout(final, graceMs);
   timer.unref?.();
+  return done;
 }
 
 export function parsePsTime(token) {

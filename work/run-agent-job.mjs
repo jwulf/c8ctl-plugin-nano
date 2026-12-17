@@ -379,7 +379,7 @@ export function runAgentJob(profile, job, opts = {}) {
     onSpawn,
     onTimeout: (child) => {
       try { spawnSync(engine, ['rm', '-f', containerName], { timeout: 15_000 }); } catch { /* best effort */ }
-      try { killTree(child); } catch { /* best effort */ }
+      try { return killTree(child); } catch { return null; }
     },
     abortSignal,
   });

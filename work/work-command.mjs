@@ -1651,6 +1651,8 @@ export async function workAgent(req, flags, ctx) {
           }
           const decideHostDir = hostC8ctlDataDir();
           const decideHostBefore = fingerprintC8ctlState(decideHostDir);
+          // #560: decision runs share the run-tag + end-of-job sweep lifecycle.
+          const decideRunId = randomUUID();
           let settlement;
           try {
           settlement = await runDecideJob(profile, job, {
@@ -1667,6 +1669,7 @@ export async function workAgent(req, flags, ctx) {
               ...normalizeEnvMap(envelope?.setup?.env),
               ...resolved,
               ...decideC8ctlEnv,
+              ...jobRunEnv(decideRunId),
             },
             timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
             idleTimeoutMs: effectiveIdleTimeoutMs,
@@ -1676,6 +1679,12 @@ export async function workAgent(req, flags, ctx) {
             logPrefix: `[${jobType}] job ${job.jobKey}`,
           });
           } finally {
+            if (sweepSupported()) {
+              const sweep = await sweepJobProcesses({ runId: decideRunId, workspaceDirs: [decideDir].filter(Boolean), graceMs: resolveKillGraceMs() });
+              const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
+              if (line) logger.warn(line);
+              if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
+            }
             const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
             if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
             removeRunTree(decideDir, { root: decideDir });
@@ -2058,6 +2067,10 @@ export async function workAgent(req, flags, ctx) {
         // then an independent close() wait) and risking a SIGKILL during cleanup
         // (Copilot review on #296). 0 until a force-stop begins.
         let forceStopDeadline = 0;
+        // #560: every ABORTED job (checkpointed or not) bounds its end-of-job process
+        // sweep by one shutdown deadline, so a force-stop never spends the full
+        // configured kill grace past the supervisor's backstop.
+        let abortSweepDeadline = 0;
         // #295: the durable recovery ref (and SHA) a preserveRecovery() pushed on an
         // SLA cancellation / failed run, surfaced in the job outcome (io.nanobpm.agentResult)
         // — but ONLY on the failed/SLA-cancel path, which settles normally and so reaches
@@ -2477,6 +2490,7 @@ export async function workAgent(req, flags, ctx) {
           // that yield. The finally below still runs (container/run-dir/relay
           // cleanup); recordJobEnd fires in the outer finally.
           if (result && result.aborted) {
+            abortSweepDeadline = Date.now() + FORCE_STOP_RECOVERY_MS;
             logger.warn(`[${jobType}] job ${job.jobKey} aborted (worker force-stop or SLA/lease-loss cancellation) — harness killed; releasing the job (the broker re-activates it for retry when the run is still live).`);
             // #264: last-chance WIP checkpoint so the retry can pick up the
             // uncommitted work (bounded; the lease guards a newer owner).
@@ -2946,7 +2960,8 @@ export async function workAgent(req, flags, ctx) {
           // #560: kill every process left from this job (tagged with its run id, or
           // working inside its workspace) BEFORE the workspace goes, and report it.
           if (!isContainer && sweepSupported()) {
-            const grace = forceStopping ? Math.max(0, Math.min(resolveKillGraceMs(), forceStopDeadline - Date.now() - 1_000)) : resolveKillGraceMs();
+            const sweepDeadline = forceStopping && forceStopDeadline ? forceStopDeadline : abortSweepDeadline;
+            const grace = sweepDeadline ? Math.max(0, Math.min(resolveKillGraceMs(), sweepDeadline - Date.now() - 1_000)) : resolveKillGraceMs();
             const sweep = await sweepJobProcesses({ runId, workspaceDirs: [runDir || cwd].filter(Boolean), graceMs: grace });
             const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
             if (line) logger.warn(line);

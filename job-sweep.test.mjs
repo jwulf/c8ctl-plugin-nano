@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { killTree, resolveKillGraceMs, DEFAULT_KILL_GRACE_MS } from './work/liveness.mjs';
 import {
   JOB_RUN_ENV, jobRunEnv, parsePsEnvTags, selectJobProcesses, selectStaleProcesses,
-  sweepJobProcesses, sweepStaleJobProcesses, sweepSupported, describeSweep, listProcesses,
+  sweepJobProcesses, sweepStaleJobProcesses, sweepSupported, describeSweep, listProcesses, listProcessesPs,
 } from './work/job-sweep.mjs';
 
 // Skip the live tests where process listing is not permitted (e.g. a sandbox that blocks `ps`).
@@ -192,4 +192,49 @@ test('sweep is a no-op on unsupported platforms', async () => {
   const r = await sweepJobProcesses({ runId: 'x', platform: 'win32' });
   assert.deepEqual(r.killed, []);
   assert.equal(r.supported, false);
+});
+
+test('stale sweep: a deleted cwd inside a still-existing run dir is NOT stale (#560 review)', () => {
+  const stale = selectStaleProcesses([
+    { pid: 30, ppid: 1, cwd: '/root/w/run-live/tmp/x', cwdDeleted: true, runTag: null },
+    { pid: 31, ppid: 1, cwd: '/root/w/run-gone/tmp', cwdDeleted: true, runTag: null },
+  ], { runsRoot: '/root', selfPid: 5, exists: (p) => p === '/root/w/run-live' }).map((p) => p.pid);
+  assert.deepEqual(stale, [31]);
+});
+
+test('macOS listing asks ps for the environment with -E (not -e, which only selects all)', () => {
+  const calls = [];
+  const run = (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === 'ps' && args.includes('pid=,ppid=,comm=')) return '  7 1 sleep\n';
+    if (cmd === 'ps') return `  7 sleep 300 ${JOB_RUN_ENV}=r1 NANO_JOB_OWNER=3\n`;
+    return '';
+  };
+  const out = listProcessesPs({ run });
+  const envCall = calls.find(([c, a]) => c === 'ps' && a.includes('pid=,command='));
+  assert.ok(envCall[1].some((a) => /^-[A-Za-z]*E/.test(a)), `ps env call must pass -E: ${envCall[1]}`);
+  assert.equal(out[0].runTag, 'r1');
+});
+
+test('sweepJobProcesses uses ONE deadline across rounds', async () => {
+  let n = 0;
+  const list = () => [{ pid: 1000 + (n++), ppid: 1, comm: 'f', cwd: '/x', runTag: 'id' }];
+  const alive = new Set();
+  const kill = (pid, sig) => { if (sig === 'SIGTERM') alive.add(pid); if (sig === 0 && !alive.has(pid)) { const e = new Error('x'); e.code = 'ESRCH'; throw e; } if (sig === 'SIGKILL') alive.delete(pid); };
+  const t0 = Date.now();
+  const r = await sweepJobProcesses({ runId: 'id', list, kill, selfPid: 5, platform: 'linux', graceMs: 150, rounds: 3 });
+  assert.equal(r.killed.length, 3);
+  assert.ok(Date.now() - t0 < 300, `took ${Date.now() - t0}ms; rounds must share one 150ms deadline`);
+});
+
+test('killTree returns a promise that settles once the child exits', async () => {
+  const { EventEmitter } = await import('node:events');
+  const child = Object.assign(new EventEmitter(), { pid: 4343, exitCode: null, signalCode: null, kill: () => {} });
+  let done = false;
+  const p = killTree(child, { graceMs: 10_000, kill: () => {}, platform: 'linux' }).then(() => { done = true; });
+  await sleep(20);
+  assert.equal(done, false);
+  child.exitCode = 0; child.emit('exit', 0, null);
+  await p;
+  assert.equal(done, true);
 });

@@ -62,8 +62,13 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
       if (onAbort && abortSignal) { try { abortSignal.removeEventListener('abort', onAbort); } catch { /* best effort */ } onAbort = null; }
       if (teeOut) teeOut('', true);
       if (teeErr) teeErr('', true);
-      resolve(result);
+      // #560: await the harness's termination (killTree's promise) so a caller
+      // never acts on the workspace while the SIGTERM'd harness still runs.
+      if (reaping) Promise.resolve(reaping).catch(() => {}).then(() => resolve(result));
+      else resolve(result);
     };
+    let reaping = null;
+    const reap = () => { try { if (onTimeout) reaping = onTimeout(child) || null; } catch { /* best effort */ } };
 
     try {
       child = spawn(command, args, { shell, detached, cwd, stdio: ['pipe', 'pipe', 'pipe'], env });
@@ -80,12 +85,12 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
     // init) and the lock lapse.
     if (abortSignal) {
       if (abortSignal.aborted) {
-        try { if (onTimeout) onTimeout(child); } catch { /* best effort */ }
+        reap();
         finish({ ok: false, exitCode: null, stdout: joinCapped(stdoutChunks), stderr: joinCapped(stderrChunks), error: 'aborted', aborted: true, truncated: stdoutTruncated, stderrTruncated });
         return;
       }
       onAbort = () => {
-        try { if (onTimeout) onTimeout(child); } catch { /* best effort */ }
+        reap();
         finish({ ok: false, exitCode: null, stdout: joinCapped(stdoutChunks), stderr: joinCapped(stderrChunks), error: 'aborted', aborted: true, truncated: stdoutTruncated, stderrTruncated });
       };
       abortSignal.addEventListener('abort', onAbort);
@@ -93,7 +98,7 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
 
     timer = timeoutMs && timeoutMs > 0
       ? setTimeout(() => {
-          try { if (onTimeout) onTimeout(child); } catch { /* best effort */ }
+          reap();
           finish({ ok: false, exitCode: null, stdout: joinCapped(stdoutChunks), stderr: joinCapped(stderrChunks), error: `timed out after ${timeoutMs}ms`, timedOut: true, truncated: stdoutTruncated, stderrTruncated });
         }, timeoutMs)
       : null;
@@ -119,7 +124,7 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
       // a silent compile holds off the idle-kill.
       extraSamplers: cwd ? [() => sampleWorkspaceCpu(cwd, { excludePids: [child?.pid] })] : null,
       onIdleKill: () => {
-        try { if (onTimeout) onTimeout(child); } catch { /* best effort */ }
+        reap();
         finish({ ok: false, exitCode: null, stdout: joinCapped(stdoutChunks), stderr: joinCapped(stderrChunks), error: `no output and no subtree progress for >= ${idleTimeoutMs}ms (idle)`, timedOut: true, idle: true, truncated: stdoutTruncated, stderrTruncated });
       },
     });

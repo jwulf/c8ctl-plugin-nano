@@ -113,12 +113,12 @@ export function parseLsofCwd(text) {
   return map;
 }
 
-/** macOS: processes via `ps` (tags from `ps eww`) and `lsof` (cwd). */
+/** macOS: processes via `ps` (tags from `ps -E`, which appends each process's environment) and `lsof` (cwd). */
 export function listProcessesPs({ run = defaultRun } = {}) {
   const comm = run('ps', ['-Aww', '-o', 'pid=,ppid=,comm=']);
   if (typeof comm !== 'string') return null;
   const base = parsePsComm(comm);
-  const tags = parsePsEnvTags(run('ps', ['-Aeww', '-o', 'pid=,command=']) || '');
+  const tags = parsePsEnvTags(run('ps', ['-AEww', '-o', 'pid=,command=']) || '');
   const cwds = parseLsofCwd(run('lsof', ['-n', '-P', '-w', '-d', 'cwd', '-Fpn']) || '');
   const out = [];
   for (const [pid, info] of base) {
@@ -220,7 +220,9 @@ export function selectStaleProcesses(procs, { runsRoot, activeRunIds = new Set()
       const runIdx = rel.findIndex((seg) => seg.startsWith('run-'));
       if (runIdx < 0) continue;
       const runDir = rootPrefix + rel.slice(0, runIdx + 1).join(sep);
-      if (p.cwdDeleted || !exists(runDir)) out.push({ ...p, reason: 'deleted-workspace' });
+      // Only the run dir's absence marks it stale: a deleted cwd alone may be a
+      // temp subdir of a live job whose workspace still exists.
+      if (!exists(runDir)) out.push({ ...p, reason: 'deleted-workspace' });
     }
   }
   return out;
@@ -265,13 +267,16 @@ export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs
 export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = resolveKillGraceMs(), list = listProcesses, kill, selfPid = process.pid, platform = process.platform, rounds = 3 } = {}) {
   const result = { killed: [], terminated: 0, forced: 0, supported: sweepSupported(platform) };
   if (!result.supported) return result;
+  // One deadline for every round: a process forking during shutdown must not
+  // stretch the sweep to `rounds × graceMs` past the caller's budget.
+  const deadline = Date.now() + Math.max(0, graceMs);
   try {
     for (let i = 0; i < rounds; i += 1) {
       const procs = list({ platform });
       const targets = selectJobProcesses(procs, { runId, workspaceDirs, selfPid })
         .filter((p) => !result.killed.some((k) => k.pid === p.pid));
       if (!targets.length) break;
-      const r = await terminateProcesses(targets, { graceMs, ...(kill ? { kill } : {}) });
+      const r = await terminateProcesses(targets, { graceMs: Math.max(0, deadline - Date.now()), ...(kill ? { kill } : {}) });
       result.killed.push(...r.killed);
       result.terminated += r.terminated;
       result.forced += r.forced;

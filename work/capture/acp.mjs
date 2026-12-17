@@ -242,6 +242,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       captureHuman(text);
     };
 
+    let reaping = null;
     const finish = (result) => {
       if (settled) return;
       settled = true;
@@ -259,7 +260,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       if (promptResolved) { try { maybeEmitTranscriptFloor(); } catch { /* floor best-effort */ } }
       if (teeSink) { tee('', true); teeErr('', true); }
       // Reap the child if it is still alive (turn resolved but agent lingering).
-      try { if (child && childClosed === null) killTree(child); } catch { /* best effort */ }
+      try { if (child && childClosed === null) reaping = killTree(child); } catch { /* best effort */ }
       // #275: flag when the ONLY captured stdout is the synthetic transcript floor
       // (the turn resolved but no real session/update ever arrived). The empty-job
       // guard reads this so a no-op ACP husk is not made to look non-empty by its own
@@ -268,7 +269,9 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       let resolved = acpOutcome ? { ...result, acpOutcome } : result;
       if (acpStopReason) resolved = { ...resolved, stopReason: acpStopReason };
       if (floorOnly) resolved = { ...resolved, acpTranscriptFloorOnly: true };
-      resolve(resolved);
+      // #560: resolve only once the reaped harness has actually exited.
+      if (reaping) Promise.resolve(reaping).catch(() => {}).then(() => resolve(resolved));
+      else resolve(resolved);
     };
 
     // --- JSON-RPC 2.0 plumbing (newline-delimited framing) -------------------
@@ -548,7 +551,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
 
     timer = timeoutMs && timeoutMs > 0
       ? setTimeout(() => {
-          try { killTree(child); } catch { /* best effort */ }
+          try { reaping = killTree(child); } catch { /* best effort */ }
           finish({ ok: false, exitCode: null, stdout: humanStdout(), stderr: joinCapped(stderrChunks), error: `timed out after ${timeoutMs}ms`, timedOut: true, truncated: humanTruncated, stderrTruncated });
         }, timeoutMs)
       : null;
@@ -570,7 +573,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       // this worktree is real work and must hold off the idle-kill.
       extraSamplers: cwd ? [() => sampleWorkspaceCpu(cwd, { excludePids: [child?.pid] })] : null,
       onIdleKill: () => {
-        try { killTree(child); } catch { /* best effort */ }
+        try { reaping = killTree(child); } catch { /* best effort */ }
         finish({ ok: false, exitCode: null, stdout: humanStdout(), stderr: joinCapped(stderrChunks), error: `no output and no subtree progress for >= ${idleTimeoutMs}ms (idle)`, timedOut: true, idle: true, truncated: humanTruncated, stderrTruncated });
       },
     });
@@ -603,7 +606,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
           const safeLine = maskDiag(line);
           const preview = safeLine.length > 200 ? `${safeLine.slice(0, 200)}…` : safeLine;
           rxBuf = '';
-          try { killTree(child); } catch { /* best effort */ }
+          try { reaping = killTree(child); } catch { /* best effort */ }
           finish({ ok: false, exitCode: null, stdout: humanStdout(), stderr: joinCapped(stderrChunks), error: `ACP framing violation: non-JSON line on stdout: ${preview}`, truncated: humanTruncated, stderrTruncated });
           return;
         }
@@ -613,7 +616,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       // streaming an unbounded frame. Fail rather than buffer to exhaustion.
       if (Buffer.byteLength(rxBuf, 'utf8') > ACP_MAX_LINE_BYTES) {
         rxBuf = '';
-        try { killTree(child); } catch { /* best effort */ }
+        try { reaping = killTree(child); } catch { /* best effort */ }
         finish({ ok: false, exitCode: null, stdout: humanStdout(), stderr: joinCapped(stderrChunks), error: `ACP framing violation: un-terminated JSON-RPC frame exceeded ${ACP_MAX_LINE_BYTES} bytes`, truncated: humanTruncated, stderrTruncated });
       }
     });
@@ -766,7 +769,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       if (childClosed === null) {
         settleTimer = setTimeout(() => {
           settleTimer = null;
-          try { if (child && childClosed === null) killTree(child); } catch { /* best effort */ }
+          try { if (child && childClosed === null) reaping = killTree(child); } catch { /* best effort */ }
           // The turn completed and the result file is already written, so this
           // is still a success — but the child did NOT exit on its own; we just
           // force-reaped it. Report that honestly instead of a fabricated clean

@@ -270,3 +270,20 @@ test('checkpointContainedIn sees gitlink changes despite diff.ignoreSubmodules=a
     assert.equal(await checkpointContainedIn({ git: a.git, checkpoint: { sha, base }, candidate: sha }), true);
   } finally { f.cleanup(); }
 });
+
+test('containment treats magic-looking filenames literally (no pathspec magic)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'ckpt623p-'));
+  try {
+    const dir = join(root, 'w');
+    sh(root, 'init', '-q', '-b', 'main', dir);
+    const git = createGitRunner({ cwd: dir, env: ENV });
+    writeFileSync(join(dir, 'base.txt'), 'b\n');
+    sh(dir, 'add', '-A'); sh(dir, 'commit', '-q', '-m', 'base');
+    const base = sh(dir, 'rev-parse', 'HEAD');
+    writeFileSync(join(dir, ':(exclude)*'), 'work\n');
+    const snap = await snapshotWorktree({ git, baseSha: base });
+    assert.ok(snap.sha);
+    assert.equal(await checkpointContainedIn({ git, checkpoint: { sha: snap.sha, parent: base, base }, candidate: base }), false);
+    assert.equal(await checkpointContainedIn({ git, checkpoint: { sha: snap.sha, parent: base, base }, candidate: snap.sha }), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

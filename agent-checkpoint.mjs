@@ -695,7 +695,7 @@ export async function snapshotWorktree({ git, baseSha = '', baseRefName = '', ru
     }
     if (excluded.length) {
       // Revert excluded paths to their base state in the temp index (drops new ones).
-      r = await git(['reset', '-q', baseRef, '--', ...excluded.map((e) => e.path)], { env });
+      r = await git(['--literal-pathspecs', 'reset', '-q', baseRef, '--', ...excluded.map((e) => e.path)], { env });
       if (!ok(r)) return { skipped: `exclude failed: ${errText(r)}` };
     }
 
@@ -828,7 +828,7 @@ export async function checkpointContainedIn({ git, checkpoint, candidate }) {
   if (!ok(names)) return false;
   const paths = names.stdout.split('\0').filter(Boolean);
   if (!paths.length) return true;
-  const d = await git(['diff', '--quiet', '--no-renames', '--ignore-submodules=none', candidate, sha, '--', ...paths]);
+  const d = await git(['--literal-pathspecs', 'diff', '--quiet', '--no-renames', '--ignore-submodules=none', candidate, sha, '--', ...paths]);
   return d?.status === 0;
 }
 

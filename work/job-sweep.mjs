@@ -346,7 +346,21 @@ export function abortableDeadline(deadlineMs, { abortSignal = null, abortDeadlin
  * run in parallel, each bounded by the remaining deadline, so their aggregate
  * cost stays inside the budget.
  */
-export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs(), deadline = null, kill = (p, s) => process.kill(p, s), pollMs = 100, identify = (pid, opts) => processStartIdentity(pid, opts) } = {}) {
+export async function processIsZombie(pid, { platform = process.platform, procRoot = '/proc', run = defaultRun, timeoutMs = IDENTITY_TIMEOUT_MAX_MS } = {}) {
+  if (platform === 'linux') {
+    try {
+      const stat = readFileSync(`${procRoot}/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 1).trim()[0] === 'Z';
+    } catch { return false; }
+  }
+  if (platform === 'darwin') {
+    const t = Math.max(IDENTITY_TIMEOUT_MIN_MS, Math.min(IDENTITY_TIMEOUT_MAX_MS, Number(timeoutMs) || 0));
+    try { const out = await run('ps', ['-o', 'stat=', '-p', String(pid)], t); return typeof out === 'string' && out.trim().startsWith('Z'); } catch { return false; }
+  }
+  return false;
+}
+
+export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs(), deadline = null, kill = (p, s) => process.kill(p, s), pollMs = 100, identify = (pid, opts) => processStartIdentity(pid, opts), zombie = (pid, opts) => processIsZombie(pid, opts) } = {}) {
   // A target listed with a `start` identity is revalidated right before each
   // signal: a pid that exited and was reused by an unrelated process (the grace
   // can be minutes) is dropped, never signalled. A target listed WITHOUT an
@@ -358,26 +372,31 @@ export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs
     if (p.start == null) return false;
     try { return (await identify(p.pid, { timeoutMs: dl.remaining() })) === p.start; } catch { return false; }
   };
-  const verified = async (procs) => {
-    const ok = await Promise.all(procs.map((p) => sameProcess(p)));
-    return procs.filter((_, i) => ok[i]);
+  // Each target's identity check and its signal run in the SAME task, so a
+  // slow probe for one target never widens another's check-to-signal window.
+  const signalVerified = async (procs, sig) => {
+    const sent = await Promise.all(procs.map(async (p) => {
+      if (!(await sameProcess(p))) return false;
+      try { kill(p.pid, sig); return true; } catch { return false; /* gone / not ours */ }
+    }));
+    return procs.filter((_, i) => sent[i]);
+  };
+  // A zombie (exited, not yet reaped) answers kill(pid, 0) but has terminated.
+  const survivors = async (procs) => {
+    const live = procs.filter((p) => pidAlive(p.pid, kill));
+    const z = await Promise.all(live.map(async (p) => { try { return await zombie(p.pid, { timeoutMs: dl.remaining() }); } catch { return false; } }));
+    return live.filter((_, i) => !z[i]);
   };
   const list = (targets || []).filter((p) => Number.isInteger(p.pid) && p.pid > 1);
-  const signalled = [];
-  for (const p of await verified(list)) {
-    try { kill(p.pid, 'SIGTERM'); signalled.push(p); } catch { /* already gone / not ours */ }
-  }
+  const signalled = await signalVerified(list, 'SIGTERM');
   if (!signalled.length) return { killed: [], terminated: 0, forced: 0 };
-  let alive = signalled.filter((p) => pidAlive(p.pid, kill));
+  let alive = await survivors(signalled);
   while (alive.length && Date.now() < dl.at()) {
     await sleep(Math.min(pollMs, Math.max(1, dl.at() - Date.now())));
-    alive = alive.filter((p) => pidAlive(p.pid, kill));
+    alive = await survivors(alive);
   }
-  let forced = 0;
-  // exited ones whose pid now names another process are dropped by verified()
-  for (const p of await verified(alive)) {
-    try { kill(p.pid, 'SIGKILL'); forced += 1; } catch { /* gone */ }
-  }
+  // exited ones whose pid now names another process fail sameProcess()
+  const forced = (await signalVerified(alive, 'SIGKILL')).length;
   return {
     killed: signalled.map((p) => ({ pid: p.pid, comm: p.comm || null })),
     terminated: signalled.length - forced,

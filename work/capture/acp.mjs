@@ -261,7 +261,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       if (promptResolved) { try { maybeEmitTranscriptFloor(); } catch { /* floor best-effort */ } }
       if (teeSink) { tee('', true); teeErr('', true); }
       // Reap the child if it is still alive (turn resolved but agent lingering).
-      try { if (child && childClosed === null) reaping = killTreeFor(child, abortSignal); } catch { /* best effort */ }
+      try { if (child && childClosed === null && !reaping) reaping = killTreeFor(child, abortSignal); } catch { /* best effort */ }
       // #275: flag when the ONLY captured stdout is the synthetic transcript floor
       // (the turn resolved but no real session/update ever arrived). The empty-job
       // guard reads this so a no-op ACP husk is not made to look non-empty by its own

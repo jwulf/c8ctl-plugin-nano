@@ -485,3 +485,22 @@ test('spawnCaptureOneShot settles after the leader exits even when an escaped ch
     if (prev === undefined) delete process.env.NANO_EXIT_CLOSE_GRACE_MS; else process.env.NANO_EXIT_CLOSE_GRACE_MS = prev;
   }
 });
+
+test('terminateProcesses counts a SIGTERMed zombie as terminated, not forced', async () => {
+  const sent = [];
+  const kill = (pid, sig) => { if (sig) sent.push(sig); };
+  const r = await terminateProcesses([{ pid: 91, comm: 'z' }], { graceMs: 200, pollMs: 10, kill, zombie: async () => true });
+  assert.equal(r.forced, 0);
+  assert.equal(r.terminated, 1);
+  assert.ok(!sent.includes('SIGKILL'));
+});
+
+test('terminateProcesses signals each target right after its own identity check', async () => {
+  const order = [];
+  let releaseSlow;
+  const slow = new Promise((r) => { releaseSlow = r; });
+  const identify = async (pid) => { if (pid === 2002) await slow; order.push(`id:${pid}`); return 'S'; };
+  const kill = (pid, sig) => { if (sig === 'SIGTERM') { order.push(`term:${pid}`); if (pid === 1001) releaseSlow(); } else if (sig === 0) throw Object.assign(new Error('gone'), { code: 'ESRCH' }); };
+  await terminateProcesses([{ pid: 1001, start: 'S' }, { pid: 2002, start: 'S' }], { graceMs: 100, pollMs: 10, kill, identify, zombie: async () => false });
+  assert.deepEqual(order, ['id:1001', 'term:1001', 'id:2002', 'term:2002']);
+});

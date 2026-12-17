@@ -142,7 +142,7 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
     exclude = String(rr.stdout || '').split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{40,64}$/.test(x));
   }
   const nonce = randomBytes(12).toString('hex');
-  const r = yield step(['log', '-p', '-m', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+  const r = yield step(['log', '-p', '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   if (r.status !== 0) {
     // An unborn HEAD (no commit at all) has nothing to publish.
     if (/does not have any commits|bad default revision|unknown revision/i.test(String(r.stderr || ''))) { onCoverage?.({ commits: [], exclude }); return null; }

@@ -682,7 +682,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     // token, credential helpers disabled, the #293 fresh-token retry). finalizeGit
     // drives it synchronously; the broker drives the same generator asynchronously.
     const pushOutcome = runPushSync(pushWithAuthRecovery({
-      pushArgs: ['--set-upstream', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`],
+      pushArgs: ['--set-upstream', '--no-follow-tags', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
       workspaceDir, gitEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
       prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
     }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));

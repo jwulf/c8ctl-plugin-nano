@@ -118,6 +118,9 @@ test('#439 review: framed parsing, forged remote refs, tags/SHAs, merges, binari
     git(ws, 'checkout', '-q', 'main'); add(ws, 'm.txt', 'm\n');
     git(ws, 'merge', '-q', '--no-commit', 'side'); writeFileSync(join(ws, 'a.txt'), `${S}\n`); git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'merge');
     assert.match(scanPushForSecrets({ workspaceDir: ws, secretValues: [S], trustedTips: [b] }), /secret value/);
+    // Repository config cannot switch merge patches off.
+    git(ws, 'config', 'log.diffMerges', 'off');
+    assert.match(scanPushForSecrets({ workspaceDir: ws, secretValues: [S], trustedTips: [b] }), /secret value/);
   } finally { rmSync(ws, { recursive: true, force: true }); }
   // A replace ref cannot hide the real commit.
   ws = repo();

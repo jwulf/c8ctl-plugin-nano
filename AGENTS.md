@@ -1166,6 +1166,14 @@ rustup's proxies resolve the toolchain through `RUSTUP_HOME`. The store must sta
 the sandbox (nano-coder confines reads of credential dirs, not `~/.rustup`).
 `NANO_TOOLCHAIN_PROVISION=off` disables it. Tests: `toolchain-provision.test.mjs`.
 
+**Extra toolchains and cargo tools (issue #555, `provision-manifest.mjs`, `docs/provision-manifest.md`).**
+A repo's `.nano/provision.toml` (`[rust] toolchains = [{ channel, components, targets }]`,
+`cargo-tools = [...]`) is provisioned right after the pin, with the same validated rustup path
+(`rust.lock`), skip-if-installed, failure note/env and off switch. Cargo tools come from the
+`CARGO_TOOLS` allowlist only: prebuilt tarball (cargo-nextest: `get.nexte.st`) into
+`$CARGO_HOME/bin`, else `cargo install --locked`; skipped when on PATH (`cargo-tools.lock`).
+Tests: `provision-manifest.test.mjs`.
+
 ## Alire crates (issue #545, `alire-provision.mjs`)
 
 For a HOST job whose workspace has an `alire.toml`, the worker runs `alr` on the host before

@@ -323,7 +323,7 @@ async function rustState(pin, run) {
 }
 
 /** Is `channel` installed (with every component/target)? */
-async function rustInstalled(pin, run) {
+export async function rustInstalled(pin, run) {
   const st = await rustState(pin, run);
   return !!st && st.present && !st.missingComponents.length && !st.missingTargets.length;
 }
@@ -472,7 +472,10 @@ export async function resolveRustupHome({ run = runCommand, signal, env = proces
  * No pin, a failed pin, or provisioning off → { lockedEnv: {}, results: [] }.
  */
 export async function toolchainStoreLock(results, { profileEnv = {}, setupEnv = {}, run = runCommand, signal, env = process.env, logger = console, canRead = defaultCanRead } = {}) {
-  const rust = (results || []).find((r) => r.provider === 'rust' && (r.status === 'present' || r.status === 'installed'));
+  // A repo pin (provider 'rust') wins; an extra toolchain from .nano/provision.toml
+  // ('rust-extra') still locks the store, but never sets the default RUSTUP_TOOLCHAIN.
+  const ok = (p) => (results || []).find((r) => r.provider === p && (r.status === 'present' || r.status === 'installed'));
+  const rust = ok('rust') || ok('rust-extra');
   if (!rust) return { lockedEnv: {}, results: [] };
   const home = await resolveRustupHome({ run, signal, env });
   if (!home) {
@@ -492,7 +495,7 @@ export async function toolchainStoreLock(results, { profileEnv = {}, setupEnv = 
   }
   // Lock the validated channel too: an inherited/profile/setup RUSTUP_TOOLCHAIN would
   // otherwise override the repository pin (rustup override precedence).
-  const channel = typeof rust.channel === 'string' && validRustChannel(rust.channel) ? rust.channel : null;
+  const channel = rust.provider === 'rust' && typeof rust.channel === 'string' && validRustChannel(rust.channel) ? rust.channel : null;
   if (channel) {
     for (const [src, e] of [['worker', env], ['profile', profileEnv], ['setup', setupEnv]]) {
       const v = typeof e?.RUSTUP_TOOLCHAIN === 'string' ? e.RUSTUP_TOOLCHAIN.trim() : '';

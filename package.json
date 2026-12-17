@@ -48,6 +48,7 @@
     "build-env.mjs",
     "js-deps.mjs",
     "toolchain-provision.mjs",
+    "provision-manifest.mjs",
     "alire-provision.mjs",
     "xml-cache.mjs",
     "recovered-pr.mjs",

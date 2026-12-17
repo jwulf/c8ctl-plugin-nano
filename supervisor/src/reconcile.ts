@@ -51,20 +51,10 @@ export interface ReconcileResult {
 }
 
 const AUTH_CODES = new Set([401, 403]);
-/**
- * A 401/403 in a STATUS position of free text only (PR #564 review): `failed: 403`,
- * `HTTP 401`, `status 403`, `403 Forbidden`, `401 Unauthorized`. A bare number
- * elsewhere (e.g. a process-definition key in `process-definitions/403/xml`) is not
- * a status.
- */
-const AUTH_STATUS_TEXT =
-  /(?:\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?)\s*[:=]?\s*|:\s+)(?:401|403)\b|\b(?:401\s+Unauthorized|403\s+Forbidden)\b/i;
 
-const structuredStatus = (v: unknown): number | undefined => {
-  if (typeof v === "number" && Number.isInteger(v)) return v;
-  if (typeof v === "string" && /^\d{3}$/.test(v.trim())) return Number(v.trim());
-  return undefined;
-};
+/** A structured HTTP status: a NUMERIC integer in 100..599 only (issue #466 scope decision). */
+const structuredStatus = (v: unknown): number | undefined =>
+  typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 599 ? v : undefined;
 
 /**
  * Render an error message plus the first `code`/`message` found in its bounded
@@ -85,39 +75,31 @@ export function describeErrorWithCause(err: unknown): string {
 }
 
 /**
- * The ONE auth classifier (issue #466): a 401/403 in the message OR anywhere the
- * cause chain renders it, so a generic wrapper (`fetch failed`) cannot hide a 403.
+ * The ONE auth classifier (issue #466): decides ONLY from a structured, numeric
+ * HTTP status (`status`, `statusCode`, `response.status`, `response.statusCode`)
+ * found in the bounded cause chain. The first one found decides: 401/403 => auth,
+ * any other status => not auth. No structured status => not auth. Message text is
+ * never inspected (deep classification is out of scope for #466).
  * Shared by reconcile's representative-error pick and the supervisor's backoff.
  */
 export const isAuthError = (err: unknown): boolean => {
   if (!(err instanceof Error)) return false;
-  // Walk the bounded cause chain directly (independent of diagnostic rendering,
-  // which stops at the first fresh cause), so `fetch failed` → `request rejected`
-  // → `403 Forbidden` is still auth (PR #564 review).
-  // Structured HTTP statuses anywhere in the chain are AUTHORITATIVE: the first one
-  // found decides, so `response.status: 503` overrides a message mentioning 401.
-  // Only without any structured status does the text fallback (status positions) apply.
-  const texts: string[] = [];
   let cur: unknown = err;
-  for (let i = 0; cur && i < 7; i++) {
+  for (let i = 0; cur && typeof cur === "object" && i < 7; i++) {
     const c = cur as {
-      code?: unknown;
-      message?: unknown;
       status?: unknown;
       statusCode?: unknown;
       response?: { status?: unknown; statusCode?: unknown } | null;
       cause?: unknown;
     };
-    // SDK rejections may carry the status only on `response` (same shapes as dispatch.ts).
     const r = c.response && typeof c.response === "object" ? c.response : undefined;
-    for (const v of [c.status, c.statusCode, r?.status, r?.statusCode, c.code]) {
+    for (const v of [c.status, c.statusCode, r?.status, r?.statusCode]) {
       const n = structuredStatus(v);
-      if (n !== undefined && n >= 100 && n <= 599) return AUTH_CODES.has(n);
+      if (n !== undefined) return AUTH_CODES.has(n);
     }
-    if (typeof c.message === "string") texts.push(c.message);
     cur = c.cause;
   }
-  return texts.some((t) => AUTH_STATUS_TEXT.test(t));
+  return false;
 };
 
 export const DEFAULT_RECONCILE_CONCURRENCY = 8;

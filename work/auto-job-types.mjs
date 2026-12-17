@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 // `nano work --auto` engine-read enrolment: agent task leaves, engine REST auth and readers. Moved from c8ctl-plugin.js.
 
 import { DEFAULT_XML_FETCH_CONCURRENCY, mapSettledBounded } from '../xml-cache.mjs';
@@ -220,6 +221,9 @@ export function withEngineAuthFetch(fetchImpl, authOpts) {
 }
 
 
+// Per-call box recording the last HTTP status seen by the reader's fetch (issue #466).
+const readerStatusScope = new AsyncLocalStorage();
+
 export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot } = {}) {
   const { demand } = await import('../agentic.mjs');
   const base = String(restConfig?.baseUrl || DEFAULT_NANO_URL).replace(/\/+$/, '');
@@ -231,7 +235,25 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
   });
   const scopedFetch = (input, init = {}) => {
     const s = combineSignals(init && init.signal, signal, readerSignalScope.getStore());
-    return authedFetch(input, s ? { ...init, signal: s } : init);
+    return authedFetch(input, s ? { ...init, signal: s } : init).then((res) => {
+      // Record the HTTP status for the call in flight (issue #466): the upstream
+      // reader throws a message-only Error, and auth classification reads ONLY a
+      // structured status, so attach it to the rejection below.
+      const box = readerStatusScope.getStore();
+      if (box && res && typeof res.status === 'number') box.status = res.status;
+      return res;
+    });
+  };
+  const withStatus = async (callSignal, fn) => {
+    const box = {};
+    try {
+      return await readerStatusScope.run(box, () => readerSignalScope.run(callSignal, fn));
+    } catch (err) {
+      if (Number.isInteger(box.status) && box.status >= 400 && err && typeof err === 'object' && err.status === undefined) {
+        try { err.status = box.status; } catch { /* frozen error: leave as-is */ }
+      }
+      throw err;
+    }
   };
   const inner = demand.httpC8RestReader({
     restAddress: `${base}/v2`,
@@ -239,9 +261,9 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
   });
   return withXmlCacheRoot({
     searchProcessDefinitionKeys: (callSignal) =>
-      readerSignalScope.run(callSignal, () => inner.searchProcessDefinitionKeys()),
+      withStatus(callSignal, () => inner.searchProcessDefinitionKeys()),
     getProcessDefinitionXml: (key, callSignal) =>
-      readerSignalScope.run(callSignal, () => inner.getProcessDefinitionXml(key)),
+      withStatus(callSignal, () => inner.getProcessDefinitionXml(key)),
   }, xmlCacheRoot, `${base}/v2`);
 }
 

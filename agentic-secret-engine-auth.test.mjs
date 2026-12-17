@@ -48,3 +48,14 @@ test('--auto engine read: NANO_REST_TOKEN still wins when set', async () => {
   const seen = await captureAuth(camundaWith({ Authorization: 'Basic dXNlcjpwYXNz' }), { ...sameOriginAgentic, NANO_REST_TOKEN: 'explicit-rest-token' });
   for (const s of seen) assert.equal(s.authorization, 'Bearer explicit-rest-token');
 });
+
+test('the C8 REST reader attaches the HTTP status to its rejection so auth is classified structurally (issue #466)', async () => {
+  for (const status of [401, 403, 404]) {
+    const fetchImpl = async () => new Response('no', { status });
+    const reader = await defaultC8RestReader({ baseUrl: ENGINE }, { fetchImpl, xmlCacheRoot: null });
+    const e1 = await reader.searchProcessDefinitionKeys().then(() => null, (e) => e);
+    assert.equal(e1?.status, status, 'search');
+    const e2 = await reader.getProcessDefinitionXml('k').then(() => null, (e) => e);
+    assert.equal(e2?.status, status, 'xml');
+  }
+});

@@ -468,7 +468,7 @@ test("reconcile 401/403 emits a distinct loud auth warning instead of the generi
       // 401 on reconcile → loud auth-failed warning naming --auto 0-job-types impact.
       const reader401 = {
         searchProcessDefinitionKeys: () =>
-          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized")),
+          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized", { status: 401 })),
         getProcessDefinitionXml: () => Effect.succeed(""),
       };
       const sup401 = yield* makeSupervisor({
@@ -492,7 +492,7 @@ test("reconcile 401/403 emits a distinct loud auth warning instead of the generi
       warnings.length = 0;
       const reader403 = {
         searchProcessDefinitionKeys: () =>
-          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 403 Forbidden")),
+          Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 403 Forbidden", { status: 403 })),
         getProcessDefinitionXml: () => Effect.succeed(""),
       };
       const sup403 = yield* makeSupervisor({
@@ -546,7 +546,7 @@ test("reconcile auth failures back off exponentially instead of re-hitting the e
         searchProcessDefinitionKeys: () => {
           calls += 1;
           return fail
-            ? Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized"))
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/search failed: 401 Unauthorized", { status: 401 }))
             : Effect.succeed([] as string[]);
         },
         getProcessDefinitionXml: () => Effect.succeed(""),
@@ -591,7 +591,7 @@ test("a PARTIAL reconcile with a 401/403 XML fetch still backs off (#466, PR #56
         },
         getProcessDefinitionXml: (key: string) =>
           key === "denied" && deny
-            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden"))
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden", { status: 403 }))
             : Effect.succeed(""),
       };
       const sup = yield* makeSupervisor({
@@ -631,7 +631,7 @@ test("a later 403 after a 404 in a PARTIAL pass still backs off (#466, PR #564 r
           key === "gone" && deny
             ? Effect.fail(new SupervisorError("C8 REST process-definitions/gone/xml failed: 404 Not Found"))
             : key === "denied" && deny
-            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden"))
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden", { status: 403 }))
             : Effect.succeed(""),
       };
       const sup = yield* makeSupervisor({
@@ -671,7 +671,7 @@ test("a 403 after a 404 when EVERY XML fetch fails still backs off (#466, PR #56
           key === "gone" && deny
             ? Effect.fail(new SupervisorError("C8 REST process-definitions/gone/xml failed: 404 Not Found"))
             : key === "denied" && deny
-            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden"))
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden", { status: 403 }))
             : Effect.succeed(""),
       };
       const sup = yield* makeSupervisor({

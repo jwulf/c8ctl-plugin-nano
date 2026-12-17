@@ -1,14 +1,14 @@
 // Linked resources → live agent prompt (issue #63). Moved from c8ctl-plugin.js.
 
 import { DEFAULT_PROMPT_LINK_NAME, parseLinkedResources, pickLinkedResource } from './task-envelope.mjs';
-import { createEngineAuthResolver, describeFetchError, normalizeRestBase, resolveWorkerPollEngineBase, resourceContentUrl, withTransientFetchRetry } from './engine-fetch.mjs';
+import { createEngineAuthResolver, describeFetchError, describeTlsFetchFailure, normalizeRestBase, resolveWorkerPollEngineBase, resourceContentUrl, withTransientFetchRetry } from './engine-fetch.mjs';
 import { ProvisionError } from './git-exec.mjs';
 
 // Fetch a linked resource's bytes and decode UTF-8. A non-2xx or network error
 // is surfaced as a ProvisionError so the caller fails the job with a clear
 // provisioning message (never runs an agent with a silently-empty prompt).
 export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
-  const { baseUrl, token, authHeaders, fetchImpl = fetch, timeoutMs = 15_000, retry } = opts;
+  const { baseUrl, token, authHeaders, fetchImpl = fetch, timeoutMs = 15_000, retry, lookup } = opts;
   const retryingFetch = withTransientFetchRetry(fetchImpl, retry || {});
   const url = resourceContentUrl(baseUrl, resourceKey);
   const controller = new AbortController();
@@ -23,7 +23,8 @@ export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
     else if (token) headers.Authorization = `Bearer ${token}`;
     res = await retryingFetch(url, { method: 'GET', headers, signal: controller.signal });
   } catch (err) {
-    throw new ProvisionError(`prompt resource ${resourceKey} fetch failed: ${describeFetchError(err)}`);
+    const tls = await describeTlsFetchFailure(err, url, lookup ? { lookup } : {}).catch(() => null);
+    throw new ProvisionError(`prompt resource ${resourceKey} fetch failed: ${tls || describeFetchError(err)}`);
   } finally {
     if (timer) clearTimeout(timer);
   }

@@ -334,3 +334,29 @@ test("jitteredErrorBackoff stays within [base*(1-jitter), base] and never above 
   }
   assert.equal(jitteredErrorBackoff(2, { ...cfg, errorBackoffJitter: 0 }, 0.9), 2_000);
 });
+
+test("a non-empty batch wins without suspending in onPollSuccess; the hook runs once, after the race (issue #551)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({
+        activate: activateAfter({
+          a: { job: job("J-a", "a"), delayMs: 10 },
+          b: { job: job("J-b", "b"), delayMs: 10 },
+        }),
+      });
+      let hooks = 0;
+      // A hook that suspends: if it ran inside the branch, the race would pick its winner a
+      // tick later, after the pool stopped treating the losing batch as recoverable.
+      const hook = Effect.sleep(Duration.millis(50)).pipe(Effect.tap(() => Effect.sync(() => (hooks += 1))));
+      const fiber = yield* Effect.forkChild(
+        activateWinner(engine, [{ type: "a", freeSlots: 1 }, { type: "b", freeSlots: 1 }], defaultActivationConfig, () => {}, hook),
+      );
+      yield* TestClock.adjust(Duration.millis(10));
+      assert.equal(fiber.pollUnsafe(), undefined, "the hook still runs before the round returns");
+      yield* TestClock.adjust(Duration.millis(50));
+      const winners = yield* Fiber.join(fiber);
+      assert.equal(winners.length, 1);
+      assert.equal(hooks, 1, "the readiness hook ran once, for the winner, after the race");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});

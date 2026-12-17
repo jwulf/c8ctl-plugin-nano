@@ -144,13 +144,17 @@ const activateType = (
         continue;
       }
       consecutiveFailures = 0;
+      const jobs = result.success;
+      if (jobs.length > 0) {
+        // Return a batch WITHOUT suspending (issue #551): the activation pool only keeps a
+        // delivered batch recoverable until the end of the tick it resolved in, so the race
+        // must pick its winner (and interrupt the losers) before anything can yield. The
+        // readiness hook for a non-empty batch runs in `activateWinner`, after the race.
+        return jobs;
+      }
       // #340 review: a SUCCESSFUL activation response (empty included) is the
       // only proof this worker can actually lease — fire the readiness hook here.
       yield* onPollSuccess;
-      const jobs = result.success;
-      if (jobs.length > 0) {
-        return jobs;
-      }
       const elapsedMs = (yield* Clock.currentTimeMillis) - startedAt;
       const waitMs = Math.max(cfg.emptyPollBackoffMs, cfg.minEmptyPollIntervalMs - elapsedMs);
       if (waitMs > 0) {
@@ -183,5 +187,5 @@ export const activateWinner = (
   }
   return Effect.raceAll(
     targets.map((t) => activateType(engine, t.type, batchSizeFor(t.freeSlots, cfg), cfg, onPollError, onPollSuccess, mayPoll)),
-  );
+  ).pipe(Effect.tap((jobs) => (jobs.length > 0 ? onPollSuccess : Effect.void)));
 };

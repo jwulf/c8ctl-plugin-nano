@@ -217,6 +217,36 @@ test("activation pool: a detached batch is stashed for the next poll, and droppe
   assert.deepEqual(await next, []);
 });
 
+test("activation pool: an adopted or stashed batch is capped at the caller's maxJobsToActivate", async () => {
+  let issued = 0;
+  let release;
+  const pool = createActivationPool({
+    issue: () => {
+      issued += 1;
+      return new Promise((r) => (release = r));
+    },
+  });
+  const jobs = [{ jobKey: "1" }, { jobKey: "2" }, { jobKey: "3" }];
+  // Adopted path: issued for 3, adopted by a caller that wants 1.
+  const ac = new AbortController();
+  const first = pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 3 }, ac.signal);
+  ac.abort();
+  await assert.rejects(first);
+  const second = pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 1 });
+  release(jobs);
+  assert.deepEqual(await second, [{ jobKey: "1" }]);
+  // Stash path: the surplus stays, in order, and is again capped.
+  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 1 }), [{ jobKey: "2" }]);
+  // A race loser that is interrupted gives back only what it was handed.
+  const ac2 = new AbortController();
+  const third = pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 5 }, ac2.signal);
+  assert.deepEqual(await third, [{ jobKey: "3" }]);
+  ac2.abort();
+  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 0 }), []);
+  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 2 }), [{ jobKey: "3" }]);
+  assert.equal(issued, 1);
+});
+
 test("activation pool: an already-aborted caller is rejected and leaves the stash for a live poll", async () => {
   let release;
   const pool = createActivationPool({ issue: () => new Promise((r) => (release = r)) });

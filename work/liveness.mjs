@@ -33,20 +33,63 @@ export function killGraceMs(env = process.env) {
   return Number.isFinite(n) && n >= 0 ? n : 3000;
 }
 
-export function killTree(child, { graceMs = killGraceMs(), _kill = (pid, sig) => process.kill(pid, sig) } = {}) {
+// Pending shutdowns per child: capture paths await these (awaitKill) before
+// resolving the run, so workspace removal never SIGKILLs a harness that is still
+// inside its SIGTERM grace period (issue #407).
+const pendingKills = new WeakMap();
+const KILL_SETTLE_MS = 2000; // max wait for the exit event after SIGKILL
+
+function childExited(child) {
+  return child.exitCode !== null && child.exitCode !== undefined
+    || child.signalCode !== null && child.signalCode !== undefined;
+}
+
+export function awaitKill(child) {
+  return (child && pendingKills.get(child)) || Promise.resolve();
+}
+
+// Returns a promise that settles once the child has exited, or once the SIGKILL
+// escalation has fired and a short settle window has passed. Never rejects.
+export function killTree(child, { graceMs = killGraceMs(), _kill = (pid, sig) => process.kill(pid, sig), settleMs = KILL_SETTLE_MS } = {}) {
+  if (!child) return Promise.resolve();
+  const existing = pendingKills.get(child);
+  if (existing) return existing;
   const pid = child.pid;
-  if (process.platform !== 'win32' && typeof pid === 'number') {
-    if (graceMs > 0) {
-      try {
-        _kill(-pid, 'SIGTERM');
-        const t = setTimeout(() => { try { _kill(-pid, 'SIGKILL'); } catch { /* group gone */ } }, graceMs);
-        t.unref?.();
-        return;
-      } catch { /* fall through */ }
-    }
-    try { _kill(-pid, 'SIGKILL'); return; } catch { /* fall through */ }
+  let escalate = null;
+  let sentTerm = false;
+  if (process.platform !== 'win32' && typeof pid === 'number' && graceMs > 0) {
+    try { _kill(-pid, 'SIGTERM'); sentTerm = true; } catch { /* fall through to SIGKILL */ }
   }
-  try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  const hardKill = () => {
+    if (process.platform !== 'win32' && typeof pid === 'number') {
+      try { _kill(-pid, 'SIGKILL'); return; } catch { /* fall through */ }
+    }
+    try { child.kill('SIGKILL'); } catch { /* already gone */ }
+  };
+  if (!sentTerm) hardKill();
+  const done = new Promise((resolve) => {
+    let settleTimer = null;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (escalate) clearTimeout(escalate);
+      if (settleTimer) clearTimeout(settleTimer);
+      try { child.removeListener?.('exit', finish); } catch { /* */ }
+      resolve();
+    };
+    if (childExited(child)) { finish(); return; }
+    if (typeof child.once === 'function') child.once('exit', finish);
+    const armSettle = () => { settleTimer = setTimeout(finish, settleMs); settleTimer.unref?.(); };
+    if (sentTerm) {
+      escalate = setTimeout(() => { escalate = null; hardKill(); armSettle(); }, graceMs);
+      escalate.unref?.();
+    } else {
+      armSettle();
+    }
+  });
+  pendingKills.set(child, done);
+  return done;
 }
 
 export function parsePsTime(token) {

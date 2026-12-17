@@ -2,7 +2,7 @@
 
 import { spawn } from 'node:child_process';
 import { getLogger } from '../../lib/paths.mjs';
-import { joinCapped, sampleWorkspaceCpu } from '../liveness.mjs';
+import { awaitKill, joinCapped, sampleWorkspaceCpu } from '../liveness.mjs';
 import { MAX_CAPTURE_BYTES, loadPtyModule, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
 
@@ -62,7 +62,9 @@ export function spawnCaptureOneShot({ command, args = [], shell = false, detache
       if (onAbort && abortSignal) { try { abortSignal.removeEventListener('abort', onAbort); } catch { /* best effort */ } onAbort = null; }
       if (teeOut) teeOut('', true);
       if (teeErr) teeErr('', true);
-      resolve(result);
+      // #407: wait for a SIGTERM'd harness to exit (or be SIGKILLed) before the
+      // caller reaps its workspace.
+      awaitKill(child).then(() => resolve(result), () => resolve(result));
     };
 
     try {

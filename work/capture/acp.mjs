@@ -6,7 +6,7 @@ import { sessionAcp as agenticSessionAcp } from '../../agentic.mjs';
 import { acpUpdateToDisplayChunk } from '../../acp-transcript-producer.mjs';
 import { getLogger } from '../../lib/paths.mjs';
 import { shQuote } from '../agent-command.mjs';
-import { joinCapped, killTree, sampleWorkspaceCpu } from '../liveness.mjs';
+import { awaitKill, joinCapped, killTree, sampleWorkspaceCpu } from '../liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from '../agent-result.mjs';
 import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createSandboxLineScanner, resultRootFor } from '../agent-result-path.mjs';
@@ -268,7 +268,8 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       let resolved = acpOutcome ? { ...result, acpOutcome } : result;
       if (acpStopReason) resolved = { ...resolved, stopReason: acpStopReason };
       if (floorOnly) resolved = { ...resolved, acpTranscriptFloorOnly: true };
-      resolve(resolved);
+      // #407: let a SIGTERM'd harness finish shutting down before the run resolves.
+      awaitKill(child).then(() => resolve(resolved), () => resolve(resolved));
     };
 
     // --- JSON-RPC 2.0 plumbing (newline-delimited framing) -------------------

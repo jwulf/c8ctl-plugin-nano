@@ -27,7 +27,7 @@ import {
   withEngineAuthFetch,
 } from "./c8ctl-plugin.js";
 
-const BASIC_USER = "merlin-user";
+const BASIC_USER = "engine-user";
 const BASIC_PASS = "s3cr3t-pass!";
 const EXPECTED_BASIC_HEADER = `Basic ${Buffer.from(`${BASIC_USER}:${BASIC_PASS}`).toString("base64")}`;
 
@@ -131,7 +131,7 @@ function makeBasicAuthEngineStub() {
   return fetchImpl;
 }
 
-function makeBasicAuthCamunda(baseUrl = "https://merlin.example.com") {
+function makeBasicAuthCamunda(baseUrl = "https://engine.example.com") {
   let calls = 0;
   return {
     get calls() { return calls; },
@@ -150,7 +150,7 @@ test("defaultC8RestReader + resolveAutoJobTypes authenticate with basic-auth cam
   // Without auth, the stub rejects with 401 and isEngineAuthError classifies it.
   await assert.rejects(
     () => resolveAutoJobTypes({
-      restConfig: { baseUrl: "https://merlin.example.com" },
+      restConfig: { baseUrl: "https://engine.example.com" },
       fetchImpl: stub,
     }),
     (err) => {
@@ -162,7 +162,7 @@ test("defaultC8RestReader + resolveAutoJobTypes authenticate with basic-auth cam
 
   // With camunda basic-auth client, both /process-definitions/search and /{key}/xml succeed.
   const types = await resolveAutoJobTypes({
-    restConfig: { baseUrl: "https://merlin.example.com" },
+    restConfig: { baseUrl: "https://engine.example.com" },
     camunda,
     fetchImpl: stub,
   });
@@ -176,7 +176,7 @@ test("createSupervisorDeps: reconcile reader AND raw engine client (activate/ext
 
   const { deps, settle, registry, makeSupervisor, Effect } = await createSupervisorDeps({
     runner: { run: async () => {} },
-    restConfig: { baseUrl: "https://merlin.example.com" },
+    restConfig: { baseUrl: "https://engine.example.com" },
     camunda,
     worker: "basic-auth-worker",
     workers: [{ id: "basic-auth-worker", types: [], capacity: 1 }],
@@ -235,7 +235,7 @@ test("discoverAgenticHubs + resolveAgenticTarget send basic auth on /console/api
   const lookupImpl = async () => [{ address: "127.0.0.1", family: 4 }];
 
   // Without camunda/authHeaders, the 401 stub yields no discovered hubs.
-  const unauthed = await discoverAgenticHubs("https://merlin.example.com", {
+  const unauthed = await discoverAgenticHubs("https://engine.example.com", {
     fetchImpl: stub,
     wsProbe,
     lookupImpl,
@@ -267,8 +267,8 @@ test("withEngineAuthFetch re-resolves rotating auth headers per call and dedupli
   };
   const authed = withEngineAuthFetch(baseFetch, { camunda });
 
-  await authed("https://merlin.example.com/v2/test", { headers: { authorization: "Bearer stale", "content-type": "application/json" } });
-  await authed("https://merlin.example.com/v2/test", { headers: { "content-type": "application/json" } });
+  await authed("https://engine.example.com/v2/test", { headers: { authorization: "Bearer stale", "content-type": "application/json" } });
+  await authed("https://engine.example.com/v2/test", { headers: { "content-type": "application/json" } });
 
   assert.equal(seen[0].Authorization, "Bearer rot-1");
   assert.equal("authorization" in seen[0], false, "lowercase duplicate authorization header stripped");

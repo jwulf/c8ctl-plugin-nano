@@ -175,9 +175,9 @@ test('base URL falls back through env, config, then the default', () => {
 // channel silently degraded to loopback → advisory → never enrolled. Now it
 // defers to the shared resolveWorkerEngineBase, which is profile-aware.
 test('#107: profile-only worker resolves the agentic base to the profile engine, not localhost', () => {
-  const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+  const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
   const cfg = withEnv({}, null, () => resolveAgenticConfig(camunda));
-  assert.equal(cfg.url, 'http://merlin.local:8080');
+  assert.equal(cfg.url, 'http://engine.local:8080');
   assert.notEqual(cfg.url, 'http://localhost:8080');
   // No explicit agentic target → discovery still runs (not short-circuited).
   assert.equal(cfg.explicitUrl, false);
@@ -186,7 +186,7 @@ test('#107: profile-only worker resolves the agentic base to the profile engine,
 // The explicit agentic/engine overrides still win over the profile, verbatim,
 // and an explicit agentic target still short-circuits discovery.
 test('#107: explicit overrides still win over the profile base', () => {
-  const camunda = { getConfig: () => ({ restAddress: 'http://merlin.local:8080/v2' }) };
+  const camunda = { getConfig: () => ({ restAddress: 'http://engine.local:8080/v2' }) };
   // Explicit agentic target — used verbatim, skips discovery.
   const a = withEnv({ NANO_AGENTIC_URL: 'http://explicit-agentic:3000' }, null, () => resolveAgenticConfig(camunda));
   assert.equal(a.url, 'http://explicit-agentic:3000');

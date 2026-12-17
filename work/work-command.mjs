@@ -187,9 +187,9 @@ import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionPr
 
 /**
  * True when `address` is a private (RFC1918) or link-local IPv4 — i.e. a *local
- * network* peer, the class macOS 15+ Local Network Privacy gates. Tailscale's
- * CGNAT range (100.64.0.0/10) is deliberately EXCLUDED: it rides the `utun`
- * tunnel, which the OS does not treat as "local network", so it is not blocked
+ * network* peer, the class macOS 15+ Local Network Privacy gates. The
+ * CGNAT range (100.64.0.0/10) is deliberately EXCLUDED: overlay networks route
+ * it over a tunnel interface, which the OS does not treat as "local network", so it is not blocked
  * and must not trip the heuristic. Loopback and public addresses are excluded.
  * @param {unknown} address
  */
@@ -632,7 +632,7 @@ export async function workAgent(req, flags, ctx) {
     typeof camunda.updateAgentInstance === 'function';
   // #289: best-effort host c8ctl / SDK versions, so the startup warning and the
   // per-job "producer unavailable" diagnostic can name the package that must be
-  // upgraded (the macbook workers ran @camunda8/cli 4.1.0-alpha.2 bundling
+  // upgraded (one worker host ran @camunda8/cli 4.1.0-alpha.2 bundling
   // @camunda8/orchestration-cluster-api 9.1.5, which has no AgentInstance verbs).
   // Resolved from the HOST c8ctl CLI's dependency graph (rooted at the real entry /
   // CLI package), not this plugin's sibling node_modules, so the nested host SDK
@@ -727,7 +727,7 @@ export async function workAgent(req, flags, ctx) {
   // agent jobs needs the host c8ctl SDK's createAgentInstance/updateAgentInstance
   // verbs. When the host SDK lacks them (e.g. @camunda8/cli 4.1.0-alpha.2 bundling
   // @camunda8/orchestration-cluster-api 9.1.5), EVERY job silently records no
-  // transcript — the exact macbook-fleet defect. Name the host versions and the fix so
+  // transcript — the exact worker-host fleet defect. Name the host versions and the fix so
   // it is actionable from the startup log alone, rather than a per-job "producer
   // unavailable" line that merges two causes. NANO_AGENT_INSTANCE=off suppresses the
   // warning (transcripts were intentionally disabled).

@@ -1796,7 +1796,7 @@ export function brokerPushUrlConfig(url, { hostCaInfo = null, hostCaPath = null,
   // http.emptyAuth=true (both forms): with the default `auto`, git 2.56 first tries the URL's
   // username with an empty password and, after GitHub's 401, prompts `Username for
   // 'https://github.com'` WITHOUT the nonce user, so the nonce-gated askpass refuses and every
-  // brokered push fails (seen on omarchy). With `true`, git asks `Password for
+  // brokered push fails (seen on a worker host). With `true`, git asks `Password for
   // 'https://nano-…@github.com'` on every version tested (2.43, 2.56).
   const httpPins = [['proxy', hostProxy || ''], ['curloptResolve', ''], ['extraHeader', ''], ['cookieFile', ''], ['sslVerify', 'true'], ['emptyAuth', 'true'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', '']];
   if (hostCaInfo) httpPins.push(['sslCAInfo', hostCaInfo]);

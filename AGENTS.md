@@ -8,6 +8,14 @@ A [c8ctl](https://github.com/camunda/c8ctl) plugin that manages a local
 [nanobpmn](https://github.com/jwulf/nano-bpm) cluster via a single `nano`
 command (includes `start|status|stop|logs|restart|hire|work`).
 
+## No internal infrastructure in public artefacts
+
+Never put internal infrastructure details in issues, PRs, comments, commit
+messages, code, tests or docs: host or machine names, network or VPN names and
+providers, IP addresses, ports, tunnels, URLs of private instances, or account
+names. Describe them by role ("the engine host", "a worker host", "a reverse
+proxy in front of the engine"). Use `example.com` / `localhost` in samples.
+
 ## Plugin contract
 
 - Entry point is **`c8ctl-plugin.js`** (plain ESM JavaScript). Node.js does not

@@ -13,7 +13,7 @@
 // worker can surface an actionable hint instead of a bare "fetch failed". These
 // tests pin the classifier against synthetic undici-shaped errors (no Mac, no
 // live engine needed), covering the defect *class* — every private range, the
-// Tailscale-CGNAT exclusion, WAN, non-launchd, non-darwin, and other codes.
+// overlay-network CGNAT exclusion, WAN, non-launchd, non-darwin, and other codes.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -59,8 +59,8 @@ test('recognises RFC1918 + link-local IPv4 as LAN', () => {
   }
 });
 
-test('excludes Tailscale CGNAT (100.64/10), loopback, and public IPv4', () => {
-  for (const a of ['100.119.149.105', '100.64.0.1', '127.0.0.1', '93.184.216.34', '8.8.8.8', '172.32.0.1']) {
+test('excludes overlay-network CGNAT (100.64/10), loopback, and public IPv4', () => {
+  for (const a of ['100.64.0.10', '100.64.0.1', '127.0.0.1', '93.184.216.34', '8.8.8.8', '172.32.0.1']) {
     assert.equal(isPrivateLanIPv4(a), false, a);
   }
 });
@@ -97,9 +97,9 @@ test('does NOT fire on non-darwin platforms', () => {
   );
 });
 
-test('does NOT fire for a Tailscale CGNAT peer (utun is exempt from the TCC gate)', () => {
+test('does NOT fire for an overlay-network CGNAT peer (tunnel interfaces are exempt from the TCC gate)', () => {
   assert.equal(
-    isLikelyLocalNetworkTccBlock({ error: ehostunreach('100.119.149.105'), platform: 'darwin', env: tccEnv }),
+    isLikelyLocalNetworkTccBlock({ error: ehostunreach('100.64.0.10'), platform: 'darwin', env: tccEnv }),
     false,
   );
 });
@@ -124,9 +124,9 @@ test('does NOT fire for other error codes (ECONNREFUSED / ETIMEDOUT are not the 
 
 // --- localNetworkTccHint: the actionable remediation surfaced to the operator ---
 
-test('the remediation hint names all three fixes (grant / Tailscale / SSH session)', () => {
+test('the remediation hint names all three fixes (grant / overlay network / SSH session)', () => {
   const h = localNetworkTccHint();
   assert.match(h, /Local Network/i);
-  assert.match(h, /Tailscale/i);
+  assert.match(h, /overlay network/i);
   assert.match(h, /supervisor uninstall/);
 });

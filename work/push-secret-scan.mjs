@@ -8,7 +8,7 @@
 // and never lazy-fetches (GIT_NO_LAZY_FETCH). `NANO_PUSH_SECRET_SCAN=off` disables it.
 
 import { SECRET_CONTENT_PATTERNS, normalizeSecretValues } from '../agent-checkpoint.mjs';
-import { brokerPushEnv } from '../gh-broker.mjs';
+import { brokerPushEnv, findSecretLeaks, GH_TOKEN_ENV_NAMES } from '../gh-broker.mjs';
 import { randomBytes } from 'node:crypto';
 import { runGit } from './git-exec.mjs';
 
@@ -29,9 +29,20 @@ const SCAN_CONFIG = [['log.showSignature', 'false'], ['core.useReplaceRefs', 'fa
   ['i18n.logOutputEncoding', 'UTF-8']]; // stdout is decoded as UTF-8; a repo encoding would corrupt non-ASCII secrets
 
 /** Credential-free, hook-free, lazy-fetch-free env for the local scan. */
-export function pushScanEnv(baseEnv = process.env) {
-  const env = { ...brokerPushEnv(baseEnv, SCAN_CONFIG), GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' };
-  for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN']) delete env[k];
+// Every credential is removed by NAME and by VALUE (an alias such as a custom `authRef` or
+// `COPY=<token>`), so the scanner child's environment never carries one. A counted
+// GIT_CONFIG_* pair holding a credential drops the whole counted set (a local scan needs no
+// inherited config) so the remaining pairs stay consistent; the pinned SCAN_CONFIG is re-added.
+const CONFIG_ENV_RE = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/;
+export function pushScanEnv(baseEnv = process.env, secretValues = []) {
+  const base = { ...baseEnv };
+  for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', ...GH_TOKEN_ENV_NAMES]) delete base[k];
+  const values = (Array.isArray(secretValues) ? secretValues : []).filter((v) => typeof v === 'string' && v);
+  const leaks = values.length ? findSecretLeaks(base, values) : [];
+  if (leaks.some((k) => CONFIG_ENV_RE.test(k))) for (const k of Object.keys(base)) if (CONFIG_ENV_RE.test(k)) delete base[k];
+  for (const k of leaks) delete base[k];
+  const env = { ...brokerPushEnv(base, SCAN_CONFIG), GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_GRAFT_FILE: '/dev/null' };
+  for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', ...GH_TOKEN_ENV_NAMES]) delete env[k];
   return env;
 }
 
@@ -128,7 +139,7 @@ export function pushSources(pushArgs = []) {
  */
 export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, timeoutMs = null, onCoverage = null } = {}) {
   if (!pushSecretScanEnabled(env) || !workspaceDir) return null;
-  const env0 = pushScanEnv(gitEnv);
+  const env0 = pushScanEnv(gitEnv, Array.isArray(secretValues) ? secretValues : []);
   const budget = (cap) => Math.max(1, Math.min(cap, typeof timeoutMs === 'function' ? timeoutMs() : (timeoutMs || cap)));
   const step = (args, cap, extra = {}) => ({ args: ['-c', 'log.showSignature=false', '--no-replace-objects', ...args], opts: { cwd: workspaceDir, env: env0, timeoutMs: budget(cap), scan: true, ...extra } });
   // An unborn HEAD is not a revision; scan the refs alone then.

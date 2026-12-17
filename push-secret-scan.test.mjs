@@ -282,3 +282,14 @@ test('#439 findSecretInLog strips the + marker: a clean added line starting with
   assert.equal(findSecretInLog(log('++x = 1'), ['+x']).kind, 'a secret value given to this job');
   assert.equal(findSecretInLog(log('+token s3cr3t-v4lue'), ['s3cr3t-v4lue']).kind, 'a secret value given to this job');
 });
+
+test('#439 pushScanEnv: credentials are removed by name and by value, config pairs stay consistent', async () => {
+  const { pushScanEnv } = await import('./work/push-secret-scan.mjs');
+  const tok = 'ghp_' + 'a'.repeat(36);
+  const env = pushScanEnv({ PATH: '/bin', GITHUB_PAT: 'x1', GH_ENTERPRISE_TOKEN: 'x2', GH_PAT: 'x3', GITHUB_ENTERPRISE_TOKEN: 'x4', MY_AUTH: tok, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: `Authorization: ${tok}` }, [tok]);
+  for (const k of ['GITHUB_PAT', 'GH_ENTERPRISE_TOKEN', 'GH_PAT', 'GITHUB_ENTERPRISE_TOKEN', 'MY_AUTH']) assert.equal(env[k], undefined, k);
+  assert.ok(!Object.values(env).some((v) => String(v).includes(tok)));
+  const n = Number(env.GIT_CONFIG_COUNT);
+  for (let i = 0; i < n; i++) { assert.ok(env[`GIT_CONFIG_KEY_${i}`]); assert.ok(`GIT_CONFIG_VALUE_${i}` in env); }
+  assert.equal(env.PATH, '/bin');
+});

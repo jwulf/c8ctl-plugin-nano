@@ -2282,7 +2282,7 @@ export async function workAgent(req, flags, ctx) {
                 transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
-                secretValues: () => jobMasker.values(), // #439 pre-push secret scan
+                secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
                 trustedTips: [provisioned.startSha, provisioned.baseCloneSha], // #439: host-recorded, not agent-writable
               }) : null;
               const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
@@ -2831,7 +2831,7 @@ export async function workAgent(req, flags, ctx) {
             try {
               gitResult = finalizeGit({
                 workspaceDir: provisioned.workspaceDir,
-                secretValues: () => jobMasker.values(), // #439 pre-push secret scan
+                secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 startSha: provisioned.startSha,

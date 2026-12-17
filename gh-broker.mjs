@@ -1803,6 +1803,9 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   }
   const g = (args) => git([...cfg, ...args]);
   const val = (k) => { const out = g(['config', '--get', k]); return out == null ? '' : String(out).trim(); };
+  // Presence, not the last value: a trailing EMPTY value (`pushurl = https://…` then `pushurl =`) makes
+  // `--get` return '' while git still uses the earlier entries, so every gate keys on the key existing.
+  const has = (k) => g(['config', '--get-all', k]) != null;
   // A push-only rewrite (url.*.pushInsteadOf) is not applied by `ls-remote --get-url`: stay brokered.
   if (sub === 'push' && String(g(['config', '--get-regexp', '^url\\..*\\.pushinsteadof$']) ?? '').trim()) return false;
   if (dest == null) {
@@ -1811,13 +1814,13 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
       || (branch && val(`branch.${branch}.remote`)) || 'origin';
   }
   if (!dest || dest.startsWith('-')) return false;
-  if (val(`remotes.${dest}`)) return false; // a remote group fetches several remotes
+  if (has(`remotes.${dest}`)) return false; // a remote group fetches several remotes
   // A bundle URI makes fetch download over the network even from a local remote: stay brokered.
-  if (sub === 'fetch' && (val('fetch.bundleURI') || val('transfer.bundleURI'))) return false;
+  if (sub === 'fetch' && (has('fetch.bundleURI') || has('transfer.bundleURI'))) return false;
   let urls;
   // A remote configured with only a pushurl (no url) is still a named remote: resolve it, never as a path.
-  if (val(`remote.${dest}.url`) || val(`remote.${dest}.pushurl`)) {
-    if (val(`remote.${dest}.vcs`)) return false;
+  if (has(`remote.${dest}.url`) || has(`remote.${dest}.pushurl`)) {
+    if (has(`remote.${dest}.vcs`)) return false;
     const out = g(['remote', 'get-url', ...(sub === 'push' ? ['--push'] : []), '--all', dest]);
     if (out == null) return false;
     urls = String(out).split('\n').map((u) => u.trim()).filter(Boolean);

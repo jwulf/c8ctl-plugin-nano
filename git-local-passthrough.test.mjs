@@ -195,3 +195,18 @@ test('e2e: a path-shaped remote with only an https pushurl is not local (real gi
     assert.equal(gitDestinationIsLocal(['push', '../up.git', 'HEAD'], git), false);
   } finally { rmSync(d, { recursive: true, force: true }); }
 });
+
+test('e2e: a trailing EMPTY pushurl/url value does not hide a network url (real git)', { skip: process.platform === 'win32' }, () => {
+  for (const key of ['pushurl', 'url']) {
+    const d = mkdtempSync(join(tmpdir(), 'nano-pushurl-'));
+    try {
+      execFileSync('git', ['init', '-q', d]);
+      execFileSync('git', ['-C', d, 'config', '--add', `remote.../up.git.${key}`, 'https://github.com/a/b.git']);
+      execFileSync('git', ['-C', d, 'config', '--add', `remote.../up.git.${key}`, '']);
+      const git = (a) => { try { return execFileSync('git', ['-C', d, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+      assert.equal(gitDestinationIsLocal(['push', '../up.git', 'HEAD'], git), false, key);
+      // fetch of a pushurl-only remote really reads the local path, so only the url variant must stay brokered.
+      if (key === 'url') assert.equal(gitDestinationIsLocal(['fetch', '../up.git'], git), false, key);
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  }
+});

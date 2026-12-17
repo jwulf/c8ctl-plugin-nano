@@ -42,6 +42,7 @@ test('gitDestinationIsLocal: review round 1 bypass classes fail closed; relative
     if (a[0] === 'symbolic-ref') return 'main\n';
     if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
     if (a[0] === 'ls-remote') return a.at(-1);
+    if (a[0] === 'rev-parse') return `.git/${a.at(-1)}\n`;
     return null;
   };
   // multi-remote fetch forms, anywhere in argv, abbreviated or clustered
@@ -236,4 +237,32 @@ test('gitLocalPathExists: symlinks are followed before .. (filesystem, not lexic
     assert.equal(gitLocalPathExists(cwd, join(root, 'real', 'r.git')), true);
     assert.equal(gitLocalPathExists(cwd, ''), false);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('gitDestinationIsLocal: review round 10 — legacy named remotes stay brokered (real git)', { skip: process.platform === 'win32' }, () => {
+  for (const dir of ['remotes', 'branches']) {
+    const d = realpathSync(mkdtempSync(join(tmpdir(), 'nano-legacy-')));
+    try {
+      execFileSync('git', ['init', '-q', d]);
+      mkdirSync(join(d, 'loc')); mkdirSync(join(d, '.git', dir), { recursive: true });
+      writeFileSync(join(d, '.git', dir, 'loc'), dir === 'remotes' ? 'URL: ./loc\nURL: https://github.com/a/b.git\n' : './loc\n');
+      const git = (a) => { try { return execFileSync('git', ['-C', d, ...a], { encoding: 'utf8', cwd: d, stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+      const exists = (p) => gitLocalPathExists(d, p);
+      assert.equal(gitDestinationIsLocal(['push', 'loc', 'HEAD'], git, exists), false, dir);
+      assert.equal(gitDestinationIsLocal(['fetch', 'loc'], git, exists), false, dir);
+    } finally { rmSync(d, { recursive: true, force: true }); }
+  }
+});
+
+test('gitDestinationIsLocal: review round 10 — a network URL rewritten to a local path by insteadOf is local (real git)', { skip: process.platform === 'win32' }, () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), 'nano-rewrite-')));
+  try {
+    execFileSync('git', ['init', '-q', d]);
+    execFileSync('git', ['-C', d, 'config', `url.file://${d}/up.git.insteadOf`, 'https://example.com/up.git']);
+    const git = (a) => { try { return execFileSync('git', ['-C', d, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+    const exists = (p) => gitLocalPathExists(d, p);
+    assert.equal(gitDestinationIsLocal(['fetch', 'https://example.com/up.git'], git, exists), true);
+    assert.equal(gitDestinationIsLocal(['push', 'https://example.com/up.git', 'HEAD'], git, exists), true);
+    assert.equal(gitDestinationIsLocal(['fetch', 'https://example.com/other.git'], git, exists), false);
+  } finally { rmSync(d, { recursive: true, force: true }); }
 });

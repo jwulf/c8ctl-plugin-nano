@@ -1885,7 +1885,22 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   } else {
     // A path: explicit (`/`, `./`, `../`, file://) or a relative one that exists; an unknown name goes to the broker.
     const explicit = /^(file:\/\/|\/|\.\.?\/|\.\.?$)/i.test(dest);
-    if (!explicit && !(isLocalGitUrl(dest) && typeof exists === 'function' && exists(dest))) return false;
+    // A legacy named remote (`.git/remotes/<name>`, `.git/branches/<name>`) can list several URLs that
+    // `ls-remote --get-url` reports only the first of: any such file keeps the call brokered (fail closed).
+    if (!dest.includes('/') && dest !== '.' && dest !== '..') {
+      for (const d of ['remotes', 'branches']) {
+        const p = g(['rev-parse', '--git-path', `${d}/${dest}`]);
+        if (p == null || typeof exists !== 'function' || exists(String(p).trim())) return false;
+      }
+    }
+    if (!explicit && !isLocalGitUrl(dest)) {
+      // A network-shaped URL rewritten by `url.*.insteadOf` to a local repository needs no network:
+      // judge the EFFECTIVE url (pushInsteadOf was refused above for push).
+      const out = g(['ls-remote', '--get-url', dest]);
+      const eff = out == null ? '' : String(out).trim();
+      return !!eff && eff !== dest && isLocalGitUrl(eff);
+    }
+    if (!explicit && !(typeof exists === 'function' && exists(dest))) return false;
     const out = g(['ls-remote', '--get-url', dest]); // applies url.*.insteadOf
     if (out == null) return false;
     urls = [String(out).trim()];

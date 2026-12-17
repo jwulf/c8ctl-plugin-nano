@@ -253,17 +253,28 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     let authSkipRemaining = 0;
     let authFailedThisPass = false;
     const AUTH_BACKOFF_MAX_SKIP = 15;
+    const isAuthError = (err: unknown): boolean =>
+      err instanceof Error ? /\b(?:401|403)\b/.test(err.message) || /\b(?:401|403)\b/.test(describeErrorWithCause(err)) : false;
+    const noteAuthFailure = (): void => {
+      authFailedThisPass = true;
+      authFailures += 1;
+      authSkipRemaining = Math.min(2 ** Math.min(authFailures - 1, 30) - 1, AUTH_BACKOFF_MAX_SKIP);
+    };
     const doReconcileOnce = Ref.get(cacheRef).pipe(
       Effect.flatMap((prev) => reconcile(deps.reconcileReader, deps.scan, prev, cfg.scope, cfg.reconcileConcurrency)),
       Effect.flatMap((res) =>
         Ref.set(cacheRef, res.cache).pipe(
           Effect.tap(() =>
             res.failedKeys.length > 0
-              ? Effect.sync(() =>
+              ? Effect.sync(() => {
+                  // A partial pass whose failures include a 401/403 still counts toward
+                  // the auth backoff (PR #564 review): cache/type updates are kept, but
+                  // the denied XML fetches must not repeat every pass.
+                  if (isAuthError(res.error)) noteAuthFailure();
                   logger.warn(
                     `reconcile partial — ${res.failedKeys.length} definition(s) not fetched (${res.error ? describeErrorWithCause(res.error) : "unknown error"}); kept ${res.fetchedKeys.length} newly fetched, serving ${res.cache.jobTypes.length} job type(s); retrying the rest next pass`,
-                  ),
-                )
+                  );
+                })
               : Effect.void,
           ),
           Effect.flatMap(() =>
@@ -290,10 +301,8 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           // Issue #315: a 401/403 from reconcile is an auth-misconfiguration error,
           // not a transient network blip — surface a loud, distinct warning so an
           // `--auto` worker serving 0 job types doesn't look like a routine skip.
-          if (/\b(?:401|403)\b/.test(err.message)) {
-            authFailedThisPass = true;
-            authFailures += 1;
-            authSkipRemaining = Math.min(2 ** Math.min(authFailures - 1, 30) - 1, AUTH_BACKOFF_MAX_SKIP);
+          if (isAuthError(err)) {
+            noteAuthFailure();
             logger.warn(
               `RECONCILE AUTH FAILED (check profile credentials / NANO_REST_TOKEN) — ${describeErrorWithCause(err)}; job-type set NOT updated${deps.autoWorkerId ? " (--auto worker may be serving 0 job types)" : ""}`,
             );

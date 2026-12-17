@@ -576,6 +576,44 @@ test("reconcile auth failures back off exponentially instead of re-hitting the e
   );
 });
 
+test("a PARTIAL reconcile with a 401/403 XML fetch still backs off (#466, PR #564 review)", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const engine = makeEngine({ activate: activateAfter({}) });
+      const reg = yield* makeRegistry();
+      yield* reg.add("auto-w", [], 1);
+      let calls = 0;
+      let deny = true;
+      const reader = {
+        searchProcessDefinitionKeys: () => {
+          calls += 1;
+          return Effect.succeed(["ok", "denied"]);
+        },
+        getProcessDefinitionXml: (key: string) =>
+          key === "denied" && deny
+            ? Effect.fail(new SupervisorError("C8 REST process-definitions/denied/xml failed: 403 Forbidden"))
+            : Effect.succeed(""),
+      };
+      const sup = yield* makeSupervisor({
+        engine,
+        runner: makeRunner(100),
+        registry: reg,
+        reconcileReader: reader as never,
+        scan,
+        logger: noopLogger,
+        autoWorkerId: "auto-w",
+      });
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      assert.equal(calls, 4, "partial auth failures skip 0,1,3 passes in turn");
+      deny = false;
+      for (let i = 0; i < 8; i++) yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      yield* sup.reconcileOnce;
+      assert.equal(calls, 7, "a fully successful pass resets the backoff");
+    }),
+  );
+});
+
 test("a non --auto worker never runs the reconcile loop: zero process-definition search/XML requests (#323)", async () => {
   await Effect.runPromise(
     Effect.gen(function* () {

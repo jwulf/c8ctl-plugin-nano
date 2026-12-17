@@ -1876,6 +1876,12 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
     const out = g(['remote', 'get-url', ...(sub === 'push' ? ['--push'] : []), '--all', dest]);
     if (out == null) return false;
     urls = String(out).split('\n').map((u) => u.trim()).filter(Boolean);
+    // An empty value resets the list in newer git but not in older git: any configured network
+    // url/pushurl keeps the call brokered, whatever `get-url` resolves (fail closed).
+    for (const k of (sub === 'push' ? ['url', 'pushurl'] : ['url'])) {
+      const raw = String(g(['config', '--get-all', `remote.${dest}.${k}`]) ?? '').split('\n').map((u) => u.trim()).filter(Boolean);
+      if (raw.some((u) => !isLocalGitUrl(u))) return false;
+    }
   } else {
     // A path: explicit (`/`, `./`, `../`, file://) or a relative one that exists; an unknown name goes to the broker.
     const explicit = /^(file:\/\/|\/|\.\.?\/|\.\.?$)/i.test(dest);

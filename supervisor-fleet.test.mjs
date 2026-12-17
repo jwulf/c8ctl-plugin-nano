@@ -49,6 +49,7 @@ function setup(t) {
     const before = mod.runningSupervisor();
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
     const st = mod.runningSupervisor();
+    const survivors = [];
     if (st) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
     // #465: `stop` returns before the daemon exits; wait for every daemon this
     // test started to be gone before deleting its home.
@@ -56,11 +57,15 @@ function setup(t) {
       const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
       for (let i = 0; i < 200 && alive(); i++) await sleep(50);
       if (alive()) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+      // A signal is not an exit: wait again, and keep HOME for diagnosis if it survives.
+      for (let i = 0; i < 100 && alive(); i++) await sleep(50);
+      if (alive()) survivors.push(pid);
     }
     try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
     mod.clearSupervisorState();
     if (prev.home === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev.home;
     if (prev.entry === undefined) delete process.env.C8CTL_NANO_ENTRY; else process.env.C8CTL_NANO_ENTRY = prev.entry;
+    if (survivors.length) throw new Error(`supervisor daemon(s) ${survivors.join(', ')} survived SIGKILL; leaving ${HOME} for diagnosis`);
     try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ }
   });
   return HOME;

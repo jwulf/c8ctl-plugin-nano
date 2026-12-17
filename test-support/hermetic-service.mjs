@@ -75,8 +75,11 @@ export function listOrphanTempDaemons({ runId = null } = {}) {
     if (!m) continue;
     const home = m[1];
     if (runId) {
+      // Positive ownership only: an untagged daemon (e.g. one a launchd/systemd
+      // service started, which does not forward the run id) may belong to a
+      // sibling test file, so it is never attributed to this run.
       const r2 = line.match(new RegExp(`${HERMETIC_RUN_ENV}=(\\S+)`));
-      if (r2 && r2[1] !== runId) continue; // another test process's daemon
+      if (!r2 || r2[1] !== runId) continue;
     }
     if ((home.startsWith(tmp) || home.startsWith('/tmp') || home.startsWith('/private/var/folders')) && !existsSync(home)) {
       // Never keep the raw `ps -e` line: it carries the daemon's whole
@@ -96,13 +99,24 @@ export function listOrphanTempDaemons({ runId = null } = {}) {
  * moment later (issues #417, #465). Only a daemon still alive after `graceMs`
  * is a leak.
  */
-export async function awaitLeakedDaemons(baselinePids, { graceMs = 20_000, pollMs = 250, runId = HERMETIC_RUN_ID, list = listOrphanTempDaemons } = {}) {
+export async function awaitLeakedDaemons(baselinePids, { graceMs = 20_000, pollMs = 250, runId = HERMETIC_RUN_ID, list = listOrphanTempDaemons, isAlive = pidAlive } = {}) {
   const deadline = Date.now() + graceMs;
+  // A missing home only DISCOVERS candidates: a surviving daemon can recreate
+  // its home while persisting state and drop out of the scan while still
+  // running. Once seen, a candidate is tracked by pid until it exits.
+  const candidates = new Map();
   for (;;) {
-    const leaked = list({ runId }).filter((d) => !baselinePids.has(d.pid));
+    for (const d of list({ runId })) if (!baselinePids.has(d.pid) && !candidates.has(d.pid)) candidates.set(d.pid, d);
+    for (const pid of [...candidates.keys()]) if (!isAlive(pid)) candidates.delete(pid);
+    const leaked = [...candidates.values()];
     if (!leaked.length || Date.now() >= deadline) return leaked;
     await new Promise((r) => setTimeout(r, pollMs));
   }
+}
+
+/** Whether a pid is still alive (EPERM counts as alive). */
+export function pidAlive(pid) {
+  try { process.kill(Number(pid), 0); return true; } catch (e) { return e?.code === 'EPERM'; }
 }
 
 const baselineFiles = new Set(listRealServiceFiles());

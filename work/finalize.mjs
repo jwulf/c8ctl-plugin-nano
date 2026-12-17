@@ -189,7 +189,10 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     delete pushEnv.NANO_ASKPASS_ONLY;
     delete pushEnv.GIT_TOKEN; // issue #518: the helper reads NANO_CRED_TOKEN_FILE instead
   }
-  scrubPushChildEnv(pushEnv, token);
+  try { scrubPushChildEnv(pushEnv, token, { privateDir: credDir }); } catch (e) {
+    for (const d of [credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
+    return refuse(`could not isolate token-bearing push config (${e?.message || e})`);
+  }
   // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
   // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
   // repo (sshPushGateAllows), whatever URL the config names by then.
@@ -877,6 +880,40 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
 // Issue #518 r1: the push child must carry no credential in its env — neither the inherited
 // GITHUB_TOKEN/GH_TOKEN family nor any alias (e.g. a custom authRef name) whose VALUE is the token.
 export const PUSH_CHILD_CREDENTIAL_NAMES = ['GIT_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
-export function scrubPushChildEnv(env, token) {
-  return scrubCredentialEnv(env, { stripNames: PUSH_CHILD_CREDENTIAL_NAMES, secretValues: token ? [token] : [] });
+// Issue #518 r2: GIT_CONFIG_KEY_n/VALUE_n are COUNTED — deleting one half of a pair (or leaving a
+// gap) makes git reject the whole env before the credential helper runs. So config pairs are never
+// scrubbed piecemeal: a pair whose key or value carries the token (e.g. a url.*.insteadOf pin of a
+// remote URL with the token in its userinfo) moves into a private 0600 config file pulled in by
+// `include.path` (when `privateDir` is given; otherwise the pair is dropped), and the remaining
+// pairs are renumbered densely with a matching GIT_CONFIG_COUNT.
+export function scrubPushChildEnv(env, token, { privateDir = null } = {}) {
+  const tok = typeof token === 'string' && token ? token : null;
+  const count = Number.parseInt(env.GIT_CONFIG_COUNT || '0', 10) || 0;
+  const pairs = [];
+  for (let i = 0; i < count; i++) {
+    const k = env[`GIT_CONFIG_KEY_${i}`];
+    const v = env[`GIT_CONFIG_VALUE_${i}`];
+    if (typeof k === 'string') pairs.push([k, v == null ? '' : String(v)]);
+  }
+  for (const k of Object.keys(env)) if (/^GIT_CONFIG_(KEY|VALUE)_\d+$/.test(k) || k === 'GIT_CONFIG_COUNT') delete env[k];
+  const leaks = (s) => tok != null && String(s).includes(tok);
+  const kept = pairs.filter(([k, v]) => !leaks(k) && !leaks(v));
+  const moved = pairs.filter(([k, v]) => leaks(k) || leaks(v));
+  if (moved.length && privateDir) {
+    const lines = [];
+    for (const [k, v] of moved) {
+      const a = k.indexOf('.'); const b = k.lastIndexOf('.');
+      if (a < 1 || b === k.length - 1 || /[\r\n\0]/.test(k + v)) continue; // unrepresentable: drop
+      const q = (x) => x.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      lines.push(a === b ? `[${k.slice(0, a)}]` : `[${k.slice(0, a)} "${q(k.slice(a + 1, b))}"]`, `\t${k.slice(b + 1)} = "${q(v)}"`);
+    }
+    if (lines.length) {
+      const file = join(privateDir, 'private.gitconfig');
+      writeFileSync(file, lines.join('\n') + '\n', { mode: 0o600 });
+      kept.push(['include.path', file]);
+    }
+  }
+  kept.forEach(([k, v], i) => { env[`GIT_CONFIG_KEY_${i}`] = k; env[`GIT_CONFIG_VALUE_${i}`] = v; });
+  if (kept.length) env.GIT_CONFIG_COUNT = String(kept.length);
+  return scrubCredentialEnv(env, { stripNames: PUSH_CHILD_CREDENTIAL_NAMES, secretValues: tok ? [tok] : [] });
 }

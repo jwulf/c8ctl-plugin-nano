@@ -973,3 +973,52 @@ test('issue #518 r1: the push child env drops inherited credential names and tok
   scrubPushChildEnv(env2, '');
   assert.deepEqual(env2, { KEEP: 'ok' });
 });
+
+test('issue #518 r2: token-bearing GIT_CONFIG pairs move to a private include file; the counted env stays consistent', async () => {
+  const { scrubPushChildEnv } = await import('./work/finalize.mjs');
+  const tok = ['tk', 'urltoken987'].join('-');
+  const dir = mkdtempSync(join(tmpdir(), 'nano-518b-'));
+  try {
+    const raw = `https://x:${tok}@github.com/acme/app.git`;
+    const mk = () => ({ GIT_CONFIG_COUNT: '3', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', GIT_CONFIG_KEY_1: 'url.https://github.com/acme/app.git.insteadOf', GIT_CONFIG_VALUE_1: raw, GIT_CONFIG_KEY_2: `url.${raw}.x`, GIT_CONFIG_VALUE_2: 'y', KEEP: 'ok' });
+    const env = mk();
+    scrubPushChildEnv(env, tok, { privateDir: dir });
+    assert.equal(env.GIT_CONFIG_COUNT, '2');
+    assert.equal(env.GIT_CONFIG_KEY_0, 'core.hooksPath');
+    assert.equal(env.GIT_CONFIG_KEY_1, 'include.path');
+    assert.ok(!Object.values(env).some((v) => String(v).includes(tok)));
+    assert.ok(!Object.keys(env).some((k) => k.includes(tok)));
+    // git accepts the env and sees the moved rewrite through the include.
+    const out = execFileSync('git', ['config', '--get-regexp', '^url\\.https://github\\.com/acme'], { env: { PATH: process.env.PATH, HOME: dir, GIT_CONFIG_NOSYSTEM: '1', ...env }, encoding: 'utf8' });
+    assert.match(out, /insteadof https:\/\/x:/);
+    // Without a private dir the pairs are dropped but the counted env stays dense.
+    const env2 = mk();
+    scrubPushChildEnv(env2, tok);
+    assert.deepEqual(env2, { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.hooksPath', GIT_CONFIG_VALUE_0: '/dev/null', KEEP: 'ok' });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('issue #518 r2: a brokered gh-cache auth failure rebinds the fresh token in the file, never the env, and cleans up', async () => {
+  const { brokeredAgentPush } = await import('./work/finalize.mjs');
+  const { setGhAuthTokenReader, resetGhAuthTokenReader, invalidateGhAuthToken } = await import('./work/gh-auth.mjs');
+  const oldTok = ['old', 'tok', '111'].join('-'); const freshTok = ['fresh', 'tok', '222'].join('-');
+  const ws = mkdtempSync(join(tmpdir(), 'nano-518c-'));
+  execFileSync('git', ['init', '-q', ws]);
+  execFileSync('git', ['-C', ws, 'remote', 'add', 'origin', 'https://github.com/acme/app.git']);
+  setGhAuthTokenReader(() => freshTok);
+  const seen = [];
+  try {
+    await brokeredAgentPush({ pushArgs: ['origin', 'HEAD:refs/heads/feat/x'], workspaceDir: ws, gitEnv: { PATH: process.env.PATH, GITHUB_TOKEN: oldTok }, token: oldTok, credentialSource: 'gh-cache', _remoteUrl: 'https://github.com/acme/app.git', _hostCa: {},
+      _runner: async (args, opts) => {
+        const file = opts.env.NANO_CRED_TOKEN_FILE;
+        seen.push({ env: { ...opts.env }, file, tok: readFileSync(file, 'utf8') });
+        return seen.length === 1 ? { status: 128, stdout: '', stderr: 'remote: Invalid username or password.\nfatal: Authentication failed for https://github.com/acme/app.git/\n' } : { status: 0, stdout: '', stderr: '' };
+      } });
+    assert.equal(seen.length, 2, 'retried once');
+    assert.equal(seen[0].tok, oldTok);
+    assert.equal(seen[1].tok, freshTok);
+    assert.equal(seen[0].file, seen[1].file);
+    for (const s of seen) for (const t of [oldTok, freshTok]) assert.ok(!Object.entries(s.env).some(([k, v]) => k.includes(t) || String(v).includes(t)), 'no token in the push child env');
+    assert.throws(() => readFileSync(seen[0].file), /ENOENT/, 'credential dir removed');
+  } finally { resetGhAuthTokenReader(); invalidateGhAuthToken?.(); rmSync(ws, { recursive: true, force: true }); }
+});

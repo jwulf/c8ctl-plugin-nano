@@ -74,7 +74,8 @@ test('container args, Node heap, scope wrapping', () => {
   const line = wrapCommandLineInScope("echo 'hi'", { ceilingBytes: 123 });
   assert.match(line, /^systemd-run '--user' '--scope'/);
   assert.match(line, /'--slice=nano-agents\.slice'/);
-  assert.match(line, /'MemoryMax=123' '-p' 'MemorySwapMax=0' '--' 'sh' '-c' 'echo '\\''hi'\\'''$/);
+  assert.match(line, /'MemoryMax=123' '-p' 'MemorySwapMax=0' '--' 'sh' '-c' 'eval "`printf '/);
+  assert.equal(spawnSync('sh', ['-c', line.replace(/^systemd-run .* '--' /, '')], { encoding: 'utf8' }).stdout, 'hi\n');
 });
 
 test('limiter: falls back to the watchdog when cgroups are unavailable; off on Windows', () => {
@@ -549,6 +550,41 @@ test('watchdog: completed runs leave no per-run entries (bounded memory over day
     await l.tick();
     assert.deepEqual(l.retained(), { runs: 0, units: 0, foreignMembers: 0, statsCache: 0, statsPending: 0, statsQueue: 0 });
     assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith('.json')), []);
+    l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('wrapCommandLineInScope: exec form, no `$` reaches systemd-run, command runs verbatim', () => {
+  const bin = mkdtempSync(join(tmpdir(), 'memsr-'));
+  try {
+    // Fake systemd-run refuses any `$` in the command after `--` (expansion-sensitive argv).
+    writeFileSync(join(bin, 'systemd-run'), '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift\nfor a in "$@"; do case "$a" in *\'$\'*) echo "DOLLAR:$a"; exit 9;; esac; done\nexec "$@"\n', { mode: 0o755 });
+    const cmd = `X='a b'; printf '%s|%s|%s\\n' "$X" "\${X}" "\`echo q\`"; echo "100% \\\\ done"`;
+    const line = wrapCommandLineInScope(cmd, { ceilingBytes: 1 });
+    const argvTail = line.split(" '--' ")[1];
+    assert.ok(!argvTail.includes('$'), argvTail);
+    const r = spawnSync('sh', ['-c', line], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const ref = spawnSync('sh', ['-c', cmd], { encoding: 'utf8' });
+    assert.equal(r.stdout, ref.stdout);
+  } finally { rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('registry sweep never drops a LIVE worker registration, only completed/dead ones', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const t = 1_000_000;
+    // Live worker: cgroup not created yet, and a pid entry without a start token yet.
+    writeFileSync(join(dir, 'cg-live.json'), JSON.stringify({ cgroup: join(dir, 'nope'), at: t, worker: 77 }));
+    writeFileSync(join(dir, 'pid-live.json'), JSON.stringify({ pid: 500, start: null, at: t, worker: 77 }));
+    // Dead worker: both are swept. Completed run (identity gone) of a live worker: swept.
+    writeFileSync(join(dir, 'cg-dead.json'), JSON.stringify({ cgroup: join(dir, 'nope'), at: t, worker: 88 }));
+    writeFileSync(join(dir, 'pid-dead.json'), JSON.stringify({ pid: 501, start: null, at: t, worker: 88 }));
+    writeFileSync(join(dir, 'done.json'), JSON.stringify({ pid: 502, start: 'old', at: t, worker: 77 }));
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), intervalMs: 60_000 };
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], startToken: () => null, now: () => t, workerAlive: (p) => p === 77 });
+    await l.tick();
+    assert.deepEqual(readdirSync(dir).sort(), ['cg-live.json', 'pid-live.json']);
     l.stop();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -275,6 +275,19 @@ test('#439 r6: a repository i18n.logOutputEncoding cannot corrupt a non-ASCII me
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('#439 r7: a misleading commit encoding header cannot hide a message secret (raw bytes are scanned too)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pss-enc2-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    writeFileSync(join(dir, 'a.txt'), 'x\n');
+    git(dir, 'add', 'a.txt');
+    // UTF-8 bytes stored verbatim, but the commit declares ISO-8859-1, so %B recodes them.
+    git(dir, '-c', 'i18n.commitEncoding=ISO-8859-1', 'commit', '-q', '-m', 'note pässwörd-42');
+    assert.match(git(dir, 'cat-file', 'commit', 'HEAD'), /^encoding ISO-8859-1$/m);
+    assert.match(String(scanPushForSecrets({ workspaceDir: dir, secretValues: ['pässwörd-42'] })), /secret|refus/i);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('#439 findSecretInLog strips the + marker: a clean added line starting with + passes, a secret on an added line is refused', () => {
   const log = (body) => `\x1enano-commit ${'a'.repeat(40)}\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n${body}\n`;
   // the secret value is "+x": only the marker would complete it, so a clean added "x" line passes

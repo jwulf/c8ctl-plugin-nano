@@ -945,3 +945,20 @@ test('#537: --push-option=VALUE / -oVALUE single-token forms keep the value as d
   // a real force after a push-option value is still seen
   assert.equal(evaluatePushPolicy(['push', '--push-option=x', '--force', 'origin', 'HEAD:main'], scope, c).allow, false);
 });
+
+test('issue #518: the credential helper reads the token from a 0600 file, never the environment', async () => {
+  const { brokerCredentialHelperScript } = await import('./gh-broker.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'nano-518-'));
+  try {
+    const helper = join(dir, 'cred.cjs');
+    writeFileSync(helper, brokerCredentialHelperScript());
+    const tokenFile = join(dir, 'token');
+    writeFileSync(tokenFile, 'filetok', { mode: 0o600 });
+    const scope = { protocol: 'https', host: 'github.com', path: 'o/r.git' };
+    const run = (env) => execFileSync(process.execPath, [helper, 'get'], { input: 'protocol=https\nhost=github.com\npath=o/r.git\n\n', env: { PATH: process.env.PATH, NANO_CRED_SCOPE: JSON.stringify(scope), ...env }, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
+    assert.match(run({ NANO_CRED_TOKEN_FILE: tokenFile }), /password=filetok/);
+    assert.equal(run({ GIT_TOKEN: 'envtok' }), '');
+    const src = readFileSync(new URL('./work/finalize.mjs', import.meta.url), 'utf8');
+    assert.doesNotMatch(src, /pushEnv\.GIT_TOKEN\s*=/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

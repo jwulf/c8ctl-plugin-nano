@@ -27,7 +27,7 @@ import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 // Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
 // and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
 // Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
-export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push' }) {
+export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push', rebindToken = null }) {
   // The full rationale for the retry lives in the #293 notes: only a gh-cache
   // credential may be swapped; only a DIFFERENT fresh token retries; the
   // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
@@ -41,8 +41,11 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
     const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: timeoutMs() });
     if (fresh) {
       log?.info?.(`${label}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
-      const retryEnv = { ...gitEnv, GIT_TOKEN: fresh };
-      if (!retryEnv.GIT_ASKPASS) {
+      // Issue #518: a caller whose credential helper reads the token from a 0600 file rebinds it
+      // there, so the token never enters the push child's environment (/proc/<pid>/environ).
+      const rebound = rebindToken ? rebindToken(fresh) : false;
+      const retryEnv = rebound ? { ...gitEnv } : { ...gitEnv, GIT_TOKEN: fresh };
+      if (!rebound && !retryEnv.GIT_ASKPASS) {
         const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
         if (retryAskpass) {
           retryEnv.GIT_ASKPASS = retryAskpass;
@@ -154,6 +157,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
   // host or protocol (e.g. a URL added to repo config after the audit) gets no credential.
   let credDir = null;
   let credEnv = null;
+  let credTokenFile = null;
   const credScope = /^https?:\/\//.test(url) ? brokerCredentialScope(url) : null;
   if (credScope) {
     try {
@@ -166,7 +170,11 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
       writeFileSync(refuser, '#!/bin/sh\necho "nano askpass: refused prompt \\"$1\\" (brokered pushes get the token only from the repo-scoped credential helper)" >&2\nexit 1\n', { mode: 0o700 });
       const q = (v) => `'${String(v).replace(/'/g, `'\\''`)}'`;
       pins.push(...brokerCredentialConfig(credScope, `!${q(process.execPath)} ${q(helper)}`));
-      credEnv = { GIT_ASKPASS: refuser, NANO_CRED_SCOPE: JSON.stringify(credScope) };
+      // Issue #518: the token goes to the helper through a 0600 file, never the push child's env
+      // (same-UID code could read it from /proc/<pid>/environ while the push runs).
+      credTokenFile = join(credDir, 'token');
+      writeFileSync(credTokenFile, token || '', { mode: 0o600 });
+      credEnv = { GIT_ASKPASS: refuser, NANO_CRED_SCOPE: JSON.stringify(credScope), NANO_CRED_TOKEN_FILE: credTokenFile };
     } catch (e) {
       if (credDir) try { rmSync(credDir, { recursive: true, force: true }); } catch { /* best effort */ }
       return refuse(`could not install the scoped credential helper (${e?.message || e})`);
@@ -179,7 +187,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     Object.assign(pushEnv, credEnv);
     delete pushEnv.SSH_ASKPASS;
     delete pushEnv.NANO_ASKPASS_ONLY;
-    if (token) pushEnv.GIT_TOKEN = token;
+    delete pushEnv.GIT_TOKEN; // issue #518: the helper reads NANO_CRED_TOKEN_FILE instead
   }
   // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
   // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
@@ -210,6 +218,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
+      rebindToken: credTokenFile ? (fresh) => { writeFileSync(credTokenFile, fresh, { mode: 0o600 }); return true; } : null,
       timeoutMs: () => timeoutMs, log: logger, label,
     }), runner);
     let outcome = await attempt();

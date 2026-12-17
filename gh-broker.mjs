@@ -1985,7 +1985,7 @@ export function brokerCredentialConfig(scope, helperCmd) {
   return [['credential.helper', ''], ['credential.useHttpPath', 'true'], [`credential.${scoped}.helper`, ''], [`credential.${scoped}.helper`, helperCmd]];
 }
 
-/** Source of the helper (`node <file> get|store|erase`); env NANO_CRED_SCOPE = JSON scope, GIT_TOKEN = token. */
+/** Source of the helper (`node <file> get|store|erase`); env NANO_CRED_SCOPE = JSON scope, NANO_CRED_TOKEN_FILE = path of a 0600 file holding the token (issue #518: never the env). */
 export function brokerCredentialHelperScript() {
   return `const allows = ${brokerCredentialAllows.toString()};\n`
     + `const op = process.argv[2];\n`
@@ -1998,8 +1998,8 @@ export function brokerCredentialHelperScript() {
     + `  let scope = null; try { scope = JSON.parse(process.env.NANO_CRED_SCOPE || 'null'); } catch {}\n`
     + `  const where = (fields.protocol || '?') + '://' + (fields.host || '?') + '/' + (fields.path || '');\n`
     + `  if (!allows(fields, scope)) { process.stderr.write('nano credential helper: refused ' + JSON.stringify(where) + ' (answers only the validated push repository)\\n'); process.exit(0); }\n`
-    + `  const tok = process.env.GIT_TOKEN;\n`
-    + `  if (!tok || /[\\r\\n]/.test(tok)) { process.stderr.write('nano credential helper: no usable GIT_TOKEN for ' + JSON.stringify(where) + '\\n'); process.exit(0); }\n`
+    + `  let tok = ''; try { tok = require('fs').readFileSync(process.env.NANO_CRED_TOKEN_FILE || '', 'utf8'); } catch {}\n`
+    + `  if (!tok || /[\\r\\n]/.test(tok)) { process.stderr.write('nano credential helper: no usable token file for ' + JSON.stringify(where) + '\\n'); process.exit(0); }\n`
     + `  process.stdout.write('username=x-access-token\\npassword=' + tok + '\\n');\n`
     + `});\n`;
 }

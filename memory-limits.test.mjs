@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import {
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
   MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, intentionalTermination, parsePsTable, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
+  claimPoolKillSlot,
 } from './lib/memory-limits.mjs';
 
 const G = 1024 ** 3;
@@ -463,6 +464,25 @@ test('pool arbitration is fleet-wide: two workers seeing the same overage kill O
     assert.deepEqual(await l1.tick(), []); // own pending victim also holds
     assert.deepEqual(killed, ['nano-a']);
     a.release(); b.release(); l1.stop(); l2.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('pool-kill slot claims never reclaim another worker\'s lock (concurrent expiry recovery)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const hold = 5000;
+    assert.equal(claimPoolKillSlot({ dir, at: 1000, holdMs: hold }), true);
+    // An expired claim is never unlinked: two workers recovering at the same time race on
+    // ONE exclusive create, so exactly one wins.
+    const t = 4 * hold + 10;
+    const results = [claimPoolKillSlot({ dir, at: t, holdMs: hold }), claimPoolKillSlot({ dir, at: t + 1, holdMs: hold })];
+    assert.deepEqual(results.sort(), [false, true]);
+    // A claim in the adjacent slot (whichever created first) is refused: kills stay a hold apart.
+    assert.equal(claimPoolKillSlot({ dir, at: 5 * hold + 1, holdMs: hold }), false);
+    assert.equal(claimPoolKillSlot({ dir, at: 3 * hold + 1, holdMs: hold }), false);
+    // Old slots are pruned by a later winner.
+    assert.equal(claimPoolKillSlot({ dir, at: 9 * hold, holdMs: hold }), true);
+    assert.ok(!readdirSync(dir).includes('_pool-kill.0.lock'));
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -20,7 +20,9 @@ import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
 import { activateWinner, defaultActivationConfig, type ActivationConfig } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
 import { makeParkingLot, type ParkingLot } from "./parking.ts";
-import { DEFAULT_RECONCILE_CONCURRENCY, emptyCache, reconcile, type ReconcileCache } from "./reconcile.ts";
+import { DEFAULT_RECONCILE_CONCURRENCY, describeErrorWithCause, emptyCache, isAuthError, reconcile, type ReconcileCache } from "./reconcile.ts";
+
+export { describeErrorWithCause };
 import {
   superviseAgentic,
   type AgenticConfig,
@@ -253,8 +255,6 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     let authSkipRemaining = 0;
     let authFailedThisPass = false;
     const AUTH_BACKOFF_MAX_SKIP = 15;
-    const isAuthError = (err: unknown): boolean =>
-      err instanceof Error ? /\b(?:401|403)\b/.test(err.message) || /\b(?:401|403)\b/.test(describeErrorWithCause(err)) : false;
     const noteAuthFailure = (): void => {
       authFailedThisPass = true;
       authFailures += 1;
@@ -463,20 +463,3 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
 // Re-export the surface a JS consumer (c8ctl-plugin.js) needs.
 export { Clock, Duration, Effect, Fiber, Ref, Schedule };
 
-/**
- * Render an error message plus the first `code`/`message` found in its bounded
- * `cause` chain (issue #323): a bare `fetch failed` hides the reason
- * (e.g. `ECONNRESET`). Text already present in the message is not repeated.
- */
-export function describeErrorWithCause(err: unknown): string {
-  const base = err instanceof Error ? err.message : String(err);
-  let cur: unknown = (err as { cause?: unknown } | null)?.cause;
-  for (let i = 0; cur && i < 6; i++) {
-    const c = cur as { code?: unknown; message?: unknown; cause?: unknown };
-    const parts = [c.code, c.message].filter((v) => v !== undefined && v !== null && String(v) !== "").map(String);
-    const fresh = parts.filter((p) => !base.includes(p));
-    if (fresh.length > 0) return `${base} (${fresh.join(": ")})`;
-    cur = c.cause;
-  }
-  return base;
-}

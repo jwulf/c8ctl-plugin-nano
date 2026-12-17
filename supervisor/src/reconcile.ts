@@ -52,6 +52,32 @@ export interface ReconcileResult {
 
 const AUTH_STATUS = /\b(?:401|403)\b/;
 
+/**
+ * Render an error message plus the first `code`/`message` found in its bounded
+ * `cause` chain (issue #323): a bare `fetch failed` hides the reason
+ * (e.g. `ECONNRESET`). Text already present in the message is not repeated.
+ */
+export function describeErrorWithCause(err: unknown): string {
+  const base = err instanceof Error ? err.message : String(err);
+  let cur: unknown = (err as { cause?: unknown } | null)?.cause;
+  for (let i = 0; cur && i < 6; i++) {
+    const c = cur as { code?: unknown; message?: unknown; cause?: unknown };
+    const parts = [c.code, c.message].filter((v) => v !== undefined && v !== null && String(v) !== "").map(String);
+    const fresh = parts.filter((p) => !base.includes(p));
+    if (fresh.length > 0) return `${base} (${fresh.join(": ")})`;
+    cur = c.cause;
+  }
+  return base;
+}
+
+/**
+ * The ONE auth classifier (issue #466): a 401/403 in the message OR anywhere the
+ * cause chain renders it, so a generic wrapper (`fetch failed`) cannot hide a 403.
+ * Shared by reconcile's representative-error pick and the supervisor's backoff.
+ */
+export const isAuthError = (err: unknown): boolean =>
+  err instanceof Error ? AUTH_STATUS.test(err.message) || AUTH_STATUS.test(describeErrorWithCause(err)) : false;
+
 export const DEFAULT_RECONCILE_CONCURRENCY = 8;
 
 /** Order-insensitive hash of a key list. Sorting makes reordering a non-change. */
@@ -136,7 +162,7 @@ export const reconcile = (
 
     // Prefer an auth failure as the representative error, so a 404 that happened to
     // come first cannot hide a 403 from the caller's auth backoff (PR #564 review).
-    const error = errors.find((e) => AUTH_STATUS.test(e.message)) ?? errors[0];
+    const error = errors.find(isAuthError) ?? errors[0];
     // Nothing known and nothing fetched: fail the pass so the caller KEEPS its
     // running subscriptions through an outage instead of publishing [] (PR #450 review).
     if (error && next.size === 0) return yield* Effect.fail(error);

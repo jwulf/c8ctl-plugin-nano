@@ -57,6 +57,7 @@ test("hashKeys is order-insensitive", () => {
 // ── issue #445: partial progress, bounded concurrency, lossy link ─────────────
 
 import { SupervisorError } from "../src/ports.ts";
+import { isAuthError } from "../src/reconcile.ts";
 import type { ReconcileReader } from "../src/ports.ts";
 
 /** A reader over `n` keys whose every `failEvery`-th XML request fails; tracks peak concurrency. */
@@ -131,4 +132,27 @@ test("every fetch failing with nothing cached FAILS the pass (keeps running subs
   const { reader } = lossyReader(4, 1);
   const exit = await Effect.runPromiseExit(reconcile(reader, scan, emptyCache, "", 2));
   assert.equal(exit._tag, "Failure");
+});
+
+test("every fetch failing: a WRAPPED 403 after a 404 is the failure the pass reports (PR #564 review)", async () => {
+  const reader: ReconcileReader = {
+    searchProcessDefinitionKeys: () => Effect.succeed(["a", "b"]),
+    getProcessDefinitionXml: (key) =>
+      Effect.fail(key === "a" ? new SupervisorError("HTTP 404 Not Found") : new SupervisorError("fetch failed", new Error("403 Forbidden"))),
+  };
+  const err = await Effect.runPromise(Effect.flip(reconcile(reader, scan, emptyCache, "", 1)));
+  assert.equal(err.message, "fetch failed");
+  assert.ok(isAuthError(err));
+});
+
+test("a partial pass reports a WRAPPED 403 over an earlier 404 as its representative error", async () => {
+  const reader: ReconcileReader = {
+    searchProcessDefinitionKeys: () => Effect.succeed(["a", "b", "c"]),
+    getProcessDefinitionXml: (key) =>
+      key === "c"
+        ? Effect.succeed("t1")
+        : Effect.fail(key === "a" ? new SupervisorError("HTTP 404 Not Found") : new SupervisorError("fetch failed", new Error("403 Forbidden"))),
+  };
+  const res = await Effect.runPromise(reconcile(reader, scan, emptyCache, "", 1));
+  assert.ok(res.error && isAuthError(res.error));
 });

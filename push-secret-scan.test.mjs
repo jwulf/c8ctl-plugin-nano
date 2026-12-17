@@ -196,3 +196,37 @@ test('#439 r2: the installed pre-push hook refuses a branch advanced after the s
     assert.equal(r.status, 1); assert.match(r.stderr, /did not inspect/);
   } finally { rmSync(ws, { recursive: true, force: true }); rmSync(hooks, { recursive: true, force: true }); }
 });
+
+test('#439 r3: a multi-line value completed by an added line next to unchanged context is caught', () => {
+  const sec = 'line-one-SECRET\nline-two-SECRET';
+  const c = 'c'.repeat(40); const n = 'nn';
+  const frame = (patch) => `\x1enano-commit-${n} ${c}\nm\n\x1enano-patch-${n}\ndiff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n${patch}\n`;
+  assert.ok(findSecretInLog(frame(' line-one-SECRET\n+line-two-SECRET'), [sec], n), 'context then added');
+  assert.ok(findSecretInLog(frame('+line-one-SECRET\n line-two-SECRET'), [sec], n), 'added then context');
+  assert.ok(findSecretInLog(frame(' line-one-SECRET\n-old\n+line-two-SECRET'), [sec], n), 'removal between');
+  assert.equal(findSecretInLog(frame(' line-one-SECRET\n line-two-SECRET\n+x'), [sec], n), null, 'untouched value');
+  assert.equal(findSecretInLog(frame(' line-one-SECRET\n-line-two-SECRET'), [sec], n), null, 'removal');
+});
+
+test('#439 r3: real git — context-completed multi-line value and custom diff indicators', () => {
+  const sec = 'line-one-SECRET\nline-two-SECRET';
+  for (const variant of ['multiline', 'indicator']) {
+    const ws = mkdtempSync(join(tmpdir(), 'nano-pss-'));
+    try {
+      execFileSync('git', ['init', '-q', '-b', 'main', ws]);
+      writeFileSync(join(ws, 'a.txt'), 'a\nb\nc\nd\nline-one-SECRET\n');
+      git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'base');
+      git(ws, 'update-ref', 'refs/remotes/origin/main', 'HEAD');
+      if (variant === 'indicator') {
+        for (const [k, v] of [['diff.outputIndicatorNew', '!'], ['diff.outputIndicatorContext', '+'], ['diff.outputIndicatorOld', '+']]) git(ws, 'config', k, v);
+        writeFileSync(join(ws, 'b.txt'), `${GH}\n`);
+        git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'leak');
+        assert.match(scanPushForSecrets({ workspaceDir: ws }) || '', /GitHub token/);
+      } else {
+        writeFileSync(join(ws, 'a.txt'), 'a\nb\nc\nd\nline-one-SECRET\nline-two-SECRET\n');
+        git(ws, 'add', '.'); git(ws, 'commit', '-q', '-m', 'leak');
+        assert.match(scanPushForSecrets({ workspaceDir: ws, secretValues: [sec] }) || '', /secret value/);
+      }
+    } finally { rmSync(ws, { recursive: true, force: true }); }
+  }
+});

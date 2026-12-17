@@ -22,7 +22,10 @@ export function pushSecretScanEnabled(env = process.env) {
 // Git must inspect exactly the objects a push transfers: replacement objects and grafts are
 // ignored (as the protected-ref guard does), signature verification never runs a repository
 // `gpg.program` on the host, and the scan never lazy-fetches.
-const SCAN_CONFIG = [['log.showSignature', 'false'], ['core.useReplaceRefs', 'false'], ['core.quotePath', 'false']];
+// The diff line indicators are pinned so a repository `diff.outputIndicator*` cannot hide added
+// lines from the `+`-based parser.
+const SCAN_CONFIG = [['log.showSignature', 'false'], ['core.useReplaceRefs', 'false'], ['core.quotePath', 'false'],
+  ['diff.outputIndicatorNew', '+'], ['diff.outputIndicatorOld', '-'], ['diff.outputIndicatorContext', ' '], ['diff.suppressBlankEmpty', 'false']];
 
 /** Credential-free, hook-free, lazy-fetch-free env for the local scan. */
 export function pushScanEnv(baseEnv = process.env) {
@@ -43,15 +46,28 @@ export function findSecretInLog(text, secretValues = [], nonce = '') {
   const commitRe = new RegExp(`^\\x1enano-commit${nonce ? `-${nonce}` : ''} ([0-9a-f]{7,64})$`);
   const patchMark = `\x1enano-patch${nonce ? `-${nonce}` : ''}`;
   // A multi-line value can only match a reconstructed block: the whole commit message, or a run
-  // of contiguous added lines (removed/context lines end the run, so removals never count).
+  // of post-image lines (context + added, removals skipped) within one hunk. A block match counts
+  // only when it overlaps an added line, so a removal or untouched context never counts, but an
+  // added line completing a value whose other lines are unchanged context does.
   const multi = values.filter((v) => v.includes('\n'));
   let commit = null;
   let state = 'message'; // message | header | hunk
   let block = []; let blockCommit = null;
   const flush = () => {
-    const text = block.join('\n'); const c = blockCommit; block = [];
-    return multi.length && text && multi.some((v) => text.includes(v)) ? { commit: c, kind: 'a secret value given to this job' } : null;
+    const lines = block; const c = blockCommit; block = [];
+    if (!multi.length || !lines.length) return null;
+    const text = lines.map((l) => l.text).join('\n');
+    const starts = []; let o = 0;
+    for (const l of lines) { starts.push(o); o += l.text.length + 1; }
+    for (const v of multi) {
+      for (let i = text.indexOf(v); i >= 0; i = text.indexOf(v, i + 1)) {
+        const end = i + v.length;
+        if (lines.some((l, k) => l.added && starts[k] < end && starts[k] + l.text.length >= i)) return { commit: c, kind: 'a secret value given to this job' };
+      }
+    }
+    return null;
   };
+  const push = (t, added) => { if (multi.length) { if (!block.length) blockCommit = commit; block.push({ text: t, added }); } };
   for (const line of String(text ?? '').split('\n')) {
     const m = commitRe.exec(line);
     if (m) { const h = flush(); if (h) return h; commit = m[1]; blockCommit = commit; state = 'message'; continue; }
@@ -59,11 +75,12 @@ export function findSecretInLog(text, secretValues = [], nonce = '') {
     if (state === 'message') {
       if (line === patchMark || (!nonce && line.startsWith('diff --git '))) { const h = flush(); if (h) return h; state = 'header'; continue; } // legacy unframed input
     } else if (line.startsWith('@@')) { const h = flush(); if (h) return h; state = 'hunk'; continue; } else if (state === 'hunk') {
-      if (line.startsWith(' ') || line.startsWith('-') || line.startsWith('\\') || line === '') { if (!line.startsWith('\\')) { const h = flush(); if (h) return h; } continue; }
+      if (line.startsWith('-') || line.startsWith('\\')) continue; // not in the post-image
+      if (line.startsWith(' ') || line === '') { push(line.slice(1), false); continue; }
       if (!line.startsWith('+')) { const h = flush(); if (h) return h; state = 'header'; continue; }
       added = line.slice(1);
     } else continue; // file headers (diff --git, ---/+++, index, mode)
-    if (multi.length) { if (!block.length) blockCommit = commit; block.push(added); }
+    push(added, true);
     if (values.some((v) => line.includes(v))) return { commit, kind: 'a secret value given to this job' };
     const i = SECRET_CONTENT_PATTERNS.findIndex((re) => re.test(line));
     if (i >= 0) return { commit, kind: PATTERN_NAMES[i] || 'a credential pattern' };
@@ -142,7 +159,9 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
     exclude = String(rr.stdout || '').split('\n').map((x) => x.trim()).filter((x) => /^[0-9a-f]{40,64}$/.test(x));
   }
   const nonce = randomBytes(12).toString('hex');
-  const r = yield step(['log', '-p', '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+  // Enough context that every line of a multi-line known value adjoining an addition is visible.
+  const ctx = Math.max(3, ...normalizeSecretValues(secretValues).map((v) => v.split('\n').length));
+  const r = yield step(['-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   if (r.status !== 0) {
     // An unborn HEAD (no commit at all) has nothing to publish.
     if (/does not have any commits|bad default revision|unknown revision/i.test(String(r.stderr || ''))) { onCoverage?.({ commits: [], exclude }); return null; }

@@ -3031,6 +3031,17 @@ export async function workAgent(req, flags, ctx) {
           }
           // #565 review: release memory tracking only now, after detached descendants
           // were swept, so a runaway child stays limited through finalization.
+          // A late OOM (a retained descendant killed during checkpointing or
+          // finalization) must still fail the job: read every verdict first.
+          for (const release of memReleases) {
+            let late = null;
+            try { late = release.verdict?.() || null; } catch { /* best effort */ }
+            if (late && result && result.ok && !result.aborted) {
+              logger.warn(`[${jobType}] job ${job.jobKey}: ${late}`);
+              result.ok = false;
+              result.error = late;
+            }
+          }
           for (const release of memReleases.splice(0)) { try { release(); } catch { /* best effort */ } }
           // #431: drain checkpoint git FIRST — its runners use the private
           // C8CTL_DATA_DIR, which releaseJobBuildEnv removes (and then tamper-checks).

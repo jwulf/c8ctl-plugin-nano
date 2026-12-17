@@ -227,8 +227,13 @@ export function runAgentJob(profile, job, opts = {}) {
     // tracks the run; an out-of-memory kill becomes a clear job failure.
     if (memoryLimiter) memoryLimiter.env(harnessEnv);
     let memHandle = null;
+    // #565 review: a unique tracking id per harness invocation — a result nudge
+    // reuses the job's runId, and tracking it under that id would overwrite the
+    // first (deferred-release) entry and drop its retained descendants. The job's
+    // runId still tags the processes for the sweep (jobRunEnv).
+    const memRunId = `${runId || memFallbackId}-${randomUUID().slice(0, 8)}`;
     const onSpawn = memoryLimiter
-      ? (pid) => { memHandle = memoryLimiter.track(runId || memFallbackId, pid); onSpawnOpt?.(pid); }
+      ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid); onSpawnOpt?.(pid); }
       : onSpawnOpt;
     // #565 review: a caller that sweeps the job's detached descendants later
     // (workAgent) passes `deferMemoryRelease` (an array) so the run stays tracked —
@@ -236,13 +241,19 @@ export function runAgentJob(profile, job, opts = {}) {
     const releaseMem = () => {
       const h = memHandle;
       if (!h) return;
-      if (Array.isArray(deferMemoryRelease)) deferMemoryRelease.push(() => h.release());
+      if (Array.isArray(deferMemoryRelease)) {
+        // The caller reads `.verdict()` before releasing, so an OOM kill of a
+        // retained descendant during finalization still fails the job.
+        const release = () => h.release();
+        release.verdict = () => h.verdict(null);
+        deferMemoryRelease.push(release);
+      }
       else h.release();
     };
     const limited = (p) => (memoryLimiter
       ? p.then((r) => { const out = applyMemoryVerdict(r, memHandle); releaseMem(); return out; }, (e) => { releaseMem(); throw e; })
       : p);
-    const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, runId || memFallbackId) : line);
+    const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, memRunId) : line);
 
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe

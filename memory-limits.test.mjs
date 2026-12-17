@@ -686,3 +686,26 @@ test('#565 review: runAgentJob defers the memory release to the caller (after th
   await runAgentJob(profile, job, { memoryLimiter: limiter, timeoutMs: 10_000 });
   assert.deepEqual(events, ['track', 'release'], 'released immediately without a deferral list');
 });
+
+test('#565 review: each harness invocation tracks under its own id and exposes a late verdict', async () => {
+  const { runAgentJob } = await import('./work/run-agent-job.mjs');
+  const ids = [];
+  let oom = null;
+  const limiter = {
+    env() {}, wrapHost(line, id) { ids.push(['wrap', id]); return line; },
+    track(id, pid) { ids.push(['track', id]); return { verdict: () => oom, release() {} }; },
+  };
+  const profile = { name: 't', command: process.platform === 'win32' ? 'exit 0' : 'true' };
+  const job = { jobKey: '1', type: 't', variables: {} };
+  const deferred = [];
+  await runAgentJob(profile, job, { memoryLimiter: limiter, deferMemoryRelease: deferred, runId: 'r1', timeoutMs: 10_000 });
+  await runAgentJob(profile, job, { memoryLimiter: limiter, deferMemoryRelease: deferred, runId: 'r1', timeoutMs: 10_000 });
+  const tracked = ids.filter(([k]) => k === 'track').map(([, id]) => id);
+  assert.equal(tracked.length, 2);
+  assert.notEqual(tracked[0], tracked[1], 'a nudge must not reuse the first run\'s tracking id');
+  assert.ok(tracked.every((id) => id.startsWith('r1-')));
+  for (const [, id] of ids.filter(([k]) => k === 'wrap')) assert.ok(tracked.includes(id), 'scope unit and tracking share the id');
+  assert.equal(deferred[0].verdict(), null);
+  oom = 'out-of-memory: run used 2 GB, limit 1 GB';
+  assert.equal(deferred[0].verdict(), oom, 'a late OOM is visible before release');
+});

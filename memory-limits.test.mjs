@@ -71,6 +71,7 @@ test('container args, Node heap, scope wrapping', () => {
   assert.deepEqual(containerMemoryArgs(null), []);
   assert.equal(withNodeHeapLimit({ NODE_OPTIONS: '--dns-result-order=ipv4first' }, 700).NODE_OPTIONS, '--dns-result-order=ipv4first --max-old-space-size=700');
   assert.equal(withNodeHeapLimit({ NODE_OPTIONS: '--max-old-space-size=99' }, 700).NODE_OPTIONS, '--max-old-space-size=99');
+  assert.equal(withNodeHeapLimit({ NODE_OPTIONS: '--max_old_space_size=99' }, 700).NODE_OPTIONS, '--max_old_space_size=99');
   const line = wrapCommandLineInScope("echo 'hi'", { ceilingBytes: 123 });
   assert.match(line, /^systemd-run '--user' '--scope'/);
   assert.match(line, /'--slice=nano-agents\.slice'/);

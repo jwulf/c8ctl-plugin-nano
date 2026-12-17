@@ -288,6 +288,45 @@ test('#439 r7: a misleading commit encoding header cannot hide a message secret 
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('#439 r8: the encoding check uses the first walk\'s commit ids, so moving a ref between walks hides nothing', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pss-enc3-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    writeFileSync(join(dir, 'a.txt'), 'x\n');
+    git(dir, 'add', 'a.txt');
+    git(dir, 'commit', '-q', '-m', 'base');
+    const base = git(dir, 'rev-parse', 'HEAD').trim();
+    git(dir, '-c', 'i18n.commitEncoding=ISO-8859-1', 'commit', '-q', '--allow-empty', '-m', 'note pässwörd-43');
+    const bad = git(dir, 'rev-parse', 'HEAD').trim();
+    let moved = false;
+    const res = scanPushForSecrets({ workspaceDir: dir, secretValues: ['pässwörd-43'], _runGit: (args, opts) => {
+      // After the first (patch) walk, the agent rewinds the branch to its base.
+      if (!moved && args.includes('--format=%H %e')) { moved = true; git(dir, 'update-ref', 'HEAD', base); }
+      if (args.includes('--format=%H %e')) assert.ok(args.includes(bad), 'encoding walk names the recorded id');
+      return spawnSync('git', args, { ...opts, encoding: 'utf8' });
+    } });
+    assert.match(String(res), /secret|refus/i);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('#439 r8: a coverage write failure refuses the push instead of throwing out of finalization', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pss-cov-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    writeFileSync(join(dir, 'a.txt'), 'x\n');
+    git(dir, 'add', 'a.txt');
+    git(dir, 'commit', '-q', '-m', 'clean');
+    const res = scanPushForSecrets({ workspaceDir: dir, onCoverage: () => { const e = new Error('no space'); e.code = 'ENOSPC'; throw e; } });
+    assert.match(String(res), /could not record its coverage \(ENOSPC\); refusing/);
+    // The empty-repo path records coverage too.
+    const empty = mkdtempSync(join(tmpdir(), 'pss-cov0-'));
+    try {
+      execFileSync('git', ['init', '-q', empty]);
+      assert.match(String(scanPushForSecrets({ workspaceDir: empty, onCoverage: () => { throw new Error('boom'); } })), /refusing/);
+    } finally { rmSync(empty, { recursive: true, force: true }); }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('#439 findSecretInLog strips the + marker: a clean added line starting with + passes, a secret on an added line is refused', () => {
   const log = (body) => `\x1enano-commit ${'a'.repeat(40)}\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n${body}\n`;
   // the secret value is "+x": only the marker would complete it, so a clean added "x" line passes

@@ -111,6 +111,8 @@ export function scannedCommitsOf(text, nonce) {
 }
 
 // Options of `git push` that take a separate value (so the value is not a remote/refspec).
+const ENCODING_BATCH = 500;
+
 const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 
 /** Pure: the explicit refspec sources of push argv (`[+]src[:dst]`, after the remote). */
@@ -143,6 +145,14 @@ export function pushSources(pushArgs = []) {
  */
 export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, timeoutMs = null, onCoverage = null } = {}) {
   if (!pushSecretScanEnabled(env) || !workspaceDir) return null;
+  // Recording coverage (a file write in production) must never throw out of finalization: a
+  // failure there refuses the push, so the normal failed-push path preserves the clone.
+  const recordCoverage = (c) => {
+    if (!onCoverage) return null;
+    try { onCoverage(c); return null; } catch (e) {
+      return `the pre-push secret scan could not record its coverage (${String(e?.code || e?.message || e).slice(0, 80)}); refusing to publish`;
+    }
+  };
   const env0 = pushScanEnv(gitEnv, Array.isArray(secretValues) ? secretValues : []);
   const budget = (cap) => Math.max(1, Math.min(cap, typeof timeoutMs === 'function' ? timeoutMs() : (timeoutMs || cap)));
   const step = (args, cap, extra = {}) => ({ args: ['-c', 'log.showSignature=false', '--no-replace-objects', ...args], opts: { cwd: workspaceDir, env: env0, timeoutMs: budget(cap), scan: true, ...extra } });
@@ -179,7 +189,7 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   if (head.status !== 0 && tips.length === 2) {
     const refs = yield step(['for-each-ref', '--format=%(refname)'], 10_000);
     if (refs.status !== 0) return 'the pre-push secret scan could not complete (listing local refs failed); refusing to publish unscanned commits';
-    if (!String(refs.stdout || '').split('\n').some((x) => x.trim() && !x.trim().startsWith('refs/remotes/'))) { onCoverage?.({ commits: [], exclude }); return null; }
+    if (!String(refs.stdout || '').split('\n').some((x) => x.trim() && !x.trim().startsWith('refs/remotes/'))) return recordCoverage({ commits: [], exclude });
   }
   const nonce = randomBytes(12).toString('hex');
   // Enough context that every line of a multi-line known value adjoining an addition is visible.
@@ -189,21 +199,27 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
     return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}); refusing to publish unscanned commits`;
   }
   // A commit declaring an `encoding` header has its message recoded by %B, which could hide a
-  // known value stored verbatim; scan the RAW message bytes of every such commit too.
-  const enc = yield step(['log', '--no-patch', '--no-show-signature', '--no-color', '--format=%H %e', ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
-  if (enc.status !== 0) return `the pre-push secret scan could not complete (listing commit encodings exited ${enc.status ?? 'null'}${enc.timedOut ? ', timed out' : ''}); refusing to publish unscanned commits`;
+  // known value stored verbatim; scan the RAW message bytes of every such commit too. The check
+  // runs over the immutable commit ids the first walk recorded (never re-resolving mutable refs,
+  // which the agent could move between walks), in bounded batches.
+  const scannedIds = scannedCommitsOf(r.stdout, nonce);
   let rawLog = '';
-  for (const line of String(enc.stdout || '').split('\n')) {
-    const m = /^([0-9a-f]{40,64}) (\S.*)$/.exec(line.trim());
-    if (!m) continue;
-    const c = yield step(['cat-file', 'commit', m[1]], 10_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
-    if (c.status !== 0) return `the pre-push secret scan could not complete (reading commit ${m[1].slice(0, 12)} failed); refusing to publish unscanned commits`;
-    const body = String(c.stdout || '');
-    const at = body.indexOf('\n\n');
-    rawLog += `\x1enano-commit-${nonce} ${m[1]}\n${at >= 0 ? body.slice(at + 2) : ''}\n`;
+  for (let b = 0; b < scannedIds.length; b += ENCODING_BATCH) {
+    const batch = scannedIds.slice(b, b + ENCODING_BATCH);
+    const enc = yield step(['log', '--no-walk=unsorted', '--no-patch', '--no-show-signature', '--no-color', '--format=%H %e', '--end-of-options', ...batch, '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+    if (enc.status !== 0) return `the pre-push secret scan could not complete (listing commit encodings exited ${enc.status ?? 'null'}${enc.timedOut ? ', timed out' : ''}); refusing to publish unscanned commits`;
+    for (const line of String(enc.stdout || '').split('\n')) {
+      const m = /^([0-9a-f]{40,64}) (\S.*)$/.exec(line.trim());
+      if (!m) continue;
+      const c = yield step(['cat-file', 'commit', m[1]], 10_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+      if (c.status !== 0) return `the pre-push secret scan could not complete (reading commit ${m[1].slice(0, 12)} failed); refusing to publish unscanned commits`;
+      const body = String(c.stdout || '');
+      const at = body.indexOf('\n\n');
+      rawLog += `\x1enano-commit-${nonce} ${m[1]}\n${at >= 0 ? body.slice(at + 2) : ''}\n`;
+    }
   }
   const hit = findSecretInLog(r.stdout, secretValues, nonce) || (rawLog ? findSecretInLog(rawLog, secretValues, nonce) : null);
-  if (!hit) { onCoverage?.({ commits: scannedCommitsOf(r.stdout, nonce), exclude }); return null; }
+  if (!hit) return recordCoverage({ commits: scannedIds, exclude });
   return `pre-push secret scan: commit ${hit.commit ? hit.commit.slice(0, 12) : '(unknown)'} adds ${hit.kind}; remove it from the branch history (e.g. amend or rebase) before pushing`;
 }
 

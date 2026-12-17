@@ -82,8 +82,8 @@ export function findSecretInLog(text, secretValues = [], nonce = '') {
       added = line.slice(1);
     } else continue; // file headers (diff --git, ---/+++, index, mode)
     push(added, true);
-    if (values.some((v) => line.includes(v))) return { commit, kind: 'a secret value given to this job' };
-    const i = SECRET_CONTENT_PATTERNS.findIndex((re) => re.test(line));
+    if (values.some((v) => added.includes(v))) return { commit, kind: 'a secret value given to this job' };
+    const i = SECRET_CONTENT_PATTERNS.findIndex((re) => re.test(added));
     if (i >= 0) return { commit, kind: PATTERN_NAMES[i] || 'a credential pattern' };
   }
   return flush();

@@ -274,3 +274,11 @@ test('#439 r6: a repository i18n.logOutputEncoding cannot corrupt a non-ASCII me
     assert.match(String(scanPushForSecrets({ workspaceDir: dir, secretValues: ['pässwörd-Ünïcödé-42'] })), /secret|refus/i);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('#439 findSecretInLog strips the + marker: a clean added line starting with + passes, a secret on an added line is refused', () => {
+  const log = (body) => `\x1enano-commit ${'a'.repeat(40)}\n\ndiff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -0,0 +1 @@\n${body}\n`;
+  // the secret value is "+x": only the marker would complete it, so a clean added "x" line passes
+  assert.equal(findSecretInLog(log('+x = 1'), ['+x']), null);
+  assert.equal(findSecretInLog(log('++x = 1'), ['+x']).kind, 'a secret value given to this job');
+  assert.equal(findSecretInLog(log('+token s3cr3t-v4lue'), ['s3cr3t-v4lue']).kind, 'a secret value given to this job');
+});

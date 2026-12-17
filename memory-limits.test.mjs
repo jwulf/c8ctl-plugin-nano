@@ -103,7 +103,7 @@ test('watchdog kills a runaway run tree and reports a clear failure', async () =
       { pid: process.pid, ppid: 1, pgid: process.pid, rssBytes: 9 * G, start: 'S' },
       { pid: 424242, ppid: process.pid, pgid: process.pid, rssBytes: 1 * G, start: 'S2' },
     ];
-    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: () => 'S', kill: (pid) => killed.push(pid) });
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: (p) => table.find((x) => x.pid === p)?.start, kill: (pid) => killed.push(pid) });
     const origKill = process.kill;
     process.kill = (pid, sig) => { if (sig === 'SIGKILL') return true; return origKill.call(process, pid, sig); };
     let h;
@@ -237,7 +237,7 @@ test('watchdog keeps accounting a detached child after the root exits, never sig
       { pid: 500, ppid: 1, pgid: 500, rssBytes: G, start: 'R' },
       { pid: 501, ppid: 500, pgid: 777, rssBytes: G, start: 'C' },
     ];
-    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'win32x', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: () => 'R', kill: (pid) => killed.push(pid) });
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'win32x', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: (p) => table.find((x) => x.pid === p)?.start ?? (p === 500 ? 'R' : null), kill: (pid) => killed.push(pid) });
     const h = l.track('run-d', 500);
     assert.deepEqual(await l.tick(), []);
     table = [{ pid: 501, ppid: 1, pgid: 777, rssBytes: 6 * G, start: 'C' }];
@@ -302,4 +302,54 @@ test('parseContainerMemUsage', () => {
   assert.equal(parseContainerMemUsage('512MiB / 2GiB'), 512 * 1024 ** 2);
   assert.equal(parseContainerMemUsage('1.5GB / 2GB'), 1.5e9);
   assert.equal(parseContainerMemUsage('--'), null);
+});
+
+test('disabled limiter: a container handle still has a no-op verdict()', () => {
+  const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), mode: 'off' }, totalBytes: 10 * G, platform: 'linux' });
+  const h = l.trackContainer('x', { engine: 'docker', name: 'nano-x' });
+  assert.equal(h.verdict(), null);
+  h.release();
+  assert.equal(l.track('y', 1).verdict(), null);
+});
+
+test('container stats and kill use the launch env daemon selection (own and foreign runs)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const seen = []; const killed = [];
+    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [],
+      containerUsage: async (_e, n, o) => { seen.push([n, o?.daemonEnv?.DOCKER_HOST, o?.daemonEnv?.CONTAINER_HOST]); return n === 'nano-b' ? 6 * G : 5 * G; },
+      containerKill: (_e, n, o) => killed.push([n, o?.daemonEnv?.CONTAINER_HOST]) });
+    const l1 = mk(); const l2 = mk();
+    const a = l1.trackContainer('a', { engine: 'docker', name: 'nano-a', env: { DOCKER_HOST: 'tcp://example.com:1', SECRET: 'x' } });
+    const b = l2.trackContainer('b', { engine: 'podman', name: 'nano-b', env: { CONTAINER_HOST: 'unix:///alt.sock' } });
+    await l1.tick();
+    assert.deepEqual(seen.sort(), [['nano-a', 'tcp://example.com:1', undefined], ['nano-b', undefined, 'unix:///alt.sock']]);
+    assert.deepEqual(killed, [['nano-b', 'unix:///alt.sock']]);
+    assert.ok(!readFileSync(join(dir, 'a.json'), 'utf8').includes('SECRET'));
+    a.release(); b.release(); l1.stop(); l2.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a host run released (or a pid reused) during slow container stats is never signalled', async () => {
+  for (const variant of ['released', 'reused']) {
+    const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+    const origKill = process.kill;
+    const groupKills = [];
+    process.kill = (pid, sig) => { if (sig === 'SIGKILL') { groupKills.push(pid); return true; } return origKill.call(process, pid, sig); };
+    try {
+      const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
+      const table = [{ pid: 4242, ppid: 1, pgid: 4242, rssBytes: 8 * G, start: 'S' }];
+      let token = 'S'; let h; const killed = [];
+      const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table,
+        startToken: () => token, kill: (pid) => killed.push(pid),
+        containerUsage: async () => { if (variant === 'released') h.release(); else token = 'NEW'; return 1; } });
+      h = l.track('host', 4242);
+      const c = l.trackContainer('c', { name: 'nano-c' });
+      await l.tick();
+      assert.deepEqual(killed, [], variant);
+      assert.deepEqual(groupKills, [], variant);
+      h.release(); c.release(); l.stop();
+    } finally { process.kill = origKill; rmSync(dir, { recursive: true, force: true }); }
+  }
 });

@@ -391,7 +391,7 @@ export function runAgentJob(profile, job, opts = {}) {
   // #565: `--rm` removes the container, so an engine OOM kill (exit 137 of a
   // memory-capped container we did not time out) becomes the OOM failure here.
   // #565: account the container in the shared pool (across workers), not only its own ceiling.
-  const memContainer = memoryLimiter?.trackContainer ? memoryLimiter.trackContainer(runId || containerName, { engine, name: containerName }) : null;
+  const memContainer = memoryLimiter?.trackContainer ? memoryLimiter.trackContainer(runId || containerName, { engine, name: containerName, env: containerEnv }) : null;
   return spawnCaptureOneShot({
     command: engine,
     args,

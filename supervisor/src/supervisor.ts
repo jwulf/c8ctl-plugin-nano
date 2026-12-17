@@ -270,7 +270,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
                   // A partial pass whose failures include a 401/403 still counts toward
                   // the auth backoff (PR #564 review): cache/type updates are kept, but
                   // the denied XML fetches must not repeat every pass.
-                  if (isAuthError(res.error)) noteAuthFailure();
+                  if ((res.errors ?? (res.error ? [res.error] : [])).some(isAuthError)) noteAuthFailure();
                   logger.warn(
                     `reconcile partial — ${res.failedKeys.length} definition(s) not fetched (${res.error ? describeErrorWithCause(res.error) : "unknown error"}); kept ${res.fetchedKeys.length} newly fetched, serving ${res.cache.jobTypes.length} job type(s); retrying the rest next pass`,
                   );

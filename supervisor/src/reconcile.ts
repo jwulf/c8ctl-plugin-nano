@@ -41,9 +41,16 @@ export interface ReconcileResult {
   readonly fetchedKeys: ReadonlyArray<string>;
   /** Keys whose fetch failed this pass; retried on the next pass. */
   readonly failedKeys: ReadonlyArray<string>;
-  /** The first fetch error of a partial pass (undefined when complete). */
+  /**
+   * A representative fetch error of a partial pass (undefined when complete): an
+   * auth-looking (401/403) failure when any fetch had one, else the first.
+   */
   readonly error?: SupervisorError;
+  /** EVERY fetch error of this pass, so callers can classify all of them (PR #564 review). */
+  readonly errors?: ReadonlyArray<SupervisorError>;
 }
+
+const AUTH_STATUS = /\b(?:401|403)\b/;
 
 export const DEFAULT_RECONCILE_CONCURRENCY = 8;
 
@@ -116,17 +123,20 @@ export const reconcile = (
     );
     const fetchedKeys: string[] = [];
     const failedKeys: string[] = [];
-    let error: SupervisorError | undefined;
+    const errors: SupervisorError[] = [];
     for (const o of outcomes) {
       if ("error" in o) {
         failedKeys.push(o.key);
-        error ??= o.error;
+        errors.push(o.error);
       } else {
         next.set(o.key, o.leaves);
         fetchedKeys.push(o.key);
       }
     }
 
+    // Prefer an auth failure as the representative error, so a 404 that happened to
+    // come first cannot hide a 403 from the caller's auth backoff (PR #564 review).
+    const error = errors.find((e) => AUTH_STATUS.test(e.message)) ?? errors[0];
     // Nothing known and nothing fetched: fail the pass so the caller KEEPS its
     // running subscriptions through an outage instead of publishing [] (PR #450 review).
     if (error && next.size === 0) return yield* Effect.fail(error);
@@ -136,6 +146,6 @@ export const reconcile = (
       crawled: true,
       fetchedKeys,
       failedKeys,
-      ...(error ? { error } : {}),
+      ...(error ? { error, errors } : {}),
     };
   });

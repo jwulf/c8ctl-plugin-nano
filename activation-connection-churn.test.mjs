@@ -72,23 +72,36 @@ function startGateway({ mode = "jobs" } = {}) {
   );
 }
 
-/** One supervisor-style round: race every type, first non-empty batch wins, losers interrupted. */
+/**
+ * One supervisor-style round: race every type, first non-empty batch wins, losers interrupted.
+ * Each type has its own controller and only the LOSERS are aborted: aborting the winner would
+ * make the pool restore its already-counted batch, so later rounds would replay it instead of
+ * exercising fresh activations.
+ */
 async function round(engine, requestTimeoutMs) {
-  const ac = new AbortController();
+  const controllers = new Map(TYPES.map((t) => [t, new AbortController()]));
+  let winner = null;
   try {
     return await new Promise((resolve, reject) => {
       let pending = TYPES.length;
+      const aborted = () => [...controllers.values()].some((c) => c.signal.aborted);
       for (const type of TYPES) {
         engine
-          .activate({ type, maxJobsToActivate: 1, requestTimeoutMs, lockMs: 15_000 }, ac.signal)
+          .activate({ type, maxJobsToActivate: 1, requestTimeoutMs, lockMs: 15_000 }, controllers.get(type).signal)
           .then(
-            (jobs) => (jobs.length > 0 ? resolve(jobs) : --pending === 0 && resolve([])),
-            (err) => (--pending === 0 ? (ac.signal.aborted ? resolve([]) : reject(err)) : undefined),
+            (jobs) => {
+              if (jobs.length > 0 && winner === null) {
+                winner = type;
+                for (const [t, c] of controllers) if (t !== type) c.abort();
+                resolve(jobs);
+              } else if (--pending === 0) resolve([]);
+            },
+            (err) => (--pending === 0 ? (aborted() ? resolve([]) : reject(err)) : undefined),
           );
       }
     });
   } finally {
-    ac.abort();
+    for (const [t, c] of controllers) if (t !== winner) c.abort();
   }
 }
 
@@ -97,7 +110,15 @@ async function measure({ reuseActivations, rounds = 40 }) {
   const engine = createRawEngineClient({ baseUrl: gw.url, reuseActivations, requestTimeoutSlackMs: 1_000 });
   const started = Date.now();
   let jobs = 0;
-  for (let i = 0; i < rounds; i++) jobs += (await round(engine, 2_000)).length;
+  const keys = new Set();
+  for (let i = 0; i < rounds; i++) {
+    const got = await round(engine, 2_000);
+    jobs += got.length;
+    for (const j of got) {
+      assert.ok(!keys.has(j.jobKey), `job ${j.jobKey} replayed: a winning batch was restored`);
+      keys.add(j.jobKey);
+    }
+  }
   const seconds = (Date.now() - started) / 1000;
   const sockets = gw.sockets();
   await gw.close();

@@ -291,23 +291,33 @@ export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = ru
     }
     const toolchainDir = hostToolchainDir(text, env);
     const runEnv = { ...alrHostEnv(env), ...jobEnv, TMPDIR: dirs.runtimeDir };
-    const plan = planAlireProvision({ toolchainSelected, dependencies: false, toolchainDir });
+    // No crate (alr-on-PATH fallback): never select a toolchain before an unrelated job (#618).
+    const plan = planAlireProvision({ toolchainSelected: toolchainSelected || !crates.length, dependencies: false, toolchainDir });
     // Global steps once (workspace root), then the per-crate dependency steps in each crate dir.
     const steps = plan.map((step) => ({ step, cwd: workspaceDir }));
     if (dependencies) {
       const depSteps = planAlireProvision({ toolchainSelected: true, dependencies: true }).slice(1);
       for (const rel of crates) for (const step of depSteps) steps.push({ step, cwd: rel ? join(workspaceDir, rel) : workspaceDir, rel });
     }
+    // A shared (global) step failing stops everything; a crate step failing skips only the rest
+    // of that crate, so independent crates are still provisioned (#618).
+    const crateErrors = [];
+    const failedCrates = new Set();
     for (const { step, cwd, rel } of steps) {
       if (signal?.aborted) return { status: 'failed', env: jobEnv, devShm, crates, error: 'aborted' };
+      if (rel !== undefined && failedCrates.has(rel)) continue;
       const r = await run('alr', step.args, { env: runEnv, signal, cwd });
+      if (signal?.aborted) return { status: 'failed', env: jobEnv, devShm, crates, error: 'aborted' };
       if (r.code !== 0) {
         const where = rel ? ` (in ${rel})` : '';
         const error = `alr ${step.args.join(' ')}${where} failed: ${(r.stderr || r.stdout || `exit ${r.code}`).trim().split('\n').slice(-3).join(' ').slice(0, 300)}`;
         logger.warn?.(`[alire] ${error}`);
-        return { status: 'failed', env: jobEnv, devShm, crates, error };
+        if (rel === undefined) return { status: 'failed', env: jobEnv, devShm, crates, error };
+        failedCrates.add(rel);
+        crateErrors.push(error);
       }
     }
+    if (crateErrors.length) return { status: 'failed', env: jobEnv, devShm, crates, error: crateErrors.join('; ') };
     if (!crates.length) {
       logger.info?.('[alire] alr is on PATH: prepared private Alire settings and runtime dirs');
       return { status: 'provisioned', env: jobEnv, devShm, crates };

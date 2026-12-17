@@ -218,6 +218,20 @@ test('#618: no crate but alr on PATH → env exported, no dependency steps', asy
   const r = await provisionAlire(tmp(), { jobTmpDir: jt, run: async (c, a) => { calls.push(a[1]); return { code: 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: tmp(), shm: () => true, onPath: () => true });
   assert.equal(r.status, 'provisioned'); assert.ok(alireEnv(r).XDG_RUNTIME_DIR);
   assert.ok(!calls.includes('update') && !calls.includes('build'));
+  assert.ok(!calls.includes('toolchain'), 'no toolchain selection without a crate (#621 review)');
+});
+
+test('#618: a crate-specific failure does not skip independent crates; a global failure stops all', async () => {
+  const ws = tmp();
+  for (const d of ['a', 'b']) { mkdirSync(join(ws, d)); writeFileSync(join(ws, d, 'alire.toml'), 'name = "x"\n'); }
+  const calls = [];
+  const r = await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a, o) => { calls.push([a[1], o.cwd]); return { code: a[1] === 'update' && o.cwd === join(ws, 'a') ? 1 : 0, stderr: 'boom' }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: tmp(), shm: () => true, onPath: () => false });
+  assert.equal(r.status, 'failed'); assert.match(r.error, /\(in a\) failed: boom/);
+  assert.ok(calls.some(([s, cwd]) => s === 'update' && cwd === join(ws, 'b')), 'b still provisioned');
+  assert.ok(!calls.some(([s, cwd]) => s !== 'update' && cwd === join(ws, 'a') && s !== 'settings' && s !== 'toolchain'), 'rest of a skipped');
+  const g = []; // a global step failing stops before any crate step
+  const r2 = await provisionAlire(ws, { jobTmpDir: tmp(), run: async (c, a, o) => { g.push(a[1]); return { code: g.length === 1 ? 1 : 0 }; }, logger: quiet, env: { NANO_ALIRE_ACTIONS: 'on' }, hostSettingsDir: tmp(), shm: () => true, onPath: () => false });
+  assert.equal(r2.status, 'failed'); assert.equal(g.length, 1);
 });
 
 test('#618: devShmAvailable is logged once per process, with the userns restriction', async () => {

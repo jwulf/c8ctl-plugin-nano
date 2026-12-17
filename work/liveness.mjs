@@ -67,26 +67,49 @@ export function killTree(child, { graceMs = killGraceMs(), _kill = (pid, sig) =>
     try { child.kill('SIGKILL'); } catch { /* already gone */ }
   };
   if (!sentTerm) hardKill();
+  // The shell can exit on SIGTERM while other members of its process group are
+  // still cleaning up or ignoring the signal, so the child's exit alone does not
+  // end the shutdown: wait until the GROUP is gone (or the grace deadline, which
+  // still escalates to SIGKILL), polling with signal 0.
+  const groupAlive = () => {
+    if (process.platform === 'win32' || typeof pid !== 'number') return false;
+    try { _kill(-pid, 0); return true; } catch (err) { return err?.code === 'EPERM'; }
+  };
   const done = new Promise((resolve) => {
     let settleTimer = null;
+    let poll = null;
     let settled = false;
     const finish = () => {
       if (settled) return;
       settled = true;
       if (escalate) clearTimeout(escalate);
       if (settleTimer) clearTimeout(settleTimer);
-      try { child.removeListener?.('exit', finish); } catch { /* */ }
+      if (poll) clearInterval(poll);
+      try { child.removeListener?.('exit', onExit); } catch { /* */ }
       resolve();
     };
-    if (childExited(child)) { finish(); return; }
-    if (typeof child.once === 'function') child.once('exit', finish);
+    const startPolling = () => {
+      if (poll || settled) return;
+      poll = setInterval(() => { if (!groupAlive()) finish(); }, 50);
+      poll.unref?.();
+    };
+    const onExit = () => {
+      // Group members remain: poll; the armed escalation (or settle window) bounds it.
+      if (groupAlive()) { startPolling(); return; }
+      finish();
+    };
     const armSettle = () => { settleTimer = setTimeout(finish, settleMs); settleTimer.unref?.(); };
     if (sentTerm) {
-      escalate = setTimeout(() => { escalate = null; hardKill(); armSettle(); }, graceMs);
+      escalate = setTimeout(() => {
+        escalate = null; hardKill(); armSettle();
+        if (childExited(child) && !groupAlive()) finish();
+      }, graceMs);
       escalate.unref?.();
     } else {
       armSettle();
     }
+    if (childExited(child)) { onExit(); return; }
+    if (typeof child.once === 'function') child.once('exit', onExit);
   });
   pendingKills.set(child, done);
   return done;

@@ -269,7 +269,16 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       if (acpStopReason) resolved = { ...resolved, stopReason: acpStopReason };
       if (floorOnly) resolved = { ...resolved, acpTranscriptFloorOnly: true };
       // #407: let a SIGTERM'd harness finish shutting down before the run resolves.
-      awaitKill(child).then(() => resolve(resolved), () => resolve(resolved));
+      // A force-reaped child may exit on the SIGTERM (or another signal), so record
+      // its actual exit once the shutdown settles; keep the fallback otherwise.
+      const withActualExit = () => {
+        if (!resolved.forcedReap || !child) return resolved;
+        const code = childClosed ? childClosed.code : child.exitCode;
+        const sig = childClosed ? childClosed.signal : child.signalCode;
+        if ((code === null || code === undefined) && (sig === null || sig === undefined)) return resolved;
+        return { ...resolved, exitCode: code ?? null, signal: sig ?? null };
+      };
+      awaitKill(child).then(() => resolve(withActualExit()), () => resolve(withActualExit()));
     };
 
     // --- JSON-RPC 2.0 plumbing (newline-delimited framing) -------------------

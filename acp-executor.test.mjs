@@ -517,7 +517,8 @@ test('spawnCaptureAcp force-reaps a completed-but-hanging agent and reports the 
     // rather than as a fabricated clean exit (code 0 / signal null).
     assert.equal(result.forcedReap, true, 'a force-reaped agent must set forcedReap');
     assert.equal(result.exitCode, null, 'a force-reaped agent has no natural exit code');
-    assert.equal(result.signal, 'SIGKILL', 'a force-reaped agent is killed with SIGKILL');
+    // The reap SIGTERMs first; the signal recorded is the one the child actually died of.
+    assert.ok(['SIGTERM', 'SIGKILL'].includes(result.signal), `force-reaped agent signal: ${result.signal}`);
   } finally {
     if (prevGrace === undefined) delete process.env.NANO_ACP_POST_TURN_GRACE_MS;
     else process.env.NANO_ACP_POST_TURN_GRACE_MS = prevGrace;

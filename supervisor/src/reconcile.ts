@@ -50,7 +50,21 @@ export interface ReconcileResult {
   readonly errors?: ReadonlyArray<SupervisorError>;
 }
 
-const AUTH_STATUS = /\b(?:401|403)\b/;
+const AUTH_CODES = new Set([401, 403]);
+/**
+ * A 401/403 in a STATUS position of free text only (PR #564 review): `failed: 403`,
+ * `HTTP 401`, `status 403`, `403 Forbidden`, `401 Unauthorized`. A bare number
+ * elsewhere (e.g. a process-definition key in `process-definitions/403/xml`) is not
+ * a status.
+ */
+const AUTH_STATUS_TEXT =
+  /(?:\b(?:HTTP(?:\/\d(?:\.\d)?)?|status(?:\s*code)?)\s*[:=]?\s*|:\s+)(?:401|403)\b|\b(?:401\s+Unauthorized|403\s+Forbidden)\b/i;
+
+const structuredStatus = (v: unknown): number | undefined => {
+  if (typeof v === "number" && Number.isInteger(v)) return v;
+  if (typeof v === "string" && /^\d{3}$/.test(v.trim())) return Number(v.trim());
+  return undefined;
+};
 
 /**
  * Render an error message plus the first `code`/`message` found in its bounded
@@ -80,6 +94,10 @@ export const isAuthError = (err: unknown): boolean => {
   // Walk the bounded cause chain directly (independent of diagnostic rendering,
   // which stops at the first fresh cause), so `fetch failed` → `request rejected`
   // → `403 Forbidden` is still auth (PR #564 review).
+  // Structured HTTP statuses anywhere in the chain are AUTHORITATIVE: the first one
+  // found decides, so `response.status: 503` overrides a message mentioning 401.
+  // Only without any structured status does the text fallback (status positions) apply.
+  const texts: string[] = [];
   let cur: unknown = err;
   for (let i = 0; cur && i < 7; i++) {
     const c = cur as {
@@ -92,12 +110,14 @@ export const isAuthError = (err: unknown): boolean => {
     };
     // SDK rejections may carry the status only on `response` (same shapes as dispatch.ts).
     const r = c.response && typeof c.response === "object" ? c.response : undefined;
-    for (const v of [c.message, c.code, c.status, c.statusCode, r?.status, r?.statusCode]) {
-      if (v !== undefined && v !== null && AUTH_STATUS.test(String(v))) return true;
+    for (const v of [c.status, c.statusCode, r?.status, r?.statusCode, c.code]) {
+      const n = structuredStatus(v);
+      if (n !== undefined && n >= 100 && n <= 599) return AUTH_CODES.has(n);
     }
+    if (typeof c.message === "string") texts.push(c.message);
     cur = c.cause;
   }
-  return false;
+  return texts.some((t) => AUTH_STATUS_TEXT.test(t));
 };
 
 export const DEFAULT_RECONCILE_CONCURRENCY = 8;

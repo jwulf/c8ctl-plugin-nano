@@ -171,3 +171,19 @@ test("isAuthError recognises a nested response status (PR #564 review)", () => {
   assert.ok(isAuthError(Object.assign(new Error("boom"), { response: { status: 401 } })));
   assert.ok(!isAuthError(new SupervisorError("fetch failed", { response: { status: 503 } })));
 });
+
+test("isAuthError: a structured status is authoritative over message text (PR #564 review)", () => {
+  assert.ok(!isAuthError(Object.assign(new Error("got 401 Unauthorized earlier"), { response: { status: 503 } })));
+  assert.ok(!isAuthError(new SupervisorError("failed: 401", { status: 503 })));
+  assert.ok(!isAuthError(new Error("fetch failed", { cause: Object.assign(new Error("HTTP 403"), { statusCode: 500 }) })));
+});
+
+test("isAuthError: a 401/403 outside a status position is not auth (PR #564 review)", () => {
+  assert.ok(!isAuthError(new SupervisorError("C8 REST process-definitions/403/xml failed: 503 Service Unavailable")));
+  assert.ok(!isAuthError(new SupervisorError("C8 REST process-definitions/401/xml failed: 404 Not Found")));
+  assert.ok(!isAuthError(new Error("fetch failed", { cause: new Error("key 4031 timed out") })));
+  assert.ok(isAuthError(new SupervisorError("C8 REST process-definitions/403/xml failed: 403 Forbidden")));
+  assert.ok(isAuthError(new SupervisorError("C8 REST x failed: 401")));
+  assert.ok(isAuthError(new Error("HTTP 401")));
+  assert.ok(isAuthError(new Error("request failed with status code 403")));
+});

@@ -59,7 +59,8 @@ export function listRealServiceFiles() {
 
 /**
  * Live `supervisor __daemon` processes whose C8CTL_NANO_HOME is under the temp
- * dir but no longer exists — the "launchd respawns a torn-down test daemon"
+ * dir and (untagged scan) no longer exists, or (with `runId`) any that carry
+ * this run's tag — the "launchd respawns a torn-down test daemon"
  * signature. Returns only `{ pid, home }` (never the raw ps line, which
  * includes the process environment and thus credentials). Best-effort: returns [] where `ps` cannot show environments.
  */
@@ -74,7 +75,10 @@ export function listOrphanTempDaemons({ runId = null } = {}) {
       if (d.runId !== runId) continue;
     }
     const home = d.home;
-    if ((home.startsWith(tmp) || home.startsWith('/tmp') || home.startsWith('/private/var/folders')) && !existsSync(home)) {
+    // A daemon tagged with this run is a candidate whether or not its home still
+    // exists: it may recreate the home before the first scan. Untagged scans
+    // (the baseline) still require the "home gone" signature.
+    if ((home.startsWith(tmp) || home.startsWith('/tmp') || home.startsWith('/private/var/folders')) && (runId || !existsSync(home))) {
       hits.push({ pid: d.pid, home });
     }
   }
@@ -203,7 +207,7 @@ after(async () => {
       `Test run leaked supervisor services (issue #325):\n` +
       leakedFiles.map((f) => `  service file: ${f}`).join('\n') +
       (leakedFiles.length && leakedDaemons.length ? '\n' : '') +
-      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (C8CTL_NANO_HOME=${d.home}, home gone, still running after the grace period)`).join('\n'),
+      leakedDaemons.map((d) => `  daemon: pid ${d.pid} (C8CTL_NANO_HOME=${d.home}, temp home, still running after the grace period)`).join('\n'),
     );
   }
 });

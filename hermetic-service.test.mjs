@@ -13,9 +13,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // A process that looks like a test daemon: `supervisor __daemon` in argv, a
 // temp C8CTL_NANO_HOME that is already deleted. Exits after `lifeMs`.
-async function fakeDaemon(t, { lifeMs, runId = HERMETIC_RUN_ID }) {
+async function fakeDaemon(t, { lifeMs, runId = HERMETIC_RUN_ID, keepHome = false }) {
   const home = mkdtempSync(join(tmpdir(), 'c8ctl-hermetic-'));
-  rmSync(home, { recursive: true, force: true });
+  if (keepHome) t.after(() => rmSync(home, { recursive: true, force: true }));
+  else rmSync(home, { recursive: true, force: true });
   const child = spawn(process.execPath, ['-e', `setTimeout(() => {}, ${lifeMs})`, 'nano', 'supervisor', '__daemon'], {
     env: (() => { const e = { ...process.env, C8CTL_NANO_HOME: home, [HERMETIC_RUN_ENV]: runId }; if (runId == null) delete e[HERMETIC_RUN_ENV]; return e; })(),
     stdio: 'ignore',
@@ -28,8 +29,9 @@ async function fakeDaemon(t, { lifeMs, runId = HERMETIC_RUN_ID }) {
   t.after(async () => { try { child.kill('SIGKILL'); } catch { /* ignore */ } await exited; });
   await sleep(0);
   if (spawnError) throw spawnError;
-  for (let i = 0; i < 50 && !listOrphanTempDaemons().some((d) => d.pid === String(child.pid)); i++) await sleep(50);
-  assert.ok(listOrphanTempDaemons().some((d) => d.pid === String(child.pid)), 'fake daemon visible to ps');
+  const scan = () => listOrphanTempDaemons({ runId: runId ?? undefined });
+  for (let i = 0; i < 50 && !(keepHome ? scan() : listOrphanTempDaemons()).some((d) => d.pid === String(child.pid)); i++) await sleep(50);
+  assert.ok((keepHome ? scan() : listOrphanTempDaemons()).some((d) => d.pid === String(child.pid)), 'fake daemon visible to ps');
   return { pid: String(child.pid), exited };
 }
 
@@ -58,6 +60,12 @@ test('a daemon that recreates its home is still tracked until it exits', async (
 
 test('a daemon still alive after the grace period is a leak', { skip }, async (t) => {
   const d = await fakeDaemon(t, { lifeMs: 60_000 });
+  const leaked = await awaitLeakedDaemons(new Set(), { graceMs: 300, pollMs: 50 });
+  assert.ok(leaked.some((x) => x.pid === d.pid));
+});
+
+test('a tagged daemon whose home already exists on the first scan is a leak', { skip }, async (t) => {
+  const d = await fakeDaemon(t, { lifeMs: 60_000, keepHome: true });
   const leaked = await awaitLeakedDaemons(new Set(), { graceMs: 300, pollMs: 50 });
   assert.ok(leaked.some((x) => x.pid === d.pid));
 });

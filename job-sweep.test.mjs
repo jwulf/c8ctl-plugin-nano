@@ -15,6 +15,9 @@ import {
 const listed = sweepSupported() ? await listProcesses() : null;
 const supported = Array.isArray(listed) && listed.length > 1;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// killTree unrefs its timers; with a fake child nothing else keeps the event loop alive,
+// so hold a referenced timer until the promise settles (#560 review).
+const keepAlive = async (p) => { const t = setInterval(() => {}, 1000); try { return await p; } finally { clearInterval(t); } };
 const alive = (pid) => {
   try { process.kill(pid, 0); } catch (e) { return e.code === 'EPERM'; }
   // A zombie (killed, not yet reaped by its parent) is gone for our purposes.
@@ -244,7 +247,7 @@ test('killTree returns a promise that settles once the child exits', async () =>
   await sleep(20);
   assert.equal(done, false, 'the shell exiting is not enough while its group lives');
   groupAlive = false;
-  await p;
+  await keepAlive(p);
   assert.equal(done, true);
 });
 
@@ -319,7 +322,7 @@ test('killTree retires escalation once the group is gone (no SIGKILL to a reused
   const p = killTree(child, { graceMs: 80, pollMs: 5, platform: 'linux', kill: (pid, sig) => { if (sig === 0) { if (!alive) throw esrchErr(); return; } sigs.push(sig); } });
   await sleep(20);
   alive = false; // group gone; a later group could reuse the id
-  await p;
+  await keepAlive(p);
   await sleep(120);
   assert.deepEqual(sigs, ['SIGTERM']);
 });
@@ -327,7 +330,7 @@ test('killTree retires escalation once the group is gone (no SIGKILL to a reused
 test('killTree wait is bounded by grace + settle even if the group never dies', async () => {
   const child = { pid: 5252, exitCode: null, signalCode: null, kill: () => {} };
   const t0 = Date.now();
-  await killTree(child, { graceMs: 30, settleMs: 30, pollMs: 5, platform: 'linux', kill: () => {} });
+  await keepAlive(killTree(child, { graceMs: 30, settleMs: 30, pollMs: 5, platform: 'linux', kill: () => {} }));
   assert.ok(Date.now() - t0 < 500);
 });
 
@@ -358,7 +361,7 @@ test('killTree: an abort DURING a long grace shortens it to the abort cap', asyn
   const p = killTree(child, { graceMs: 60_000, settleMs: 10, pollMs: 5, platform: 'linux', abortSignal: ac.signal, kill: (pid, sig) => { if (sig !== 0) sigs.push(sig); } });
   const t0 = Date.now();
   ac.abort();
-  await p;
+  await keepAlive(p);
   const took = Date.now() - t0;
   assert.deepEqual(sigs, ['SIGTERM', 'SIGKILL']);
   assert.ok(took <= ABORT_KILL_GRACE_MAX_MS + 1_000, `took ${took}ms; the abort must cap the remaining grace`);

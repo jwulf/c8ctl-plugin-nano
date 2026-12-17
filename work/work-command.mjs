@@ -3476,7 +3476,12 @@ export async function workAgent(req, flags, ctx) {
     const lifecycle = createWorkerStopLifecycle({
       logger,
       teardownMs: workerTeardownTimeoutMs(),
-      interrupt: () => SupervisorEffect.runPromise(SupervisorFiber.interrupt(supervisorFiber)),
+      // Close the activation pool first (issue #551): detached race-loser long-polls
+      // are aborted with their budget timers, so teardown is not held by them.
+      interrupt: () => {
+        composed.closeActivations?.();
+        return SupervisorEffect.runPromise(SupervisorFiber.interrupt(supervisorFiber));
+      },
       inFlightCount: () => {
         try { return SupervisorEffect.runSync(workerRegistry.activeCount); }
         catch { return activeJobs.size; }

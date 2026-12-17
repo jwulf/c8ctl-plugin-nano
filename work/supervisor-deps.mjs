@@ -158,5 +158,9 @@ export async function createSupervisorDeps(opts = {}) {
       ),
     ).catch((err) => ({ state: 'unknown', error: err instanceof Error ? err.message : String(err) }));
 
-  return { deps, registry, settle, checkLease, makeSupervisor: rt.makeSupervisor, Effect: rt.Effect, Fiber: rt.Fiber };
+  // Issue #551: the activation pool detaches race losers instead of cancelling them; on
+  // shutdown abort those detached long-polls so they cannot hold the process open.
+  const closeActivations = () => { try { rawEngine.close?.(); } catch { /* best effort */ } };
+
+  return { deps, registry, settle, checkLease, closeActivations, makeSupervisor: rt.makeSupervisor, Effect: rt.Effect, Fiber: rt.Fiber };
 }

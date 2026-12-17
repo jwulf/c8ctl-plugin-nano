@@ -5752,10 +5752,9 @@ test('resolveLivenessOverrides: envelope overrides worker defaults; absent → u
 // derivePollTimeoutMs resolves the broker long-poll window passed to the SDK as
 // pollTimeoutMs. Parsing is parseInt-style: only input with no leading integer
 // (absent/blank/non-numeric such as 'abc') falls back to the 30s default, while
-// a leading integer with trailing junk (e.g. '30000ms') is honoured; 0 (broker
-// default) and negative (immediate return) also pass through — the whole point
-// of a dedicated helper rather than reusing intFlag's ">0" guard.
-test('derivePollTimeoutMs: defaults to 30s but honours 0 and negative', () => {
+// a leading integer with trailing junk (e.g. '30000ms') is honoured; zero or
+// negative maps to the default (a non-positive window stalls pooled requests).
+test('derivePollTimeoutMs: defaults to 30s and maps 0 / negative to the default', () => {
   // Absent / blank / non-numeric → default.
   assert.equal(derivePollTimeoutMs(undefined), 30_000);
   assert.equal(derivePollTimeoutMs(null), 30_000);
@@ -5767,10 +5766,12 @@ test('derivePollTimeoutMs: defaults to 30s but honours 0 and negative', () => {
   // Explicit positive window (string, as flags arrive from the CLI).
   assert.equal(derivePollTimeoutMs('60000'), 60_000);
   assert.equal(derivePollTimeoutMs(45_000), 45_000);
-  // 0 = broker default, negative = immediate — must pass through, NOT be floored.
-  assert.equal(derivePollTimeoutMs('0'), 0);
-  assert.equal(derivePollTimeoutMs('-1'), -1);
-  assert.equal(derivePollTimeoutMs('-5000'), -5_000);
+  // Zero or negative would stall pooled requests and block fresh ones of the
+  // same type, so they are never passed through: they map to the default.
+  assert.equal(derivePollTimeoutMs('0'), 30_000);
+  assert.equal(derivePollTimeoutMs(0), 30_000);
+  assert.equal(derivePollTimeoutMs('-1'), 30_000);
+  assert.equal(derivePollTimeoutMs('-5000', 5_000), 5_000);
   // Leading numeric with trailing junk parses like parseInt (best-effort).
   assert.equal(derivePollTimeoutMs('30000ms'), 30_000);
 });

@@ -48,34 +48,48 @@ function setup(t) {
   t.after(async () => {
     const mod = await import(pluginUrl);
     const before = mod.runningSupervisor();
-    // Record start tokens at discovery so a reused PID is never signalled.
+    // Identity = start token read BEFORE and AFTER the home check (both equal):
+    // a PID reused between the scan and the token read is never a target.
     const tokens = new Map();
-    const note = (p) => { p = Number(p); if (p && !tokens.has(p)) tokens.set(p, pidStartToken(p)); };
-    // A recorded PID counts only while its environment shows THIS fixture's
-    // home: a crashed daemon's PID reused by an unrelated process is never a target.
-    const ours = new Set(daemonPidsForHome(HOME).map(Number));
-    const mine = (p) => ours.has(Number(p));
-    if (mine(before?.pid)) note(before.pid);
-    for (const p of ours) note(p);
+    const verified = new Set();
+    const seen = new Set(); // every recorded or scanned PID, verified or not
+    const scan = () => {
+      let found;
+      try { found = daemonPidsForHome(HOME).map(Number); } catch { found = []; }
+      for (const p of found) seen.add(p);
+      return new Set(found);
+    };
+    const verify = (pids) => {
+      const t1 = new Map(pids.map((p) => [p, pidStartToken(p)]));
+      const home = scan();
+      for (const p of pids) {
+        if (verified.has(p) || !home.has(p)) continue;
+        const t2 = pidStartToken(p);
+        if (t1.get(p) != null && compareStartTokens(t1.get(p), t2) === 'same') { tokens.set(p, t2); verified.add(p); }
+      }
+    };
+    const record = (p) => { p = Number(p); if (p > 0) seen.add(p); };
+    record(before?.pid);
+    verify([...new Set([before?.pid, ...scan()].filter(Boolean).map(Number))]);
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
     const st = mod.runningSupervisor();
+    record(st?.pid);
+    verify([...new Set([st?.pid, ...scan()].filter(Boolean).map(Number))]);
+    const same = (pid) => verified.has(pid) && compareStartTokens(tokens.get(pid), pidStartToken(pid)) === 'same';
+    if (st && same(Number(st.pid))) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
+    // #465: `stop` returns before the daemon exits; wait on EVERY recorded or
+    // scanned PID (also when the env scan is unavailable, e.g. on Windows) and
+    // signal only verified ones. An unverified PID still alive fails teardown and
+    // keeps HOME, since it may be a daemon of this fixture.
     const survivors = [];
-    for (const p of daemonPidsForHome(HOME)) ours.add(Number(p));
-    if (mine(st?.pid)) note(st.pid);
-    const same = (pid) => compareStartTokens(tokens.get(pid), pidStartToken(pid)) === 'same';
-    if (st && mine(st.pid) && same(Number(st.pid))) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
-    // #465: `stop` returns before the daemon exits; wait for every daemon this
-    // test started to be gone before deleting its home.
-    // A daemon that has not written supervisor.json yet is invisible to
-    // runningSupervisor(); find it by its C8CTL_NANO_HOME as well.
-    const pids = new Set([before?.pid, st?.pid].filter(Boolean).map(Number).filter(mine));
-    for (const p of daemonPidsForHome(HOME)) { note(p); pids.add(Number(p)); }
-    for (const pid of pids) {
-      // A changed token means the daemon exited and the PID was reused.
-      const alive = () => pidAlive(pid) && compareStartTokens(tokens.get(pid), pidStartToken(pid)) !== 'different';
+    for (const p of scan()) seen.add(p);
+    for (const pid of seen) {
+      // A verified PID whose token changed has exited and been reused.
+      const alive = () => pidAlive(pid) && !(verified.has(pid) && compareStartTokens(tokens.get(pid), pidStartToken(pid)) === 'different');
       for (let i = 0; i < 200 && alive(); i++) await sleep(50);
-      if (alive() && !same(pid)) { survivors.push(pid); continue; } // identity unknown: never signal
-      if (alive()) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
+      if (!alive()) continue;
+      if (!same(pid)) { survivors.push(pid); continue; } // identity unknown: never signal
+      try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ }
       // A signal is not an exit: wait again, and keep HOME for diagnosis if it survives.
       for (let i = 0; i < 100 && alive(); i++) await sleep(50);
       if (alive()) survivors.push(pid);

@@ -87,7 +87,7 @@ test('limiter: falls back to the watchdog when cgroups are unavailable; off on W
   assert.match(w.describe(), /cgroup unavailable: no bus/);
   const c = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }) });
   assert.equal(c.mode, 'cgroup');
-  assert.match(c.wrapHost('x', 'r1'), /systemd-run /);
+  assert.match(c.wrapHost('x', 'r1'), /(^|\/)systemd-run'? '?--user'?/);
   assert.equal(createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'win32' }).mode, 'off');
 });
 

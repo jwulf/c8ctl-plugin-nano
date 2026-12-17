@@ -812,9 +812,9 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 > window instead of reconnecting every few seconds — cutting the number of
 > connection establishments, and thus the chances of hitting a transient connect
 > error (`ECONNREFUSED` / connect-timeout) on a flaky link. It maps straight to
-> the SDK's `pollTimeoutMs` → the broker's `requestTimeout`: `0` selects the
-> broker's own default (~5s) and a negative value returns immediately when no job
-> is available.
+> the SDK's `pollTimeoutMs` → the broker's `requestTimeout`. Zero or a negative
+> value is replaced by the default: a non-positive window would leave pooled
+> activation requests stalled and blocking fresh requests of the same type.
 
 > **Trust boundary.** The profile `command` is run through a shell so you can
 > write a full invocation (args, pipes, multi-word commands). It is

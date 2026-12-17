@@ -49,5 +49,7 @@ s.on('close', () => {
   }
   const note = viewCommentsNote(process.argv.slice(2), { exitCode, stdoutBytes: streamedBytes + body.length });
   if (note) process.stderr.write(note);
-  process.stdout.write(body, () => process.exit(exitCode));
+  // #435: flush BOTH streams (a pipe write is async) before exiting, so a large stderr
+  // written right before the exit frame is never truncated.
+  process.stdout.write(body, () => process.stderr.write('', () => process.exit(exitCode)));
 });

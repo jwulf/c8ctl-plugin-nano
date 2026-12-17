@@ -16,6 +16,10 @@ const pol = (argv, c = ctx) => evaluateGhPolicy(argv, scope, c);
 test('normalizeRepo', () => {
   assert.equal(normalizeRepo('https://github.com/Acme/App.git'), 'acme/app');
   assert.equal(normalizeRepo('git@github.com:acme/app.git'), 'acme/app');
+  // #435: ssh:// URLs parse with URL semantics — an explicit port is not part of the path.
+  assert.equal(normalizeRepo('ssh://git@github.com:22/o/r.git'), 'o/r');
+  assert.equal(normalizeRepo('ssh://git@github.com/o/r.git'), 'o/r');
+  assert.equal(normalizeRepo('ssh://git@evil.com:22/o/r.git'), null);
   assert.equal(normalizeRepo('github.com/acme/app'), 'acme/app');
   assert.equal(normalizeRepo('ghe.corp.com/acme/app'), null);
   assert.equal(normalizeRepo('https://evil.com/acme/app'), null);
@@ -144,7 +148,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
   try {
     // A fake "real gh" that echoes argv/stdin and proves it got the HOST token.
     const fake = join(root, 'fake-gh');
-    writeFileSync(fake, '#!/bin/sh\nif [ "$2" = "repos/acme/app/pulls" ]; then echo \'[{"number":7,"title":"a"},{"number":8,"title":"b"}]\'; exit 0; fi\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\ncase " $* " in *" boom "*) echo bad >&2; exit 3;; esac\ncat\n');
+    writeFileSync(fake, '#!/bin/sh\nif [ "$2" = "repos/acme/app/pulls" ]; then echo \'[{"number":7,"title":"a"},{"number":8,"title":"b"}]\'; exit 0; fi\necho "argv:$*"\necho "token:${GH_TOKEN:-none}"\ncase " $* " in *" boom "*) echo bad >&2; exit 3;; *" bigerr "*) head -c 1048576 /dev/zero | tr \\\\000 e >&2; exit 4;; esac\ncat\n');
     chmodSync(fake, 0o755);
     const ws = join(root, 'ws');
     execFileSync('git', ['init', '-q', '-b', 'feat/x', ws]);
@@ -173,6 +177,12 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     assert.equal(ok.status, 0, ok.stderr);
     assert.match(ok.stdout, /argv:issue view (-R acme\/app )?433 --comments$/m);
     assert.match(ok.stdout, /token:host-secret/); // the REAL gh (worker side) has the credential
+
+    // #435: a large stderr write right before exit reaches the caller in full, before the exit frame.
+    const big = await run(['issue', 'view', 'bigerr']);
+    assert.equal(big.status, 4);
+    assert.equal(big.stderr.length, 1048576);
+    assert.match(big.stderr, /^e+$/);
 
     const body = join(ws, 'body.md'); writeFileSync(body, 'hello from file');
     const c = await run(['issue', 'comment', '1', '--body-file', body]);

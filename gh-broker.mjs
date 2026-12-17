@@ -36,7 +36,8 @@ export function normalizeRepo(value) {
   if (typeof value !== 'string') return null;
   let s = value.trim();
   if (!s) return null;
-  const ssh = /^(?:ssh:\/\/)?git@([^:/]+)[:/](.+)$/.exec(s);
+  // scp-like `git@host:o/r` only; `ssh://` URLs go through URL parsing (host, optional port, path).
+  const ssh = /^git@([^:/]+):(.+)$/.exec(s);
   if (ssh) { if (ssh[1].toLowerCase() !== 'github.com') return null; s = ssh[2]; }
   else if (/^[a-z]+:\/\//i.test(s)) {
     let u; try { u = new URL(s); } catch { return null; }
@@ -1021,7 +1022,10 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
     const mine = new Set();
     sock.on('close', () => { callerGone = true; for (const c of mine) { try { c.kill('SIGKILL'); } catch { /* gone */ } } });
     const send = (o) => { try { sock.write(`${JSON.stringify(o)}\n`); } catch { /* gone */ } };
-    const finish = (code, err) => { if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
+    let finished = false;
+    // Called only after the child's stdio has closed (its 'close' event), so every buffered
+    // out/err frame is written before the exit frame; sock.end() flushes them in order (#435).
+    const finish = (code, err) => { if (finished) return; finished = true; if (err) send({ t: 'err', d: Buffer.from(`${err}\n`).toString('base64') }); send({ t: 'exit', code }); sock.end(); };
     sock.on('error', () => {});
     sock.on('data', (chunk) => { handle(chunk).catch((e) => { try { finish(2, `gh broker: internal error (${e?.message})`); } catch { /* gone */ } }); });
     const handlePush = async (req) => {

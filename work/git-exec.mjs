@@ -263,6 +263,8 @@ export function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal
     const onAbort = () => terminate();
     signal?.addEventListener?.('abort', onAbort, { once: true });
     let overflow = false; const cap = (d, cur) => { if (cur.length + d.length > maxBuffer) { if (!overflow) { overflow = true; terminate(); } return cur; } return cur + d; };
+    // Streaming UTF-8 decode: a multibyte character split across chunks must not become U+FFFD.
+    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
     child.stdout.on('data', (d) => { stdout = cap(d, stdout); }); child.stderr.on('data', (d) => { stderr = cap(d, stderr); });
     child.on('error', (e) => { spawnError = e; if (child.pid === undefined) child.emit('close', null, null); });
     child.on('close', (code, sig) => {

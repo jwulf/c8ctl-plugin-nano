@@ -2283,6 +2283,8 @@ export async function workAgent(req, flags, ctx) {
                 transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https',
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource,
                 logger, label: `[${jobType}] job ${job.jobKey} brokered git push`,
+                secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
+                trustedTips: [provisioned.startSha, provisioned.baseCloneSha], // #439: host-recorded, not agent-writable
               }) : null;
               const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
               const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, serialKey: provisioned.workspaceDir, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGitAsyncForPush(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER, signal }), /* async: never blocks the event loop */ fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
@@ -2830,6 +2832,7 @@ export async function workAgent(req, flags, ctx) {
             try {
               gitResult = finalizeGit({
                 workspaceDir: provisioned.workspaceDir,
+                secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 startSha: provisioned.startSha,

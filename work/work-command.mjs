@@ -29,7 +29,7 @@ import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identi
 import { SETTLEMENT_PENDING_GHOST_TTL_MS } from '../lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from '../lib/provider-timeout.mjs';
 import { agentCliProbeEnv, agenticInstanceName, buildAgentCommandLine, jobTypeMatrix, parseEnvPairs, parseJobTypeFlags, probeAgentCliVersion, resolveAgenticSetting } from './agent-command.mjs';
-import { resolveKillGraceMs, resolveLivenessOverrides } from './liveness.mjs';
+import { killGraceFor, resolveKillGraceMs, resolveLivenessOverrides } from './liveness.mjs';
 import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
@@ -461,12 +461,15 @@ export async function workAgent(req, flags, ctx) {
   }
   // #560: startup sweep — kill processes left by earlier runs (a dead worker's
   // tagged job processes, or anything still working in a deleted run workspace).
-  // Async and best-effort; this worker has no active runs yet.
+  // Best-effort, and AWAITED before any job can be activated: this worker has no
+  // active runs yet, so a listing that overlapped a just-started job would see
+  // this worker's own pid as the owner of an inactive run and kill it.
   if (!isContainer && sweepSupported()) {
-    sweepStaleJobProcesses({ runsRoot: agentRunsRoot() }).then((r) => {
+    try {
+      const r = await sweepStaleJobProcesses({ runsRoot: agentRunsRoot() });
       const line = describeSweep(r, 'Startup');
       if (line) logger.warn(line);
-    }, () => { /* best effort */ });
+    } catch { /* best effort */ }
   }
 
   // Run-dir hygiene runs regardless of sandbox: any sandbox=none job that carries
@@ -1680,7 +1683,9 @@ export async function workAgent(req, flags, ctx) {
           });
           } finally {
             if (sweepSupported()) {
-              const sweep = await sweepJobProcesses({ runId: decideRunId, workspaceDirs: [decideDir].filter(Boolean), graceMs: resolveKillGraceMs() });
+              // Same shutdown bound as ordinary jobs: an abort (before or DURING the
+              // sweep) caps the remaining grace so it fits the force-stop window.
+              const sweep = await sweepJobProcesses({ runId: decideRunId, workspaceDirs: [decideDir].filter(Boolean), graceMs: killGraceFor(abortSignal), abortSignal });
               const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
               if (line) logger.warn(line);
               if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
@@ -2968,7 +2973,9 @@ export async function workAgent(req, flags, ctx) {
           if (!isContainer && sweepSupported()) {
             const sweepDeadline = forceStopping && forceStopDeadline ? forceStopDeadline : abortSweepDeadline;
             const grace = sweepDeadline ? Math.max(0, Math.min(resolveKillGraceMs(), sweepDeadline - Date.now() - 1_000)) : resolveKillGraceMs();
-            const sweep = await sweepJobProcesses({ runId, workspaceDirs: [runDir || cwd].filter(Boolean), graceMs: grace });
+            // An abort that lands DURING the sweep shortens it to the shutdown deadline.
+            const abortDeadline = () => (forceStopDeadline || abortSweepDeadline || (Date.now() + FORCE_STOP_RECOVERY_MS)) - 1_000;
+            const sweep = await sweepJobProcesses({ runId, workspaceDirs: [runDir || cwd].filter(Boolean), graceMs: grace, abortSignal, abortDeadline });
             const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
             if (line) logger.warn(line);
             if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);

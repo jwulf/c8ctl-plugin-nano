@@ -46,13 +46,18 @@ export function resolveKillGraceMs(env = process.env) {
 // harness's SIGKILL timer fires would leave the harness alive.
 export const ABORT_KILL_GRACE_MAX_MS = 5_000;
 
+/** killTree with the abort-aware grace: capped if aborted now, shortened if aborted later. */
+export function killTreeFor(child, abortSignal, opts = {}) {
+  return killTree(child, { graceMs: killGraceFor(abortSignal), abortSignal, ...opts });
+}
+
 /** The kill grace for a harness, capped while `abortSignal` has fired. */
 export function killGraceFor(abortSignal, env = process.env) {
   const grace = resolveKillGraceMs(env);
   return abortSignal?.aborted ? Math.min(grace, ABORT_KILL_GRACE_MAX_MS) : grace;
 }
 
-export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000, pollMs = 100 } = {}) {
+export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = null, kill = (pid, sig) => process.kill(pid, sig), platform = process.platform, settleMs = 2_000, pollMs = 100 } = {}) {
   // Returns a promise that settles once the harness's whole process GROUP is
   // gone (a `shell: true` runner's shell can exit on SIGTERM while the harness
   // it started keeps running), or — as a backstop — `settleMs` after the final
@@ -116,8 +121,24 @@ export function killTree(child, { graceMs = resolveKillGraceMs(), kill = (pid, s
     try { if (!exited()) child.kill('SIGKILL'); } catch { /* already gone */ }
   };
   if (!(graceMs > 0)) { final(); return done; }
+  const startedAt = Date.now();
   timer = setTimeout(final, graceMs);
   timer.unref?.();
+  // An abort (force-stop) that lands DURING the grace shortens what is left of
+  // it to ABORT_KILL_GRACE_MAX_MS, so a long configured grace cannot outlive the
+  // worker's force-stop window.
+  if (abortSignal && !abortSignal.aborted && typeof abortSignal.addEventListener === 'function') {
+    const onAbort = () => {
+      if (settled || !timer) return;
+      const left = graceMs - (Date.now() - startedAt);
+      if (left <= ABORT_KILL_GRACE_MAX_MS) return;
+      clearTimeout(timer);
+      timer = setTimeout(final, ABORT_KILL_GRACE_MAX_MS);
+      timer.unref?.();
+    };
+    abortSignal.addEventListener('abort', onAbort, { once: true });
+    done.then(() => { try { abortSignal.removeEventListener('abort', onAbort); } catch { /* best effort */ } });
+  }
   return done;
 }
 

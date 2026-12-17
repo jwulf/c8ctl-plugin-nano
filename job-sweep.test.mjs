@@ -338,3 +338,81 @@ test('killGraceFor caps the grace once the abort signal fired', () => {
   assert.equal(killGraceFor(ac.signal, { NANO_KILL_GRACE_MS: '60000' }), ABORT_KILL_GRACE_MAX_MS);
   assert.equal(killGraceFor(ac.signal, { NANO_KILL_GRACE_MS: '100' }), 100);
 });
+
+// --- #560 review round 4: cancellation stays live through reaping and sweeping ---
+
+const immortal = () => {
+  const alive = new Set();
+  const kill = (pid, sig) => {
+    if (sig === 0) { if (!alive.has(pid)) throw esrchErr(); return; }
+    if (sig === 'SIGTERM') alive.add(pid); // ignores SIGTERM
+    if (sig === 'SIGKILL') alive.delete(pid);
+  };
+  return { alive, kill };
+};
+
+test('killTree: an abort DURING a long grace shortens it to the abort cap', async () => {
+  const sigs = [];
+  const ac = new AbortController();
+  const child = { pid: 5353, exitCode: null, signalCode: null, kill: () => {} };
+  const p = killTree(child, { graceMs: 60_000, settleMs: 10, pollMs: 5, platform: 'linux', abortSignal: ac.signal, kill: (pid, sig) => { if (sig !== 0) sigs.push(sig); } });
+  const t0 = Date.now();
+  ac.abort();
+  await p;
+  const took = Date.now() - t0;
+  assert.deepEqual(sigs, ['SIGTERM', 'SIGKILL']);
+  assert.ok(took <= ABORT_KILL_GRACE_MAX_MS + 1_000, `took ${took}ms; the abort must cap the remaining grace`);
+});
+
+test('sweepJobProcesses: an abort DURING the sweep shortens its deadline', async () => {
+  const { kill } = immortal();
+  const ac = new AbortController();
+  const list = () => [{ pid: 4242, ppid: 1, comm: 'x', cwd: '/x', runTag: 'id' }];
+  const t0 = Date.now();
+  const p = sweepJobProcesses({ runId: 'id', list, kill, selfPid: 5, platform: 'linux', graceMs: 60_000, abortSignal: ac.signal, abortDeadline: () => Date.now() + 100 });
+  await sleep(30);
+  ac.abort();
+  const r = await p;
+  assert.ok(Date.now() - t0 < 2_000, `took ${Date.now() - t0}ms`);
+  assert.equal(r.forced, 1, 'the SIGTERM-ignoring target is SIGKILLed inside the shortened deadline');
+});
+
+test('sweepJobProcesses: a child forked during the grace is caught by the reserved final scan', async () => {
+  const { alive, kill: k0 } = immortal();
+  const kill = (pid, sig) => { if (pid === 6001 && sig === 'SIGTERM') forked = true; return k0(pid, sig); };
+  // The parent ignores SIGTERM and forks a tagged child while the grace runs;
+  // the only listings after that are the final scan.
+  let calls = 0;
+  let forked = false;
+  const list = () => {
+    calls += 1;
+    const procs = [{ pid: 6001, ppid: 1, comm: 'p', cwd: '/x', runTag: 'id' }];
+    if (forked) procs.push({ pid: 6002, ppid: 6001, comm: 'c', cwd: '/x', runTag: 'id' });
+    return procs;
+  };
+  const r = await sweepJobProcesses({ runId: 'id', list, kill, selfPid: 5, platform: 'linux', graceMs: 200, rounds: 1 });
+  assert.ok(calls >= 2, 'a final scan ran after the termination round');
+  assert.deepEqual(r.killed.map((k) => k.pid).sort(), [6001, 6002]);
+  assert.equal(alive.size, 0, 'nothing survives');
+  void forked;
+});
+
+test('terminateProcesses bounds identity probes by the remaining deadline and runs them in parallel', async () => {
+  const { kill } = immortal();
+  const seen = [];
+  const identify = async (pid, { timeoutMs }) => { seen.push(timeoutMs); await sleep(50); return 'S'; };
+  const targets = Array.from({ length: 20 }, (_, i) => ({ pid: 7000 + i, start: 'S' }));
+  const t0 = Date.now();
+  const r = await terminateProcesses(targets, { graceMs: 100, pollMs: 10, kill, identify });
+  const took = Date.now() - t0;
+  assert.equal(r.forced, 20);
+  assert.ok(took < 600, `took ${took}ms; 40 serial 50ms probes would take 2s`);
+  assert.ok(seen.every((t) => t <= 100), 'each probe gets at most the remaining deadline');
+});
+
+test('startup sweep accepts a live active-run getter', async () => {
+  const { kill } = immortal();
+  const list = () => [{ pid: 8001, ppid: 1, comm: 'x', cwd: '/x', runTag: 'run-live', owner: String(process.pid) }];
+  const r = await sweepStaleJobProcesses({ runsRoot: '/nope', activeRunIds: () => new Set(['run-live']), list, kill, platform: 'linux', graceMs: 0 });
+  assert.equal(r.killed.length, 0);
+});

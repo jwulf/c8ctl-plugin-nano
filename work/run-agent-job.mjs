@@ -7,7 +7,7 @@ import { brokerTokenStripNames, collectCredentialValues, credentialSentinel, ghB
 import { CONTAINER_SANDBOXES, normalizeArgList, normalizeEnvMap } from '../lib/hires.mjs';
 import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
 import { buildAgentCommandLine } from './agent-command.mjs';
-import { killGraceFor, killTree } from './liveness.mjs';
+import { killTreeFor } from './liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, EDITOR_NOOP_ENV } from './agent-result.mjs';
 import { CONTAINER_LABEL } from './sandbox-hygiene.mjs';
 import { ghCredentialEnvName } from './git-identity.mjs';
@@ -83,7 +83,7 @@ export async function runDecideJob(profile, job, opts = {}) {
     timeoutMs,
     idleTimeoutMs,
     recoveryWindowMs,
-    onTimeout: (child) => killTree(child, { graceMs: killGraceFor(abortSignal) }),
+    onTimeout: (child) => killTreeFor(child, abortSignal),
     abortSignal,
   });
   if (run.aborted) {
@@ -276,7 +276,7 @@ export function runAgentJob(profile, job, opts = {}) {
       timeoutMs,
       idleTimeoutMs,
       recoveryWindowMs,
-      onTimeout: (child) => killTree(child, { graceMs: killGraceFor(abortSignal) }),
+      onTimeout: (child) => killTreeFor(child, abortSignal),
       stream,
       streamPrefix,
       onStreamOut,
@@ -379,7 +379,7 @@ export function runAgentJob(profile, job, opts = {}) {
     onSpawn,
     onTimeout: (child) => {
       try { spawnSync(engine, ['rm', '-f', containerName], { timeout: 15_000 }); } catch { /* best effort */ }
-      try { return killTree(child, { graceMs: killGraceFor(abortSignal) }); } catch { return null; }
+      try { return killTreeFor(child, abortSignal); } catch { return null; }
     },
     abortSignal,
   });

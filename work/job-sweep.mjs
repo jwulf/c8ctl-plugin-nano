@@ -16,7 +16,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { sep } from 'node:path';
-import { cwdInRoots, resolveKillGraceMs, workspaceRoots } from './liveness.mjs';
+import { ABORT_KILL_GRACE_MAX_MS, cwdInRoots, resolveKillGraceMs, workspaceRoots } from './liveness.mjs';
 
 export const JOB_RUN_ENV = 'NANO_JOB_RUN';
 export const JOB_OWNER_ENV = 'NANO_JOB_OWNER';
@@ -193,12 +193,17 @@ export async function listProcesses({ platform = process.platform, timeoutMs } =
   return null;
 }
 
+// Identity probes (macOS spawns one `ps` per pid) are bounded by the caller's
+// remaining deadline, with a small floor so a probe can still answer at all.
+export const IDENTITY_TIMEOUT_MAX_MS = 2_000;
+export const IDENTITY_TIMEOUT_MIN_MS = 200;
+
 /**
  * The start identity of a live pid, in the format the listing recorded (Linux
  * starttime ticks, macOS lstart), or null when it cannot be read. Used to make
  * sure a signal never reaches a process that reused a target's pid.
  */
-export async function processStartIdentity(pid, { platform = process.platform, procRoot = '/proc', run = defaultRun } = {}) {
+export async function processStartIdentity(pid, { platform = process.platform, procRoot = '/proc', run = defaultRun, timeoutMs = IDENTITY_TIMEOUT_MAX_MS } = {}) {
   if (platform === 'linux') {
     try {
       const stat = readFileSync(`${procRoot}/${pid}/stat`, 'utf8');
@@ -207,7 +212,8 @@ export async function processStartIdentity(pid, { platform = process.platform, p
     } catch { return null; }
   }
   if (platform === 'darwin') {
-    const out = await run('ps', ['-o', 'lstart=', '-p', String(pid)], 2_000);
+    const t = Math.max(IDENTITY_TIMEOUT_MIN_MS, Math.min(IDENTITY_TIMEOUT_MAX_MS, Number(timeoutMs) || 0));
+    const out = await run('ps', ['-o', 'lstart=', '-p', String(pid)], t);
     const v = typeof out === 'string' ? out.trim().replace(/\s+/g, ' ') : '';
     return new RegExp(`^${LSTART_RE}$`).test(v) ? v : null;
   }
@@ -306,37 +312,61 @@ export function selectStaleProcesses(procs, { runsRoot, activeRunIds = new Set()
 const sleep = (ms) => new Promise((r) => { setTimeout(r, ms); });
 
 /**
+ * A shutdown deadline that an abort can SHORTEN while it is running: `at()` is
+ * the current absolute deadline; when `abortSignal` fires (or has fired) it is
+ * clamped to `abortDeadline()`. `dispose()` removes the listener.
+ */
+export function abortableDeadline(deadlineMs, { abortSignal = null, abortDeadline = () => Date.now() + ABORT_KILL_GRACE_MAX_MS } = {}) {
+  let at = deadlineMs;
+  const clamp = () => { try { at = Math.min(at, Number(abortDeadline()) || Date.now()); } catch { at = Math.min(at, Date.now()); } };
+  let listening = false;
+  if (abortSignal?.aborted) clamp();
+  else if (abortSignal?.addEventListener) { abortSignal.addEventListener('abort', clamp, { once: true }); listening = true; }
+  return {
+    at: () => at,
+    remaining: () => Math.max(0, at - Date.now()),
+    dispose: () => { if (listening) { try { abortSignal.removeEventListener('abort', clamp); } catch { /* best effort */ } listening = false; } },
+  };
+}
+
+/**
  * SIGTERM every target, wait up to `graceMs` for them to exit, SIGKILL the rest.
  * Returns `{ killed: [{pid, comm}], terminated, forced }` (terminated = exited on
- * SIGTERM, forced = needed SIGKILL).
+ * SIGTERM, forced = needed SIGKILL). `deadline` (an abortableDeadline) replaces
+ * `graceMs` when given, so an abort mid-grace shortens the wait. Identity probes
+ * run in parallel, each bounded by the remaining deadline, so their aggregate
+ * cost stays inside the budget.
  */
-export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs(), kill = (p, s) => process.kill(p, s), pollMs = 100, identify = (pid) => processStartIdentity(pid) } = {}) {
+export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs(), deadline = null, kill = (p, s) => process.kill(p, s), pollMs = 100, identify = (pid, opts) => processStartIdentity(pid, opts) } = {}) {
   // A target listed with a `start` identity is revalidated right before each
   // signal: a pid that exited and was reused by an unrelated process (the grace
   // can be minutes) is dropped, never signalled. A target listed WITHOUT an
   // identity (`start: null`: the listing could not read it) is never signalled
   // (fail closed). Targets with no `start` key at all carry no identity contract.
+  const dl = deadline || abortableDeadline(Date.now() + Math.max(0, graceMs));
   const sameProcess = async (p) => {
     if (!('start' in p)) return true;
     if (p.start == null) return false;
-    try { return (await identify(p.pid)) === p.start; } catch { return false; }
+    try { return (await identify(p.pid, { timeoutMs: dl.remaining() })) === p.start; } catch { return false; }
+  };
+  const verified = async (procs) => {
+    const ok = await Promise.all(procs.map((p) => sameProcess(p)));
+    return procs.filter((_, i) => ok[i]);
   };
   const list = (targets || []).filter((p) => Number.isInteger(p.pid) && p.pid > 1);
   const signalled = [];
-  for (const p of list) {
-    if (!(await sameProcess(p))) continue;
+  for (const p of await verified(list)) {
     try { kill(p.pid, 'SIGTERM'); signalled.push(p); } catch { /* already gone / not ours */ }
   }
   if (!signalled.length) return { killed: [], terminated: 0, forced: 0 };
-  const deadline = Date.now() + Math.max(0, graceMs);
   let alive = signalled.filter((p) => pidAlive(p.pid, kill));
-  while (alive.length && Date.now() < deadline) {
-    await sleep(Math.min(pollMs, Math.max(1, deadline - Date.now())));
+  while (alive.length && Date.now() < dl.at()) {
+    await sleep(Math.min(pollMs, Math.max(1, dl.at() - Date.now())));
     alive = alive.filter((p) => pidAlive(p.pid, kill));
   }
   let forced = 0;
-  for (const p of alive) {
-    if (!(await sameProcess(p))) continue; // exited; the pid now names another process
+  // exited ones whose pid now names another process are dropped by verified()
+  for (const p of await verified(alive)) {
     try { kill(p.pid, 'SIGKILL'); forced += 1; } catch { /* gone */ }
   }
   return {
@@ -346,31 +376,48 @@ export async function terminateProcesses(targets, { graceMs = resolveKillGraceMs
   };
 }
 
+// Time held back from the termination rounds for one last listing + immediate
+// SIGKILL, so a process forked during the grace by a SIGTERM-ignoring target is
+// still caught inside the deadline.
+export const FINAL_SCAN_RESERVE_MAX_MS = 2_000;
+
 /**
  * End-of-job sweep. Run it after the harness has ended and BEFORE the workspace
  * is deleted (so the cwd match still works). Repeats while new matches appear
- * (a dying parent may fork), bounded to a few rounds. Never throws.
+ * (a dying parent may fork), bounded to a few rounds, then does one final scan
+ * (reserved inside the deadline) that SIGKILLs anything new at once. While it
+ * runs, `abortSignal` firing shortens the deadline to `abortDeadline()`. Never throws.
  */
-export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = resolveKillGraceMs(), list = listProcesses, kill, identify, selfPid = process.pid, platform = process.platform, rounds = 3 } = {}) {
+export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = resolveKillGraceMs(), abortSignal = null, abortDeadline, list = listProcesses, kill, identify, selfPid = process.pid, platform = process.platform, rounds = 3 } = {}) {
   const result = { killed: [], terminated: 0, forced: 0, supported: sweepSupported(platform) };
   if (!result.supported) return result;
   // One deadline for every round: a process forking during shutdown must not
   // stretch the sweep to `rounds × graceMs` past the caller's budget.
-  const deadline = Date.now() + Math.max(0, graceMs);
+  const dl = abortableDeadline(Date.now() + Math.max(0, graceMs), { abortSignal, ...(abortDeadline ? { abortDeadline } : {}) });
+  const reserveFor = () => Math.min(FINAL_SCAN_RESERVE_MAX_MS, Math.floor(Math.max(0, dl.at() - Date.now()) / 4));
+  const opts = { ...(kill ? { kill } : {}), ...(identify ? { identify } : {}) };
+  const absorb = (r) => { result.killed.push(...r.killed); result.terminated += r.terminated; result.forced += r.forced; };
+  const fresh = (procs) => selectJobProcesses(procs, { runId, workspaceDirs, selfPid })
+    .filter((p) => !result.killed.some((k) => k.pid === p.pid));
   try {
+    // The final scan's reserve is fixed when the sweep starts (an abort can only shrink it).
+    const reserve = reserveFor();
+    const termDeadline = { at: () => dl.at() - reserve, remaining: () => Math.max(0, dl.at() - reserve - Date.now()) };
+    let clean = false;
     // Listing time counts against the same deadline (the first round always lists).
     for (let i = 0; i < rounds; i += 1) {
-      if (i > 0 && Date.now() >= deadline) break;
-      const procs = await list({ platform, timeoutMs: deadline - Date.now() });
-      const targets = selectJobProcesses(procs, { runId, workspaceDirs, selfPid })
-        .filter((p) => !result.killed.some((k) => k.pid === p.pid));
-      if (!targets.length) break;
-      const r = await terminateProcesses(targets, { graceMs: Math.max(0, deadline - Date.now()), ...(kill ? { kill } : {}), ...(identify ? { identify } : {}) });
-      result.killed.push(...r.killed);
-      result.terminated += r.terminated;
-      result.forced += r.forced;
+      if (i > 0 && Date.now() >= termDeadline.at()) break;
+      const targets = fresh(await list({ platform, timeoutMs: dl.remaining() }));
+      if (!targets.length) { clean = true; break; }
+      absorb(await terminateProcesses(targets, { deadline: termDeadline, ...opts }));
+    }
+    if (!clean && result.killed.length && dl.remaining() > 0) {
+      // Final scan: anything forked during the grace gets no further grace.
+      const targets = fresh(await list({ platform, timeoutMs: dl.remaining() }));
+      if (targets.length) absorb(await terminateProcesses(targets, { graceMs: 0, ...opts }));
     }
   } catch (err) { result.error = err?.message || String(err); }
+  finally { dl.dispose(); }
   return result;
 }
 
@@ -379,7 +426,7 @@ export async function sweepStaleJobProcesses({ runsRoot, activeRunIds = new Set(
   const result = { killed: [], terminated: 0, forced: 0, supported: sweepSupported(platform) };
   if (!result.supported) return result;
   try {
-    const targets = selectStaleProcesses(await list({ platform }), { runsRoot, activeRunIds, selfPid, ...(kill ? { kill } : {}) });
+    const targets = selectStaleProcesses(await list({ platform }), { runsRoot, activeRunIds: typeof activeRunIds === 'function' ? activeRunIds() : activeRunIds, selfPid, ...(kill ? { kill } : {}) });
     if (targets.length) Object.assign(result, await terminateProcesses(targets, { graceMs, ...(kill ? { kill } : {}), ...(identify ? { identify } : {}) }));
   } catch (err) { result.error = err?.message || String(err); }
   return result;

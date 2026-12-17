@@ -28,7 +28,7 @@ test('budget: pool = total − reserve, ceiling is a share of the pool', () => {
   const b = computeMemoryBudget({ reserve: '4G', runCeiling: '60%' }, 32 * G);
   assert.equal(b.poolBytes, 28 * G);
   assert.equal(b.ceilingBytes, Math.floor(28 * G * 0.6));
-  const d = computeMemoryBudget(resolveMemoryLimitsConfig({}, {}), 100 * G);
+  const d = computeMemoryBudget(resolveMemoryLimitsConfig({ mode: 'auto' }, {}), 100 * G);
   assert.equal(d.reserveBytes, 15 * G);
   assert.equal(d.nodeHeapMb, null);
   assert.ok(computeMemoryBudget({ reserve: '1G', runCeiling: '4G', nodeHeap: 'auto' }, 8 * G).nodeHeapMb >= 256);
@@ -37,6 +37,10 @@ test('budget: pool = total − reserve, ceiling is a share of the pool', () => {
 test('config: env wins, mode aliases', () => {
   assert.equal(resolveMemoryLimitsConfig({ mode: 'watchdog' }, { NANO_MEMORY_LIMITS: 'off' }).mode, 'off');
   assert.equal(resolveMemoryLimitsConfig({ enabled: false }, {}).mode, 'off');
+  // Enforcement is opt-in until validated on real hosts: no config, unknown values -> off.
+  assert.equal(resolveMemoryLimitsConfig({}, {}).mode, 'off');
+  assert.equal(resolveMemoryLimitsConfig({ mode: 'bogus' }, {}).mode, 'off');
+  assert.equal(resolveMemoryLimitsConfig({ enabled: true }, {}).mode, 'auto');
   assert.equal(resolveMemoryLimitsConfig({}, { NANO_MEMORY_LIMITS: 'on' }).mode, 'auto');
   assert.equal(resolveMemoryLimitsConfig({ reserve: '2G' }, { NANO_MEMORY_RESERVE: '3G' }).reserve, '3G');
 });
@@ -80,7 +84,7 @@ test('container args, Node heap, scope wrapping', () => {
 });
 
 test('limiter: falls back to the watchdog when cgroups are unavailable; off on Windows', () => {
-  const conf = resolveMemoryLimitsConfig({}, {});
+  const conf = resolveMemoryLimitsConfig({ mode: 'auto' }, {});
   const w = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: false, why: 'no bus' }) });
   assert.equal(w.mode, 'watchdog');
   assert.equal(w.wrapHost('x', 'r'), 'x');
@@ -92,7 +96,7 @@ test('limiter: falls back to the watchdog when cgroups are unavailable; off on W
 });
 
 test('limiter admission control', () => {
-  const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '2G', admissionFree: '4G' };
+  const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '2G', admissionFree: '4G' };
   const l = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: false }) });
   assert.equal(l.admit({ available: 7 * G }).ok, true);
   assert.equal(l.admit({ available: 5 * G }).ok, false);
@@ -102,7 +106,7 @@ test('watchdog kills a runaway run tree and reports a clear failure', async () =
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
     const killed = [];
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '2G', runCeiling: '100%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '2G', runCeiling: '100%', intervalMs: 60_000 };
     const table = [
       { pid: process.pid, ppid: 1, pgid: process.pid, rssBytes: 9 * G, start: 'S' },
       { pid: 424242, ppid: process.pid, pgid: process.pid, rssBytes: 1 * G, start: 'S2' },
@@ -178,7 +182,7 @@ test('watchdog discards a registry entry whose pid was reused and never signals 
   try {
     writeFileSync(join(dir, 'stale.json'), JSON.stringify({ pid: 4242, start: 'old', worker: 1 }));
     const killed = [];
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '10%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '10%', intervalMs: 60_000 };
     const table = [{ pid: 4242, ppid: 1, pgid: 4242, rssBytes: 9 * G, start: 'new' }];
     const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: () => 'new', kill: (pid) => killed.push(pid) });
     assert.deepEqual(await l.tick(), []);
@@ -191,7 +195,7 @@ test('watchdog discards a registry entry whose pid was reused and never signals 
 test('cgroup mode: resolves the exact scope, arbitrates the pool by killing the largest scope, keeps OOM state', async () => {
   const root = mkdtempSync(join(tmpdir(), 'memcg-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
     const scopes = {};
     const l = createMemoryLimiter({
       conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }),
@@ -220,7 +224,7 @@ test('cgroup mode: a worker arbitrating the pool kills ANOTHER worker\'s largest
   const root = mkdtempSync(join(tmpdir(), 'memcg2-'));
   const dir = join(root, 'runs');
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
     const scopes = {};
     const mk = () => createMemoryLimiter({
       conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir,
@@ -244,7 +248,7 @@ test('cgroup mode: a worker arbitrating the pool kills ANOTHER worker\'s largest
 });
 
 test('container OOM verdict: exit 137 of a capped container, not a timeout', () => {
-  const l = createMemoryLimiter({ conf: resolveMemoryLimitsConfig({}, {}), totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }) });
+  const l = createMemoryLimiter({ conf: resolveMemoryLimitsConfig({ mode: 'auto' }, {}), totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }) });
   assert.match(containerOomVerdict({ ok: false, exitCode: 137 }, l), /^out-of-memory:/);
   assert.equal(containerOomVerdict({ ok: false, exitCode: 137, timedOut: true }, l), null);
   assert.equal(containerOomVerdict({ ok: false, exitCode: 1 }, l), null);
@@ -260,13 +264,13 @@ test('supervisor service env keeps the memory controls', async () => {
 });
 
 test('Windows: host enforcement off but container ceilings and OOM verdicts stay on', () => {
-  const l = createMemoryLimiter({ conf: resolveMemoryLimitsConfig({}, {}), totalBytes: 10 * G, platform: 'win32' });
+  const l = createMemoryLimiter({ conf: resolveMemoryLimitsConfig({ mode: 'auto' }, {}), totalBytes: 10 * G, platform: 'win32' });
   assert.equal(l.mode, 'off');
   assert.equal(l.enabled, true);
   assert.ok(containerMemoryArgs(l).includes('--memory'));
   assert.match(containerOomVerdict({ ok: false, exitCode: 137 }, l), /^out-of-memory:/);
   assert.match(l.describe(), /containers only/);
-  const off = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), mode: 'off' }, totalBytes: 10 * G, platform: 'win32' });
+  const off = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), mode: 'off' }, totalBytes: 10 * G, platform: 'win32' });
   assert.deepEqual(containerMemoryArgs(off), []);
 });
 
@@ -285,7 +289,7 @@ test('watchdog keeps accounting a detached child after the root exits, never sig
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
     const killed = [];
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
     let table = [
       { pid: 500, ppid: 1, pgid: 500, rssBytes: G, start: 'R' },
       { pid: 501, ppid: 500, pgid: 777, rssBytes: G, start: 'C' },
@@ -309,7 +313,7 @@ test('watchdog keeps a foreign registration that is newer than the process snaps
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
     writeFileSync(join(dir, 'late.json'), JSON.stringify({ pid: 4343, start: 'L', worker: 1 }));
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), intervalMs: 60_000 };
     const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], startToken: () => 'L' });
     await l.tick();
     assert.ok(readdirSync(dir).includes('late.json'));
@@ -320,7 +324,7 @@ test('watchdog keeps a foreign registration that is newer than the process snaps
 test('containers join the shared pool: the largest container is killed when the pool is exhausted', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
     const usage = { 'nano-a': 5 * G, 'nano-b': 5.5 * G };
     const killed = [];
     const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true, containerUsage: async (_e, n) => usage[n] ?? null, containerKill: (e, n) => killed.push(`${e}:${n}`) });
@@ -340,7 +344,7 @@ test('cgroup mode: a run released during the scope lookup leaves no registry ent
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
     let resolveIt;
-    const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), intervalMs: 60_000 }, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir, resolveUnitCgroup: () => new Promise((r) => { resolveIt = r; }) });
+    const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), intervalMs: 60_000 }, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir, resolveUnitCgroup: () => new Promise((r) => { resolveIt = r; }) });
     l.wrapHost('x', 'gone');
     const h = l.track('gone', 1);
     h.release();
@@ -358,7 +362,7 @@ test('parseContainerMemUsage', () => {
 });
 
 test('disabled limiter: a container handle still has a no-op verdict()', () => {
-  const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), mode: 'off' }, totalBytes: 10 * G, platform: 'linux' });
+  const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), mode: 'off' }, totalBytes: 10 * G, platform: 'linux' });
   const h = l.trackContainer('x', { engine: 'docker', name: 'nano-x' });
   assert.equal(h.verdict(), null);
   h.release();
@@ -368,7 +372,7 @@ test('disabled limiter: a container handle still has a no-op verdict()', () => {
 test('container stats and kill use the launch env daemon selection (own and foreign runs)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
     const seen = []; const killed = [];
     const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true,
       containerUsage: async (_e, n, o) => { seen.push([n, o?.daemonEnv?.DOCKER_HOST, o?.daemonEnv?.CONTAINER_HOST]); return n === 'nano-b' ? 6 * G : 5 * G; },
@@ -389,7 +393,7 @@ test('host run ceilings are enforced before (and independently of) container sta
   const origKill = process.kill;
   process.kill = (pid, sig) => (sig === 'SIGKILL' ? true : origKill.call(process, pid, sig));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
     const table = [{ pid: 4242, ppid: 1, pgid: 4242, rssBytes: 8 * G, start: 'S' }];
     const order = [];
     const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table,
@@ -406,7 +410,7 @@ test('host run ceilings are enforced before (and independently of) container sta
 });
 
 test('wrapHost: systemd-run uses the worker XDG_RUNTIME_DIR, the harness keeps its own', () => {
-  const conf = resolveMemoryLimitsConfig({}, {});
+  const conf = resolveMemoryLimitsConfig({ mode: 'auto' }, {});
   const c = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }), launcherEnv: { XDG_RUNTIME_DIR: '/run/user/1' } });
   const line = c.wrapHost('echo "$XDG_RUNTIME_DIR"', 'r');
   assert.match(line, /^env __NANO_HX="\$\{XDG_RUNTIME_DIR-\}" __NANO_HXS="\$\{XDG_RUNTIME_DIR\+1\}" XDG_RUNTIME_DIR='\/run\/user\/1' systemd-run /);
@@ -433,7 +437,7 @@ test('wrapHost: systemd-run uses the worker XDG_RUNTIME_DIR, the harness keeps i
 });
 
 test('container stats: one globally bounded collector; slow samples land in a later tick', async () => {
-  const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+  const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
   let active = 0; let maxActive = 0; let calls = 0;
   const pending = [];
   const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), sample: async () => [],
@@ -457,7 +461,7 @@ test('container stats: one globally bounded collector; slow samples land in a la
 test('remote container daemons are not accounted in the local pool', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', intervalMs: 60_000 };
     const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [] });
     const h = l.trackContainer('r', { engine: 'docker', name: 'nano-r', env: { DOCKER_HOST: 'tcp://example.com:2376' } });
     assert.deepEqual(readdirSync(dir), []);
@@ -468,7 +472,7 @@ test('remote container daemons are not accounted in the local pool', async () =>
 test('transient stats failure keeps a live worker\'s container registration', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', intervalMs: 60_000 };
     let t = 0;
     const mk = (alive) => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true, now: () => t, containerUsage: async () => null, workerAlive: () => alive });
     const owner = mk(true);
@@ -485,7 +489,7 @@ test('transient stats failure keeps a live worker\'s container registration', as
 test('a container respawned under the same name is fenced from an older sample', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
     const killed = []; let h;
     const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true,
       containerKill: (_e, n) => killed.push(n),
@@ -501,7 +505,7 @@ test('a container respawned under the same name is fenced from an older sample',
 test('pool arbitration is fleet-wide: two workers seeing the same overage kill ONE run', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
     // Near-equal runs that two samples could rank differently.
     const usage = { 'nano-a': 5.5 * G, 'nano-b': 5 * G };
     const killed = [];
@@ -560,7 +564,7 @@ test('a rejected pool-kill claim does not block the next hold window (sustained 
 });
 
 test('intentional terminations are never inferred as OOM (force-reap, timeout, idle, abort)', () => {
-  const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), mode: 'watchdog' }, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }) });
+  const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), mode: 'watchdog' }, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }) });
   for (const r of [
     { ok: true, exitCode: null, signal: 'SIGKILL', forcedReap: true },
     { ok: true, exitCode: 137 },
@@ -578,7 +582,7 @@ test('intentional terminations are never inferred as OOM (force-reap, timeout, i
 test('watchdog: completed runs leave no per-run entries (bounded memory over days)', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '1G', runCeiling: '100%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '1G', runCeiling: '100%', intervalMs: 60_000 };
     let table = [];
     const l = createMemoryLimiter({ conf, totalBytes: 64 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: (p) => table.find((x) => x.pid === p)?.start, isLocalEngine: () => true, containerUsage: async () => G, containerKill: () => {}, statsDeadlineMs: 50 });
     for (let i = 0; i < 50; i++) {
@@ -631,7 +635,7 @@ test('registry sweep never drops a LIVE worker registration, only completed/dead
     writeFileSync(join(dir, 'cg-dead.json'), JSON.stringify({ cgroup: join(dir, 'nope'), at: t, worker: 88 }));
     writeFileSync(join(dir, 'pid-dead.json'), JSON.stringify({ pid: 501, start: null, at: t, worker: 88 }));
     writeFileSync(join(dir, 'done.json'), JSON.stringify({ pid: 502, start: 'old', at: t, worker: 77 }));
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), intervalMs: 60_000 };
     const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], startToken: () => null, now: () => t, workerAlive: (p) => p === 77 });
     await l.tick();
     assert.deepEqual(readdirSync(dir).sort(), ['cg-live.json', 'pid-live.json']);
@@ -738,7 +742,7 @@ test('a cgroup-mode monitor still samples and limits PID-based runs of a mixed f
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
     const killed = [];
-    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '2G', runCeiling: '50%', intervalMs: 60_000 };
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '2G', runCeiling: '50%', intervalMs: 60_000 };
     const table = [{ pid: 424243, ppid: 1, pgid: 424243, rssBytes: 6 * G, start: 'W' }];
     writeFileSync(join(dir, 'foreign.json'), JSON.stringify({ pid: 424243, start: 'W', cgroup: null, at: Date.now(), worker: process.pid }));
     const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir, sample: async () => table, startToken: (p) => table.find((x) => x.pid === p)?.start, kill: (pid) => killed.push(pid) });

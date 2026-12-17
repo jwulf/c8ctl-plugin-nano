@@ -365,7 +365,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
 - **Per-run memory limits (issue #565, `lib/memory-limits.mjs`).** All agent runs share a pool
   (`total − reserve`, config `memoryLimits.reserve` / `NANO_MEMORY_RESERVE`, default `15%`); any run
   may grow into what is free, but none past `runCeiling` (`NANO_MEMORY_RUN_CEILING`, default `60%` of
-  the pool). Mode (`memoryLimits.mode` / `NANO_MEMORY_LIMITS`: `auto|cgroup|watchdog|off`): on Linux
+  the pool). Mode (`memoryLimits.mode` / `NANO_MEMORY_LIMITS`: `auto|cgroup|watchdog|off`, default `off` — enforcement is opt-in): on Linux
   `auto` probes a systemd user scope once; when it works each host run starts as
   `systemd-run --user --scope --slice=nano-agents.slice -p MemoryMax=<ceiling> -p MemorySwapMax=0`
   (the slice gets `MemoryMax=<pool> MemorySwapMax=0`, the scope `memory.oom.group=1`). Otherwise

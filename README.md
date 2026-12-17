@@ -1456,7 +1456,7 @@ Set these under `memoryLimits` in `config.json`, or with environment variables (
 
 | Setting | Env | Default | Meaning |
 | --- | --- | --- | --- |
-| `mode` | `NANO_MEMORY_LIMITS` | `auto` | `auto`, `cgroup`, `watchdog` or `off` |
+| `mode` | `NANO_MEMORY_LIMITS` | `off` | `auto`, `cgroup`, `watchdog` or `off` (enforcement is opt-in until validated on real hosts) |
 | `reserve` | `NANO_MEMORY_RESERVE` | `15%` | kept free for the engine, gateway and OS (size or % of RAM) |
 | `runCeiling` | `NANO_MEMORY_RUN_CEILING` | `60%` | largest single run (size or % of the pool) |
 | `admissionFree` | `NANO_MEMORY_ADMISSION_FREE` | off | don't take a job while less than this is free in the pool |

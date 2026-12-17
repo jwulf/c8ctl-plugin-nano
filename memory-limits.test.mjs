@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
+  containerCommandEnv,
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
   MEMORY_CONTROL_ENV_KEYS, orphanGroupMembers, containerOomVerdict, intentionalTermination, parsePsTable, parseEtime, sameStart, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
   claimPoolKillSlot,
@@ -384,6 +385,26 @@ test('container stats and kill use the launch env daemon selection (own and fore
     assert.deepEqual(seen.sort(), [['nano-a', 'tcp://example.com:1', undefined], ['nano-b', undefined, 'unix:///alt.sock']]);
     assert.deepEqual(killed, [['nano-b', 'unix:///alt.sock']]);
     assert.ok(!readFileSync(join(dir, 'a.json'), 'utf8').includes('SECRET'));
+    a.release(); b.release(); l1.stop(); l2.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('container stats and kill use the launch HOME/XDG_CONFIG_HOME (overridden HOME)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const seen = []; const killed = [];
+    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true,
+      containerUsage: async (_e, n, o) => { seen.push([n, containerCommandEnv(o?.daemonEnv, { HOME: '/worker', PATH: '/bin' }).HOME, o?.daemonEnv?.XDG_CONFIG_HOME]); return n === 'nano-b' ? 6 * G : 5 * G; },
+      containerKill: (_e, n, o) => killed.push([n, containerCommandEnv(o?.daemonEnv, { HOME: '/worker' }).HOME]) });
+    const l1 = mk(); const l2 = mk();
+    const a = l1.trackContainer('a', { engine: 'docker', name: 'nano-a', env: { HOME: '/job-home', XDG_CONFIG_HOME: '/job-home/.cfg' } });
+    const b = l2.trackContainer('b', { engine: 'podman', name: 'nano-b', env: { HOME: '/other-home' } });
+    await l1.tick();
+    assert.deepEqual(seen.sort(), [['nano-a', '/job-home', '/job-home/.cfg'], ['nano-b', '/other-home', undefined]]);
+    assert.deepEqual(killed, [['nano-b', '/other-home']]);
+    // Registrations without a stored HOME keep the worker's.
+    assert.equal(containerCommandEnv({ DOCKER_HOST: 'tcp://example.com:1' }, { HOME: '/worker' }).HOME, '/worker');
     a.release(); b.release(); l1.stop(); l2.stop();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -221,9 +221,12 @@ export class ProvisionError extends Error {}
 // an absent-token clone genuinely anonymous.
 // Issue #472: a brokered push carries its OWN reset + repo-scoped helper in GIT_CONFIG_* (marked by
 // NANO_CRED_SCOPE); a command-line `-c credential.helper=` is read after those and would clear it.
+// Issue #396: an inherited `credential.interactive=never` (e.g. via GIT_CONFIG_COUNT/KEY/VALUE in
+// the worker env) makes git refuse to run our token-backed GIT_ASKPASS. Override it to `always`
+// on the command line (read after env config); GIT_TERMINAL_PROMPT=0 still forbids terminal prompts.
 export function credArgs(env = null) {
   if (env && env.NANO_CRED_SCOPE) return [];
-  return ['-c', 'credential.helper='];
+  return ['-c', 'credential.helper=', '-c', 'credential.interactive=always'];
 }
 
 export function runPushSync(gen, runner = runGit) {

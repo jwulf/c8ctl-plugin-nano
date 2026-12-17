@@ -313,7 +313,7 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   runPushSync(pushWithAuthRecovery(input()), (args) => { seenSync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   await runPushAsync(pushWithAuthRecovery(input()), async (args) => { seenAsync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   assert.deepEqual(seenSync, seenAsync);
-  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
+  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', '-c', 'credential.interactive=always', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
   const viaBroker = [];
   await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
   // The SAME invocation as the agent's own push (git resolves everything); only the connection is

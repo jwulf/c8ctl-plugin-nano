@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
-import { CLIENT_CERT_CONFIG_RE, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
+import { CLIENT_CERT_CONFIG_RE, scrubCredentialEnv, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
 import { prepareIsolatedFetch, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
@@ -189,6 +189,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     delete pushEnv.NANO_ASKPASS_ONLY;
     delete pushEnv.GIT_TOKEN; // issue #518: the helper reads NANO_CRED_TOKEN_FILE instead
   }
+  scrubPushChildEnv(pushEnv, token);
   // SSH has no askpass nonce: git re-resolves the remote from agent-writable config at push time,
   // so gate the CONNECTION itself — the ssh command only connects for receive-pack of the validated
   // repo (sshPushGateAllows), whatever URL the config names by then.
@@ -871,4 +872,11 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // particular (Copilot review on #293). Absent when the token was never rotated.
   if (token && token !== originalToken) out.rotatedToken = token;
   return out;
+}
+
+// Issue #518 r1: the push child must carry no credential in its env — neither the inherited
+// GITHUB_TOKEN/GH_TOKEN family nor any alias (e.g. a custom authRef name) whose VALUE is the token.
+export const PUSH_CHILD_CREDENTIAL_NAMES = ['GIT_TOKEN', 'GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_PAT', 'GH_PAT', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN'];
+export function scrubPushChildEnv(env, token) {
+  return scrubCredentialEnv(env, { stripNames: PUSH_CHILD_CREDENTIAL_NAMES, secretValues: token ? [token] : [] });
 }

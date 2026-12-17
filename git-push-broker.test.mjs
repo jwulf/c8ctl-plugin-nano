@@ -962,3 +962,14 @@ test('issue #518: the credential helper reads the token from a 0600 file, never 
     assert.doesNotMatch(src, /pushEnv\.GIT_TOKEN\s*=/);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('issue #518 r1: the push child env drops inherited credential names and token-valued aliases', async () => {
+  const { scrubPushChildEnv } = await import('./work/finalize.mjs');
+  const tok = ['tk', 'secretvalue123'].join('-');
+  const env = { PATH: '/bin', GITHUB_TOKEN: 'other', GH_TOKEN: 'x', GH_ENTERPRISE_TOKEN: 'y', MY_AUTH_REF: tok, NOTE: `Bearer ${tok}`, KEEP: 'ok' };
+  scrubPushChildEnv(env, tok);
+  assert.deepEqual(env, { PATH: '/bin', KEEP: 'ok' });
+  const env2 = { GIT_TOKEN: 'a', KEEP: 'ok' };
+  scrubPushChildEnv(env2, '');
+  assert.deepEqual(env2, { KEEP: 'ok' });
+});

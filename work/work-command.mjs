@@ -30,7 +30,8 @@ import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identi
 import { SETTLEMENT_PENDING_GHOST_TTL_MS } from '../lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from '../lib/provider-timeout.mjs';
 import { agentCliProbeEnv, agenticInstanceName, buildAgentCommandLine, jobTypeMatrix, parseEnvPairs, parseJobTypeFlags, probeAgentCliVersion, resolveAgenticSetting } from './agent-command.mjs';
-import { killAllProcessGroupsSync, resolveLivenessOverrides } from './liveness.mjs';
+import { killAllProcessGroupsSync, killGraceFor, resolveKillGraceMs, resolveLivenessOverrides } from './liveness.mjs';
+import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
 import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
@@ -458,6 +459,18 @@ export async function workAgent(req, flags, ctx) {
   } catch (err) {
     logger.error(`Could not allocate the worker run/result namespace under ${agentRunsRoot()}: ${err.message}`);
     process.exit(1);
+  }
+  // #560: startup sweep — kill processes left by earlier runs (a dead worker's
+  // tagged job processes, or anything still working in a deleted run workspace).
+  // Best-effort, and AWAITED before any job can be activated: this worker has no
+  // active runs yet, so a listing that overlapped a just-started job would see
+  // this worker's own pid as the owner of an inactive run and kill it.
+  if (!isContainer && sweepSupported()) {
+    try {
+      const r = await sweepStaleJobProcesses({ runsRoot: agentRunsRoot() });
+      const line = describeSweep(r, 'Startup');
+      if (line) logger.warn(line);
+    } catch { /* best effort */ }
   }
 
   // Run-dir hygiene runs regardless of sandbox: any sandbox=none job that carries
@@ -1642,10 +1655,13 @@ export async function workAgent(req, flags, ctx) {
           }
           const decideHostDir = hostC8ctlDataDir();
           const decideHostBefore = fingerprintC8ctlState(decideHostDir);
+          // #560: decision runs share the run-tag + end-of-job sweep lifecycle.
+          const decideRunId = randomUUID();
           let settlement;
           try {
           settlement = await runDecideJob(profile, job, {
             envelope,
+            cwd: decideDir || undefined, // #560 review: sweep corroboration needs a workspace cwd
             secretMasker: jobMasker, args: effectiveArgs, // #509: shared job masker
             // #470 review: unmerged layers so setup/resolved overrides can't hide an aliased credential.
             credentialEnvLayers: [profile.env, workEnv, envelope?.setup?.env, resolved],
@@ -1658,6 +1674,7 @@ export async function workAgent(req, flags, ctx) {
               ...normalizeEnvMap(envelope?.setup?.env),
               ...resolved,
               ...decideC8ctlEnv,
+              ...jobRunEnv(decideRunId),
             },
             timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
             idleTimeoutMs: effectiveIdleTimeoutMs,
@@ -1667,12 +1684,21 @@ export async function workAgent(req, flags, ctx) {
             logPrefix: `[${jobType}] job ${job.jobKey}`,
           });
           } finally {
+            if (sweepSupported()) {
+              // Same shutdown bound as ordinary jobs: an abort (before or DURING the
+              // sweep) caps the remaining grace so it fits the force-stop window.
+              const sweep = await sweepJobProcesses({ runId: decideRunId, workspaceDirs: [decideDir].filter(Boolean), graceMs: killGraceFor(abortSignal), abortSignal });
+              const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
+              if (line) logger.warn(line);
+              if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
+            }
             const { changes, restored } = checkC8ctlTamper(decideHostDir, decideHostBefore);
             if (changes.length) logger.warn(c8ctlTamperMessage({ jobType, jobKey: job.jobKey, repo: envelope?.repository?.url ? redactToken(envelope.repository.url) : null, dir: decideHostDir, changes, restored }));
             removeRunTree(decideDir, { root: decideDir });
             liveRunDirs.delete(decideDir);
           }
-          if (settlement.kind === 'aborted') return;
+          // #560: an abort that landed during the sweep/cleanup still wins — never settle.
+          if (settlement.kind === 'aborted' || abortSignal?.aborted) return;
           if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
           return settleJob.fail(settlement.fail);
         }
@@ -2049,6 +2075,15 @@ export async function workAgent(req, flags, ctx) {
         // then an independent close() wait) and risking a SIGKILL during cleanup
         // (Copilot review on #296). 0 until a force-stop begins.
         let forceStopDeadline = 0;
+        // #560: every ABORTED job (checkpointed or not) bounds its end-of-job process
+        // sweep by one shutdown deadline, so a force-stop never spends the full
+        // configured kill grace past the supervisor's backstop.
+        let abortSweepDeadline = 0;
+        // The deadline starts when the abort FIRES (not after the harness wait), so
+        // the harness termination (capped by killGraceFor) and the sweep share it.
+        const markAbortDeadline = () => { if (!abortSweepDeadline) abortSweepDeadline = Date.now() + FORCE_STOP_RECOVERY_MS; };
+        if (abortSignal?.aborted) markAbortDeadline();
+        else abortSignal?.addEventListener?.('abort', markAbortDeadline, { once: true });
         // #295: the durable recovery ref (and SHA) a preserveRecovery() pushed on an
         // SLA cancellation / failed run, surfaced in the job outcome (io.nanobpm.agentResult)
         // — but ONLY on the failed/SLA-cancel path, which settles normally and so reaches
@@ -2405,15 +2440,16 @@ export async function workAgent(req, flags, ctx) {
             sandbox,
             image,
             runId,
-            // #431: a secretRef named C8CTL_DATA_DIR must not undo isolation.
-            secretEnv: { ...resolved, ...jobC8ctlEnv },
+            // #431: a secretRef named C8CTL_DATA_DIR must not undo isolation; #560:
+            // nor may one named NANO_JOB_RUN/NANO_JOB_OWNER untag the job from the sweep.
+            secretEnv: { ...resolved, ...jobC8ctlEnv, ...(isContainer ? {} : jobRunEnv(runId)) },
             passThroughSecretNames: names,
             cwd,
             extraEnv,
             fenceEnv,
             tmpEnv: { ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
-            lockedEnv: { ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
+            lockedEnv: { ...(isContainer ? {} : jobRunEnv(runId)), ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is
             // on (not only when this job's broker started), and values are matched too.
             ...(() => {
@@ -2471,6 +2507,7 @@ export async function workAgent(req, flags, ctx) {
           // that yield. The finally below still runs (container/run-dir/relay
           // cleanup); recordJobEnd fires in the outer finally.
           if (result && result.aborted) {
+            markAbortDeadline();
             logger.warn(`[${jobType}] job ${job.jobKey} aborted (worker force-stop or SLA/lease-loss cancellation) — harness killed; releasing the job (the broker re-activates it for retry when the run is still live).`);
             // #264: last-chance WIP checkpoint so the retry can pick up the
             // uncommitted work (bounded; the lease guards a newer owner).
@@ -2938,6 +2975,20 @@ export async function workAgent(req, flags, ctx) {
           runCompleted = !gitFinalizeFailed;
         } finally {
           if (fenceToken) fences.unregister(fenceToken);
+          try { abortSignal?.removeEventListener?.('abort', markAbortDeadline); } catch { /* best effort */ }
+          // #560: kill every process left from this job (tagged with its run id, or
+          // working inside its workspace) BEFORE the workspace goes, and report it.
+          if (!isContainer && sweepSupported()) {
+            const sweepDeadline = forceStopping && forceStopDeadline ? forceStopDeadline : abortSweepDeadline;
+            const grace = sweepDeadline ? Math.max(0, Math.min(resolveKillGraceMs(), sweepDeadline - Date.now() - 1_000)) : resolveKillGraceMs();
+            // An abort that lands DURING the sweep shortens it to the shutdown deadline.
+            const abortDeadline = () => (forceStopDeadline || abortSweepDeadline || (Date.now() + FORCE_STOP_RECOVERY_MS)) - 1_000;
+            const sweep = await sweepJobProcesses({ runId, workspaceDirs: [runDir || cwd].filter(Boolean), graceMs: grace, abortSignal, abortDeadline });
+            const line = describeSweep(sweep, `[${jobType}] job ${job.jobKey}:`);
+            if (line) logger.warn(line);
+            if (sweep.error) logger.warn(`[${jobType}] job ${job.jobKey}: process sweep failed — ${sweep.error}`);
+            if (result && sweep.killed.length) result.processSweep = { killed: sweep.killed, forced: sweep.forced };
+          }
           // #431: drain checkpoint git FIRST — its runners use the private
           // C8CTL_DATA_DIR, which releaseJobBuildEnv removes (and then tamper-checks).
           if (checkpointing) {
@@ -3067,6 +3118,12 @@ export async function workAgent(req, flags, ctx) {
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
         if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR", killOrphans: true, logger: jobLogger }); }
         await afterJsDepsInstaller(releaseJobBuildEnv);
+        // #560: an abort that landed during the sweep/cleanup (after the harness
+        // result) must not complete the AgentInstance or settle the job.
+        if (abortSignal?.aborted) {
+          logger.warn(`[${jobType}] job ${job.jobKey}: aborted during cleanup — not settling`);
+          return;
+        }
         const resultVars = sanitizeResultVars(rawResult);
 
         const resultEnvelope = buildResultEnvelope(result, { sandbox, image, git: gitResult, result: rawResult, promptResourceKey });

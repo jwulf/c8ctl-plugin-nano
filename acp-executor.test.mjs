@@ -156,7 +156,17 @@ function finish(stopReason, extra) {
   // exit (ignore stdin EOF). The executor must force-reap us after the post-turn
   // grace and report that honestly (ok:true, but signal SIGKILL + forcedReap),
   // not a fabricated clean exit (code 0 / signal null).
-  if (process.env.FAKE_HANG_AFTER_TURN) { setInterval(() => {}, 3_600_000); return; }
+  if (process.env.FAKE_HANG_AFTER_TURN) {
+    if (process.env.FAKE_IGNORE_SIGTERM) process.on('SIGTERM', () => {});
+    // FAKE_DETACHED_PIPE: leave a detached descendant (own process group, so the
+    // group kill misses it) holding our stdout/stderr open for a few seconds.
+    if (process.env.FAKE_DETACHED_PIPE) {
+      import('node:child_process').then(({ spawn }) => {
+        spawn(process.execPath, ['-e', 'setTimeout(() => {}, 3000)'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] }).unref();
+      });
+    }
+    setInterval(() => {}, 3_600_000); return;
+  }
   setTimeout(() => process.exit(0), 10);
 }
 function nextPermOrFinish() {
@@ -517,11 +527,72 @@ test('spawnCaptureAcp force-reaps a completed-but-hanging agent and reports the 
     // rather than as a fabricated clean exit (code 0 / signal null).
     assert.equal(result.forcedReap, true, 'a force-reaped agent must set forcedReap');
     assert.equal(result.exitCode, null, 'a force-reaped agent has no natural exit code');
-    // The reap SIGTERMs first; the signal recorded is the one the child actually died of.
-    assert.ok(['SIGTERM', 'SIGKILL'].includes(result.signal), `force-reaped agent signal: ${result.signal}`);
+    // The reap starts with SIGTERM; a harness that exits on it reports SIGTERM (#560).
+    assert.equal(result.signal, 'SIGTERM', 'the observed shutdown signal is reported, not an assumed SIGKILL');
   } finally {
     if (prevGrace === undefined) delete process.env.NANO_ACP_POST_TURN_GRACE_MS;
     else process.env.NANO_ACP_POST_TURN_GRACE_MS = prevGrace;
+    rmSync(resDir, { recursive: true, force: true });
+  }
+});
+
+test('spawnCaptureAcp reports the actual SIGTERM when a detached descendant keeps the pipes open (#560)', async () => {
+  const resDir = mkdtempSync(join(tmpdir(), 'acp-res-'));
+  const resultFile = join(resDir, 'result.json');
+  const prevGrace = process.env.NANO_ACP_POST_TURN_GRACE_MS;
+  process.env.NANO_ACP_POST_TURN_GRACE_MS = '150';
+  try {
+    const result = await spawnCaptureAcp({
+      command: 'node',
+      args: [FAKE_AGENT],
+      cwd: workRoot,
+      env: { ...baseEnv(), AGENT_RESULT_FILE: resultFile, FAKE_HANG_AFTER_TURN: '1', FAKE_DETACHED_PIPE: '1' },
+      stdinData: JSON.stringify({ prompt: 'do the thing' }),
+      timeoutMs: 20_000,
+      permission: 'yolo',
+    });
+    assert.equal(result.ok, true, result.error || result.stderr);
+    assert.equal(result.forcedReap, true);
+    assert.equal(result.exitCode, null);
+    assert.equal(result.signal, 'SIGTERM', 'inherited pipes must not turn an observed SIGTERM into SIGKILL');
+  } finally {
+    if (prevGrace === undefined) delete process.env.NANO_ACP_POST_TURN_GRACE_MS;
+    else process.env.NANO_ACP_POST_TURN_GRACE_MS = prevGrace;
+    rmSync(resDir, { recursive: true, force: true });
+  }
+});
+
+test('spawnCaptureAcp force-reaps a completed-but-hanging agent and reports the reap honestly (SIGTERM ignored → SIGKILL)', async () => {
+  const resDir = mkdtempSync(join(tmpdir(), 'acp-res-'));
+  const resultFile = join(resDir, 'result.json');
+  const prevGrace = process.env.NANO_ACP_POST_TURN_GRACE_MS;
+  // Shrink the post-turn grace so the reap happens promptly (not after 10s).
+  process.env.NANO_ACP_POST_TURN_GRACE_MS = '150';
+  const prevKill = process.env.NANO_KILL_GRACE_MS;
+  process.env.NANO_KILL_GRACE_MS = '300';
+  try {
+    const result = await spawnCaptureAcp({
+      command: 'node',
+      args: [FAKE_AGENT],
+      cwd: workRoot,
+      // Turn resolves + result file written, but the agent never exits.
+      env: { ...baseEnv(), AGENT_RESULT_FILE: resultFile, FAKE_HANG_AFTER_TURN: '1', FAKE_IGNORE_SIGTERM: '1' },
+      stdinData: JSON.stringify({ prompt: 'do the thing' }),
+      timeoutMs: 20_000,
+      permission: 'yolo',
+    });
+    // The turn completed and the result file is written → still a success...
+    assert.equal(result.ok, true, result.error || result.stderr);
+    assert.deepEqual(readAgentResultFile(resultFile), { status: 'converged', summary: 'acp ok' });
+    // ...but the child did NOT exit on its own, so the reap is reported honestly
+    // rather than as a fabricated clean exit (code 0 / signal null).
+    assert.equal(result.forcedReap, true, 'a force-reaped agent must set forcedReap');
+    assert.equal(result.exitCode, null, 'a force-reaped agent has no natural exit code');
+    assert.equal(result.signal, 'SIGKILL', 'a SIGTERM-ignoring agent is escalated to SIGKILL');
+  } finally {
+    if (prevGrace === undefined) delete process.env.NANO_ACP_POST_TURN_GRACE_MS;
+    else process.env.NANO_ACP_POST_TURN_GRACE_MS = prevGrace;
+    if (prevKill === undefined) delete process.env.NANO_KILL_GRACE_MS; else process.env.NANO_KILL_GRACE_MS = prevKill;
     rmSync(resDir, { recursive: true, force: true });
   }
 });
@@ -1548,4 +1619,27 @@ test('#509 r17: spawnCaptureAcp masks the outcome summary before the 8,000-char 
   const r = await spawnCaptureAcp({ command: 'node', args: [FAKE_AGENT], cwd: workRoot, env: { ...baseEnv(), FAKE_OUTCOME: JSON.stringify({ status: 'blocked', summary }) }, stdinData: 'go', timeoutMs: 20_000, secretMasker: createSecretMasker({ values: [secret] }) });
   assert.equal(r.ok, true, r.error || r.stderr);
   assert.ok(!r.acpOutcome.summary.includes(secret.slice(0, 5)), r.acpOutcome.summary.slice(-40));
+});
+
+test('spawnCaptureAcp: the hard cap firing during a post-turn reap does not turn a completed turn into a timeout (#560 review)', async () => {
+  const resDir = mkdtempSync(join(tmpdir(), 'acp-res-'));
+  const resultFile = join(resDir, 'result.json');
+  const prev = { g: process.env.NANO_ACP_POST_TURN_GRACE_MS, k: process.env.NANO_KILL_GRACE_MS };
+  process.env.NANO_ACP_POST_TURN_GRACE_MS = '100';
+  process.env.NANO_KILL_GRACE_MS = '1500';
+  try {
+    const result = await spawnCaptureAcp({
+      command: 'node', args: [FAKE_AGENT], cwd: workRoot,
+      env: { ...baseEnv(), AGENT_RESULT_FILE: resultFile, FAKE_HANG_AFTER_TURN: '1', FAKE_IGNORE_SIGTERM: '1' },
+      stdinData: JSON.stringify({ prompt: 'do the thing' }),
+      timeoutMs: 600, idleTimeoutMs: 300,
+      permission: 'yolo',
+    });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(result.forcedReap, true);
+    assert.notEqual(result.timedOut, true);
+  } finally {
+    for (const [k, v] of [['NANO_ACP_POST_TURN_GRACE_MS', prev.g], ['NANO_KILL_GRACE_MS', prev.k]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+    rmSync(resDir, { recursive: true, force: true });
+  }
 });

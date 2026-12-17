@@ -7,7 +7,7 @@ import { brokerTokenStripNames, collectCredentialValues, credentialSentinel, ghB
 import { CONTAINER_SANDBOXES, normalizeArgList, normalizeEnvMap } from '../lib/hires.mjs';
 import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
 import { buildAgentCommandLine } from './agent-command.mjs';
-import { killTree } from './liveness.mjs';
+import { killTreeFor } from './liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, EDITOR_NOOP_ENV } from './agent-result.mjs';
 import { CONTAINER_LABEL } from './sandbox-hygiene.mjs';
 import { ghCredentialEnvName } from './git-identity.mjs';
@@ -78,12 +78,15 @@ export async function runDecideJob(profile, job, opts = {}) {
     command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
     shell: true,
     detached: process.platform !== 'win32',
+    // #560 review: run inside the private decision dir so the per-job sweep's
+    // workspace-cwd corroboration (macOS) covers the harness and its children.
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
     env: decideEnv,
     stdinData: req.input,
     timeoutMs,
     idleTimeoutMs,
     recoveryWindowMs,
-    onTimeout: (child) => killTree(child),
+    onTimeout: (child) => killTreeFor(child, abortSignal),
     abortSignal,
   });
   if (run.aborted) {
@@ -276,7 +279,7 @@ export function runAgentJob(profile, job, opts = {}) {
       timeoutMs,
       idleTimeoutMs,
       recoveryWindowMs,
-      onTimeout: (child) => killTree(child),
+      onTimeout: (child) => killTreeFor(child, abortSignal),
       stream,
       streamPrefix,
       onStreamOut,
@@ -379,7 +382,7 @@ export function runAgentJob(profile, job, opts = {}) {
     onSpawn,
     onTimeout: (child) => {
       try { spawnSync(engine, ['rm', '-f', containerName], { timeout: 15_000 }); } catch { /* best effort */ }
-      try { killTree(child); } catch { /* best effort */ }
+      try { return killTreeFor(child, abortSignal); } catch { return null; }
     },
     abortSignal,
   });

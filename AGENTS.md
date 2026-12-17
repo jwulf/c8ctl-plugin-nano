@@ -359,6 +359,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
   `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
   no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
+- **Graceful cancel + job process sweep (issue #560, `work/job-sweep.mjs`).** `killTree` sends
+  SIGTERM to the harness group, then SIGKILL after `NANO_KILL_GRACE_MS` (default 10000). Host
+  harnesses get `NANO_JOB_RUN`/`NANO_JOB_OWNER` (`jobRunEnv`, via `lockedEnv`); the job finally runs
+  `sweepJobProcesses` (exact tag, or cwd inside the run workspace; never the worker or its untagged
+  descendants) BEFORE the workspace goes, logs it and sets `result.processSweep` →
+  `io.nanobpm.agentResult.leakedProcesses`. Worker startup runs `sweepStaleJobProcesses` (dead owner,
+  or a deleted `run-*` cwd). Linux `/proc`, macOS `ps eww` + `lsof`, no-op on Windows. Tests:
+  `job-sweep.test.mjs` (CI runs it on macOS too).
 - **Engine reachability (issue #543, `work/engine-health.mjs`).** Every raw `activate` outcome
   feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
   `engine.unreachableFailures`, default 5) or failures with no successful poll for
@@ -1211,7 +1219,7 @@ and noted in the prompt. Failures never block: prompt note + `NANO_ALIRE_UNAVAIL
 ## Orphaned harness commands (issue #407, `lib/orphan-reaper.mjs`)
 
 `killTree` sends `SIGTERM` to the harness process group, then `SIGKILL` after
-`NANO_KILL_GRACE_MS` (default 3000; 0 = immediate), so nano-coder can stop the
+`NANO_KILL_GRACE_MS` (default 10000; 0 = immediate), so nano-coder can stop the
 `setsid` command sessions it started. As a backstop, removing a job run dir or job
 TMPDIR (`removeRunTree(..., { killOrphans: true })`) first SIGKILLs every process
 whose cwd is inside it (`/proc/*/cwd` on Linux, `lsof -d cwd` elsewhere) and logs

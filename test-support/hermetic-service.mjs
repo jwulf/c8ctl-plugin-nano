@@ -64,31 +64,61 @@ export function listRealServiceFiles() {
  * includes the process environment and thus credentials). Best-effort: returns [] where `ps` cannot show environments.
  */
 export function listOrphanTempDaemons({ runId = null } = {}) {
-  if (platform() === 'win32') return [];
-  const r = spawnSync('ps', ['-axeww', '-o', 'pid=,command='], { encoding: 'utf8' });
-  if (r.status !== 0 || !r.stdout) return [];
   const tmp = tmpdir();
   const hits = [];
-  for (const line of r.stdout.split('\n')) {
-    if (!line.includes('supervisor __daemon')) continue;
-    const m = line.match(/C8CTL_NANO_HOME=(\S+)/);
-    if (!m) continue;
-    const home = m[1];
+  for (const d of scanDaemons()) {
     if (runId) {
       // Positive ownership only: an untagged daemon (e.g. one a launchd/systemd
       // service started, which does not forward the run id) may belong to a
       // sibling test file, so it is never attributed to this run.
-      const r2 = line.match(new RegExp(`${HERMETIC_RUN_ENV}=(\\S+)`));
-      if (!r2 || r2[1] !== runId) continue;
+      if (d.runId !== runId) continue;
     }
+    const home = d.home;
     if ((home.startsWith(tmp) || home.startsWith('/tmp') || home.startsWith('/private/var/folders')) && !existsSync(home)) {
-      // Never keep the raw `ps -e` line: it carries the daemon's whole
-      // environment (GITHUB_TOKEN, …) and would leak it into test/CI logs.
-      const pid = line.trim().split(/\s+/)[0];
-      hits.push({ pid, home });
+      hits.push({ pid: d.pid, home });
     }
   }
   return hits;
+}
+
+/** Live (non-zombie) `supervisor __daemon` pids whose C8CTL_NANO_HOME is `home`. */
+export function daemonPidsForHome(home) {
+  return scanDaemons().filter((d) => d.home === home).map((d) => d.pid);
+}
+
+const PS_MAX_BUFFER = 64 * 1024 * 1024;
+const runPs = (args) => spawnSync('ps', args, { encoding: 'utf8', maxBuffer: PS_MAX_BUFFER });
+
+/**
+ * Two-phase scan: list pid/state/command WITHOUT environments (small output,
+ * so unrelated processes with huge environments cannot overflow the buffer),
+ * keep only live (non-zombie) `supervisor __daemon` pids, then read the
+ * environment of just those pids. Never returns the raw ps line (it carries
+ * the daemon's environment, i.e. credentials).
+ */
+export function scanDaemons({ ps = runPs } = {}) {
+  if (platform() === 'win32') return [];
+  const r = ps(['-axww', '-o', 'pid=,stat=,command=']);
+  if (r.status !== 0 || !r.stdout) return [];
+  const pids = [];
+  for (const line of r.stdout.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
+    if (!m || m[2].startsWith('Z') || !m[3].includes('supervisor __daemon')) continue;
+    pids.push(m[1]);
+  }
+  if (!pids.length) return [];
+  const e = ps(['-eww', '-o', 'pid=,stat=,command=', '-p', pids.join(',')]);
+  if (!e.stdout) return [];
+  const out = [];
+  for (const line of e.stdout.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\S+)\s+(.*)$/);
+    if (!m || m[2].startsWith('Z') || !m[3].includes('supervisor __daemon')) continue;
+    const home = m[3].match(/C8CTL_NANO_HOME=(\S+)/);
+    if (!home) continue;
+    const run = m[3].match(new RegExp(`${HERMETIC_RUN_ENV}=(\\S+)`));
+    out.push({ pid: m[1], home: home[1], runId: run ? run[1] : null });
+  }
+  return out;
 }
 
 /**
@@ -114,9 +144,20 @@ export async function awaitLeakedDaemons(baselinePids, { graceMs = 20_000, pollM
   }
 }
 
-/** Whether a pid is still alive (EPERM counts as alive). */
-export function pidAlive(pid) {
-  try { process.kill(Number(pid), 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+/**
+ * Whether a pid is still alive (EPERM counts as alive). An exited but unreaped
+ * (zombie, state `Z`) process still answers `kill(pid, 0)`, so it is dead here.
+ */
+export function pidAlive(pid, { stateOf = processState } = {}) {
+  try { process.kill(Number(pid), 0); } catch (e) { if (e?.code !== 'EPERM') return false; }
+  return !String(stateOf(pid) ?? '').startsWith('Z');
+}
+
+/** The ps state (`S`, `R`, `Z`, …) of a pid, or null when unknown. */
+export function processState(pid) {
+  if (platform() === 'win32') return null;
+  const r = spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+  return r.status === 0 ? r.stdout.trim() || null : null;
 }
 
 const baselineFiles = new Set(listRealServiceFiles());

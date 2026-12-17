@@ -1,6 +1,6 @@
 // Issues #417 / #465: the hermetic-service leak guard flagged a supervisor
 // daemon that a teardown had just stopped but that was still exiting.
-import { HERMETIC_RUN_ID, HERMETIC_RUN_ENV, awaitLeakedDaemons, listOrphanTempDaemons } from './test-support/hermetic-service.mjs';
+import { HERMETIC_RUN_ID, HERMETIC_RUN_ENV, awaitLeakedDaemons, listOrphanTempDaemons, pidAlive, scanDaemons } from './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -20,8 +20,14 @@ async function fakeDaemon(t, { lifeMs, runId = HERMETIC_RUN_ID }) {
     env: (() => { const e = { ...process.env, C8CTL_NANO_HOME: home, [HERMETIC_RUN_ENV]: runId }; if (runId == null) delete e[HERMETIC_RUN_ENV]; return e; })(),
     stdio: 'ignore',
   });
-  const exited = new Promise((r) => child.once('exit', r));
-  t.after(async () => { child.kill('SIGKILL'); await exited; });
+  // `close` fires on both a normal exit and a failed spawn (which emits
+  // `error` + `close` but never `exit`), so teardown can never hang.
+  let spawnError = null;
+  child.once('error', (e) => { spawnError = e; });
+  const exited = new Promise((r) => child.once('close', r));
+  t.after(async () => { try { child.kill('SIGKILL'); } catch { /* ignore */ } await exited; });
+  await sleep(0);
+  if (spawnError) throw spawnError;
   for (let i = 0; i < 50 && !listOrphanTempDaemons().some((d) => d.pid === String(child.pid)); i++) await sleep(50);
   assert.ok(listOrphanTempDaemons().some((d) => d.pid === String(child.pid)), 'fake daemon visible to ps');
   return { pid: String(child.pid), exited };
@@ -66,4 +72,36 @@ test('an untagged daemon is not attributed to this file', { skip }, async (t) =>
   const d = await fakeDaemon(t, { lifeMs: 60_000, runId: null });
   const leaked = await awaitLeakedDaemons(new Set(), { graceMs: 0 });
   assert.ok(!leaked.some((x) => x.pid === d.pid));
+});
+
+test('a zombie (exited, unreaped) pid is not alive', () => {
+  assert.equal(pidAlive(process.pid, { stateOf: () => 'Z+' }), false);
+  assert.equal(pidAlive(process.pid, { stateOf: () => 'S' }), true);
+  assert.equal(pidAlive(process.pid, { stateOf: () => null }), true);
+});
+
+test('unrelated processes with huge environments do not hide a daemon', { skip }, async (t) => {
+  const big = 'x'.repeat(100_000);
+  const kids = [];
+  for (let i = 0; i < 12; i++) {
+    const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { env: { ...process.env, NANO_BIG: big }, stdio: 'ignore' });
+    const closed = new Promise((r) => c.once('close', r));
+    kids.push({ c, closed });
+  }
+  t.after(async () => { for (const k of kids) { try { k.c.kill('SIGKILL'); } catch { /* ignore */ } await k.closed; } });
+  const d = await fakeDaemon(t, { lifeMs: 60_000 });
+  assert.ok(listOrphanTempDaemons().some((x) => x.pid === d.pid));
+});
+
+test('the scan reads environments only for live daemon pids', () => {
+  const calls = [];
+  const ps = (args) => {
+    calls.push(args);
+    if (args[0] === '-axww') return { status: 0, stdout: '  1 S other\n  7 Z node x supervisor __daemon\n  9 S node x supervisor __daemon\n' };
+    return { status: 0, stdout: `  9 S node x supervisor __daemon C8CTL_NANO_HOME=/tmp/h C8CTL_NANO_TEST_RUN_ID=r1\n` };
+  };
+  const got = scanDaemons({ ps });
+  if (platform() === 'win32') return;
+  assert.deepEqual(got, [{ pid: '9', home: '/tmp/h', runId: 'r1' }]);
+  assert.deepEqual(calls[1].slice(-2), ['-p', '9'], 'env read is limited to the daemon pid; the zombie is skipped');
 });

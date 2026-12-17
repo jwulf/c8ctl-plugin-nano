@@ -1,7 +1,7 @@
 // Issue #351: the supervised fleet survives a reboot / crash restart. A
 // SIGTERM (host shutdown) keeps the desired-fleet record (fleet.json) and the
 // next plain daemon start restores it; an explicit `stop` erases it.
-import './test-support/hermetic-service.mjs';
+import { daemonPidsForHome, pidAlive } from './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync, existsSync, readFileSync } from 'node:fs';
@@ -53,8 +53,12 @@ function setup(t) {
     if (st) { try { process.kill(-st.pid, 'SIGKILL'); } catch { try { process.kill(st.pid, 'SIGKILL'); } catch { /* ignore */ } } }
     // #465: `stop` returns before the daemon exits; wait for every daemon this
     // test started to be gone before deleting its home.
-    for (const pid of [before?.pid, st?.pid].filter(Boolean)) {
-      const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+    // A daemon that has not written supervisor.json yet is invisible to
+    // runningSupervisor(); find it by its C8CTL_NANO_HOME as well.
+    const pids = new Set([before?.pid, st?.pid].filter(Boolean).map(Number));
+    for (const p of daemonPidsForHome(HOME)) pids.add(Number(p));
+    for (const pid of pids) {
+      const alive = () => pidAlive(pid);
       for (let i = 0; i < 200 && alive(); i++) await sleep(50);
       if (alive()) { try { process.kill(pid, 'SIGKILL'); } catch { /* ignore */ } }
       // A signal is not an exit: wait again, and keep HOME for diagnosis if it survives.

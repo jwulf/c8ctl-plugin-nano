@@ -8,7 +8,7 @@
 // inferred from the cwd's git remote (still scope-checked by the broker) — #443.
 import { connect } from 'node:net';
 import { readFileSync } from 'node:fs';
-import { shimPrepare, cwdGitRepo, applyShimFilter, lineReader, viewCommentsNote } from './gh-broker.mjs';
+import { shimPrepare, cwdGitRepo, settleShimFilter, isGhWriteCommand, lineReader, viewCommentsNote } from './gh-broker.mjs';
 
 const sock = process.env.NANO_GH_BROKER_SOCK;
 const fail = (msg) => { process.stderr.write(`gh (nano broker): ${msg}\n`); process.exit(1); };
@@ -43,13 +43,12 @@ s.on('data', (d) => {
   }
 });
 s.on('close', () => {
-  let body = Buffer.concat(held);
-  if (rw.filter && exitCode === 0) {
-    try { body = applyShimFilter(body, rw.filter); } catch (e) { process.stderr.write(`gh (nano broker): ${e.message}\n`); exitCode = 1; body = Buffer.alloc(0); }
-  }
-  const note = viewCommentsNote(process.argv.slice(2), { exitCode, stdoutBytes: streamedBytes + body.length });
+  const r = settleShimFilter(Buffer.concat(held), rw.filter, exitCode, { write: isGhWriteCommand(out) });
+  if (r.stderr) process.stderr.write(r.stderr);
+  exitCode = r.exitCode;
+  const note = viewCommentsNote(process.argv.slice(2), { exitCode, stdoutBytes: streamedBytes + r.body.length });
   if (note) process.stderr.write(note);
   // #435: flush BOTH streams (a pipe write is async) before exiting, so a large stderr
   // written right before the exit frame is never truncated.
-  process.stdout.write(body, () => process.stderr.write('', () => process.exit(exitCode)));
+  process.stdout.write(r.body, () => process.stderr.write('', () => process.exit(exitCode)));
 });

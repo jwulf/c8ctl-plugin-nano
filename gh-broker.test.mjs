@@ -966,3 +966,25 @@ test('shim: streamed (unfiltered) view --comments output counts as non-empty (no
     assert.doesNotMatch(r.err, /no comments/i);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('#454 a failing local filter on a successful write keeps the exit status and raw output', async () => {
+  const { settleShimFilter, isGhWriteCommand } = await import('./gh-broker.mjs');
+  assert.equal(isGhWriteCommand(['pr', 'comment', '1', '-b', 'x']), true);
+  assert.equal(isGhWriteCommand(['api', '-X', 'POST', 'repos/o/r/issues/1/comments']), true);
+  assert.equal(isGhWriteCommand(['api', 'repos/o/r/issues/1/comments', '-f', 'body=x']), true);
+  assert.equal(isGhWriteCommand(['api', 'repos/o/r/pulls']), false);
+  assert.equal(isGhWriteCommand(['pr', 'view', '1']), false);
+  const raw = Buffer.from('{"id":7}');
+  const filter = { kind: 'template', expr: '{{nope .}}' };
+  const w = settleShimFilter(raw, filter, 0, { write: true });
+  assert.equal(w.exitCode, 0);
+  assert.equal(String(w.body), '{"id":7}');
+  assert.match(w.stderr, /command succeeded; local filter failed/);
+  const r = settleShimFilter(raw, filter, 0, { write: false });
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.body.length, 0);
+  assert.doesNotMatch(r.stderr, /command succeeded/);
+  assert.equal(String(settleShimFilter(raw, { kind: 'template', expr: '{{.id}}' }, 0, { write: true }).body), '7');
+  const f = settleShimFilter(raw, filter, 2, { write: true });
+  assert.equal(f.exitCode, 2);
+});

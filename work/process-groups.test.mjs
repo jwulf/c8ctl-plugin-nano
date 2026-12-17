@@ -41,3 +41,38 @@ test('process exit (e.g. a stuck force abort) kills the harness tree', { skip },
   assert.ok(grandchild > 0, r.stderr);
   assert.ok(await waitDead(grandchild), 'descendant survived the worker exit');
 });
+
+// PTY sessions: node-pty setsid()s the child, so pid == pgid. A fake factory that
+// spawns a detached shell reproduces that; the grandchild must die on timeout and
+// when the leader exits on its own.
+function fakePty(script) {
+  return {
+    spawn: () => {
+      const child = spawn('sh', ['-c', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+      return {
+        pid: child.pid,
+        onData: (fn) => child.stdout.on('data', fn),
+        onExit: (fn) => child.once('exit', (code, signal) => fn({ exitCode: code, signal })),
+        write: () => {},
+        kill: () => { try { child.kill('SIGHUP'); } catch { /* gone */ } },
+      };
+    },
+  };
+}
+
+test('spawnCapturePty kills the PTY process group (grandchild) on timeout', { skip }, async () => {
+  const { spawnCapturePty } = await import('./capture/pipe.mjs');
+  const res = await spawnCapturePty({ command: 'sh', ptyFactory: fakePty('trap "" HUP; sleep 30 & echo $!; wait'), timeoutMs: 800 });
+  assert.equal(res.timedOut, true);
+  const grandchild = Number(String(res.stdout).trim());
+  assert.ok(grandchild > 1);
+  assert.ok(await waitDead(grandchild), 'PTY grandchild must not survive a timeout');
+});
+
+test('spawnCapturePty reaps a PTY grandchild left behind when the leader exits', { skip }, async () => {
+  const { spawnCapturePty } = await import('./capture/pipe.mjs');
+  const res = await spawnCapturePty({ command: 'sh', ptyFactory: fakePty('sleep 30 & echo $!'), timeoutMs: 10_000 });
+  const grandchild = Number(String(res.stdout).trim());
+  assert.ok(grandchild > 1);
+  assert.ok(await waitDead(grandchild), 'PTY grandchild must not outlive its session leader');
+});

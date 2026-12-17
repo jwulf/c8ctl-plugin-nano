@@ -220,8 +220,17 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       if (final && teePartial) { teeSink(`${streamPrefix}${teePartial}`); teePartial = ''; }
     };
 
+    // node-pty forkpty()s the child into a session of its own (setsid), so its pid
+    // is also its process-group id. Killing only the leader would leave any
+    // grandchild alive, so signal the whole group (issue #393).
+    const killGroup = () => {
+      const pid = term?.pid;
+      if (process.platform === 'win32' || typeof pid !== 'number' || pid <= 1) return;
+      try { process.kill(-pid, 'SIGKILL'); } catch { /* group already gone */ }
+    };
     const killTerm = () => {
       try { term?.kill(); } catch { /* already gone */ }
+      killGroup();
     };
 
     const finish = (result) => {
@@ -242,6 +251,10 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
       return;
     }
     if (onSpawn) { try { onSpawn(term?.pid); } catch { /* best effort */ } }
+    // Register the PTY session's group so worker exit kills it too.
+    const exitListeners = [];
+    const groupHandle = { pid: term?.pid, exitCode: null, signalCode: null, kill: () => killTerm(), once: (ev, fn) => { if (ev === 'exit') exitListeners.push(fn); } };
+    trackProcessGroup(groupHandle);
 
     // #202: abort (stop --force) kills the PTY and settles as aborted so the job
     // is failed/yielded for immediate retry rather than left to lock-lapse.
@@ -292,6 +305,10 @@ export function spawnCapturePty({ command, args = [], cwd, env, stdinData, timeo
     });
 
     term.onExit(({ exitCode, signal }) => {
+      // The leader is gone; reap any descendant left in its process group.
+      killGroup();
+      groupHandle.exitCode = typeof exitCode === 'number' ? exitCode : 0;
+      for (const fn of exitListeners.splice(0)) { try { fn(); } catch { /* best effort */ } }
       finish({ ok: exitCode === 0, exitCode: typeof exitCode === 'number' ? exitCode : null, signal: signal || null, stdout: joinCapped(chunks), stderr: '', truncated, stderrTruncated: false });
     });
 

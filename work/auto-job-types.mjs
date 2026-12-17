@@ -2,7 +2,7 @@
 
 import { DEFAULT_XML_FETCH_CONCURRENCY, mapSettledBounded } from '../xml-cache.mjs';
 import { AUTO_ENGINE_READ_TIMEOUT_MS, DEFAULT_NANO_URL } from '../lib/paths.mjs';
-import { combineSignals, createEngineAuthResolver, profileTokenAllowedFor, readerSignalScope, withTransientFetchRetry, withXmlCacheRoot } from './engine-fetch.mjs';
+import { combineSignals, createEngineAuthResolver, profileTokenAllowedFor, readerSignalScope, resolveSameOriginAgenticSecret, withTransientFetchRetry, withXmlCacheRoot } from './engine-fetch.mjs';
 import { AGENT_TASK_AUTO_SUBSCRIBE_PROP, AGENT_TASK_PROTOCOL_PROP, externalAgentElementIds, serviceTaskElementIds, serviceTaskIsDecision, serviceTaskOptsOutOfAutoSubscribe } from './auto-enrol.mjs';
 
 // ---- Linked resources → live agent prompt (issue #63) ----------------------
@@ -138,7 +138,7 @@ export function agentJobTypesFromXmls(xmls, { scope = '', protocol, demand }) {
  * the implicit same-origin agentic channel secret (last: it is a channel
  * identity, so it must never shadow a real API credential).
  */
-export async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env = process.env, targetUrl } = {}) {
+export async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env = process.env, targetUrl, channelSecretFallback = false } = {}) {
   const hasAuthz = (h) => !!h && typeof h === 'object' && Object.keys(h).some((k) => k.toLowerCase() === 'authorization');
   if (authHeaders) {
     const r = createEngineAuthResolver({ authHeaders });
@@ -150,8 +150,9 @@ export async function resolveEngineRestAuthHeaders({ camunda, authHeaders, env =
   let h = profile ? await profile() : undefined;
   if (hasAuthz(h)) return h;
   const apiToken = profileTokenAllowedFor(camunda, targetUrl) && typeof env.NANOBPM_API_TOKEN === 'string' ? env.NANOBPM_API_TOKEN.trim() : '';
-  // Issue #466: no agentic-secret fallback — it is not an engine credential.
-  const fallback = apiToken;
+  // Issue #466: the agentic channel secret is never engine REST auth; only the
+  // agentic channel legs (WS upgrade, hub discovery) opt into it, last resort.
+  const fallback = apiToken || (channelSecretFallback ? resolveSameOriginAgenticSecret(env, targetUrl) : '');
   if (fallback) h = { ...(h && typeof h === 'object' ? h : {}), Authorization: `Bearer ${fallback}` };
   return h && typeof h === 'object' && Object.keys(h).length > 0 ? h : undefined;
 }

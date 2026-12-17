@@ -46,6 +46,26 @@ export function resolveBrokerRestConfig(env = process.env, opts = {}) {
   return { baseUrl, token };
 }
 
+// The agentic channel secret for an AGENTIC-channel request (WS upgrade, hub
+// discovery) to `targetUrl`, only when it is same-origin with the agentic URL
+// (never leaked cross-origin). Issue #466: this is a channel identity, never
+// engine REST auth — resolveBrokerRestConfig no longer returns it.
+export function resolveSameOriginAgenticSecret(env = process.env, targetUrl, opts = {}) {
+  const cfg = opts.config || readConfig() || {};
+  const agenticToken = env.NANO_AGENTIC_SECRET
+    || cfg.agenticSecret
+    || env.NANO_AGENTIC_TOKEN
+    || cfg.agenticToken
+    || '';
+  const agenticUrl =
+    env.NANO_AGENTIC_URL ||
+    cfg.agenticUrl ||
+    cfg.nanoUrl ||
+    env.NANO_BASE_URL ||
+    DEFAULT_NANO_URL;
+  return agenticToken && sameOrigin(targetUrl, agenticUrl) ? agenticToken : '';
+}
+
 // Resolve the C8 REST config the `--auto` engine-read reader is built from.
 // This is the job-type-read analogue of resolveLinkedPromptSource: an explicit
 // NANO_REST_URL / NANO_BASE_URL / cfg.nanoUrl override still wins (operator

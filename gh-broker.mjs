@@ -1878,9 +1878,12 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
     urls = String(out).split('\n').map((u) => u.trim()).filter(Boolean);
     // An empty value resets the list in newer git but not in older git: any configured network
     // url/pushurl keeps the call brokered, whatever `get-url` resolves (fail closed).
-    for (const k of (sub === 'push' ? ['url', 'pushurl'] : ['url'])) {
-      const raw = String(g(['config', '--get-all', `remote.${dest}.${k}`]) ?? '').split('\n').map((u) => u.trim()).filter(Boolean);
-      if (raw.some((u) => !isLocalGitUrl(u))) return false;
+    // A push uses only the pushurl entries when any non-empty one is configured (the fetch url is
+    // then unused); with none (or only empty resets) it falls back to url, so check both (fail closed).
+    const rawOf = (k) => String(g(['config', '--get-all', `remote.${dest}.${k}`]) ?? '').split('\n').map((u) => u.trim()).filter(Boolean);
+    const pushRaw = sub === 'push' ? rawOf('pushurl') : [];
+    for (const k of (sub === 'push' && pushRaw.length ? ['pushurl'] : sub === 'push' ? ['url', 'pushurl'] : ['url'])) {
+      if (rawOf(k).some((u) => !isLocalGitUrl(u))) return false;
     }
   } else {
     // A path: explicit (`/`, `./`, `../`, file://) or a relative one that exists; an unknown name goes to the broker.

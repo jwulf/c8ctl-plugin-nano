@@ -224,6 +224,24 @@ test('e2e: a trailing EMPTY pushurl/url value does not hide a network url (real 
   }
 });
 
+test('e2e: a push uses the local pushurl, not an unused network fetch url (real git)', { skip: process.platform === 'win32' }, () => {
+  const d = mkdtempSync(join(tmpdir(), 'nano-pushurl-'));
+  try {
+    execFileSync('git', ['init', '-q', d]);
+    execFileSync('git', ['-C', d, 'config', 'remote.origin.url', 'https://github.com/a/b.git']);
+    execFileSync('git', ['-C', d, 'config', 'remote.origin.pushurl', '/tmp/up.git']);
+    const git = (a) => { try { return execFileSync('git', ['-C', d, ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }); } catch { return null; } };
+    assert.equal(gitDestinationIsLocal(['push', 'origin', 'HEAD'], git), true);
+    assert.equal(gitDestinationIsLocal(['fetch', 'origin'], git), false);
+    // A network pushurl beside a local one, or an only-empty pushurl over a network url, stays brokered.
+    execFileSync('git', ['-C', d, 'config', '--add', 'remote.origin.pushurl', 'https://github.com/a/b.git']);
+    assert.equal(gitDestinationIsLocal(['push', 'origin', 'HEAD'], git), false);
+    execFileSync('git', ['-C', d, 'config', '--unset-all', 'remote.origin.pushurl']);
+    execFileSync('git', ['-C', d, 'config', '--add', 'remote.origin.pushurl', '']);
+    assert.equal(gitDestinationIsLocal(['push', 'origin', 'HEAD'], git), false);
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test('gitLocalPathExists: symlinks are followed before .. (filesystem, not lexical, semantics)', { skip: process.platform === 'win32' }, () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'nano-617p-')));
   try {

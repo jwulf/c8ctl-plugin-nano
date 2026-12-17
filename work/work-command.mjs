@@ -1700,6 +1700,7 @@ export async function workAgent(req, flags, ctx) {
             timeoutMs: effectiveHardCapMs > 0 ? effectiveHardCapMs : undefined,
             idleTimeoutMs: effectiveIdleTimeoutMs,
             recoveryWindowMs: effectiveRecoveryWindowMs,
+            memoryLimiter, // #565: decide runs share the pool and ceiling
             abortSignal,
             logger,
             logPrefix: `[${jobType}] job ${job.jobKey}`,

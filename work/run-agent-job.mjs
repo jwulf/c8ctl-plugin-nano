@@ -15,7 +15,7 @@ import { ptyAvailable } from './harness-shell.mjs';
 import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
 import { withIpv4FirstNodeOptions } from './engine-network.mjs';
 import { containerCpusetArgs } from '../lib/cpu-affinity.mjs';
-import { applyMemoryVerdict, containerMemoryArgs } from '../lib/memory-limits.mjs';
+import { applyMemoryVerdict, containerMemoryArgs, containerOomVerdict } from '../lib/memory-limits.mjs';
 import { credentialValuesFor } from './job-secrets.mjs';
 import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
 import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
@@ -53,7 +53,7 @@ import { createSecretMasker, maskChunk, maskTranscriptChunk, secretValuesFromEnv
  * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
  */
 export async function runDecideJob(profile, job, opts = {}) {
-  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '' } = opts;
+  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '', memoryLimiter = null } = opts;
   const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
   const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
   if (!req.ok) {
@@ -75,9 +75,17 @@ export async function runDecideJob(profile, job, opts = {}) {
     return { kind: 'fail', fail: { errorMessage: leak, retries: 0 } };
   }
   const started = Date.now();
-  const run = await spawnCaptureOneShot({
-    command: buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)),
+  // #565: decide harnesses are host runs too — same scope/watchdog, env and verdict.
+  if (memoryLimiter) memoryLimiter.env(decideEnv);
+  const memRunId = `decide-${job.jobKey}`;
+  let memHandle = null;
+  const decideLine = buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model));
+  let run;
+  try {
+  run = await spawnCaptureOneShot({
+    command: memoryLimiter ? memoryLimiter.wrapHost(decideLine, memRunId) : decideLine,
     shell: true,
+    onSpawn: memoryLimiter ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid); } : undefined,
     detached: process.platform !== 'win32',
     // #560 review: run inside the private decision dir so the per-job sweep's
     // workspace-cwd corroboration (macOS) covers the harness and its children.
@@ -90,6 +98,12 @@ export async function runDecideJob(profile, job, opts = {}) {
     onTimeout: (child) => killTreeFor(child, abortSignal),
     abortSignal,
   });
+  run = applyMemoryVerdict(run, memHandle);
+  } finally { memHandle?.release(); }
+  if (run.ok === false && run.error && /^out-of-memory:/.test(run.error)) {
+    logger?.warn(`${logPrefix} ${run.error}`);
+    return { kind: 'fail', fail: { errorMessage: run.error.slice(0, 2000), retries: retriesLeft, retryBackOff: 15_000 } };
+  }
   if (run.aborted) {
     logger?.warn(`${logPrefix} decision aborted (worker force-stop or lease loss); releasing the job.`);
     return { kind: 'aborted' };
@@ -353,6 +367,7 @@ export function runAgentJob(profile, job, opts = {}) {
   // value stays out of argv/`docker inspect`; `-e NODE_OPTIONS` is added only when
   // it wasn't already forwarded via the static env above (avoid a duplicate flag).
   const containerEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...staticEnv, ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+  if (memoryLimiter) memoryLimiter.env(containerEnv); // #565: Node heap cap applies in containers too
   if (!Object.prototype.hasOwnProperty.call(staticEnv, 'NODE_OPTIONS')) {
     envArgs.push('-e', 'NODE_OPTIONS');
   }
@@ -373,6 +388,8 @@ export function runAgentJob(profile, job, opts = {}) {
     'sh', '-c', commandLine,
   ];
 
+  // #565: `--rm` removes the container, so an engine OOM kill (exit 137 of a
+  // memory-capped container we did not time out) becomes the OOM failure here.
   return spawnCaptureOneShot({
     command: engine,
     args,
@@ -400,5 +417,8 @@ export function runAgentJob(profile, job, opts = {}) {
       try { return killTreeFor(child, abortSignal); } catch { return null; }
     },
     abortSignal,
+  }).then((r) => {
+    const oom = containerOomVerdict(r, memoryLimiter);
+    return oom ? { ...r, ok: false, error: oom } : r;
   });
 }

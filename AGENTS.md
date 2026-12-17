@@ -371,7 +371,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (the slice gets `MemoryMax=<pool> MemorySwapMax=0`, the scope `memory.oom.group=1`). Otherwise
   (macOS, no delegation) a ~1s watchdog sums each run's tree (descendants by PPID plus the process
   group) across every worker via `<stateHome>/memory/runs/*.json`, kills a run over its ceiling, and
-  the largest run when the pool is over budget. Containers get `--memory/--memory-swap=<ceiling>`. An
+  the largest run when the pool is over budget. Registry entries carry the pid's start token (`lstart`); a reused pid is discarded, never signalled, and run membership persists across reparenting. In cgroup mode the scope is resolved by its exact unit (`ControlGroup`), the pool monitor kills the largest scope via `cgroup.kill`, and `memory.events` is watched so an OOM is never lost to `--collect`. Decide runs are limited too; a container exit 137 (not a timeout) is the OOM failure; supervisor services keep `NANO_MEMORY_*`. Containers get `--memory/--memory-swap=<ceiling>`. An
   OOM kill fails the job retryably with `out-of-memory: run used X GB, limit Y`. Optional:
   `admissionFree` (`NANO_MEMORY_ADMISSION_FREE`) sheds new jobs while the pool is short;
   `nodeHeap` (`NANO_MEMORY_NODE_HEAP`, size or `auto`) adds `--max-old-space-size` to the harness

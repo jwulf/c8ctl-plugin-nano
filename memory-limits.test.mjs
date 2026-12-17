@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
@@ -83,7 +84,7 @@ test('limiter: falls back to the watchdog when cgroups are unavailable; off on W
   assert.match(w.describe(), /cgroup unavailable: no bus/);
   const c = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }) });
   assert.equal(c.mode, 'cgroup');
-  assert.match(c.wrapHost('x', 'r1'), /^systemd-run /);
+  assert.match(c.wrapHost('x', 'r1'), /systemd-run /);
   assert.equal(createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'win32' }).mode, 'off');
 });
 
@@ -270,7 +271,7 @@ test('containers join the shared pool: the largest container is killed when the 
     const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
     const usage = { 'nano-a': 5 * G, 'nano-b': 5.5 * G };
     const killed = [];
-    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], containerUsage: async (_e, n) => usage[n] ?? null, containerKill: (e, n) => killed.push(`${e}:${n}`) });
+    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true, containerUsage: async (_e, n) => usage[n] ?? null, containerKill: (e, n) => killed.push(`${e}:${n}`) });
     const l1 = mk(); const l2 = mk();
     const a = l1.trackContainer('a', { engine: 'docker', name: 'nano-a' });
     const b = l2.trackContainer('b', { engine: 'podman', name: 'nano-b' });
@@ -317,7 +318,7 @@ test('container stats and kill use the launch env daemon selection (own and fore
   try {
     const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
     const seen = []; const killed = [];
-    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [],
+    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true,
       containerUsage: async (_e, n, o) => { seen.push([n, o?.daemonEnv?.DOCKER_HOST, o?.daemonEnv?.CONTAINER_HOST]); return n === 'nano-b' ? 6 * G : 5 * G; },
       containerKill: (_e, n, o) => killed.push([n, o?.daemonEnv?.CONTAINER_HOST]) });
     const l1 = mk(); const l2 = mk();
@@ -331,25 +332,86 @@ test('container stats and kill use the launch env daemon selection (own and fore
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
-test('a host run released (or a pid reused) during slow container stats is never signalled', async () => {
-  for (const variant of ['released', 'reused']) {
-    const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
-    const origKill = process.kill;
-    const groupKills = [];
-    process.kill = (pid, sig) => { if (sig === 'SIGKILL') { groupKills.push(pid); return true; } return origKill.call(process, pid, sig); };
-    try {
-      const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
-      const table = [{ pid: 4242, ppid: 1, pgid: 4242, rssBytes: 8 * G, start: 'S' }];
-      let token = 'S'; let h; const killed = [];
-      const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table,
-        startToken: () => token, kill: (pid) => killed.push(pid),
-        containerUsage: async () => { if (variant === 'released') h.release(); else token = 'NEW'; return 1; } });
-      h = l.track('host', 4242);
-      const c = l.trackContainer('c', { name: 'nano-c' });
-      await l.tick();
-      assert.deepEqual(killed, [], variant);
-      assert.deepEqual(groupKills, [], variant);
-      h.release(); c.release(); l.stop();
-    } finally { process.kill = origKill; rmSync(dir, { recursive: true, force: true }); }
-  }
+test('host run ceilings are enforced before (and independently of) container stats', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  const origKill = process.kill;
+  process.kill = (pid, sig) => (sig === 'SIGKILL' ? true : origKill.call(process, pid, sig));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
+    const table = [{ pid: 4242, ppid: 1, pgid: 4242, rssBytes: 8 * G, start: 'S' }];
+    const order = [];
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table,
+      isLocalEngine: () => true, startToken: () => 'S', kill: (pid) => order.push(`kill:${pid}`), statsDeadlineMs: 20,
+      containerUsage: () => { order.push('stats'); return new Promise(() => {}); } });
+    const h = l.track('host', 4242);
+    const c = l.trackContainer('c', { name: 'nano-c' });
+    const kills = await l.tick(); // a hung stats call is bounded by the deadline
+    assert.deepEqual(order, ['kill:4242', 'stats']);
+    assert.deepEqual(kills.map((k) => [k.runId, k.reason]), [['host', 'run ceiling']]);
+    assert.ok(readdirSync(dir).includes('c.json'), 'a pending sample never reclaims the registration');
+    h.release(); c.release(); l.stop();
+  } finally { process.kill = origKill; rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('wrapHost: systemd-run uses the worker XDG_RUNTIME_DIR, the harness keeps its own', () => {
+  const conf = resolveMemoryLimitsConfig({}, {});
+  const c = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }), launcherEnv: { XDG_RUNTIME_DIR: '/run/user/1' } });
+  const line = c.wrapHost('echo "$XDG_RUNTIME_DIR"', 'r');
+  assert.match(line, /^env __NANO_HX="\$\{XDG_RUNTIME_DIR-\}" __NANO_HXS="\$\{XDG_RUNTIME_DIR\+1\}" XDG_RUNTIME_DIR='\/run\/user\/1' systemd-run /);
+  const none = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }), launcherEnv: {} });
+  assert.match(none.wrapHost('x', 'r'), / -u XDG_RUNTIME_DIR systemd-run /);
+  // Execute it with a fake systemd-run that records its own XDG_RUNTIME_DIR and runs the command.
+  const bin = mkdtempSync(join(tmpdir(), 'memlim-bin-'));
+  try {
+    writeFileSync(join(bin, 'systemd-run'), '#!/bin/sh\necho "launcher=${XDG_RUNTIME_DIR-UNSET}"\nwhile [ "$1" != "--" ]; do shift; done; shift; exec "$@"\n', { mode: 0o755 });
+    const cmd = c.wrapHost('echo "harness=${XDG_RUNTIME_DIR-UNSET}"', 'r');
+    for (const [pre, expect] of [['export XDG_RUNTIME_DIR=/private;', 'harness=/private'], ['unset XDG_RUNTIME_DIR;', 'harness=UNSET']]) {
+      const out = spawnSync('sh', ['-c', `${pre} ${cmd}`], { encoding: 'utf8', env: { PATH: `${bin}:${process.env.PATH}` } }).stdout.trim().split('\n');
+      assert.deepEqual(out, ['launcher=/run/user/1', expect]);
+    }
+  } finally { rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('remote container daemons are not accounted in the local pool', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', intervalMs: 60_000 };
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [] });
+    const h = l.trackContainer('r', { engine: 'docker', name: 'nano-r', env: { DOCKER_HOST: 'tcp://example.com:2376' } });
+    assert.deepEqual(readdirSync(dir), []);
+    h.release(); l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('transient stats failure keeps a live worker\'s container registration', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', intervalMs: 60_000 };
+    let t = 0;
+    const mk = (alive) => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true, now: () => t, containerUsage: async () => null, workerAlive: () => alive });
+    const owner = mk(true);
+    const h = owner.trackContainer('c', { name: 'nano-c' });
+    t = 10 * 60_000;
+    await mk(true).tick();
+    assert.ok(readdirSync(dir).includes('c.json'));
+    await mk(false).tick();
+    assert.ok(!readdirSync(dir).includes('c.json'), 'reclaimed once the owning worker is gone');
+    h.release(); owner.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a container respawned under the same name is fenced from an older sample', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const killed = []; let h;
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true,
+      containerKill: (_e, n) => killed.push(n),
+      containerUsage: async () => { h.release(); h = l.trackContainer('c', { name: 'nano-c' }); return 9 * G; } });
+    h = l.trackContainer('c', { name: 'nano-c' });
+    await l.tick();
+    assert.deepEqual(killed, []);
+    assert.equal(h.verdict(), null);
+    h.release(); l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
 });

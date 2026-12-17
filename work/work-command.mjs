@@ -2793,7 +2793,7 @@ export async function workAgent(req, flags, ctx) {
           // the result is recoverable only via the stdout `::nano:result::`
           // sentinel, which `resolveAgentResultWithNudge` handles directly.
           if (result.ok) {
-            const { stdout, nudged, truncated, acpOutcome, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason } = await resolveAgentResultWithNudge({
+            const { stdout, nudged, truncated, acpOutcome, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason, memoryError: nudgeMemoryError } = await resolveAgentResultWithNudge({
               result,
               resultFile, resultRoot: resultFile && cwd && dirname(resultFile) !== resultDir ? cwd : null,
               logger,
@@ -2834,6 +2834,8 @@ export async function workAgent(req, flags, ctx) {
               // separately for audit.
               if (effectiveStopReason) result.stopReason = effectiveStopReason;
               if (nudgeStopReason) result.nudgeStopReason = nudgeStopReason;
+              // #565: an OOM-killed nudge fails the job with the diagnosis (retryable).
+              if (nudgeMemoryError) { result.ok = false; result.error = nudgeMemoryError; }
             }
           }
 

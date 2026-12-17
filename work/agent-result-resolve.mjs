@@ -256,5 +256,7 @@ export async function resolveAgentResultWithNudge({ result, resultFile, resultRo
   // agent work (thread 4118913047).
   const transcriptFloorOnly = result?.acpTranscriptFloorOnly === true
     && (!nudgeOut.trim() || nudge?.acpTranscriptFloorOnly === true);
-  return { stdout, nudged: true, truncated, acpOutcome: nudge?.acpOutcome ?? result?.acpOutcome ?? null, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason };
+  // #565: a memory-killed nudge must fail the job (retryably) even though the first turn was ok.
+  const memoryError = nudge && nudge.ok === false && typeof nudge.error === 'string' && /^out-of-memory:/.test(nudge.error) ? nudge.error : null;
+  return { stdout, nudged: true, truncated, acpOutcome: nudge?.acpOutcome ?? result?.acpOutcome ?? null, transcriptFloorOnly, stopReason: effectiveStopReason, nudgeStopReason, memoryError };
 }

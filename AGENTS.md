@@ -362,6 +362,20 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `io.nanobpm.agentResult.leakedProcesses`. Worker startup runs `sweepStaleJobProcesses` (dead owner,
   or a deleted `run-*` cwd). Linux `/proc`, macOS `ps eww` + `lsof`, no-op on Windows. Tests:
   `job-sweep.test.mjs` (CI runs it on macOS too).
+- **Per-run memory limits (issue #565, `lib/memory-limits.mjs`).** All agent runs share a pool
+  (`total − reserve`, config `memoryLimits.reserve` / `NANO_MEMORY_RESERVE`, default `15%`); any run
+  may grow into what is free, but none past `runCeiling` (`NANO_MEMORY_RUN_CEILING`, default `60%` of
+  the pool). Mode (`memoryLimits.mode` / `NANO_MEMORY_LIMITS`: `auto|cgroup|watchdog|off`): on Linux
+  `auto` probes a systemd user scope once; when it works each host run starts as
+  `systemd-run --user --scope --slice=nano-agents.slice -p MemoryMax=<ceiling> -p MemorySwapMax=0`
+  (the slice gets `MemoryMax=<pool> MemorySwapMax=0`, the scope `memory.oom.group=1`). Otherwise
+  (macOS, no delegation) a ~1s watchdog sums each run's tree (descendants by PPID plus the process
+  group) across every worker via `<stateHome>/memory/runs/*.json`, kills a run over its ceiling, and
+  the largest run when the pool is over budget. Containers get `--memory/--memory-swap=<ceiling>`. An
+  OOM kill fails the job retryably with `out-of-memory: run used X GB, limit Y`. Optional:
+  `admissionFree` (`NANO_MEMORY_ADMISSION_FREE`) sheds new jobs while the pool is short;
+  `nodeHeap` (`NANO_MEMORY_NODE_HEAP`, size or `auto`) adds `--max-old-space-size` to the harness
+  `NODE_OPTIONS`. Never `RLIMIT_AS`. Tests: `memory-limits.test.mjs`.
 - **Engine reachability (issue #543, `work/engine-health.mjs`).** Every raw `activate` outcome
   feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
   `engine.unreachableFailures`, default 5) or failures with no successful poll for

@@ -24,6 +24,7 @@ import { withCheckpointNote } from '../agent-checkpoint.mjs';
 import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.mjs';
 import { FORCE_STOP_RECOVERY_MS, PRE_ABORT_CHECKPOINT_MS, SUPERVISOR_DRAIN_SIGNAL, agentRunsRoot, agentRunsWhitespaceWarning, enableWorkerLogTimestamps, getLogger, getStateHome, syncWorkerLogTimestamps, workerLogTimestamps } from '../lib/paths.mjs';
 import { getConfigFile, pluginPackage, readConfig } from '../lib/config.mjs';
+import { createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
 import { derivePollTimeoutMs } from '../lib/args.mjs';
 import { CONTAINER_SANDBOXES, PERMISSION_MODES, PROTOCOLS, SANDBOXES, coerceBool, hasValuelessArg, normalizeArgList, normalizeEnvMap, normalizeStoredProfile, readHires, readHiresStrict } from '../lib/hires.mjs';
 import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identity.mjs';
@@ -482,6 +483,15 @@ export async function workAgent(req, flags, ctx) {
   // #413: per-job build environment + shared-cache LRU cap (host jobs only).
   // The container disable is applied AFTER env overrides: NANO_BUILD_ENV=on must not let a
   // container worker sweep host caches with default (not host-configured) caps.
+  // #565: per-run memory limits (shared pool + runaway ceiling). Host runs are
+  // capped by a systemd scope (Linux) or the watchdog; containers get --memory.
+  const memoryLimiter = createMemoryLimiter({
+    conf: resolveMemoryLimitsConfig(readConfig().memoryLimits),
+    registryDir: join(getStateHome(), 'memory', 'runs'),
+    probe: isContainer ? () => ({ ok: false, why: 'container sandbox' }) : undefined,
+    log: logger,
+  });
+  logger.info(memoryLimiter.describe());
   const buildEnvConf = isContainer ? { ...resolveBuildEnvConfig({}), enabled: false } : resolveBuildEnvConfig(readConfig().buildEnv);
   const buildEnvSccacheBin = sccacheBinary(buildEnvConf);
   const buildEnvLiveDir = join(getStateHome(), 'build-env', 'live');
@@ -1522,6 +1532,17 @@ export async function workAgent(req, flags, ctx) {
             return settleJob.fail({ errorMessage: `host temp space exhausted: ${tmpBudget.path} has only ${freeMb}MB free`, retries, retryBackOff: 30_000 });
           }
         }
+        {
+          // #565: memory admission — don't start a job while the agent pool is nearly full.
+          const mem = memoryLimiter.admit();
+          if (!mem.ok) {
+            const retries = Math.max(1, Number(job.retries) || 1);
+            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
+            const freeMb = Math.round(mem.free / 1_048_576);
+            logger.warn(`[${jobType}] job ${job.jobKey} shed — agent memory pool has ${freeMb}MB free (floor ${Math.round(mem.floor / 1_048_576)}MB); retries left ${retries}`);
+            return settleJob.fail({ errorMessage: `agent memory pool exhausted: ${freeMb}MB free`, retries, retryBackOff: 30_000 });
+          }
+        }
         if (isContainer) {
           const budget = diskBudgetOk(sandbox, minFreeBytes);
           if (!budget.ok) {
@@ -2432,6 +2453,7 @@ export async function workAgent(req, flags, ctx) {
             // detached agent grandchild to init. Absent (undefined) on the normal
             // and graceful-drain paths, where the harness runs to completion.
             abortSignal,
+            memoryLimiter, // #565
             // #239: the resume-seeded envelope when this is a re-activation with a
             // prior transcript (else the original envelope). Only the task prompt is
             // reframed as a continuation; repository/setup are unchanged.

@@ -15,6 +15,7 @@ import { ptyAvailable } from './harness-shell.mjs';
 import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
 import { withIpv4FirstNodeOptions } from './engine-network.mjs';
 import { containerCpusetArgs } from '../lib/cpu-affinity.mjs';
+import { applyMemoryVerdict, containerMemoryArgs } from '../lib/memory-limits.mjs';
 import { credentialValuesFor } from './job-secrets.mjs';
 import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
 import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
@@ -106,7 +107,7 @@ export async function runDecideJob(profile, job, opts = {}) {
 }
 
 export function runAgentJob(profile, job, opts = {}) {
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null } = opts;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -206,6 +207,18 @@ export function runAgentJob(profile, job, opts = {}) {
       return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: credentialLeak, truncated: false, stderrTruncated: false });
     }
 
+    // #565: per-run memory limits — a systemd scope (cgroup) or the watchdog
+    // tracks the run; an out-of-memory kill becomes a clear job failure.
+    if (memoryLimiter) memoryLimiter.env(harnessEnv);
+    let memHandle = null;
+    const onSpawn = memoryLimiter
+      ? (pid) => { memHandle = memoryLimiter.track(runId || job.jobKey, pid); onSpawnOpt?.(pid); }
+      : onSpawnOpt;
+    const limited = (p) => (memoryLimiter
+      ? p.then((r) => { const out = applyMemoryVerdict(r, memHandle); memHandle?.release(); return out; }, (e) => { memHandle?.release(); throw e; })
+      : p);
+    const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, runId || job.jobKey) : line);
+
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe
     // or a PTY. Checked BEFORE the PTY branch: ACP owns the process when selected
@@ -214,12 +227,12 @@ export function runAgentJob(profile, job, opts = {}) {
     // it isn't already present. `permission` selects the request_permission
     // policy (yolo enforced; escalate/filter warned interim, pending #559).
     if (protocol === 'acp') {
-      return spawnCaptureAcp({
+      return limited(spawnCaptureAcp({
         // Route the assembled line through the platform shell (cmd.exe on
         // Windows, /bin/sh elsewhere) exactly like the pipe path, rather than
         // hard-coding `sh -c` which does not exist on Windows hosts. The
         // Windows `--arg` restriction is already enforced by the guard above.
-        command: ensureAcpFlag(commandLine),
+        command: wrapLine(ensureAcpFlag(commandLine)),
         shell: true,
         cwd,
         env: harnessEnv,
@@ -238,7 +251,7 @@ export function runAgentJob(profile, job, opts = {}) {
         abortSignal,
         onSpawn,
         resumePlan,
-      });
+      }));
     }
 
     // A role opted into a full PTY (`terminal: pty`) runs the harness on a real
@@ -246,9 +259,9 @@ export function runAgentJob(profile, job, opts = {}) {
     // terminal and cockpit steer-in reaches it. Falls back to a pipe (still
     // relayed) when node-pty is unavailable or on Windows.
     if (terminal === 'pty' && ptyAvailable(ptyFactory)) {
-      return spawnCapturePty({
+      return limited(spawnCapturePty({
         command: 'sh',
-        args: ['-c', commandLine],
+        args: ['-c', wrapLine(commandLine)],
         cwd,
         env: harnessEnv,
         stdinData: payload,
@@ -262,11 +275,11 @@ export function runAgentJob(profile, job, opts = {}) {
         onStreamOut,
         abortSignal,
         onSpawn,
-      });
+      }));
     }
 
-    return spawnCaptureOneShot({
-      command: commandLine,
+    return limited(spawnCaptureOneShot({
+      command: wrapLine(commandLine),
       shell: true,
       // Own process group so the timeout handler can kill the whole tree.
       detached: process.platform !== 'win32',
@@ -287,9 +300,10 @@ export function runAgentJob(profile, job, opts = {}) {
       relayTap,
       abortSignal,
       onSpawn,
-    });
+    }));
   }
 
+  const onSpawn = onSpawnOpt;
   const engine = sandbox;
   const containerName = `nano-${runId}`;
   // #110: ACP-in-container is deferred for this slice — a container sandbox runs
@@ -352,6 +366,7 @@ export function runAgentJob(profile, job, opts = {}) {
     '--label', `nano.run=${runId}`,
     '--log-opt', 'max-size=10m',
     '--log-opt', 'max-file=3', ...containerCpusetArgs({ engine, env: containerEnv }), // #511: containers don't inherit worker affinity
+    ...containerMemoryArgs(memoryLimiter), // #565: run ceiling
     ...mountArgs,
     ...envArgs,
     image,

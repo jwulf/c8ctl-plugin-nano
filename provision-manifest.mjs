@@ -16,7 +16,7 @@
 // "Pinned toolchain unavailable" prompt note + NANO_TOOLCHAIN_UNAVAILABLE (see
 // toolchainFailureNote). NANO_TOOLCHAIN_PROVISION=off disables it with the rest.
 
-import { lstatSync, mkdtempSync, rmSync, mkdirSync, statSync, constants as fsConstants, accessSync } from 'node:fs';
+import { lstatSync, mkdtempSync, rmSync, mkdirSync, statSync, renameSync, chmodSync, constants as fsConstants, accessSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { readPinFile, runCommand, withHostLock, validRustChannel, rustInstall, rustInstalled } from './toolchain-provision.mjs';
@@ -176,18 +176,33 @@ export async function installCargoTool(name, run, { env = process.env, platform 
   const url = spec.prebuilt(platform, arch);
   let prebuiltErr = '';
   if (url) {
-    let tmp;
+    let tmp; let stage;
     try {
       mkdirSync(binDir, { recursive: true });
       tmp = mkdtempSync(join(tmpdir(), 'nano-cargo-tool-'));
       const file = join(tmp, 'tool.tar.gz');
       const dl = await run('curl', ['--proto', '=https', '--tlsv1.2', '-fsSL', '-o', file, url]);
       if (dl.code === 0) {
-        const x = await run('tar', ['xzf', file, '-C', binDir]);
-        if (x.code === 0) return { code: 0, stdout: '', stderr: '', via: 'prebuilt' };
-        prebuiltErr = `extract failed: ${(x.stderr || '').trim()}`;
+        // Stage on the destination filesystem, then rename the finished binary into place:
+        // concurrent workers (and later jobs) never see a partial/truncated executable.
+        stage = mkdtempSync(join(binDir, '.nano-stage-'));
+        const x = await run('tar', ['xzf', file, '-C', stage]);
+        if (x.code === 0) {
+          const name = platform === 'win32' ? `${spec.bin}.exe` : spec.bin;
+          const src = join(stage, name);
+          let st = null; try { st = lstatSync(src); } catch { /* missing */ }
+          if (st?.isFile()) {
+            if (platform !== 'win32') chmodSync(src, 0o755);
+            renameSync(src, join(binDir, name));
+            return { code: 0, stdout: '', stderr: '', via: 'prebuilt' };
+          }
+          prebuiltErr = `extract failed: archive has no regular file ${name}`;
+        } else prebuiltErr = `extract failed: ${(x.stderr || '').trim()}`;
       } else prebuiltErr = `download failed: ${(dl.stderr || '').trim()}`;
-    } catch (e) { prebuiltErr = e?.message || String(e); } finally { if (tmp) rmSync(tmp, { recursive: true, force: true }); }
+    } catch (e) { prebuiltErr = e?.message || String(e); } finally {
+      if (tmp) rmSync(tmp, { recursive: true, force: true });
+      if (stage) rmSync(stage, { recursive: true, force: true });
+    }
   }
   const r = await run('cargo', ['install', '--locked', spec.crate]);
   if (r.code === 0) return { ...r, via: 'cargo-install' };

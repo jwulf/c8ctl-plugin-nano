@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, chmodSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, mkdirSync, symlinkSync, chmodSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { parseProvisionManifest, readProvisionManifest, provisionManifestTools, installCargoTool, toolOnPath, CARGO_TOOLS } from './provision-manifest.mjs';
-import { toolchainEnv, withToolchainNote } from './toolchain-provision.mjs';
+import { toolchainEnv, withToolchainNote, toolchainStoreLock } from './toolchain-provision.mjs';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'pm-'));
 const quiet = { info() {}, warn() {} };
@@ -81,10 +81,21 @@ test('failure and invalid manifests become the prompt note + env, never throw', 
 test('installCargoTool: prebuilt via curl+tar into cargo bin, cargo install --locked fallback', async () => {
   const home = tmp(); const env = { CARGO_HOME: home };
   const calls = [];
-  const ok = await installCargoTool('cargo-nextest', async (c, a) => { calls.push([c, ...a]); return { code: 0 }; }, { env, platform: 'linux', arch: 'x64' });
+  const ok = await installCargoTool('cargo-nextest', async (c, a) => { calls.push([c, ...a]); if (c === 'tar') writeFileSync(join(a.at(-1), 'cargo-nextest'), 'bin'); return { code: 0 }; }, { env, platform: 'linux', arch: 'x64' });
   assert.equal(ok.via, 'prebuilt');
   assert.ok(calls[0].includes('https://get.nexte.st/latest/linux'));
-  assert.deepEqual(calls[1].slice(0, 2), ['tar', 'xzf']); assert.equal(calls[1].at(-1), join(home, 'bin'));
+  assert.deepEqual(calls[1].slice(0, 2), ['tar', 'xzf']);
+  // extracted into a staging dir under the bin dir, then renamed into place; stage removed
+  assert.equal(dirname(calls[1].at(-1)), join(home, 'bin')); assert.notEqual(calls[1].at(-1), join(home, 'bin'));
+  assert.deepEqual(readdirSync(join(home, 'bin')), ['cargo-nextest']);
+  // a failed (partial) extraction never lands in the bin dir and falls back to cargo install
+  const home2 = tmp(); const calls3 = [];
+  const partial = await installCargoTool('cargo-nextest', async (c, a) => { calls3.push(c); if (c === 'tar') { writeFileSync(join(a.at(-1), 'cargo-nextest'), 'trunc'); return { code: 2, stderr: 'eof' }; } return { code: 0 }; }, { env: { CARGO_HOME: home2 }, platform: 'linux', arch: 'x64' });
+  assert.equal(partial.via, 'cargo-install'); assert.deepEqual(readdirSync(join(home2, 'bin')), []);
+  // an archive without the expected binary is not treated as installed
+  const home3 = tmp();
+  const missing = await installCargoTool('cargo-nextest', async (c) => (c === 'cargo' ? { code: 1, stderr: 'x' } : { code: 0 }), { env: { CARGO_HOME: home3 }, platform: 'linux', arch: 'x64' });
+  assert.match(missing.stderr, /no regular file cargo-nextest/); assert.deepEqual(readdirSync(join(home3, 'bin')), []);
   const calls2 = [];
   const fb = await installCargoTool('cargo-nextest', async (c, a) => { calls2.push([c, ...a]); return c === 'cargo' ? { code: 0 } : { code: 22, stderr: '404' }; }, { env, platform: 'linux', arch: 'x64' });
   assert.equal(fb.via, 'cargo-install');
@@ -100,4 +111,17 @@ test('toolOnPath finds executables on PATH or in the cargo bin dir', { skip: pro
   const h = tmp(); mkdirSync(join(h, 'bin')); writeFileSync(join(h, 'bin', 'cargo-nextest'), ''); chmodSync(join(h, 'bin', 'cargo-nextest'), 0o755);
   assert.ok(toolOnPath('cargo-nextest', { PATH: '', CARGO_HOME: h }));
   assert.ok(!toolOnPath('cargo-nextest', { PATH: tmp(), CARGO_HOME: tmp() }));
+});
+
+test('toolchainStoreLock: a successful rust-extra result locks RUSTUP_HOME but not RUSTUP_TOOLCHAIN', async () => {
+  const run = async () => ({ code: 0, stdout: '/home/w/.rustup\n' });
+  const q = { warn() {}, info() {} };
+  const extra = [{ provider: 'rust-extra', file: '.nano/provision.toml', label: 'rust nightly', status: 'installed', channel: 'nightly' }];
+  const r = await toolchainStoreLock(extra, { profileEnv: { RUSTUP_HOME: '/other' }, run, logger: q, canRead: () => true });
+  assert.deepEqual(r.lockedEnv, { RUSTUP_HOME: '/home/w/.rustup' });
+  assert.equal(r.results[0].status, 'store-mismatch');
+  const failed = await toolchainStoreLock([{ ...extra[0], status: 'failed' }], { run, logger: q });
+  assert.deepEqual(failed.lockedEnv, {});
+  const both = await toolchainStoreLock([...extra, { provider: 'rust', file: 'rust-toolchain.toml', label: 'rust 1.80.0', status: 'present', channel: '1.80.0' }], { run, logger: q, canRead: () => true });
+  assert.deepEqual(both.lockedEnv, { RUSTUP_HOME: '/home/w/.rustup', RUSTUP_TOOLCHAIN: '1.80.0' });
 });

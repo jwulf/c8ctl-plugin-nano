@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
-  MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, parsePsTable, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, wrapCommandLineInScope,
+  MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, parsePsTable, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
 } from './lib/memory-limits.mjs';
 
 const G = 1024 ** 3;
@@ -154,7 +154,7 @@ test('watchdog discards a registry entry whose pid was reused and never signals 
     const killed = [];
     const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '10%', intervalMs: 60_000 };
     const table = [{ pid: 4242, ppid: 1, pgid: 4242, rssBytes: 9 * G, start: 'new' }];
-    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, kill: (pid) => killed.push(pid) });
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: () => 'new', kill: (pid) => killed.push(pid) });
     assert.deepEqual(await l.tick(), []);
     assert.deepEqual(killed, []);
     assert.ok(!readdirSync(dir).includes('stale.json'));
@@ -204,4 +204,102 @@ test('supervisor service env keeps the memory controls', async () => {
   assert.equal(env.NANO_MEMORY_LIMITS, 'off');
   assert.equal(env.NANO_MEMORY_RESERVE, '4G');
   assert.ok(MEMORY_CONTROL_ENV_KEYS.includes('NANO_MEMORY_NODE_HEAP'));
+});
+
+test('Windows: host enforcement off but container ceilings and OOM verdicts stay on', () => {
+  const l = createMemoryLimiter({ conf: resolveMemoryLimitsConfig({}, {}), totalBytes: 10 * G, platform: 'win32' });
+  assert.equal(l.mode, 'off');
+  assert.equal(l.enabled, true);
+  assert.ok(containerMemoryArgs(l).includes('--memory'));
+  assert.match(containerOomVerdict({ ok: false, exitCode: 137 }, l), /^out-of-memory:/);
+  assert.match(l.describe(), /containers only/);
+  const off = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), mode: 'off' }, totalBytes: 10 * G, platform: 'win32' });
+  assert.deepEqual(containerMemoryArgs(off), []);
+});
+
+test('treeRssBytes with a dead root counts only identity-checked retained members', () => {
+  const table = [
+    { pid: 10, ppid: 1, pgid: 10, rssBytes: 5 * G, start: 'reused' },
+    { pid: 11, ppid: 10, pgid: 10, rssBytes: 1 * G, start: 'x' },
+    { pid: 20, ppid: 1, pgid: 99, rssBytes: 2 * G, start: 'C' },
+  ];
+  const t = treeRssBytes(10, table, new Map([[20, 'C']]), { rootAlive: false });
+  assert.equal(t.bytes, 2 * G);
+  assert.deepEqual(t.pids, [20]);
+});
+
+test('watchdog keeps accounting a detached child after the root exits, never signalling the old root/group', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const killed = [];
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '50%', intervalMs: 60_000 };
+    let table = [
+      { pid: 500, ppid: 1, pgid: 500, rssBytes: G, start: 'R' },
+      { pid: 501, ppid: 500, pgid: 777, rssBytes: G, start: 'C' },
+    ];
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'win32x', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: () => 'R', kill: (pid) => killed.push(pid) });
+    const h = l.track('run-d', 500);
+    assert.deepEqual(await l.tick(), []);
+    table = [{ pid: 501, ppid: 1, pgid: 777, rssBytes: 6 * G, start: 'C' }];
+    const origKill = process.kill; const groups = [];
+    process.kill = (pid, sig) => { if (sig === 'SIGKILL') { groups.push(pid); return true; } return origKill.call(process, pid, sig); };
+    let kills;
+    try { kills = await l.tick(); } finally { process.kill = origKill; }
+    assert.deepEqual(kills.map((k) => k.runId), ['run-d']);
+    assert.deepEqual(killed, [501]);
+    assert.deepEqual(groups, []);
+    h.release(); l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('watchdog keeps a foreign registration that is newer than the process snapshot', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    writeFileSync(join(dir, 'late.json'), JSON.stringify({ pid: 4343, start: 'L', worker: 1 }));
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), intervalMs: 60_000 };
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], startToken: () => 'L' });
+    await l.tick();
+    assert.ok(readdirSync(dir).includes('late.json'));
+    l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('containers join the shared pool: the largest container is killed when the pool is exhausted', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    const usage = { 'nano-a': 5 * G, 'nano-b': 5.5 * G };
+    const killed = [];
+    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], containerUsage: async (_e, n) => usage[n] ?? null, containerKill: (e, n) => killed.push(`${e}:${n}`) });
+    const l1 = mk(); const l2 = mk();
+    const a = l1.trackContainer('a', { engine: 'docker', name: 'nano-a' });
+    const b = l2.trackContainer('b', { engine: 'podman', name: 'nano-b' });
+    const kills = await l1.tick();
+    assert.deepEqual(kills.map((k) => [k.runId, k.reason]), [['b', 'pool exhausted']]);
+    assert.deepEqual(killed, ['podman:nano-b']);
+    assert.match(b.verdict(), /pool exhausted/);
+    a.release(); b.release(); l1.stop(); l2.stop();
+    assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith('.json')), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('cgroup mode: a run released during the scope lookup leaves no registry entry or watcher', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    let resolveIt;
+    const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), intervalMs: 60_000 }, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: true }), registryDir: dir, resolveUnitCgroup: () => new Promise((r) => { resolveIt = r; }) });
+    l.wrapHost('x', 'gone');
+    const h = l.track('gone', 1);
+    h.release();
+    resolveIt(dir);
+    await new Promise((r) => setTimeout(r, 10));
+    assert.deepEqual(readdirSync(dir), []);
+    l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('parseContainerMemUsage', () => {
+  assert.equal(parseContainerMemUsage('512MiB / 2GiB'), 512 * 1024 ** 2);
+  assert.equal(parseContainerMemUsage('1.5GB / 2GB'), 1.5e9);
+  assert.equal(parseContainerMemUsage('--'), null);
 });

@@ -57,10 +57,11 @@ function setup(t) {
     try { await mod.supervisorRequest({ op: 'stop', force: true }); } catch { /* ignore */ }
     // Each marker holds the shim's start token: a PID is ours only while the token
     // still matches ('different' = it exited and the PID was reused; 'unknown'
-    // never authorizes a signal). A recorded pid is also its process GROUP (the
-    // daemon is spawned detached), and a pgid cannot be reused while any member
-    // lives, so the group is signalled even after its leader died: that reaps a
-    // worker the daemon spawned that never reached its own marker.
+    // never authorizes a signal). Only a VERIFIED live recorded pid is signalled,
+    // and its group only while that leader is verified alive (a pgid cannot be
+    // reused while its leader lives); a group whose leader is gone is never
+    // signalled, because its id may already belong to an unrelated group. Every
+    // shim writes its marker first, so each worker is itself a recorded pid.
     const tracked = () => {
       try {
         return readdirSync(pidDir).map((f) => {
@@ -70,18 +71,18 @@ function setup(t) {
         }).filter((r) => Number.isInteger(r.pid) && r.pid > 0);
       } catch { return []; }
     };
-    const identity = ({ pid, token }) => (pidAlive(pid) ? compareStartTokens(token, pidStartToken(pid)) : 'gone');
-    const groupAlive = (pid) => { try { process.kill(-pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; } };
-    const leaderReused = (r) => identity(r) === 'different';
-    const live = (r) => { const id = identity(r); return id === 'same' || id === 'unknown' || (!leaderReused(r) && groupAlive(r.pid)); };
+    // An exited-but-unreaped (zombie) process runs nothing: count it as gone.
+    const zombie = (pid) => {
+      try { const st = readFileSync(`/proc/${pid}/stat`, 'utf-8'); return st.slice(st.lastIndexOf(')') + 2, st.lastIndexOf(')') + 3) === 'Z'; } catch { return false; }
+    };
+    const identity = ({ pid, token }) => (pidAlive(pid) && !zombie(pid) ? compareStartTokens(token, pidStartToken(pid)) : 'gone');
+    // 'unknown' cannot be signalled but is not proven gone: it keeps HOME (fail closed).
+    const live = (r) => { const id = identity(r); return id === 'same' || id === 'unknown'; };
     for (let round = 0; round < 3; round++) {
       for (const r of tracked()) {
-        const id = identity(r);
-        if (id === 'different') continue; // PID reused by an unrelated process
-        if (id === 'same' || (id === 'gone' && groupAlive(r.pid))) {
-          try { process.kill(-r.pid, 'SIGKILL'); } catch { /* not a group leader */ }
-        }
-        if (id === 'same') { try { process.kill(r.pid, 'SIGKILL'); } catch { /* gone */ } }
+        if (identity(r) !== 'same') continue;
+        try { process.kill(-r.pid, 'SIGKILL'); } catch { /* not a group leader */ }
+        try { process.kill(r.pid, 'SIGKILL'); } catch { /* gone */ }
       }
       await waitFor(() => !tracked().some(live), 50);
     }

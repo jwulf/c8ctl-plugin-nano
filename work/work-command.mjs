@@ -44,8 +44,7 @@ import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvNa
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './worker-lifecycle.mjs';
-import { killProcessesUnder } from '../lib/orphan-reaper.mjs';
-import { RECOVERY_HOLD, allocateWorkerNamespace, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
+import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
 import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegistry, normalizeAgenticMessage, resolveAgenticConfig } from './agentic.mjs';
@@ -2991,8 +2990,10 @@ export async function workAgent(req, flags, ctx) {
           if (runDir && !keepRuns && !preserveForRecovery && !jsDepsInstallerAlive) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); }
           // A retained workspace (--keep-runs / recovery) still must not keep a
           // separate-session command running after the job settles (#393).
-          if (runDir && (keepRuns || preserveForRecovery) && !jsDepsInstallerAlive) { try { killProcessesUnder(runDir, { logger: jobLogger }); } catch { /* best effort */ } }
-          else if (runDir && preserveForRecovery) {
+          if (runDir && (keepRuns || preserveForRecovery) && !jsDepsInstallerAlive) { killContainedOrphans(runDir, { logger: jobLogger }); }
+          // Independent of the sweep above: a failed push must ALWAYS refresh the
+          // recovery window, hold and log (review of #393).
+          if (runDir && preserveForRecovery) {
             // Refresh the run dir's mtime so the age-gated reaper grants it a FULL
             // recovery window from NOW. The reaper deletes `run-*`/`res-*` dirs whose
             // mtime is older than maxAgeMs (default 1h); a long-running (multi-hour)
@@ -3573,7 +3574,8 @@ export async function workAgent(req, flags, ctx) {
         } catch { /* best effort */ }
         // Separate-session (setsid) commands escape the group kill: sweep every
         // in-flight run dir by cwd, without deleting it (recovery data stays).
-        for (const dir of liveRunDirs) { try { killProcessesUnder(dir, { logger, what: 'run dir at exit' }); } catch { /* best effort */ } }
+        // The worker logger lacks each job's secret masker, so omit argv here.
+        for (const dir of liveRunDirs) { killContainedOrphans(dir, { logger, what: 'run dir at exit', includeCommand: false }); }
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });

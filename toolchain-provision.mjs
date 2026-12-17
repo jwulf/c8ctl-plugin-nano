@@ -13,7 +13,8 @@
 // become a prompt note + env var so the agent tells the operator instead of
 // quietly building with `+stable`.
 
-import { lstatSync, openSync, readSync, fstatSync, closeSync, mkdirSync, rmdirSync, rmSync, renameSync, statSync, readFileSync, writeFileSync, constants as fsConstants } from 'node:fs';
+import { lstatSync, openSync, readSync, fstatSync, closeSync, mkdirSync, rmdirSync, rmSync, renameSync, linkSync, statSync, readFileSync, writeFileSync, constants as fsConstants } from 'node:fs';
+import { userInfo } from 'node:os';
 import { randomBytes } from 'node:crypto';
 import { join, isAbsolute, resolve as resolvePath } from 'node:path';
 import { accessSync } from 'node:fs';
@@ -178,6 +179,41 @@ export function readPinFile(p) {
 
 const LOCK_OWNER = 'owner';
 
+/**
+ * Publish the lock's owner token atomically (issue #536): write it to a private temp file in the
+ * lock dir, then hard-link it to `owner` (link is atomic AND exclusive, unlike rename, so a
+ * foreign token is never overwritten — EEXIST/ENOENT keep their meaning). A crash or short
+ * write can therefore never leave a partial `owner` that blocks provisioning until staleMs.
+ */
+export function writeOwnerAtomic(lockDir, token, { write = writeFileSync, link = linkSync } = {}) {
+  const tmp = join(lockDir, `.${LOCK_OWNER}.${process.pid}-${randomBytes(4).toString('hex')}.tmp`);
+  try {
+    write(tmp, token, { flag: 'wx' });
+    link(tmp, join(lockDir, LOCK_OWNER));
+  } finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
+}
+
+/**
+ * The host env for toolchain provisioning, with the rustup/cargo stores resolved independently
+ * of HOME (issue #536): a worker whose HOME is overridden (service unit, profile) would otherwise
+ * install into `<HOME>/.rustup` while the sandbox expects the user's real store. An explicit
+ * RUSTUP_HOME/CARGO_HOME wins; else the account's home directory from the passwd entry.
+ */
+export function toolchainHostEnv(env = process.env, accountHome = defaultAccountHome) {
+  const out = { ...env };
+  const has = (k) => typeof env[k] === 'string' && env[k].trim() !== '';
+  if (has('RUSTUP_HOME') && has('CARGO_HOME')) return out;
+  const home = typeof accountHome === 'function' ? accountHome() : accountHome;
+  if (!home || !isAbsolute(home)) return out;
+  if (!has('RUSTUP_HOME')) out.RUSTUP_HOME = join(home, '.rustup');
+  if (!has('CARGO_HOME')) out.CARGO_HOME = join(home, '.cargo');
+  return out;
+}
+
+function defaultAccountHome() {
+  try { return userInfo().homedir || null; } catch { return null; }
+}
+
 const MUTEX_STALE_MS = 10_000;
 
 /**
@@ -235,7 +271,7 @@ export async function withHostLock(lockDir, fn, { signal, timeoutMs = 15 * 60_00
       await sleep(pollMs);
       continue;
     }
-    try { writeFileSync(join(lockDir, LOCK_OWNER), token, { flag: 'wx' }); break; } catch (e) {
+    try { writeOwnerAtomic(lockDir, token); break; } catch (e) {
       // ENOENT: reclaimed under us. EEXIST: reclaimed AND re-acquired by another worker, whose
       // owner token that is — retry without touching its lock.
       if (ownerWriteRetryable(e)) continue;
@@ -284,7 +320,7 @@ export function rustupComponentAliases(name) {
 /** rustup's configured default host triple (`Default host:` of `rustup show`), or null when unknown. */
 export async function rustDefaultHost(run) {
   try {
-    const r = await run('rustup', ['show'], { env: { ...process.env, RUSTUP_AUTO_INSTALL: '0' } });
+    const r = await run('rustup', ['show'], { env: { ...toolchainHostEnv(process.env), RUSTUP_AUTO_INSTALL: '0' } });
     if (r.code !== 0) return null;
     const m = /^Default host:\s*(\S+)\s*$/m.exec(String(r.stdout || ''));
     return m && TRIPLE_RE.test(m[1]) ? m[1] : null;
@@ -383,7 +419,7 @@ export const TOOLCHAIN_PROVIDERS = Object.freeze([
 export async function provisionPinnedToolchains(dir, { signal, providers = TOOLCHAIN_PROVIDERS, run = runCommand, lockDir, lock = withHostLock, logger = console } = {}) {
   const results = [];
   if (!dir) return results;
-  const runner = (cmd, args, opts = {}) => run(cmd, args, { ...opts, signal });
+  const runner = (cmd, args, opts = {}) => run(cmd, args, { ...opts, env: opts.env ?? toolchainHostEnv(process.env), signal });
   for (const p of providers) {
     if (signal?.aborted) break;
     let pin;
@@ -452,7 +488,7 @@ export function toolchainProvisionEnabled(env = process.env) {
  * Resolve the rustup store the worker provisioned into: `rustup show home`, run with the
  * worker's own (host) env, never job/profile/setup env. Returns an absolute path or null.
  */
-export async function resolveRustupHome({ run = runCommand, signal, env = process.env } = {}) {
+export async function resolveRustupHome({ run = runCommand, signal, env = toolchainHostEnv(process.env) } = {}) {
   try {
     const r = await run('rustup', ['show', 'home'], { env, signal, timeoutMs: 30_000 });
     if (r.code !== 0) return null;
@@ -474,7 +510,7 @@ export async function resolveRustupHome({ run = runCommand, signal, env = proces
 export async function toolchainStoreLock(results, { profileEnv = {}, setupEnv = {}, run = runCommand, signal, env = process.env, logger = console, canRead = defaultCanRead } = {}) {
   const rust = (results || []).find((r) => r.provider === 'rust' && (r.status === 'present' || r.status === 'installed'));
   if (!rust) return { lockedEnv: {}, results: [] };
-  const home = await resolveRustupHome({ run, signal, env });
+  const home = await resolveRustupHome({ run, signal, env: toolchainHostEnv(env) });
   if (!home) {
     logger.warn?.('[toolchain] could not resolve the rustup store (`rustup show home`); RUSTUP_HOME not pinned');
     return { lockedEnv: {}, results: [] };

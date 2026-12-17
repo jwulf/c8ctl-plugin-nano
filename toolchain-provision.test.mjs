@@ -413,3 +413,51 @@ test('runCommand returns a failure code when a timeout drains pipes after the ch
   assert.notEqual(r.code, 0);
   assert.equal(r.killed, true);
 });
+
+// ---- issue #536: atomic lock metadata + HOME-independent toolchain root ----
+import { writeOwnerAtomic, toolchainHostEnv } from './toolchain-provision.mjs';
+import { readdirSync as readdir536, readFileSync as read536, writeFileSync as wfs536 } from 'node:fs';
+
+test('writeOwnerAtomic: a partial write never leaves an owner file, and the lock is retaken', async () => {
+  const d = tmp(); const lock = join(d, 'rust.lock'); mkdirSync(lock);
+  const partial = (p, data, o) => { wfs536(p, String(data).slice(0, 3), o); throw Object.assign(new Error('no space'), { code: 'ENOSPC' }); };
+  assert.throws(() => writeOwnerAtomic(lock, 'tok-123', { write: partial }), /no space/);
+  assert.deepEqual(readdir536(lock), [], 'no partial owner or temp file left');
+  rmSync(lock, { recursive: true });
+  let ran = false;
+  await withHostLock(lock, async () => { ran = true; assert.match(read536(join(lock, 'owner'), 'utf8'), /^\d+-[0-9a-f]{16}$/); assert.deepEqual(readdir536(lock), ['owner']); }, { timeoutMs: 1000, pollMs: 5 });
+  assert.ok(ran);
+  assert.equal(existsSync(lock), false);
+});
+
+test('writeOwnerAtomic: never overwrites a foreign owner token (EEXIST)', () => {
+  const d = tmp(); const lock = join(d, 'l'); mkdirSync(lock);
+  wfs536(join(lock, 'owner'), 'foreign');
+  assert.throws(() => writeOwnerAtomic(lock, 'mine'), (e) => e.code === 'EEXIST');
+  assert.equal(read536(join(lock, 'owner'), 'utf8'), 'foreign');
+  assert.deepEqual(readdir536(lock), ['owner']);
+});
+
+test('toolchainHostEnv resolves RUSTUP_HOME/CARGO_HOME from the account, not HOME', () => {
+  const e = toolchainHostEnv({ HOME: '/tmp/overridden', PATH: '/bin' }, '/home/real');
+  assert.equal(e.RUSTUP_HOME, '/home/real/.rustup');
+  assert.equal(e.CARGO_HOME, '/home/real/.cargo');
+  assert.equal(e.HOME, '/tmp/overridden');
+  assert.deepEqual(toolchainHostEnv({ RUSTUP_HOME: '/r', CARGO_HOME: '/c' }, '/home/real'), { RUSTUP_HOME: '/r', CARGO_HOME: '/c' });
+  assert.equal(toolchainHostEnv({ RUSTUP_HOME: '/r' }, '/home/real').CARGO_HOME, '/home/real/.cargo');
+  assert.deepEqual(toolchainHostEnv({ HOME: '/x' }, null), { HOME: '/x' });
+  assert.deepEqual(toolchainHostEnv({ HOME: '/x' }, 'rel'), { HOME: '/x' });
+});
+
+test('provisioning and the store lookup run with the HOME-independent env', async () => {
+  const seen = [];
+  const run = async (cmd, args, o) => { seen.push(o?.env?.RUSTUP_HOME); return { code: 0, stdout: '/acct/.rustup\n', stderr: '' }; };
+  await resolveRustupHome({ run, env: toolchainHostEnv({ HOME: '/tmp/h' }, '/acct') });
+  assert.equal(seen.at(-1), '/acct/.rustup');
+  const d = tmp(); writeFileSync(join(d, 'rust-toolchain'), 'stable\n');
+  seen.length = 0;
+  await provisionPinnedToolchains(d, { run, logger: { info() {}, warn() {} } });
+  assert.ok(seen.length > 0 && seen.every((v) => typeof v === 'string' && v.endsWith('.rustup')), String(seen));
+  const r = await toolchainStoreLock([{ provider: 'rust', file: 'f', label: 'rust', status: 'present' }], { env: { RUSTUP_HOME: '/pinned' }, run: async (c, a, o) => ({ code: 0, stdout: `${o.env.RUSTUP_HOME}\n` }), logger: { warn() {} }, canRead: () => true });
+  assert.equal(r.lockedEnv.RUSTUP_HOME, '/pinned');
+});

@@ -168,7 +168,7 @@ export async function listProcessesPs({ run = defaultRun, timeoutMs = LIST_TIMEO
   for (const [pid, info] of base) {
     const cwd = cwds.get(pid) ?? null;
     const tag = tags.get(pid);
-    out.push({ pid, ppid: info.ppid, comm: info.comm, cwd, cwdDeleted: false, runTag: tag?.runTag ?? null, owner: tag?.owner ?? null, start: info.start ?? null });
+    out.push({ pid, ppid: info.ppid, comm: info.comm, cwd, cwdDeleted: false, runTag: tag?.runTag ?? null, owner: tag?.owner ?? null, tagExact: false, start: info.start ?? null });
   }
   return out;
 }
@@ -292,7 +292,12 @@ export function selectStaleProcesses(procs, { runsRoot, activeRunIds = new Set()
       if (Number.isInteger(owner) && owner > 0) {
         // Our own pid with an inactive run id is a leftover of an earlier process that had this pid.
         const ownerGone = owner === selfPid || !pidAlive(owner, kill);
-        if (ownerGone) { out.push({ ...p, reason: 'stale-run' }); continue; }
+        // A tag read from a FLATTENED environment (macOS `ps -E`, tagExact
+        // false) may be tag-like text inside another variable's value, so on
+        // its own it never marks a process stale: it also needs a cwd inside
+        // the run workspaces (independent membership evidence).
+        const corroborated = p.tagExact !== false || (rootPrefix && typeof p.cwd === 'string' && p.cwd.startsWith(rootPrefix));
+        if (ownerGone && corroborated) { out.push({ ...p, reason: 'stale-run' }); continue; }
       }
     }
     if (rootPrefix && typeof p.cwd === 'string' && p.cwd.startsWith(rootPrefix) && !mine.has(p.pid)) {

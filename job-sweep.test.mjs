@@ -443,3 +443,14 @@ test('host harness: a secretRef named NANO_JOB_RUN/NANO_JOB_OWNER cannot overrid
   // secretEnv is spread AFTER lockedEnv into the harness env, so the tags must be reapplied last in it.
   assert.match(src, /secretEnv: \{ \.\.\.resolved, \.\.\.jobC8ctlEnv, \.\.\.\(isContainer \? \{\} : jobRunEnv\(runId\)\) \}/);
 });
+
+test('selectStaleProcesses: a flattened-env (ps -E) tag alone never marks a process stale (#560 review)', () => {
+  const cmds = new Map([[9, 'sleep 1']]);
+  const tags = parsePsEnvTags(`  9 sleep 1 NOTE=example ${JOB_RUN_ENV}=old-run NANO_JOB_OWNER=999999\n`, cmds);
+  const t = tags.get(9);
+  const base = { pid: 9, ppid: 1, runTag: t.runTag, owner: t.owner, tagExact: false };
+  const kill = () => { const e = new Error('x'); e.code = 'ESRCH'; throw e; };
+  assert.deepEqual(selectStaleProcesses([{ ...base, cwd: '/home/u' }], { runsRoot: '/r', selfPid: 5, kill }), []);
+  assert.equal(selectStaleProcesses([{ ...base, cwd: '/r/ns/run-x' }], { runsRoot: '/r', selfPid: 5, kill, exists: () => true }).length, 1);
+  assert.equal(selectStaleProcesses([{ ...base, tagExact: undefined, cwd: '/home/u' }], { runsRoot: '/r', selfPid: 5, kill }).length, 1);
+});

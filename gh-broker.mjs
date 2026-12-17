@@ -894,6 +894,43 @@ export function applyShimFilter(stdout, filter, opts = {}) {
   return Buffer.from(docs.map((d) => renderGoTemplate(filter.expr, d)).join(''));
 }
 
+const READ_SUBS = new Set(['view', 'list', 'status', 'diff', 'checks', 'search', 'ls', 'watch', 'download', 'browse',
+  'get', 'item-list', 'field-list', 'check', 'verify', 'trusted-root']);
+// Command groups nested one level deeper (`gh repo autolink list`): the read verb is argv[2].
+const NESTED_GROUPS = { repo: new Set(['autolink', 'deploy-key', 'gitignore', 'license']) };
+
+/**
+ * Whether a (shim-rewritten) gh argv may change remote state (issue #454): `gh api` with a method
+ * other than GET/HEAD, or any non-read subcommand. Errs on the side of "write".
+ */
+export function isGhWriteCommand(argv) {
+  if (!Array.isArray(argv) || !argv.length) return false;
+  const [cmd, sub] = argv;
+  if (cmd === 'api') {
+    const { flags } = parseArgs(argv.slice(1), valueFlagsFor('api'));
+    const m = apiMethod(flags);
+    return m !== 'GET' && m !== 'HEAD';
+  }
+  if (cmd === 'search' || cmd === 'status') return false;
+  if (NESTED_GROUPS[cmd]?.has(sub)) return !READ_SUBS.has(argv[2]);
+  return !READ_SUBS.has(sub);
+}
+
+/**
+ * Settle the brokered output through the shim's local filter (issue #454). A filter failure after a
+ * successful WRITE keeps the brokered exit status and raw output (so the agent never retries and
+ * duplicates the write) and reports "command succeeded; local filter failed" on stderr.
+ * Returns { body, exitCode, stderr }.
+ */
+export function settleShimFilter(body, filter, exitCode, { write = false, apply = applyShimFilter } = {}) {
+  if (!filter || exitCode !== 0) return { body, exitCode, stderr: '' };
+  try { return { body: apply(body, filter), exitCode, stderr: '' }; } catch (e) {
+    const msg = e?.message || String(e);
+    if (write) return { body, exitCode, stderr: `gh (nano broker): command succeeded; local filter failed: ${msg} (raw output printed; do not retry the command)\n` };
+    return { body: Buffer.alloc(0), exitCode: 1, stderr: `gh (nano broker): ${msg}\n` };
+  }
+}
+
 // ── broker server ───────────────────────────────────────────────────────────
 
 /** Async git read (never blocks the worker's event loop); '' on any failure/timeout. */

@@ -966,3 +966,40 @@ test('shim: streamed (unfiltered) view --comments output counts as non-empty (no
     assert.doesNotMatch(r.err, /no comments/i);
   } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('#454 a failing local filter on a successful write keeps the exit status and raw output', async () => {
+  const { settleShimFilter, isGhWriteCommand } = await import('./gh-broker.mjs');
+  assert.equal(isGhWriteCommand(['pr', 'comment', '1', '-b', 'x']), true);
+  assert.equal(isGhWriteCommand(['api', '-X', 'POST', 'repos/o/r/issues/1/comments']), true);
+  assert.equal(isGhWriteCommand(['api', 'repos/o/r/issues/1/comments', '-f', 'body=x']), true);
+  assert.equal(isGhWriteCommand(['api', 'repos/o/r/pulls']), false);
+  assert.equal(isGhWriteCommand(['pr', 'view', '1']), false);
+  assert.equal(isGhWriteCommand(['attestation', 'trusted-root']), false);
+  assert.equal(isGhWriteCommand(['attestation', 'trusted-root', '--verify-only']), false);
+  const raw = Buffer.from('{"id":7}');
+  const filter = { kind: 'template', expr: '{{nope .}}' };
+  const w = settleShimFilter(raw, filter, 0, { write: true });
+  assert.equal(w.exitCode, 0);
+  assert.equal(String(w.body), '{"id":7}');
+  assert.match(w.stderr, /command succeeded; local filter failed/);
+  const r = settleShimFilter(raw, filter, 0, { write: false });
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.body.length, 0);
+  assert.doesNotMatch(r.stderr, /command succeeded/);
+  assert.equal(String(settleShimFilter(raw, { kind: 'template', expr: '{{.id}}' }, 0, { write: true }).body), '7');
+  const f = settleShimFilter(raw, filter, 2, { write: true });
+  assert.equal(f.exitCode, 2);
+});
+
+test('#454 nested and dashed gh read commands are reads, so a filter failure fails the call', async () => {
+  const { settleShimFilter, isGhWriteCommand } = await import('./gh-broker.mjs');
+  for (const argv of [['project', 'item-list', '1'], ['project', 'field-list', '1'], ['variable', 'get', 'X'],
+    ['repo', 'autolink', 'list'], ['repo', 'deploy-key', 'list'], ['repo', 'autolink', 'view', '1'], ['ruleset', 'check']]) {
+    assert.equal(isGhWriteCommand(argv), false, argv.join(' '));
+    const r = settleShimFilter(Buffer.from('{"id":7}'), { kind: 'template', expr: '{{nope .}}' }, 0, { write: isGhWriteCommand(argv) });
+    assert.equal(r.exitCode, 1, argv.join(' '));
+  }
+  for (const argv of [['repo', 'autolink', 'create', 'x'], ['repo', 'deploy-key', 'add', 'k'], ['variable', 'set', 'X'], ['project', 'item-add', '1'], ['repo', 'create', 'list']]) {
+    assert.equal(isGhWriteCommand(argv), true, argv.join(' '));
+  }
+});

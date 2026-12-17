@@ -523,3 +523,32 @@ test('intentional terminations are never inferred as OOM (force-reap, timeout, i
   assert.equal(intentionalTermination({ ok: false, exitCode: 137 }), false);
   l.stop();
 });
+
+test('watchdog: completed runs leave no per-run entries (bounded memory over days)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '1G', runCeiling: '100%', intervalMs: 60_000 };
+    let table = [];
+    const l = createMemoryLimiter({ conf, totalBytes: 64 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => table, startToken: (p) => table.find((x) => x.pid === p)?.start, isLocalEngine: () => true, containerUsage: async () => G, containerKill: () => {}, statsDeadlineMs: 50 });
+    for (let i = 0; i < 50; i++) {
+      const own = 10_000 + i; const foreign = 20_000 + i;
+      table = [
+        { pid: own, ppid: 1, pgid: own, rssBytes: G / 8, start: `o${i}` },
+        { pid: own + 500, ppid: own, pgid: own, rssBytes: G / 8, start: `c${i}` },
+        { pid: foreign, ppid: 1, pgid: foreign, rssBytes: G / 8, start: `f${i}` },
+      ];
+      // Another worker's run, registered on disk only.
+      writeFileSync(join(dir, `foreign-${i}.json`), JSON.stringify({ pid: foreign, start: `f${i}`, cgroup: null, worker: 1 }));
+      const h = l.track(`run-${i}`, own);
+      const c = l.trackContainer(`ctr-${i}`, { engine: 'docker', name: `nano-${i}` });
+      await l.tick();
+      h.release(); c.release();
+      rmSync(join(dir, `foreign-${i}.json`), { force: true }); // the other worker finished
+      table = [];
+    }
+    await l.tick();
+    assert.deepEqual(l.retained(), { runs: 0, units: 0, foreignMembers: 0, statsCache: 0, statsPending: 0, statsQueue: 0 });
+    assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith('.json')), []);
+    l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

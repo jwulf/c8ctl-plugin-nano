@@ -930,3 +930,29 @@ test('issue #556: empty non-TTY `view --comments` gets a stderr note, stdout unt
   assert.equal(viewCommentsNote(['issue', 'view', '5', '--comments'], { exitCode: 1, stdoutBytes: 0 }), null);
   assert.equal(viewCommentsNote(['issue', 'list', '--comments'], { exitCode: 0, stdoutBytes: 0 }), null);
 });
+
+test('shim: streamed (unfiltered) view --comments output counts as non-empty (no "no comments" note)', async () => {
+  const { createServer } = await import('node:net');
+  const dir = mkdtempSync(join(tmpdir(), 'ghshim-'));
+  const sockPath = join(dir, 's.sock');
+  const srv = createServer((c) => {
+    c.once('data', () => {
+      c.write(`${JSON.stringify({ t: 'out', d: Buffer.from('author:\tbob\nhello\n').toString('base64') })}\n`);
+      c.end(`${JSON.stringify({ t: 'exit', code: 0 })}\n`);
+    });
+  });
+  await new Promise((r) => srv.listen(sockPath, r));
+  try {
+    const run = (args) => new Promise((resolve) => {
+      const c = spawn(process.execPath, [new URL('./gh-broker-shim.mjs', import.meta.url).pathname, ...args], { env: { ...process.env, NANO_GH_BROKER_SOCK: sockPath }, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = ''; let err = '';
+      c.stdout.on('data', (d) => { out += d; });
+      c.stderr.on('data', (d) => { err += d; });
+      c.on('close', (code) => resolve({ code, out, err }));
+    });
+    const r = await run(['pr', 'view', '5', '--comments', '-R', 'acme/app']);
+    assert.equal(r.code, 0);
+    assert.match(r.out, /hello/);
+    assert.doesNotMatch(r.err, /no comments/i);
+  } finally { srv.close(); rmSync(dir, { recursive: true, force: true }); }
+});

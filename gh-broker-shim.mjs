@@ -31,12 +31,13 @@ const s = connect(sock);
 const lines = lineReader();
 let exitCode = 1;
 const held = [];
+let streamedBytes = 0;
 s.on('connect', () => s.write(`${JSON.stringify({ argv: out, cwd: process.cwd(), env: { GH_REPO: process.env.GH_REPO, GH_HOST: process.env.GH_HOST }, stdin: stdinData ? stdinData.toString('base64') : null })}\n`));
 s.on('error', (e) => fail(`cannot reach the supervisor broker (${e.message})`));
 s.on('data', (d) => {
   for (const line of lines(d)) {
     let m; try { m = JSON.parse(line); } catch { continue; }
-    if (m.t === 'out') { const b = Buffer.from(m.d, 'base64'); if (rw.filter) held.push(b); else process.stdout.write(b); }
+    if (m.t === 'out') { const b = Buffer.from(m.d, 'base64'); if (rw.filter) held.push(b); else { streamedBytes += b.length; process.stdout.write(b); } }
     else if (m.t === 'err') process.stderr.write(Buffer.from(m.d, 'base64'));
     else if (m.t === 'exit') exitCode = Number.isInteger(m.code) ? m.code : 1;
   }
@@ -46,7 +47,7 @@ s.on('close', () => {
   if (rw.filter && exitCode === 0) {
     try { body = applyShimFilter(body, rw.filter); } catch (e) { process.stderr.write(`gh (nano broker): ${e.message}\n`); exitCode = 1; body = Buffer.alloc(0); }
   }
-  const note = viewCommentsNote(process.argv.slice(2), { exitCode, stdoutBytes: body.length });
+  const note = viewCommentsNote(process.argv.slice(2), { exitCode, stdoutBytes: streamedBytes + body.length });
   if (note) process.stderr.write(note);
   process.stdout.write(body, () => process.exit(exitCode));
 });

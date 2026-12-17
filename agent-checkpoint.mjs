@@ -148,6 +148,34 @@ export const DENY_PATTERNS = Object.freeze([
   /(^|\/)\.git-credentials$/i,
 ]);
 
+// Untracked scratch locations (issue #623): agents park throwaway probes there
+// (`.scratch/rd.java`). A NEW path under one of these is left out of the snapshot,
+// so a resumed agent never inherits it as if it were part of the change. A path the
+// base already tracks is not scratch and is snapshotted normally.
+export const SCRATCH_PATTERNS = Object.freeze([
+  /(^|\/)\.scratch\//,
+]);
+
+export function isScratchPath(path) {
+  const p = String(path ?? '');
+  return SCRATCH_PATTERNS.some((re) => re.test(p));
+}
+
+// Paths the repo declares generated (issue #623): the `.gitattributes`
+// `linguist-generated` convention. Their drift is regenerated, never restored.
+// Returns the subset of `paths` that is generated. Fail-open (an error → none).
+export async function generatedPaths(git, paths, env = undefined) {
+  if (!paths.length) return new Set();
+  const r = await git(['check-attr', '-z', '--stdin', 'linguist-generated'], { env, input: paths.join('\0') + '\0' });
+  const set = new Set();
+  if (!ok(r)) return set;
+  const f = r.stdout.split('\0');
+  for (let i = 0; i + 2 < f.length; i += 3) {
+    if (f[i + 2] === 'set' || f[i + 2] === 'true') set.add(f[i]);
+  }
+  return set;
+}
+
 export function isDeniedPath(path) {
   const p = String(path ?? '');
   return DENY_PATTERNS.some((re) => re.test(p));
@@ -639,8 +667,15 @@ export async function snapshotWorktree({ git, baseSha = '', baseRefName = '', ru
     const changed = await git(['diff', '--cached', '--name-only', '--no-renames', '-z', '--diff-filter=AMT', baseRef], { env });
     if (!ok(changed)) return { skipped: `diff failed: ${errText(changed)}` };
     const excluded = [];
-    for (const path of changed.stdout.split('\0').filter(Boolean)) {
+    const changedPaths = changed.stdout.split('\0').filter(Boolean);
+    // New (untracked-at-base) paths, for the scratch rule.
+    const added = await git(['diff', '--cached', '--name-only', '--no-renames', '-z', '--diff-filter=A', baseRef], { env });
+    const addedSet = new Set(ok(added) ? added.stdout.split('\0').filter(Boolean) : []);
+    const generated = await generatedPaths(git, changedPaths, env);
+    for (const path of changedPaths) {
       let why = isDeniedPath(path) ? 'denied' : null;
+      if (!why && addedSet.has(path) && isScratchPath(path)) why = 'scratch';
+      if (!why && generated.has(path)) why = 'generated';
       if (!why) {
         const size = await git(['cat-file', '-s', `:${path}`], { env });
         if (maxFileBytes > 0 && ok(size) && Number(out(size)) > maxFileBytes) why = 'too-large';
@@ -755,12 +790,69 @@ export async function fetchCheckpoint({ git, ref, remote = 'origin' }) {
 // `expectedBranchEphemeral` marks the run's working branch as a per-run fallback
 // branch (`nano/agent-work/…-<runId>`), whose name necessarily differs from the
 // snapshot's every activation — a benign rename that must still recover WIP.
-export async function restoreCheckpoint({ git, checkpoint, expectedBranch = null, expectedBranchEphemeral = false, expectedBaseRef = '' }) {
+// Is the snapshot's work already in `candidate` (issue #623)? True when every path
+// the snapshot changed (vs its recorded base, else its parent, else the empty tree)
+// has the snapshot's content in `candidate`. A tree with no changes is trivially in.
+export async function checkpointContainedIn({ git, checkpoint, candidate }) {
+  const { sha, parent, base } = checkpoint || {};
+  if (!sha || !candidate) return false;
+  let from = base || parent;
+  if (!from) {
+    const mk = await git(['mktree'], { input: '' });
+    if (!ok(mk)) return false;
+    from = out(mk);
+  }
+  const names = await git(['diff', '--name-only', '--no-renames', '-z', from, sha]);
+  if (!ok(names)) return false;
+  const paths = names.stdout.split('\0').filter(Boolean);
+  if (!paths.length) return true;
+  const d = await git(['diff', '--quiet', '--no-renames', candidate, sha, '--', ...paths]);
+  return d?.status === 0;
+}
+
+// What a resumed agent is looking at after a restore (issue #623): commits that are
+// on the branch but not on the remote tip it was cloned from, uncommitted paths, and
+// every path that differs from that tip. `remoteTip` '' = nothing on the remote.
+export async function restoreManifest({ git, remoteTip = '', limit = 30 }) {
+  const lines = (r) => (ok(r) ? r.stdout.split('\n').map((l) => l.trimEnd()).filter(Boolean) : []);
+  const hasHead = Boolean(out(await git(['rev-parse', '--verify', '-q', 'HEAD'])));
+  const unpushed = !hasHead ? [] : lines(await git(['log', '--format=%H%x09%s', `-n${limit + 1}`, remoteTip ? `${remoteTip}..HEAD` : 'HEAD']))
+    .map((l) => { const [sha, ...rest] = l.split('\t'); return { sha, subject: rest.join('\t') }; });
+  const uncommitted = lines(await git(['status', '--porcelain', '--untracked-files=all'])).map((l) => l.slice(3));
+  let differs;
+  if (remoteTip) {
+    const tracked = lines(await git(['diff', '--name-only', '--no-renames', remoteTip]));
+    const untracked = lines(await git(['ls-files', '--others', '--exclude-standard']));
+    differs = [...new Set([...tracked, ...untracked])];
+  } else {
+    differs = [...new Set([...lines(await git(['ls-files'])), ...lines(await git(['ls-files', '--others', '--exclude-standard']))])];
+  }
+  return { remoteTip, unpushedCommits: unpushed, uncommitted, differsFromRemote: differs, limit };
+}
+
+export async function restoreCheckpoint({ git, checkpoint, expectedBranch = null, expectedBranchEphemeral = false, expectedBaseRef = '', deliveredShas = [] }) {
+  const r0 = await restoreCheckpointInner({ git, checkpoint, expectedBranch, expectedBranchEphemeral, expectedBaseRef, deliveredShas });
+  if (r0?.restored) {
+    try { r0.manifest = await restoreManifest({ git, remoteTip: r0.priorHead || '' }); } catch { /* best effort */ }
+  }
+  return r0;
+}
+
+async function restoreCheckpointInner({ git, checkpoint, expectedBranch, expectedBranchEphemeral, expectedBaseRef, deliveredShas }) {
   const { sha, parent, base, branch, runId: snapshotRunId = '', baseRef: snapshotBaseRef = '' } = checkpoint || {};
   if (!sha) return { restored: false, reason: 'no-sha' };
   const head = out(await git(['rev-parse', '--verify', '-q', 'HEAD']));
   const status = await git(['status', '--porcelain']);
   if (!ok(status) || out(status)) return { restored: false, reason: 'workspace-dirty' };
+
+  // #623: the snapshot's work may already have been pushed (the fresh clone's HEAD
+  // is the remote branch tip) or be on an open PR's head. Restoring it again would
+  // point the agent at stale, already-delivered work.
+  for (const candidate of [head, ...deliveredShas].filter(Boolean)) {
+    if (await checkpointContainedIn({ git, checkpoint, candidate })) {
+      return { restored: false, reason: `already delivered (contained in ${String(candidate).slice(0, 12)})`, alreadyDelivered: true, deliveredIn: candidate };
+    }
+  }
 
   // Branch-identity guard (applies to EVERY restore below — parentless OR parentful,
   // born OR unborn clone): a snapshot records the symbolic branch HEAD was on (or an
@@ -1302,7 +1394,37 @@ export async function sweepStaleAgentWorkBranches({ git, ttlMs = DEFAULTS.ttlMs,
 }
 
 // Prompt note appended when a checkpoint was restored into the workspace.
+function manifestLines(m) {
+  if (!m) return [];
+  const cap = (arr, fmt) => {
+    const lim = m.limit || 30;
+    const shown = arr.slice(0, lim).map(fmt);
+    if (arr.length > lim) shown.push(`  … and ${arr.length - lim} more`);
+    return shown.length ? shown : ['  (none)'];
+  };
+  return [
+    '',
+    'Resume manifest:',
+    `- Committed but NOT pushed${m.remoteTip ? ` (on the branch, not on the remote tip ${m.remoteTip.slice(0, 12)})` : ' (nothing on the remote yet)'}:`,
+    ...cap(m.unpushedCommits || [], (c) => `  ${String(c.sha).slice(0, 12)} ${c.subject}`),
+    '- Uncommitted working-tree changes:',
+    ...cap(m.uncommitted || [], (p) => `  ${p}`),
+    '- Files that differ from the remote branch tip:',
+    ...cap(m.differsFromRemote || [], (p) => `  ${p}`),
+    'The committed-but-unpushed commits may exist ONLY here: keep them (push them) unless they are wrong.',
+  ];
+}
+
 export function checkpointRestoredNote(info) {
+  if (info?.alreadyDelivered) {
+    return [
+      '',
+      '---',
+      'A WIP checkpoint from a previous attempt was found, but its work is ALREADY DELIVERED',
+      '(already on the remote branch or an open PR head), so it was NOT restored. Continue from the',
+      'current branch state; do not redo or re-restore that work.',
+    ].join('\n');
+  }
   if (!info?.restored) return '';
   const lines = [
     '',
@@ -1314,6 +1436,9 @@ export function checkpointRestoredNote(info) {
     'then continue from there rather than redoing it. The restored state may include a',
     'partially written file if the interruption happened mid-edit — verify before relying on it.',
     'This supersedes any statement above that uncommitted work from the prior run was lost.',
+    'The snapshot may contain debug code (asserts, prints) or partial edits: review every restored',
+    'change before keeping it, and drop what is not part of the task.',
+    ...manifestLines(info.manifest),
   ];
   return lines.join('\n');
 }

@@ -205,9 +205,27 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
         }
       }
     }
+    let delivered = null;
     if (prior) {
-      const r = await restoreCp({ git: startupGit, checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '' });
-      if (r?.restored) {
+      // #623: also treat the remote working branch tip (the head of any open PR
+      // from it) as a delivery target; a single-branch clone may not have it.
+      const deliveredShas = [];
+      if (provisioned.workingBranch) {
+        const tmpRef = `refs/nano/tmp/delivered-${String(job?.elementInstanceKey ?? 'x')}`;
+        try {
+          const f = await startupGit(['fetch', '--quiet', '--no-tags', 'origin', `+refs/heads/${provisioned.workingBranch}:${tmpRef}`]);
+          if (f?.status === 0) {
+            const s = String((await startupGit(['rev-parse', '--verify', '-q', tmpRef]))?.stdout || '').trim();
+            if (s) deliveredShas.push(s);
+          }
+        } catch { /* best effort */ }
+        try { await startupGit(['update-ref', '-d', tmpRef]); } catch { /* best effort */ }
+      }
+      const r = await restoreCp({ git: startupGit, checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '', deliveredShas });
+      if (r?.alreadyDelivered) {
+        delivered = r;
+        logger.info?.(`${prefix} (${corr}): WIP checkpoint ${ref}@${prior.sha.slice(0, 12)} is already delivered (${r.reason}); not restoring it.`);
+      } else if (r?.restored) {
         restored = r;
         logger.info?.(`${prefix} (${corr}): restored WIP checkpoint ${ref}@${prior.sha.slice(0, 12)} (${r.mode}${r.commitsRecovered ? ', local commits recovered' : ''}) as uncommitted changes.`);
       } else {
@@ -228,7 +246,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     // The ref held a prior checkpoint we could NOT lay into the workspace (restore
     // skipped): its content lives ONLY on the ref, so discarding it on ack would be
     // the same data loss as discarding uncommitted content. Keep the ref in that case.
-    const priorNotRestored = Boolean(prior) && !restored;
+    const priorNotRestored = Boolean(prior) && !restored && !delivered;
 
     // Orphan GC for this remote, throttled per worker process, in the background.
     let gc = Promise.resolve();
@@ -485,6 +503,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
       mode: cfg.mode,
       checkpointer,
       restored,
+      delivered,
       priorNotRestored,
       flushTimeoutMs: cfg.flushTimeoutMs,
       // #296 (review): the git SIGKILL grace window, surfaced so the force-stop path

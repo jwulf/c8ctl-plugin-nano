@@ -2105,6 +2105,7 @@ export async function workAgent(req, flags, ctx) {
           return;
         }
         if (checkpointing?.restored) effectiveEnvelope = withCheckpointNote(effectiveEnvelope, checkpointing.restored);
+        else if (checkpointing?.delivered) effectiveEnvelope = withCheckpointNote(effectiveEnvelope, checkpointing.delivered);
         const checkpointer = checkpointing?.checkpointer ?? null;
         if (checkpointer) liveCheckpointers.add(checkpointer);
 

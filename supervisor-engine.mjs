@@ -273,6 +273,9 @@ export function createRawEngineClient(opts = {}) {
   const client = {
     activationStats: () => (pool ? pool.stats() : null),
 
+    /** Worker shutdown: abort pooled (detached) activations so none outlives teardown. */
+    close: () => { if (pool) pool.close(); },
+
     // Arrow, not an async method: the SDK-preference scan classifies `activateOnce`, the
     // one method that reaches the wire.
     activate: (req, signal) => (pool ? pool.activate(req, signal) : client.activateOnce(req, signal)),
@@ -478,6 +481,6 @@ export function createRawEngineClient(opts = {}) {
       }
     },
   };
-  if (reuseActivations) pool = createActivationPool({ issue: (req) => client.activateOnce(req) });
+  if (reuseActivations) pool = createActivationPool({ issue: (req, signal) => client.activateOnce(req, signal) });
   return client;
 }

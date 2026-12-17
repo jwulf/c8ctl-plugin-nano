@@ -308,3 +308,64 @@ test("raw activation: a response body that stalls after the headers is aborted b
   const engine = createSupervisorEngineClient({ baseUrl: "http://x/v2", fetchImpl, requestTimeoutSlackMs: 10, reuseActivations: false });
   await assert.rejects(engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 10, lockMs: 1000 }), /abort/i);
 });
+
+// Answer to the round-3 review: on worker shutdown a DETACHED activation (a race
+// loser the pool keeps running) must not keep the process alive. The child holds a
+// real long-poll on a gateway that never answers within the deadline, detaches it,
+// then closes the client; it must exit on its own well within the 60s abort budget.
+test("close() aborts detached pooled activations so the process exits within the deadline", async () => {
+  const { spawn } = await import("node:child_process");
+  const engineUrl = new URL("./supervisor-engine.mjs", import.meta.url).href;
+  const script = `
+    import http from "node:http";
+    import { createRawEngineClient } from ${JSON.stringify(engineUrl)};
+    const held = [];
+    const server = http.createServer((req, res) => { held.push(res); req.resume(); });
+    server.listen(0, "127.0.0.1", async () => {
+      const client = createRawEngineClient({ baseUrl: "http://127.0.0.1:" + server.address().port, worker: "w" });
+      const ac = new AbortController();
+      const p = client.activate({ type: "t", maxJobsToActivate: 1, lockMs: 1000, requestTimeoutMs: 60000 }, ac.signal).catch(() => {});
+      await new Promise((r) => setTimeout(r, 200));
+      ac.abort(); // detach: the pooled request keeps running with its 65s budget timer
+      await p;
+      if (client.activationStats().inFlight !== 1) { console.error("expected a detached in-flight request"); process.exit(3); }
+      client.close();
+      // Shut down the test server too; anything left alive is the pool's.
+      for (const r of held) r.socket?.destroy();
+      server.close();
+    });
+  `;
+  const started = Date.now();
+  const child = spawn(process.execPath, ["--input-type=module", "-e", script], { stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (c) => (stderr += c));
+  const deadlineMs = 10_000;
+  const code = await new Promise((resolve) => {
+    const t = setTimeout(() => { child.kill("SIGKILL"); resolve("timeout"); }, deadlineMs);
+    child.on("exit", (c) => { clearTimeout(t); resolve(c); });
+  });
+  assert.equal(code, 0, `child did not exit cleanly within ${deadlineMs}ms (code ${code}): ${stderr}`);
+  assert.ok(Date.now() - started < deadlineMs);
+});
+
+test("pool.close() rejects waiters, aborts issued requests, clears the stash, refuses new activations", async () => {
+  const signals = [];
+  const pool = createActivationPool({
+    issue: (_req, signal) => new Promise((_resolve, reject) => {
+      signals.push(signal);
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+    }),
+  });
+  const live = pool.activate({ type: "a", maxJobsToActivate: 1, lockMs: 1000 });
+  const ac = new AbortController();
+  const detached = pool.activate({ type: "b", maxJobsToActivate: 1, lockMs: 1000 }, ac.signal);
+  ac.abort();
+  await assert.rejects(detached, { name: "AbortError" });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pool.inFlight(), 2);
+  pool.close();
+  await assert.rejects(live, { name: "AbortError" });
+  assert.equal(pool.inFlight(), 0);
+  assert.ok(signals.length === 2 && signals.every((s) => s.aborted));
+  await assert.rejects(pool.activate({ type: "a", maxJobsToActivate: 1, lockMs: 1000 }), { name: "AbortError" });
+});

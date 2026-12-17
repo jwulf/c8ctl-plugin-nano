@@ -76,3 +76,35 @@ test('spawnCapturePty reaps a PTY grandchild left behind when the leader exits',
   assert.ok(grandchild > 1);
   assert.ok(await waitDead(grandchild), 'PTY grandchild must not outlive its session leader');
 });
+
+test('spawnCapturePty with a pre-aborted signal still observes the leader exit (tracker releases the pgid)', { skip }, async () => {
+  const { spawnCapturePty } = await import('./capture/pipe.mjs');
+  const ac = new AbortController();
+  ac.abort();
+  let pid = 0;
+  const res = await spawnCapturePty({ command: 'sh', ptyFactory: fakePty('sleep 30'), abortSignal: ac.signal, onSpawn: (p) => { pid = p; } });
+  assert.equal(res.aborted, true);
+  assert.ok(await waitDead(pid));
+  const end = Date.now() + 3000;
+  while (liveProcessGroups().includes(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+  assert.ok(!liveProcessGroups().includes(pid), 'a pre-aborted PTY group must not stay tracked');
+});
+
+test('spawnCapturePty timeout SIGTERMs the group first and waits for its cleanup (NANO_KILL_GRACE_MS)', { skip }, async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'pg-'));
+  const marker = join(dir, 'cleaned');
+  try {
+    const res = await spawnCapturePtyGrace(`trap 'sleep 0.3; echo ok > ${marker}; exit 0' TERM; sleep 30 & wait`);
+    assert.equal(res.timedOut, true);
+    // The run settles only after the graceful cleanup ran, so the marker exists now.
+    assert.equal(readFileSync(marker, 'utf8').trim(), 'ok');
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+async function spawnCapturePtyGrace(script) {
+  const { spawnCapturePty } = await import('./capture/pipe.mjs');
+  return spawnCapturePty({ command: 'sh', ptyFactory: fakePty(script), timeoutMs: 500 });
+}

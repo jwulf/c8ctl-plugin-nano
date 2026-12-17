@@ -419,3 +419,27 @@ test('startup sweep accepts a live active-run getter', async () => {
   const r = await sweepStaleJobProcesses({ runsRoot: '/nope', activeRunIds: () => new Set(['run-live']), list, kill, platform: 'linux', graceMs: 0 });
   assert.equal(r.killed.length, 0);
 });
+
+test('sweepStaleJobProcesses: a child forked during the grace is caught by a re-scan (#560 review)', async () => {
+  const { alive, kill: k0 } = immortal();
+  let forked = false;
+  // Owner pid 999999 is gone (k0 throws for unknown pids), so both are stale.
+  const kill = (pid, sig) => { if (pid === 6101 && sig === 'SIGTERM') forked = true; return k0(pid, sig); };
+  const list = () => {
+    const procs = [];
+    if (alive.has(6101)) procs.push({ pid: 6101, ppid: 1, comm: 'p', cwd: '/x', runTag: 'run-old', owner: '999999' });
+    if (forked && alive.has(6102)) procs.push({ pid: 6102, ppid: 6101, comm: 'c', cwd: '/x', runTag: 'run-old', owner: '999999' });
+    return procs;
+  };
+  alive.add(6101); alive.add(6102);
+  const r = await sweepStaleJobProcesses({ runsRoot: '/nope', list, kill, platform: 'linux', graceMs: 200 });
+  assert.deepEqual(r.killed.map((k) => k.pid).sort(), [6101, 6102]);
+  assert.ok(!alive.has(6102), 'the forked child is killed');
+});
+
+test('host harness: a secretRef named NANO_JOB_RUN/NANO_JOB_OWNER cannot override the job tags (#560 review)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  // secretEnv is spread AFTER lockedEnv into the harness env, so the tags must be reapplied last in it.
+  assert.match(src, /secretEnv: \{ \.\.\.resolved, \.\.\.jobC8ctlEnv, \.\.\.\(isContainer \? \{\} : jobRunEnv\(runId\)\) \}/);
+});

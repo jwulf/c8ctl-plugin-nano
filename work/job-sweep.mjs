@@ -388,7 +388,16 @@ export const FINAL_SCAN_RESERVE_MAX_MS = 2_000;
  * (reserved inside the deadline) that SIGKILLs anything new at once. While it
  * runs, `abortSignal` firing shortens the deadline to `abortDeadline()`. Never throws.
  */
-export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = resolveKillGraceMs(), abortSignal = null, abortDeadline, list = listProcesses, kill, identify, selfPid = process.pid, platform = process.platform, rounds = 3 } = {}) {
+export async function sweepJobProcesses({ runId, workspaceDirs = [], selfPid = process.pid, ...rest } = {}) {
+  return sweepRounds({ ...rest, select: (procs) => selectJobProcesses(procs, { runId, workspaceDirs, selfPid }) });
+}
+
+/**
+ * The shared multi-round sweep: list, select, terminate; repeat while new matches
+ * appear (a dying parent may fork) within ONE deadline, then a reserved final
+ * scan SIGKILLs anything new at once. Never throws.
+ */
+async function sweepRounds({ select, graceMs = resolveKillGraceMs(), abortSignal = null, abortDeadline, list = listProcesses, kill, identify, platform = process.platform, rounds = 3 } = {}) {
   const result = { killed: [], terminated: 0, forced: 0, supported: sweepSupported(platform) };
   if (!result.supported) return result;
   // One deadline for every round: a process forking during shutdown must not
@@ -397,8 +406,7 @@ export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = r
   const reserveFor = () => Math.min(FINAL_SCAN_RESERVE_MAX_MS, Math.floor(Math.max(0, dl.at() - Date.now()) / 4));
   const opts = { ...(kill ? { kill } : {}), ...(identify ? { identify } : {}) };
   const absorb = (r) => { result.killed.push(...r.killed); result.terminated += r.terminated; result.forced += r.forced; };
-  const fresh = (procs) => selectJobProcesses(procs, { runId, workspaceDirs, selfPid })
-    .filter((p) => !result.killed.some((k) => k.pid === p.pid));
+  const fresh = async (procs) => (await select(procs)).filter((p) => !result.killed.some((k) => k.pid === p.pid));
   try {
     // The final scan's reserve is fixed when the sweep starts (an abort can only shrink it).
     const reserve = reserveFor();
@@ -407,13 +415,13 @@ export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = r
     // Listing time counts against the same deadline (the first round always lists).
     for (let i = 0; i < rounds; i += 1) {
       if (i > 0 && Date.now() >= termDeadline.at()) break;
-      const targets = fresh(await list({ platform, timeoutMs: dl.remaining() }));
+      const targets = await fresh(await list({ platform, timeoutMs: dl.remaining() }));
       if (!targets.length) { clean = true; break; }
       absorb(await terminateProcesses(targets, { deadline: termDeadline, ...opts }));
     }
     if (!clean && result.killed.length && dl.remaining() > 0) {
       // Final scan: anything forked during the grace gets no further grace.
-      const targets = fresh(await list({ platform, timeoutMs: dl.remaining() }));
+      const targets = await fresh(await list({ platform, timeoutMs: dl.remaining() }));
       if (targets.length) absorb(await terminateProcesses(targets, { graceMs: 0, ...opts }));
     }
   } catch (err) { result.error = err?.message || String(err); }
@@ -421,15 +429,18 @@ export async function sweepJobProcesses({ runId, workspaceDirs = [], graceMs = r
   return result;
 }
 
-/** Startup sweep: kill leftovers of earlier runs (see selectStaleProcesses). Never throws. */
-export async function sweepStaleJobProcesses({ runsRoot, activeRunIds = new Set(), graceMs = resolveKillGraceMs(), list = listProcesses, kill, identify, selfPid = process.pid, platform = process.platform } = {}) {
-  const result = { killed: [], terminated: 0, forced: 0, supported: sweepSupported(platform) };
-  if (!result.supported) return result;
-  try {
-    const targets = selectStaleProcesses(await list({ platform }), { runsRoot, activeRunIds: typeof activeRunIds === 'function' ? activeRunIds() : activeRunIds, selfPid, ...(kill ? { kill } : {}) });
-    if (targets.length) Object.assign(result, await terminateProcesses(targets, { graceMs, ...(kill ? { kill } : {}), ...(identify ? { identify } : {}) }));
-  } catch (err) { result.error = err?.message || String(err); }
-  return result;
+/**
+ * Startup sweep: kill leftovers of earlier runs (see selectStaleProcesses), with
+ * the same re-scan + reserved final round as the end-of-job sweep, so a stale
+ * process forking during the grace does not leave its child behind. Never throws.
+ */
+export async function sweepStaleJobProcesses({ runsRoot, activeRunIds = new Set(), selfPid = process.pid, kill, ...rest } = {}) {
+  return sweepRounds({
+    ...rest,
+    ...(kill ? { kill } : {}),
+    // Re-read the live run ids every round: a job started mid-sweep must not be swept.
+    select: (procs) => selectStaleProcesses(procs, { runsRoot, activeRunIds: typeof activeRunIds === 'function' ? activeRunIds() : activeRunIds, selfPid, ...(kill ? { kill } : {}) }),
+  });
 }
 
 /** One log line naming what a sweep killed, or null when nothing was. */

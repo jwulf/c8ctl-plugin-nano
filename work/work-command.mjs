@@ -2435,8 +2435,9 @@ export async function workAgent(req, flags, ctx) {
             sandbox,
             image,
             runId,
-            // #431: a secretRef named C8CTL_DATA_DIR must not undo isolation.
-            secretEnv: { ...resolved, ...jobC8ctlEnv },
+            // #431: a secretRef named C8CTL_DATA_DIR must not undo isolation; #560:
+            // nor may one named NANO_JOB_RUN/NANO_JOB_OWNER untag the job from the sweep.
+            secretEnv: { ...resolved, ...jobC8ctlEnv, ...(isContainer ? {} : jobRunEnv(runId)) },
             passThroughSecretNames: names,
             cwd,
             extraEnv,

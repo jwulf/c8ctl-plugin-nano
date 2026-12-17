@@ -200,7 +200,6 @@ export { selectWorkforceLiveWorkers } from './commands/workforce.mjs';
 
 
 
-
 // ---------------------------------------------------------------------------
 // metadata + commands
 // ---------------------------------------------------------------------------
@@ -731,6 +730,7 @@ export const commands = {
       'reap-interval': { type: 'string', description: 'work: how often to sweep finished agent containers and job workspaces in ms (default 300000)' },
       'min-free-mb': { type: 'string', description: 'work: shed jobs when the engine data root (container) or the host temp/agent-runs filesystem (host) has less than this many MB free (default 1024)' },
       'clone-timeout': { type: 'string', description: 'work: max time in ms for cloning a task repository on the host (default 120000)' },
+      transport: { type: 'string', description: 'work: job transport rest|auto|falcon (default auto: Falcon push when the engine offers it, else REST; or profile transport / NANO_WORKER_TRANSPORT)' },
       'on-engine-unreachable': { type: 'string', description: 'work: shell command run (rate-limited) when this worker turns engine-unreachable, e.g. a tunnel restart (or profile engine.unreachableHook)' },
       'keep-runs': { type: 'boolean', description: 'work: keep per-job workspaces under <state>/agent-runs instead of deleting them after each job (debug)' },
       stream: { type: 'boolean', description: 'work: tee each agent job\'s live stdout/stderr to this console, prefixed with the job type + key (spy/debug)' },

@@ -122,6 +122,10 @@ function isNonBlankString(v) {
  * would dispatch a typeless job), so fail the whole activation rather than coerce
  * to `""` — a malformed engine response surfaces as a rejected activate() call.
  */
+export function mapActivatedJob(raw) {
+  return mapJob(raw);
+}
+
 function mapJob(raw) {
   const rawKey = raw?.jobKey ?? raw?.key;
   const jobKey = rawKey === undefined || rawKey === null ? "" : String(rawKey);

@@ -47,6 +47,9 @@ export async function createSupervisorDeps(opts = {}) {
     // #543: optional engine-reachability tracker (`work/engine-health.mjs`) fed by
     // every activation outcome; it also collapses the per-type activation errors.
     engineHealth,
+    // #548: worker transport mode (`auto` | `rest` | `falcon`); see work/falcon-engine.mjs.
+    transport: transportMode = 'rest',
+    falconConnectTimeoutMs,
   } = opts;
   if (!runner || typeof runner.run !== 'function') {
     throw new TypeError('createSupervisorDeps: `runner` must be a raw job runner `{ run(job): Promise<void> }`');
@@ -79,7 +82,11 @@ export async function createSupervisorDeps(opts = {}) {
   const resolvedAuthHeaders = createEngineAuthResolver({ camunda, token: rc.token, authHeaders, targetUrl: rc.baseUrl });
 
   const rawEngine = createRawEngineClient({ baseUrl: rc.baseUrl, token: rc.token, authHeaders: resolvedAuthHeaders, worker, fetchImpl, camunda });
-  const engine = rt.makeEngineClient(engineHealth ? wrapRawEngineForHealth(rawEngine, engineHealth) : rawEngine);
+  // #548: Falcon push when the engine offers it (auto/falcon), REST otherwise.
+  const { selectEngineTransport } = await import('./falcon-engine.mjs');
+  const selected = await selectEngineTransport({ mode: transportMode, camunda, rest: rawEngine, worker, connectTimeoutMs: falconConnectTimeoutMs });
+  const activeEngine = selected.client;
+  const engine = rt.makeEngineClient(engineHealth ? wrapRawEngineForHealth(activeEngine, engineHealth) : activeEngine);
   // `reconcileReader` (a raw `{ searchProcessDefinitionKeys, getProcessDefinitionXml }`)
   // may be injected to override the default keep-alive `httpC8RestReader` — the
   // caller may already hold one, and a test drives the crawl without a socket.
@@ -160,7 +167,9 @@ export async function createSupervisorDeps(opts = {}) {
 
   // Issue #551: the activation pool detaches race losers instead of cancelling them; on
   // shutdown abort those detached long-polls so they cannot hold the process open.
-  const closeActivations = () => { try { rawEngine.close?.(); } catch { /* best effort */ } };
+  const closeActivations = () => { try { activeEngine.close?.(); } catch { /* best effort */ } };
+  // #548: on drain, revoke every Falcon credit (jobs already pushed run to completion).
+  const revokeCredits = () => { try { activeEngine.revokeAll?.(); } catch { /* best effort */ } };
 
-  return { deps, registry, settle, checkLease, closeActivations, makeSupervisor: rt.makeSupervisor, Effect: rt.Effect, Fiber: rt.Fiber };
+  return { deps, registry, settle, checkLease, closeActivations, revokeCredits, transport: { mode: transportMode, active: selected.transport, reason: selected.reason ?? null }, makeSupervisor: rt.makeSupervisor, Effect: rt.Effect, Fiber: rt.Fiber };
 }

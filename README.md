@@ -1805,6 +1805,18 @@ Thresholds: `NANO_ENGINE_UNREACHABLE_FAILURES`, `NANO_ENGINE_UNREACHABLE_MS`,
 `NANO_ENGINE_UNREACHABLE_HOOK_INTERVAL_MS` (or profile `engine.unreachableFailures`,
 `engine.unreachableAfterMs`, `engine.unreachableHookIntervalMs`).
 
+### Job transport: Falcon or REST
+
+Workers receive jobs over Nano's **Falcon** WebSocket (pushed jobs, one socket per worker)
+when the engine offers it, and over REST long-polls otherwise. A Camunda 8 engine, or a
+c8ctl whose bundled SDK has no Falcon job stream, keeps using REST. Capacity and lease
+semantics are the same on both.
+
+Choose with `nano work --transport rest|auto|falcon`, `transport` in the hire profile,
+`NANO_WORKER_TRANSPORT` or `CAMUNDA_WORKER_TRANSPORT` (default `auto`; `falcon` refuses to
+start without Falcon). The worker logs the transport it uses, and `supervisor status`
+shows it in the ENGINE column, for example `localhost:8080 [falcon]`.
+
 ## Composing a workforce: `workforce`
 
 `supervisor` is imperative — you compose a fleet with a `start --worker …` plus a

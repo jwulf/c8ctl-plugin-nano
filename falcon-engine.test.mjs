@@ -1,0 +1,234 @@
+// Issue #548: the Falcon (push) engine client, transport selection and the supervisor race
+// over both transports.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { createFalconEngineClient, resolveWorkerTransport, selectEngineTransport } from './work/falcon-engine.mjs';
+import { buildActivityPayload } from './work/agentic.mjs';
+import { supervisorEngineCell } from './supervisor/js/status.mjs';
+
+// A fake Falcon job stream: per-type queues; jobs are pushed asynchronously while the
+// subscription holds credits (like a server), never after a revoke.
+function fakeStream({ leaseSupported = true, transport = 'falcon' } = {}) {
+  const queues = new Map();
+  const subs = new Map();
+  const settled = [];
+  let nextKey = 1;
+  let maxOutstanding = 0;
+  const outstanding = () => [...subs.values()].reduce((n, s) => n + s.credits, 0);
+  const pump = () => setImmediate(() => {
+    for (const s of subs.values()) {
+      const q = queues.get(s.type) ?? [];
+      while (s.credits > 0 && q.length > 0 && !s.closed) {
+        s.credits -= 1;
+        s.delivered += 1;
+        const raw = q.shift();
+        s.onJob({
+          ...raw,
+          complete: async (variables) => { settled.push({ op: 'complete', jobKey: raw.jobKey, variables, via: 'falcon' }); },
+          fail: async (o) => { settled.push({ op: 'fail', jobKey: raw.jobKey, ...o, via: 'falcon' }); },
+        });
+      }
+    }
+  });
+  const stream = {
+    transport,
+    leaseSupported,
+    isOpen: true,
+    closed: false,
+    subscribe(o) {
+      if (o.withLease && !leaseSupported) throw new Error('lease unsupported');
+      const s = {
+        type: o.type, credits: o.credits ?? 0, delivered: 0, closed: false, onJob: o.onJob, opts: o,
+        grant(n) { s.credits += n; maxOutstanding = Math.max(maxOutstanding, outstanding()); pump(); },
+        revoke() { s.credits = 0; },
+        unsubscribe() { s.credits = 0; s.closed = true; },
+      };
+      subs.set(o.type, s);
+      return s;
+    },
+    close() { stream.closed = true; for (const s of subs.values()) s.unsubscribe(); },
+  };
+  const push = (type, n = 1) => {
+    if (!queues.has(type)) queues.set(type, []);
+    for (let i = 0; i < n; i++) {
+      const k = String(nextKey++);
+      queues.get(type).push({ jobKey: k, type, retries: 3, jobLeaseToken: `lease-${k}` });
+    }
+    pump();
+  };
+  return { stream, push, subs, settled, outstanding, maxOutstanding: () => maxOutstanding };
+}
+
+const fakeRest = (log = []) => ({
+  extendLock: async (...a) => { log.push(['extendLock', ...a]); },
+  complete: async (...a) => { log.push(['complete', ...a]); },
+  fail: async (...a) => { log.push(['fail', ...a]); },
+  activate: async () => [],
+});
+
+test('resolveWorkerTransport: flag > profile > env, default auto, unknown throws', () => {
+  assert.equal(resolveWorkerTransport({ env: {} }), 'auto');
+  assert.equal(resolveWorkerTransport({ env: { CAMUNDA_WORKER_TRANSPORT: 'rest' } }), 'rest');
+  assert.equal(resolveWorkerTransport({ env: { NANO_WORKER_TRANSPORT: 'falcon', CAMUNDA_WORKER_TRANSPORT: 'rest' } }), 'falcon');
+  assert.equal(resolveWorkerTransport({ profile: { transport: 'REST' }, env: { NANO_WORKER_TRANSPORT: 'falcon' } }), 'rest');
+  assert.equal(resolveWorkerTransport({ flags: { transport: 'falcon' }, profile: { transport: 'rest' }, env: {} }), 'falcon');
+  assert.throws(() => resolveWorkerTransport({ flags: { transport: 'grpc' }, env: {} }), /unknown worker transport/);
+});
+
+test('selectEngineTransport: auto uses Falcon when offered with leases', async () => {
+  const f = fakeStream();
+  const sel = await selectEngineTransport({ mode: 'auto', camunda: { openJobStream: async () => f.stream }, rest: fakeRest() });
+  assert.equal(sel.transport, 'falcon');
+});
+
+test('selectEngineTransport: auto falls back to REST (REST-only engine, blocked WebSocket, no lease, old SDK)', async () => {
+  const rest = fakeRest();
+  for (const camunda of [
+    {}, // host SDK without openJobStream
+    { openJobStream: async () => ({ transport: 'unavailable', unavailableReason: 'no falcon endpoint', close() {} }) },
+    { openJobStream: async () => { throw new Error('WebSocket blocked'); } },
+    { openJobStream: async () => fakeStream({ leaseSupported: false }).stream },
+  ]) {
+    const sel = await selectEngineTransport({ mode: 'auto', camunda, rest });
+    assert.equal(sel.transport, 'rest');
+    assert.equal(sel.client, rest);
+    assert.ok(sel.reason);
+    await assert.rejects(selectEngineTransport({ mode: 'falcon', camunda, rest }), /falcon unavailable/);
+  }
+  const forcedRest = await selectEngineTransport({ mode: 'rest', camunda: { openJobStream: async () => { throw new Error('must not open'); } }, rest });
+  assert.equal(forcedRest.transport, 'rest');
+});
+
+test('activate grants credits only for the request and revokes them after', async () => {
+  const f = fakeStream();
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), worker: 'w1' });
+  f.push('a', 5);
+  const jobs = await c.activate({ type: 'a', maxJobsToActivate: 2, requestTimeoutMs: 1000, lockMs: 15000 });
+  assert.ok(jobs.length >= 1 && jobs.length <= 2);
+  assert.equal(f.outstanding(), 0);
+  const sub = f.subs.get('a');
+  assert.equal(sub.opts.withLease, true);
+  assert.equal(sub.opts.timeout, 15000);
+  assert.equal(sub.opts.worker, 'w1');
+  assert.equal(jobs[0].leaseToken, `lease-${jobs[0].jobKey}`);
+  // Empty: waits the request timeout, returns nothing, no credit left behind.
+  const none = await c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 20, lockMs: 15000 });
+  assert.deepEqual(none, []);
+  assert.equal(f.outstanding(), 0);
+});
+
+test('an interrupted (losing) activate revokes; a job it received is buffered, never lost', async () => {
+  const f = fakeStream();
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest() });
+  const ac = new AbortController();
+  const p = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5000, lockMs: 1000 }, ac.signal);
+  await new Promise((r) => setImmediate(r));
+  ac.abort();
+  assert.deepEqual(await p, []);
+  assert.equal(f.outstanding(), 0);
+  // A job the server dispatched before it saw the revoke arrives late: it is kept.
+  f.subs.get('a').onJob({ jobKey: '42', type: 'a', jobLeaseToken: 'l42' });
+  const next = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 20, lockMs: 1000 });
+  assert.equal(next.length, 1);
+});
+
+test('complete/fail go through the pushed job; extendLock and unknown jobs use REST; no auto-fail', async () => {
+  const f = fakeStream();
+  const log = [];
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(log) });
+  f.push('a', 2);
+  const [j1] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  const [j2] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  await c.extendLock(j1.jobKey, 5000, j1.leaseToken);
+  await c.complete(j1.jobKey, { ok: 1 }, j1.leaseToken);
+  await c.fail(j2.jobKey, { retries: 2, errorMessage: 'x', leaseToken: j2.leaseToken });
+  await c.complete('999', {}, 't');
+  assert.deepEqual(f.settled.map((s) => [s.op, s.jobKey]), [['complete', j1.jobKey], ['fail', j2.jobKey]]);
+  assert.deepEqual(log.map((l) => l[0]), ['extendLock', 'complete']);
+  // After a reload the new stream never saw job 999: its settle goes over REST with its own lease token (fenced).
+  assert.deepEqual(log[1], ['complete', '999', {}, 't']);
+  assert.deepEqual(log[0], ['extendLock', j1.jobKey, 5000, j1.leaseToken, undefined]);
+  // Outcome-unknown: the error surfaces; no failJob follows.
+  const log2 = [];
+  let onJob;
+  const stream = { transport: 'falcon', leaseSupported: true, subscribe(o) { onJob = o.onJob; return { closed: false, credits: 0, grant() { onJob({ jobKey: '7', type: 'a', jobLeaseToken: 'l', complete: async () => { throw new Error('outcome unknown'); } }); }, revoke() {} }; }, close() {} };
+  const c2 = createFalconEngineClient({ stream, rest: fakeRest(log2) });
+  const [k] = await c2.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  await assert.rejects(c2.complete(k.jobKey, {}, k.leaseToken), /outcome unknown/);
+  assert.deepEqual(log2, []);
+});
+
+test('revokeAll (drain) drops every credit; close settles later jobs over REST', async () => {
+  const f = fakeStream();
+  const log = [];
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(log) });
+  f.push('a', 1);
+  const [j] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  const p = c.activate({ type: 'b', maxJobsToActivate: 3, requestTimeoutMs: 50, lockMs: 1000 });
+  await new Promise((r) => setImmediate(r));
+  c.revokeAll();
+  assert.equal(f.outstanding(), 0);
+  await p;
+  c.close();
+  assert.equal(f.stream.closed, true);
+  await c.complete(j.jobKey, {}, j.leaseToken);
+  assert.equal(log[0][0], 'complete');
+});
+
+// The supervisor's own race (activateWinner) over both transports: K types, S slots.
+async function raceRounds({ engineRaw, push, K, S, perType, rt }) {
+  const types = Array.from({ length: K }, (_, i) => `t${i}`);
+  for (const t of types) push(t, perType);
+  const engine = rt.makeEngineClient(engineRaw);
+  const seen = new Set();
+  const cfg = { ...rt.defaultActivationConfig, requestTimeoutMs: 50, minEmptyPollIntervalMs: 0 };
+  let free = S;
+  for (let round = 0; round < K * perType * 2 && seen.size < K * perType; round++) {
+    const targets = types.map((type) => ({ type, freeSlots: free }));
+    const batch = await rt.Effect.runPromise(rt.activateWinner(engine, targets, cfg));
+    assert.ok(batch.length <= S, `round ${round}: batch ${batch.length} exceeds S=${S}`);
+    for (const j of batch) {
+      assert.ok(!seen.has(j.jobKey), `job ${j.jobKey} delivered twice`);
+      seen.add(j.jobKey);
+    }
+  }
+  return seen.size;
+}
+
+test('supervisor race: S never exceeded per round, every job delivered once (falcon + rest)', async () => {
+  const rt = await import('./supervisor.dist.js');
+  const K = 4, S = 2, perType = 3;
+  // Falcon
+  const f = fakeStream();
+  const falcon = createFalconEngineClient({ stream: f.stream, rest: fakeRest() });
+  assert.equal(await raceRounds({ engineRaw: falcon, push: f.push, K, S, perType, rt }), K * perType);
+  assert.equal(f.outstanding(), 0);
+  // REST (an in-memory activateJobs)
+  const queues = new Map();
+  let key = 1;
+  const rest = {
+    ...fakeRest(),
+    activate: async (req, signal) => {
+      const q = queues.get(req.type) ?? [];
+      if (q.length === 0) {
+        await new Promise((r) => { const t = setTimeout(r, req.requestTimeoutMs); signal?.addEventListener('abort', () => { clearTimeout(t); r(); }, { once: true }); });
+        return [];
+      }
+      await new Promise((r) => setImmediate(r)); // the winner's tick interrupts the losers first
+      if (signal?.aborted) return [];
+      return q.splice(0, req.maxJobsToActivate);
+    },
+  };
+  const pushRest = (type, n) => { if (!queues.has(type)) queues.set(type, []); for (let i = 0; i < n; i++) queues.get(type).push({ jobKey: String(key++), type }); };
+  assert.equal(await raceRounds({ engineRaw: rest, push: pushRest, K, S, perType, rt }), K * perType);
+});
+
+test('status: the transport is on the activity marker and in the ENGINE cell', () => {
+  const p = buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [], engine: 'http://localhost:8080', transport: 'falcon' });
+  assert.equal(p.transport, 'falcon');
+  assert.equal(buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [], transport: 'bogus' }).transport, null);
+  const w = { state: 'running', activity: { state: 'idle', jobs: [] }, engine: 'http://localhost:8080', transport: 'falcon' };
+  assert.equal(supervisorEngineCell(w), 'localhost:8080 [falcon]');
+  assert.equal(supervisorEngineCell({ ...w, transport: 'rest' }), 'localhost:8080 [rest]');
+  assert.equal(supervisorEngineCell({ ...w, transport: null }), 'localhost:8080');
+});

@@ -61,6 +61,7 @@ export const WORK_FORWARD_FLAGS = {
   'min-free-mb': 'value',
   'clone-timeout': 'value',
   'on-engine-unreachable': 'value',
+  transport: 'value',
   'keep-runs': 'boolean',
   stream: 'boolean',
   auto: 'boolean',
@@ -278,6 +279,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
   let drainStartedAtMs = null; // #340: when the worker began draining
   let ghAuth = null; // #293: { present, fingerprint, scopes, since, ageMs, lastCheckAgoMs } — never the token
   let engineHealth = null; // #543: { state: 'reachable'|'unreachable', sinceMs, consecutiveFailures, lastSuccessAt, lastError }
+  let transport = null; // #548: 'falcon' | 'rest' job transport the worker reported
   let blocked = null; // #467: { reason, sinceMs } while the worker's secret preflight blocks leasing
   if (alive) {
     const act = readActivity(w.id, w.activityFile);
@@ -319,6 +321,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
         : null;
       agentic = act.agentic && typeof act.agentic === 'object' ? act.agentic : null;
       engineHealth = coerceEngineHealth(act.engineHealth);
+      transport = act.transport === 'falcon' || act.transport === 'rest' ? act.transport : null; // #548
       // #293: the gh token identity rides the same marker. Re-age the ticking
       // durations from the stamped `since`/marker `updatedAt` so a console that
       // re-ages locally (and a status snapshot read seconds later) shows a
@@ -364,6 +367,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
     ghAuth,
     blocked,
     engineHealth,
+    transport,
     // #340: code version + drain visibility. `drainingMs` is how long this
     // worker has been draining; `stoppingIdleMs` how long it has sat in
     // `stopping` with NO job (the #339 wedge clock) — flagged by the renderer.
@@ -496,14 +500,17 @@ export function supervisorJobCell(w) {
  * older build whose marker predates this field. A non-URL engine string falls
  * back to the raw value.
  */
+// #548: the job transport rides the ENGINE cell, e.g. `localhost:8080 [falcon]`.
+const withTransport = (cell, w) => (w.transport === 'falcon' || w.transport === 'rest' ? `${cell} [${w.transport}]` : cell);
+
 export function supervisorEngineCell(w) {
   if (w.state !== 'running') return '-';
   if (!w.activity) return '?'; // alive but not reporting
   if (!w.engine) return '?'; // reporting, but marker predates the engine field
   try {
     const host = new URL(w.engine).host || String(w.engine); // a scheme-less string parses host-empty
-    return w.engineHealth?.state === 'unreachable' ? `${host} (unreachable)` : host;
-  } catch { return w.engineHealth?.state === 'unreachable' ? `${w.engine} (unreachable)` : String(w.engine); }
+    return withTransport(w.engineHealth?.state === 'unreachable' ? `${host} (unreachable)` : host, w);
+  } catch { return withTransport(w.engineHealth?.state === 'unreachable' ? `${w.engine} (unreachable)` : String(w.engine), w); }
 }
 
 /**

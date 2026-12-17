@@ -370,7 +370,7 @@ export function agenticStateForTarget(target, safeUrl = (u) => u) {
   }
 }
 
-export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked, engineHealth }) {
+export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked, engineHealth, transport }) {
   const jobList = Array.isArray(jobs) ? jobs : [];
   return {
     pid,
@@ -380,6 +380,8 @@ export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, re
     // #543: engine reachability { state: 'reachable'|'unreachable', sinceMs,
     // consecutiveFailures, lastSuccessAt, lastError }; null when not tracked.
     engineHealth: engineHealth && typeof engineHealth === 'object' ? engineHealth : null,
+    // #548: the job transport actually in use ('falcon' | 'rest'); null until selected.
+    transport: transport === 'falcon' || transport === 'rest' ? transport : null,
     updatedAt,
     busy: jobList.some((j) => j && !j.settlementPending),
     jobs: jobList,

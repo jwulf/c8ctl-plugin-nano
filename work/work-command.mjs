@@ -48,6 +48,7 @@ import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecyc
 import { RECOVERY_HOLD, allocateWorkerNamespace, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
+import { resolveWorkerTransport } from './falcon-engine.mjs';
 import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegistry, normalizeAgenticMessage, resolveAgenticConfig } from './agentic.mjs';
 import { checkSetupAbort, enableEngineHappyEyeballs, isLikelyLocalNetworkTccBlock, localNetworkTccHint, preferIpv4Resolution } from './engine-network.mjs';
 import { detectEmptyAgentJob, detectProtocolMismatch, pickAgentResult, resolveAgentResultWithNudge } from './agent-result-resolve.mjs';
@@ -988,6 +989,9 @@ export async function workAgent(req, flags, ctx) {
   // line, republishes the activity marker + agentic presence, and fires the
   // optional rate-limited recovery hook. The timer catches a hung poll.
   const engineHealthCfg = resolveEngineHealthConfig({ profile, flags, env: process.env });
+  // #548: worker transport (auto = Falcon push when offered, else REST).
+  const workerTransportMode = resolveWorkerTransport({ flags, profile, env: process.env });
+  let workerTransport = null;
   const engineUnreachableHook = engineHealthCfg.hook
     ? createUnreachableHook({ command: engineHealthCfg.hook, minIntervalMs: engineHealthCfg.hookMinIntervalMs, logger })
     : null;
@@ -1087,7 +1091,7 @@ export async function workAgent(req, flags, ctx) {
     // #293: publish the cached gh token's identity (fingerprint/scopes/age —
     // never the value) so `supervisor status` can answer "is this worker holding
     // a stale token?" in one line.
-    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth) });
+    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport });
     const tmp = `${activityFile}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(activityFile), { recursive: true });
@@ -3271,6 +3275,7 @@ export async function workAgent(req, flags, ctx) {
     // #467: the secret preflight's pre-activation check (before EVERY poll).
     admitPoll: () => (secretPreflight ? secretPreflight.admit() : true),
     engineHealth,
+    transport: workerTransportMode,
     config: {
       activation: { requestTimeoutMs: pollTimeoutMs },
       dispatch: { recoveryWindowMs, extendIntervalMs: lockExtendIntervalMs },
@@ -3284,6 +3289,10 @@ export async function workAgent(req, flags, ctx) {
   // that lookup fence a settlement with the wrong activation's token.
   settle = composed.settle;
   checkLease = composed.checkLease;
+  // #548: log (and publish on the activity marker) the transport actually in use.
+  workerTransport = composed.transport?.active ?? 'rest';
+  logger.info(`  transport: ${workerTransport}${composed.transport?.mode && composed.transport.mode !== workerTransport ? ` (${composed.transport.mode} requested${composed.transport.reason ? `: ${composed.transport.reason}` : ''})` : ''}`);
+  try { writeActivity(); } catch { /* best effort */ }
   const {
     deps: supervisorDeps,
     registry: workerRegistry,
@@ -3506,6 +3515,7 @@ export async function workAgent(req, flags, ctx) {
         // drain — clear it so it can't keep the process alive after the drain.
         if (ghRefreshTimer) clearInterval(ghRefreshTimer);
         stopEngineHealth();
+        composed.revokeCredits?.(); // #548: no Falcon credit survives the drain
       },
       onDrainIdle: () => { try { writeActivity(); } catch { /* best effort */ } },
       onTeardownStart: (signal) => {

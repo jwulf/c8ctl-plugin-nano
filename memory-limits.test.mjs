@@ -6,7 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import {
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
-  MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, parsePsTable, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
+  MEMORY_CONTROL_ENV_KEYS, containerOomVerdict, intentionalTermination, parsePsTable, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
 } from './lib/memory-limits.mjs';
 
 const G = 1024 ** 3;
@@ -444,4 +444,40 @@ test('a container respawned under the same name is fenced from an older sample',
     assert.equal(h.verdict(), null);
     h.release(); l.stop();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('pool arbitration is fleet-wide: two workers seeing the same overage kill ONE run', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({}, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    // Near-equal runs that two samples could rank differently.
+    const usage = { 'nano-a': 5.5 * G, 'nano-b': 5 * G };
+    const killed = [];
+    const mk = () => createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true, containerUsage: async (_e, n) => usage[n] ?? null, containerKill: (_e, n) => killed.push(n) });
+    const l1 = mk(); const l2 = mk();
+    const a = l1.trackContainer('a', { name: 'nano-a' });
+    const b = l2.trackContainer('b', { name: 'nano-b' });
+    assert.deepEqual((await l1.tick()).map((k) => k.runId), ['a']);
+    usage['nano-b'] = 5.6 * G; // the other worker's sample now ranks b largest
+    assert.deepEqual(await l2.tick(), []);
+    assert.deepEqual(await l1.tick(), []); // own pending victim also holds
+    assert.deepEqual(killed, ['nano-a']);
+    a.release(); b.release(); l1.stop(); l2.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('intentional terminations are never inferred as OOM (force-reap, timeout, idle, abort)', () => {
+  const l = createMemoryLimiter({ conf: { ...resolveMemoryLimitsConfig({}, {}), mode: 'watchdog' }, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }) });
+  for (const r of [
+    { ok: true, exitCode: null, signal: 'SIGKILL', forcedReap: true },
+    { ok: true, exitCode: 137 },
+    { ok: false, exitCode: 137, timedOut: true },
+    { ok: false, exitCode: 137, timedOut: true, idle: true },
+    { ok: false, exitCode: 137, aborted: true },
+  ]) {
+    assert.equal(intentionalTermination(r), true);
+    assert.equal(containerOomVerdict(r, l), null);
+  }
+  assert.equal(intentionalTermination({ ok: false, exitCode: 137 }), false);
+  l.stop();
 });

@@ -1002,7 +1002,7 @@ export async function cwdContext(cwd, roots, { deadlineMs = CWD_CONTEXT_DEADLINE
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), deadlineMs);
   try {
-    const [remoteV, b] = await Promise.all([gitOut(cwd, ['remote', '-v'], ac.signal), gitOut(cwd, ['symbolic-ref', '-q', '--short', 'HEAD'], ac.signal)]);
+    const [remoteV, b] = await Promise.all([gitOut(cwd, ['remote', '-v'], ac.signal), gitOut(cwd, ['symbolic-ref', '-q', 'HEAD'], ac.signal)]);
     if (ac.signal.aborted) return empty;
     const names = []; const urls = new Map();
     for (const line of remoteV.split('\n')) {
@@ -1012,7 +1012,9 @@ export async function cwdContext(cwd, roots, { deadlineMs = CWD_CONTEXT_DEADLINE
     const cwdRepos = names.map((r) => normalizeRepo(urls.get(r)) || `!foreign:${r}`);
     const origin = names.indexOf('origin');
     if (origin > 0) cwdRepos.unshift(cwdRepos.splice(origin, 1)[0]);
-    return { cwdRepos, cwdBranch: b || null, cwd };
+    // Full ref, not `--short`: a tag named like the branch makes `--short` answer `heads/<b>`.
+    const branchName = String(b || '').trim().replace(/^refs\/heads\//, '');
+    return { cwdRepos, cwdBranch: branchName || null, cwd };
   } finally { clearTimeout(timer); }
 }
 
@@ -1764,16 +1766,178 @@ exec "$real" "$@"
 }
 
 /** Shim-side: strip `-C <dir>` globals from the `-c`/`-C` prefix (resolving the cwd); other globals stay (policy denies). */
-export function shimGitArgv(argv, cwd) {
+export function shimGitArgv(argv, cwd, realpath = null) {
   // `-C <dir>` anywhere in the `-c`/`-C` global prefix (git applies -C in order); `-c` stays.
+  // With `realpath` (issue #617) each -C is resolved with FILESYSTEM semantics, as git's chdir does
+  // (`alias/..` is the parent of the symlink TARGET, not lexically the start dir); it throws when a
+  // directory cannot be resolved, so the caller can fail closed.
   let dir = cwd; const out = []; let i = 0;
   while (i < argv.length) {
-    if (argv[i] === '-C' && i + 1 < argv.length) { dir = resolve(dir, argv[i + 1]); i += 2; continue; }
+    if (argv[i] === '-C' && i + 1 < argv.length) {
+      const d = argv[i + 1];
+      dir = realpath ? (d === '' ? realpath(dir) : realpath(isAbsolute(d) ? d : `${dir}${sep}${d}`)) : resolve(dir, d);
+      i += 2; continue;
+    }
     if (argv[i] === '-c' && i + 1 < argv.length) { out.push(argv[i], argv[i + 1]); i += 2; continue; }
     if (typeof argv[i] === 'string' && /^-c[^-]/.test(argv[i])) { out.push(argv[i]); i += 1; continue; }
     break;
   }
   return { argv: [...out, ...argv.slice(i)], cwd: dir };
+}
+
+/** True when a git URL/path names a LOCAL repository (a path or `file://`), never a network/helper transport. */
+export function isLocalGitUrl(url) {
+  const u = String(url ?? '').trim();
+  if (!u) return false;
+  if (/^file:\/\//i.test(u)) return true;
+  if (u.includes('://')) return false;
+  // scp-like `host:path` and `helper::addr` both have a colon before the first slash.
+  const colon = u.indexOf(':'); const slash = u.indexOf('/');
+  return colon < 0 || (slash >= 0 && slash < colon);
+}
+
+// Options of `git push` / `git fetch` that take a SEPARATE value argument.
+const GIT_VALUE_OPTS = new Set(['-o', '--push-option', '--server-option', '--receive-pack', '--exec', '--upload-pack', '--depth', '--deepen',
+  '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--refmap', '-j', '--jobs', '--filter', '--recurse-submodules-default', '--submodule-prefix', '--porcelain-v']);
+
+// Complete flags that happen to prefix a value option (`--porcelain` vs `--porcelain-v`).
+const GIT_FULL_FLAGS = new Set(['--porcelain']);
+
+/**
+ * Issue #617: does this (shim-normalized) `git push|fetch` reach ONLY local repositories? Then it
+ * needs no credentials and no network and the shim runs the real git directly (still inside the
+ * agent's sandbox), whatever the cwd. Conservative: anything it cannot classify is NOT local and
+ * goes to the broker as before. `git(args)` runs the real git in the request cwd and returns
+ * stdout, or null on failure.
+ */
+/**
+ * Issue #617: does the path operand `p` (relative to `cwd`) exist, resolved with FILESYSTEM semantics
+ * as git does: symlinks are followed before `..` (realpath of the un-normalized join), never the lexical
+ * `path.resolve`, which would drop `link/..` and miss a valid local repository behind a symlink.
+ */
+export function gitLocalPathExists(cwd, p, realpath = realpathSync.native) {
+  if (typeof p !== 'string' || !p || p.includes('\0')) return false;
+  const joined = p.startsWith('/') ? p : `${String(cwd).replace(/\/+$/, '')}/${p}`;
+  try { realpath(joined); return true; } catch { return false; }
+}
+
+export function gitDestinationIsLocal(argv, git, exists = null) {
+  const cfg = []; let i = 0;
+  while (i < argv.length && (argv[i] === '-c' || /^-c./.test(argv[i]))) { if (argv[i] === '-c') { cfg.push('-c', argv[i + 1]); i += 2; } else { cfg.push(argv[i]); i += 1; } }
+  const sub = argv[i];
+  if (sub !== 'push' && sub !== 'fetch') return false;
+  // Options that can reach MORE than the one destination (any position, abbreviations included):
+  // --multiple/--all/--stdin/--repo and fetch's `-m` (also inside a short cluster); submodule recursion.
+  // `--m` is already an unambiguous abbreviation of `--multiple`: any `--x` prefix counts.
+  const reaches = (a, name) => a.length >= 3 && name.startsWith(a.split('=')[0]);
+  let dest = null; let endOpts = false;
+  for (let j = i + 1; j < argv.length; j++) {
+    const a = argv[j];
+    if (!endOpts && a === '--') { endOpts = true; continue; }
+    if (!endOpts && a.startsWith('--')) {
+      if (reaches(a, '--multiple') || reaches(a, '--stdin') || reaches(a, '--repo') || (sub === 'fetch' && reaches(a, '--all'))) return false;
+      if (reaches(a, '--recurse-submodules') && !/^--recurse-submodules=no$/.test(a) && !a.startsWith('--recurse-submodules-')) return false;
+      if (GIT_VALUE_OPTS.has(a)) { j++; continue; }
+      // An abbreviation of a value option (`--server-opt v`) would take the next word: refuse.
+      if (GIT_FULL_FLAGS.has(a)) continue; // a complete flag, not an abbreviation (`--porcelain`)
+      if (!a.includes('=') && [...GIT_VALUE_OPTS].some((o) => o.startsWith('--') && o.startsWith(a))) return false;
+      continue;
+    }
+    if (!endOpts && a.startsWith('-') && a.length > 1) {
+      // Short cluster: the first value letter takes the rest, or the next word when last (`-qo v`).
+      // fetch: `-o`, `-j`; push: `-o` only (push's `-u` is --set-upstream, a flag).
+      const v = a.slice(1).search(sub === 'fetch' ? /[oj]/ : /[o]/);
+      // fetch's `-u` is --update-head-ok (a flag), but older docs/agents use it as --upload-pack:
+      // either way the operand meaning is ambiguous, so a fetch with `-u` stays brokered (fail closed).
+      if (sub === 'fetch' && /[mu]/.test(a.slice(1, v < 0 ? undefined : v + 1))) return false;
+      if (v >= 0 && v + 2 === a.length) j++;
+      continue;
+    }
+    if (dest == null) dest = a; // later positionals are refspecs
+  }
+  const g = (args) => git([...cfg, ...args]);
+  const val = (k) => { const out = g(['config', '--get', k]); return out == null ? '' : String(out).trim(); };
+  // Presence, not the last value: a trailing EMPTY value (`pushurl = https://…` then `pushurl =`) makes
+  // `--get` return '' while git still uses the earlier entries, so every gate keys on the key existing.
+  const has = (k) => g(['config', '--get-all', k]) != null;
+  // A push-only rewrite (url.*.pushInsteadOf) is not applied by `ls-remote --get-url`: stay brokered.
+  if (sub === 'push' && String(g(['config', '--get-regexp', '^url\\..*\\.pushinsteadof$']) ?? '').trim()) return false;
+  if (dest == null) {
+    // Full ref, not `--short`: a tag named like the branch makes `--short` answer `heads/<b>`.
+    const head = String(g(['symbolic-ref', '--quiet', 'HEAD']) ?? '').trim();
+    const branch = head.startsWith('refs/heads/') ? head.slice('refs/heads/'.length) : '';
+    dest = (sub === 'push' && ((branch && val(`branch.${branch}.pushRemote`)) || val('remote.pushDefault')))
+      || (branch && val(`branch.${branch}.remote`)) || '';
+    if (!dest) {
+      // No configured default: git uses the SOLE configured remote before falling back to `origin`.
+      // Enumeration failure fails closed (brokered).
+      const out = g(['remote']);
+      if (out == null) return false;
+      const remotes = String(out).split('\n').map((r) => r.trim()).filter(Boolean);
+      dest = remotes.length === 1 ? remotes[0] : 'origin';
+    }
+  }
+  if (!dest || dest.startsWith('-')) return false;
+  if (has(`remotes.${dest}`)) return false; // a remote group fetches several remotes
+  // A bundle URI makes fetch download over the network even from a local remote: stay brokered.
+  if (sub === 'fetch' && (has('fetch.bundleURI') || has('transfer.bundleURI'))) return false;
+  let urls;
+  // A remote configured with only a pushurl (no url) is still a named remote: resolve it, never as a path.
+  if (has(`remote.${dest}.url`) || has(`remote.${dest}.pushurl`)) {
+    if (has(`remote.${dest}.vcs`)) return false;
+    const out = g(['remote', 'get-url', ...(sub === 'push' ? ['--push'] : []), '--all', dest]);
+    if (out == null) return false;
+    urls = String(out).split('\n').map((u) => u.trim()).filter(Boolean);
+    // An empty value resets the list in newer git but not in older git: any configured network
+    // url/pushurl keeps the call brokered, whatever `get-url` resolves (fail closed).
+    // A push uses only the pushurl entries when any non-empty one is configured (the fetch url is
+    // then unused); with none (or only empty resets) it falls back to url, so check both (fail closed).
+    const rawOf = (k) => String(g(['config', '--get-all', `remote.${dest}.${k}`]) ?? '').split('\n').map((u) => u.trim()).filter(Boolean);
+    const effectiveIsLocal = (u) => { const o = g(['ls-remote', '--get-url', u]); const e = o == null ? '' : String(o).trim(); return !!e && e !== u && isLocalGitUrl(e); };
+    const pushRaw = sub === 'push' ? rawOf('pushurl') : [];
+    for (const k of (sub === 'push' && pushRaw.length ? ['pushurl'] : sub === 'push' ? ['url', 'pushurl'] : ['url'])) {
+      // Judge each raw entry by its EFFECTIVE url (`url.*.insteadOf` applied), as git uses it.
+      if (rawOf(k).some((u) => !isLocalGitUrl(u) && !effectiveIsLocal(u))) return false;
+    }
+  } else {
+    // A path: explicit (`/`, `./`, `../`, file://) or a relative one that exists; an unknown name goes to the broker.
+    const explicit = /^(file:\/\/|\/|\.\.?\/|\.\.?$)/i.test(dest);
+    // A legacy named remote (`.git/remotes/<name>`, `.git/branches/<name>`) can list several URLs that
+    // `ls-remote --get-url` reports only the first of: any such file keeps the call brokered (fail closed).
+    if (!dest.includes('/') && dest !== '.' && dest !== '..') {
+      for (const d of ['remotes', 'branches']) {
+        const p = g(['rev-parse', '--git-path', `${d}/${dest}`]);
+        if (p == null || typeof exists !== 'function' || exists(String(p).trim())) return false;
+      }
+    }
+    if (!explicit && !isLocalGitUrl(dest)) {
+      // A network-shaped URL rewritten by `url.*.insteadOf` to a local repository needs no network:
+      // judge the EFFECTIVE url (pushInsteadOf was refused above for push).
+      const out = g(['ls-remote', '--get-url', dest]);
+      const eff = out == null ? '' : String(out).trim();
+      return !!eff && eff !== dest && isLocalGitUrl(eff);
+    }
+    if (!explicit && !(typeof exists === 'function' && exists(dest))) return false;
+    const out = g(['ls-remote', '--get-url', dest]); // applies url.*.insteadOf
+    if (out == null) return false;
+    urls = [String(out).trim()];
+  }
+  return urls.length > 0 && urls.every(isLocalGitUrl);
+}
+
+// Issue #617: config pinned on the direct (local) run so submodule recursion configured in the repo
+// cannot reach a network submodule remote; explicit recursion flags are refused by the classifier.
+export const GIT_LOCAL_PASSTHROUGH_CONFIG = ['-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false', '-c', 'push.recurseSubmodules=no', '-c', 'fetch.all=false'];
+
+/** Insert the passthrough pins right before the subcommand, AFTER the caller's global `-c`/`-C`, so they win. */
+export function withLocalPassthroughPins(argv) {
+  let i = 0;
+  while (i < argv.length && /^-/.test(argv[i])) i += (argv[i] === '-c' || argv[i] === '-C') ? 2 : 1;
+  const sub = argv[i];
+  // `submodule.<name>.fetchRecurseSubmodules` (incl. `.gitmodules`) overrides `fetch.recurseSubmodules`;
+  // only the command-line flag beats every per-submodule setting, so fetch/push also get it.
+  const flag = (sub === 'fetch' || sub === 'push') ? ['--recurse-submodules=no'] : [];
+  return [...argv.slice(0, i), ...GIT_LOCAL_PASSTHROUGH_CONFIG, ...argv.slice(i, i + 1), ...flag, ...argv.slice(i + 1)];
 }
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at

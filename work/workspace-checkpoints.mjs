@@ -230,6 +230,10 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
       if (isPriorFallbackBranch({ checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '' })) {
         const s = await fetchTip(prior.branch, 1);
         if (s) deliveredShas.push(s);
+        // The re-cut working branch usually has no remote ref yet: use the prior
+        // branch's pushed tip as the manifest baseline so already-pushed commits are
+        // not reported as replayed work / remote differences.
+        remoteTip = manifestBaselineTip(remoteTip, s);
       }
       const r = await restoreCp({ git: startupGit, checkpoint: prior, expectedBranch: provisioned.workingBranch || null, expectedBranchEphemeral: provisioned.fallbackBranch === true, expectedBaseRef: provisioned.baseBranch || '', deliveredShas, remoteTip });
       if (r?.alreadyDelivered) {
@@ -769,4 +773,10 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     log.warn(`WIP checkpoint setup failed — ${oneLineLog(err?.message || err)}; continuing without checkpoints.`);
     return null;
   }
+}
+
+/** #623: the restore manifest baseline — the working branch's remote tip, else the
+ * prior fallback branch's pushed tip (a re-cut fallback branch has no remote ref). */
+export function manifestBaselineTip(workingTip, priorBranchTip) {
+  return workingTip || priorBranchTip || '';
 }

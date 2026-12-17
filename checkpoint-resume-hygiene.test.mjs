@@ -227,3 +227,10 @@ test('manifest labels prior-run commits replayed into the worktree (not on the b
     assert.equal(m2.replayedCommits.length, 0);
   } finally { f.cleanup(); }
 });
+
+test('manifestBaselineTip falls back to the prior fallback branch tip (#623)', async () => {
+  const { manifestBaselineTip } = await import('./work/workspace-checkpoints.mjs');
+  assert.equal(manifestBaselineTip('', 'abc'), 'abc');
+  assert.equal(manifestBaselineTip('def', 'abc'), 'def');
+  assert.equal(manifestBaselineTip('', ''), '');
+});

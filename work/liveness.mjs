@@ -104,7 +104,9 @@ export function killTree(child, { graceMs = resolveKillGraceMs(), abortSignal = 
   }
   if (group) {
     poller = setInterval(() => { if (groupGone()) settle(); }, Math.max(1, pollMs));
-    poller.unref?.();
+    // Deliberately REFERENCED: once pipe cleanup drops the last handles, this
+    // poller is what keeps Node alive until the group is reaped (the timers
+    // below are unref'd); settle() clears it, and the backstop bounds it.
   } else if (exited()) {
     settle();
     return done;

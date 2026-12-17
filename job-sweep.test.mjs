@@ -504,3 +504,14 @@ test('terminateProcesses signals each target right after its own identity check'
   await terminateProcesses([{ pid: 1001, start: 'S' }, { pid: 2002, start: 'S' }], { graceMs: 100, pollMs: 10, kill, identify, zombie: async () => false });
   assert.deepEqual(order, ['id:1001', 'term:1001', 'id:2002', 'term:2002']);
 });
+
+test('killTree keeps the event loop alive until the group is reaped (no other handles)', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const url = new URL('./work/liveness.mjs', import.meta.url).href;
+  const script = `import { killTree } from ${JSON.stringify(url)};
+const child = { pid: 424242, exitCode: null, signalCode: null, kill() {} };
+await killTree(child, { graceMs: 50, settleMs: 50, pollMs: 10, kill: () => {} });
+console.log('settled');`;
+  const r = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', timeout: 10_000 });
+  assert.match(r.stdout, /settled/);
+});

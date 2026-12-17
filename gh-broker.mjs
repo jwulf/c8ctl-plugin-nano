@@ -1772,12 +1772,16 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
     if (!endOpts && a.startsWith('--')) {
       if (reaches(a, '--multiple') || reaches(a, '--stdin') || reaches(a, '--repo') || (sub === 'fetch' && reaches(a, '--all'))) return false;
       if (reaches(a, '--recurse-submodules') && !/^--recurse-submodules=no$/.test(a) && !a.startsWith('--recurse-submodules-')) return false;
-      if (GIT_VALUE_OPTS.has(a)) j++;
+      if (GIT_VALUE_OPTS.has(a)) { j++; continue; }
+      // An abbreviation of a value option (`--server-opt v`) would take the next word: refuse.
+      if (!a.includes('=') && [...GIT_VALUE_OPTS].some((o) => o.startsWith('--') && o.startsWith(a))) return false;
       continue;
     }
     if (!endOpts && a.startsWith('-') && a.length > 1) {
-      if (sub === 'fetch' && /^-[^-]*m/.test(a) && !/^-[jo]/.test(a)) return false;
-      if (GIT_VALUE_OPTS.has(a)) j++;
+      // Short cluster: the first value letter (`o`/`j`) takes the rest, or the next word when last (`-qo v`).
+      const v = a.slice(1).search(/[oj]/);
+      if (sub === 'fetch' && a.slice(1, v < 0 ? undefined : v + 1).includes('m')) return false;
+      if (v >= 0 && v + 2 === a.length) j++;
       continue;
     }
     if (dest == null) dest = a; // later positionals are refspecs
@@ -1792,6 +1796,7 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
       || (branch && val(`branch.${branch}.remote`)) || 'origin';
   }
   if (!dest || dest.startsWith('-')) return false;
+  if (val(`remotes.${dest}`)) return false; // a remote group fetches several remotes
   let urls;
   if (val(`remote.${dest}.url`)) {
     if (val(`remote.${dest}.vcs`)) return false;
@@ -1811,7 +1816,14 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
 
 // Issue #617: config pinned on the direct (local) run so submodule recursion configured in the repo
 // cannot reach a network submodule remote; explicit recursion flags are refused by the classifier.
-export const GIT_LOCAL_PASSTHROUGH_CONFIG = ['-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false', '-c', 'push.recurseSubmodules=no'];
+export const GIT_LOCAL_PASSTHROUGH_CONFIG = ['-c', 'submodule.recurse=false', '-c', 'fetch.recurseSubmodules=false', '-c', 'push.recurseSubmodules=no', '-c', 'fetch.all=false'];
+
+/** Insert the passthrough pins right before the subcommand, AFTER the caller's global `-c`/`-C`, so they win. */
+export function withLocalPassthroughPins(argv) {
+  let i = 0;
+  while (i < argv.length && /^-/.test(argv[i])) i += (argv[i] === '-c' || argv[i] === '-C') ? 2 : 1;
+  return [...argv.slice(0, i), ...GIT_LOCAL_PASSTHROUGH_CONFIG, ...argv.slice(i)];
+}
 
 // Repo-local config that could run code or redirect a credentialed push is overridden at
 // command-line precedence (hooks, fsmonitor, ssh command, TLS verification).

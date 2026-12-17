@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawn, execFileSync } from 'node:child_process';
-import { installGitShim, startGhBroker, buildGhScope, isLocalGitUrl, gitDestinationIsLocal, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+import { installGitShim, startGhBroker, buildGhScope, isLocalGitUrl, gitDestinationIsLocal, withLocalPassthroughPins, GIT_LOCAL_PASSTHROUGH_CONFIG, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
 
 test('isLocalGitUrl: paths and file:// only', () => {
   for (const u of ['/tmp/r.git', './r', '../r', 'r.git', 'file:///tmp/r.git', 'a/b:c']) assert.equal(isLocalGitUrl(u), true, u);
@@ -100,4 +100,27 @@ test('e2e: temp-dir repo with a local remote outside the workspace: init, commit
     assert.match(bad.stderr, /outside the job workspace/);
     assert.equal(calls.length, 0);
   } finally { await broker.close(); rmSync(root, { recursive: true, force: true }); }
+});
+
+test('gitDestinationIsLocal: review round 2 — option values, remote groups, fetch.all, pin precedence', () => {
+  const cfg = { 'remote.loc.url': '/srv/r.git', 'remote.origin.url': 'https://github.com/a/b.git', 'remotes.grp': 'loc origin', 'remote.grp.url': '/srv/g.git' };
+  const git = (a) => {
+    if (a[0] === 'config' && a[1] === '--get-regexp') return null;
+    if (a[0] === 'config') return cfg[a[2]] ?? null;
+    if (a[0] === 'symbolic-ref') return 'main\n';
+    if (a[0] === 'remote') return cfg[`remote.${a.at(-1)}.url`];
+    if (a[0] === 'ls-remote') return a.at(-1);
+    return null;
+  };
+  // option values must not be taken as the destination
+  for (const argv of [['fetch', '--server-opt', 'loc', 'origin'], ['fetch', '-qo', 'loc', 'origin'], ['fetch', '-o', 'loc', 'origin'], ['push', '--push-opt', 'loc', 'origin'], ['fetch', '-qj', '2', 'origin']])
+    assert.equal(gitDestinationIsLocal(argv, git), false, argv.join(' '));
+  assert.equal(gitDestinationIsLocal(['fetch', '-qo', 'x', 'loc'], git), true);
+  assert.equal(gitDestinationIsLocal(['fetch', '-ox', 'loc'], git), true);
+  // a remote group fetches several remotes
+  assert.equal(gitDestinationIsLocal(['fetch', 'grp'], git), false);
+  // pins: fetch.all disabled, and placed after the caller's global options so they win
+  assert.ok(GIT_LOCAL_PASSTHROUGH_CONFIG.includes('fetch.all=false'));
+  assert.deepEqual(withLocalPassthroughPins(['-c', 'fetch.recurseSubmodules=true', '-C', 'd', 'fetch', 'loc']),
+    ['-c', 'fetch.recurseSubmodules=true', '-C', 'd', ...GIT_LOCAL_PASSTHROUGH_CONFIG, 'fetch', 'loc']);
 });

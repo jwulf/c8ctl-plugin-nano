@@ -5,7 +5,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { shimGitArgv, gitDestinationIsLocal, GIT_LOCAL_PASSTHROUGH_CONFIG, ghBrokerRequest, GIT_PUSH_REQUEST, GIT_FETCH_REQUEST, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+import { shimGitArgv, gitDestinationIsLocal, withLocalPassthroughPins, ghBrokerRequest, GIT_PUSH_REQUEST, GIT_FETCH_REQUEST, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
 
 const realGit = process.env.NANO_REAL_GIT;
 {
@@ -16,7 +16,7 @@ const realGit = process.env.NANO_REAL_GIT;
   let local = false;
   try { local = !!realGit && gitDestinationIsLocal(n.argv, run, (p) => existsSync(resolve(n.cwd, p))); } catch { local = false; }
   if (local) {
-    const r = spawnSync(realGit, [...GIT_LOCAL_PASSTHROUGH_CONFIG, ...process.argv.slice(2)], { stdio: 'inherit' });
+    const r = spawnSync(realGit, withLocalPassthroughPins(process.argv.slice(2)), { stdio: 'inherit' });
     process.exit(r.status ?? 1);
   }
 }

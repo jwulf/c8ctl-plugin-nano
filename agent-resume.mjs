@@ -655,7 +655,11 @@ export async function readHistoryNewest(fn, baseReq, signal, { capChars = RESUME
       if (planBlobOf(turn)) sawPlan = true;
     }
     if (next === null) break;
-    if (bytes > RESUME_MAX_HISTORY_BYTES) break;
+    if (bytes > RESUME_MAX_HISTORY_BYTES) {
+      // An incomplete read is only accepted once newest-first order is proven.
+      if (stamped < 2) return readHistoryAllPages(fn, baseReq, signal, onPage);
+      break;
+    }
     if (stamped >= 2 && rendered >= capChars && (sawPlan || page + 1 >= RESUME_NEWEST_MIN_PAGES)) break;
     after = next;
   }

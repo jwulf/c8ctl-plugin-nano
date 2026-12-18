@@ -139,3 +139,17 @@ test('a producedAt tie with descending keys is verified and stops early', async 
   assert.ok(got.length < 30, `stopped early (${got.length})`);
   assert.equal(got.at(-1).historyItemKey, '30', 'newest turn last (chronological)');
 });
+
+// PR #644 review: the byte-limit exit must not accept history before the order is proven.
+test('an oversized first page with one stamp is not accepted unverified (byte-limit exit)', async () => {
+  const { readHistoryNewest, RESUME_MAX_HISTORY_BYTES } = await import('./agent-resume.mjs');
+  const old = { role: 'ASSISTANT', producedAt: '2026-01-01T00:00:00.000Z', historyItemKey: '1', content: [{ contentType: 'TEXT', text: 'x'.repeat(RESUME_MAX_HISTORY_BYTES + 1000) }] };
+  const newer = { role: 'ASSISTANT', producedAt: '2026-01-02T00:00:00.000Z', historyItemKey: '2', content: [{ contentType: 'TEXT', text: 'newer' }] };
+  const sorts = [];
+  const fn = async (req) => {
+    sorts.push(req.sort?.[0]?.order);
+    return req.page?.after ? { items: [newer], page: { endCursor: null } } : { items: [old], page: { endCursor: '1' } };
+  };
+  await assert.rejects(readHistoryNewest(fn, { filter: {} }, undefined, {}), /byte budget|budget/);
+  assert.ok(sorts.some((s) => s !== 'DESC'), 'fell back to the verified drain');
+});

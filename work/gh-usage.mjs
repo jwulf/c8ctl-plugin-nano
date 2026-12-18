@@ -1,0 +1,219 @@
+// Issue #553: per-call GitHub usage of the agents' brokered `gh` calls, shipped to nwf.
+//
+// The nwf fleet shares one user's GitHub quota (GraphQL 5,000 points/hour). nwf measures the
+// pool and its own calls (nano-workforce #1345); the agents' share is only visible here, because
+// every agent `gh` call goes through the broker (`gh-broker.mjs`). For each brokered call the
+// broker reports one record of the wire contract `githubUsage.agentCalls` (nwf `app/contracts.ts`):
+//
+//   { ts, host, worker, jobType, jobKey?, repo?, command, pool, exitCode, rateLimited, durationMs, cost? }
+//
+//   ghCommandClass    — normalised command class (`pr view`, `api graphql`, `api rest`), never raw args
+//   ghCommandPool     — the pool it spends (`core` for REST `gh api`, `graphql` otherwise, `none`)
+//   isRateLimitedText — rate-limit detection from the gh stderr / exit
+//   createGhUsageReporter — bounded buffer + batched POST with backoff; never blocks or fails the call
+//
+// gh-broker.mjs is copied beside the shim alone, so it imports nothing from here: the worker
+// passes a `usage` hook (`reporter.begin`) into `startGhBroker`.
+import { hostname } from 'node:os';
+
+/** The ingest route on the agentic surface (nwf operation `ingestGithubAgentCalls`). */
+export const GH_USAGE_PATH = '/app/api/agentic/github-usage';
+export const GH_USAGE_BATCH_MAX = 200;
+export const GH_USAGE_FLUSH_MS = 60_000;
+export const GH_USAGE_BUFFER_MAX = 5_000;
+export const GH_USAGE_BACKOFF_MAX_MS = 10 * 60_000;
+/** Cost is sampled (rate_limit read after an isolated call) once every N isolated calls. */
+export const GH_USAGE_COST_SAMPLE_EVERY = 10;
+/** A cost baseline older than this is not used (other clients' spend would dominate). */
+export const GH_USAGE_BASELINE_MAX_AGE_MS = 120_000;
+
+const WORD = /^[a-z][a-z-]*$/;
+// gh global/value flags that may precede the command word (`-R o/r pr view`).
+const LEADING_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
+
+/**
+ * Normalised command class of a gh argv: `<command> <verb>` (`pr view`, `issue comment`),
+ * `api graphql` / `api rest` for `gh api`, `version`, else `other`. Only words matching
+ * `[a-z][a-z-]*` survive, so no argument value (number, body, path, token) can leak.
+ */
+export function ghCommandClass(argv) {
+  const args = Array.isArray(argv) ? argv.filter((a) => typeof a === 'string') : [];
+  let i = 0;
+  while (i < args.length && args[i].startsWith('-')) {
+    if (args[i] === '--version') return 'version';
+    i += LEADING_VALUE_FLAGS.has(args[i]) ? 2 : 1;
+  }
+  const first = args[i];
+  if (!first || !WORD.test(first)) return 'other';
+  if (first === 'version') return 'version';
+  if (first === 'api') return args.slice(i + 1).some((a) => a === 'graphql' || /^\/?graphql(\?|$)/.test(a)) ? 'api graphql' : 'api rest';
+  const verb = args[i + 1];
+  return verb && WORD.test(verb) ? `${first} ${verb}` : first;
+}
+
+/** The quota pool a command class spends (best guess): REST `gh api` → core; pr/issue/repo… → graphql. */
+export function ghCommandPool(command) {
+  if (command === 'version' || command === 'other') return 'none';
+  return command === 'api rest' ? 'core' : 'graphql';
+}
+
+const RATE_LIMIT_RE = /API rate limit (exceeded|already exceeded)|secondary rate limit|\bRATE_LIMITED\b|rate limit exceeded/i;
+/** True when gh's stderr (or stdout, for `gh api` error bodies) says the call was rate limited. */
+export function isRateLimitedText(...texts) {
+  return texts.some((t) => typeof t === 'string' && RATE_LIMIT_RE.test(t));
+}
+
+/** `used` per pool from a `gh api rate_limit` body, or null. */
+export function parseRateLimit(text) {
+  try {
+    const res = JSON.parse(text)?.resources;
+    if (!res || typeof res !== 'object') return null;
+    const out = {};
+    for (const [k, v] of Object.entries(res)) if (Number.isFinite(v?.used)) out[k] = { used: v.used, reset: v.reset };
+    return out;
+  } catch { return null; }
+}
+
+/** One compact debug line per call (supervisor log), no args. */
+export function usageLogLine(r) {
+  return `[gh-usage] ${r.jobType}${r.jobKey ? ` job ${r.jobKey}` : ''} ${r.command} pool=${r.pool} exit=${r.exitCode}${r.rateLimited ? ' RATE-LIMITED' : ''} ${r.durationMs}ms${r.cost != null ? ` cost=${r.cost}` : ''}${r.repo ? ` ${r.repo}` : ''}`;
+}
+
+/** The ingest URL: `NANO_GH_USAGE_URL` verbatim, else `<agentic base>/app/api/agentic/github-usage`. */
+export function ghUsageUrl(agenticUrl, env = process.env) {
+  if (env.NANO_GH_USAGE_URL) return env.NANO_GH_USAGE_URL;
+  if (!agenticUrl) return null;
+  try {
+    const u = new URL(agenticUrl);
+    if (u.protocol === 'ws:') u.protocol = 'http:';
+    if (u.protocol === 'wss:') u.protocol = 'https:';
+    return `${u.origin}${GH_USAGE_PATH}`;
+  } catch { return null; }
+}
+
+/** `NANO_GH_USAGE=off` disables reporting (local debug lines still go to the log). */
+export function ghUsageEnabled(env = process.env) {
+  return !/^(0|off|false|no)$/i.test(String(env.NANO_GH_USAGE ?? ''));
+}
+
+/**
+ * Worker-wide reporter. `begin(meta)` is called by the broker when a gh call starts and returns
+ * `end({ argv, exitCode, stderr, stdout, sample })`. Nothing here is awaited on the call path and
+ * every failure is swallowed: reporting never changes what the agent sees.
+ */
+export function createGhUsageReporter({
+  url = null, secret = '', worker = 'worker', host = hostname(), logger = console,
+  fetchImpl = globalThis.fetch, batchMax = GH_USAGE_BATCH_MAX, flushMs = GH_USAGE_FLUSH_MS,
+  bufferMax = GH_USAGE_BUFFER_MAX, backoffMaxMs = GH_USAGE_BACKOFF_MAX_MS,
+  costSampleEvery = GH_USAGE_COST_SAMPLE_EVERY, now = () => Date.now(),
+  setTimer = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; }, clearTimer = clearTimeout,
+} = {}) {
+  const buffer = [];
+  let dropped = 0; let sent = 0; let failures = 0; let backoffUntil = 0;
+  let timer = null; let inflightPost = null; let stopped = false;
+  let inflight = 0; let callsSinceBaseline = 0; let isolatedCount = 0;
+  let baseline = null; // { at, pools }
+
+  const push = (rec) => {
+    buffer.push(rec);
+    while (buffer.length > bufferMax) { buffer.shift(); dropped++; }
+    if (buffer.length >= batchMax) void flush();
+    else schedule();
+  };
+  const schedule = (ms = flushMs) => {
+    if (timer || stopped || !url) return;
+    timer = setTimer(() => { timer = null; void flush(); }, ms);
+  };
+  const flush = () => {
+    if (inflightPost) return inflightPost;
+    if (!url || !fetchImpl || buffer.length === 0) return Promise.resolve();
+    if (now() < backoffUntil) { schedule(backoffUntil - now()); return Promise.resolve(); }
+    const batch = buffer.splice(0, batchMax);
+    inflightPost = (async () => {
+      let ok = false;
+      try {
+        const res = await fetchImpl(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...(secret ? { 'x-hook-secret': secret } : {}) },
+          body: JSON.stringify({ records: batch }),
+          signal: AbortSignal.timeout?.(15_000),
+        });
+        // 4xx other than 408/429 will not get better by retrying: drop the batch.
+        ok = res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
+        if (res.ok) {
+          sent += batch.length;
+          const body = await res.json().catch(() => null);
+          if (body?.rejected?.length) logger.debug?.(`[gh-usage] nwf rejected ${body.rejected.length} record(s): ${body.rejected[0]?.error ?? ''}`);
+        } else if (ok) {
+          dropped += batch.length;
+          logger.debug?.(`[gh-usage] nwf ingest refused the batch (HTTP ${res.status}); dropped ${batch.length}`);
+        }
+      } catch { ok = false; }
+      if (ok) { failures = 0; backoffUntil = 0; }
+      else {
+        // Requeue at the front (oldest first), still bounded.
+        buffer.unshift(...batch);
+        while (buffer.length > bufferMax) { buffer.shift(); dropped++; }
+        failures++;
+        backoffUntil = now() + Math.min(backoffMaxMs, flushMs * 2 ** Math.min(failures - 1, 10));
+      }
+    })().finally(() => {
+      inflightPost = null;
+      if (buffer.length && !stopped) schedule(failures === 0 ? (buffer.length >= batchMax ? 0 : flushMs) : Math.max(0, backoffUntil - now()));
+    });
+    return inflightPost;
+  };
+
+  const sampleCost = async (rec, sample) => {
+    try {
+      const pools = parseRateLimit(await sample());
+      if (!pools) return;
+      const prev = baseline;
+      const clean = prev && callsSinceBaseline === 1 && now() - prev.at <= GH_USAGE_BASELINE_MAX_AGE_MS;
+      baseline = { at: now(), pools }; callsSinceBaseline = 0;
+      if (!clean) return;
+      baseline = null; // measured: the next measurement waits for the next due sample
+      const a = prev.pools[rec.pool]; const b = pools[rec.pool];
+      if (a && b && a.reset === b.reset && b.used >= a.used) rec.cost = b.used - a.used;
+    } catch { /* best effort */ }
+  };
+
+  const begin = (meta = {}) => {
+    const start = now();
+    inflight++; callsSinceBaseline++;
+    let overlapped = inflight > 1;
+    const mark = () => { overlapped = true; };
+    marks.add(mark);
+    if (overlapped) for (const m of marks) m();
+    let done = false;
+    return ({ argv, exitCode, stderr = '', stdout = '', sample = null } = {}) => {
+      if (done) return; done = true;
+      try {
+        inflight--; marks.delete(mark);
+        const command = ghCommandClass(argv);
+        const rec = {
+          ts: new Date(start).toISOString(), host, worker, jobType: meta.jobType || 'unknown',
+          ...(meta.jobKey != null ? { jobKey: String(meta.jobKey) } : {}),
+          ...(meta.repo ? { repo: String(meta.repo) } : {}),
+          command, pool: ghCommandPool(command),
+          exitCode: Number.isInteger(exitCode) ? exitCode : 1,
+          rateLimited: isRateLimitedText(stderr, exitCode !== 0 ? stdout : ''),
+          durationMs: Math.max(0, now() - start),
+        };
+        const finish = () => { logger.debug?.(usageLogLine(rec)); if (url && !stopped) push(rec); };
+        const isolated = !overlapped && inflight === 0 && rec.pool !== 'none';
+        if (isolated && typeof sample === 'function' && costSampleEvery > 0 && (isolatedCount++ % costSampleEvery === 0 || (baseline && callsSinceBaseline === 1 && now() - baseline.at <= GH_USAGE_BASELINE_MAX_AGE_MS))) {
+          sampleCost(rec, sample).finally(finish);
+        } else finish();
+      } catch { /* never affects the call */ }
+    };
+  };
+  const marks = new Set();
+
+  return {
+    begin,
+    flush,
+    async stop() { stopped = true; if (timer) { clearTimer(timer); timer = null; } try { await inflightPost; if (buffer.length) { stopped = false; backoffUntil = 0; await flush(); stopped = true; } } catch { /* best effort */ } },
+    stats: () => ({ buffered: buffer.length, dropped, sent, failures }),
+  };
+}

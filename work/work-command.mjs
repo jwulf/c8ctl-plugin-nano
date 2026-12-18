@@ -69,6 +69,7 @@ import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worke
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
+import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
 import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionProfile } from '../lib/worker-names.mjs';
 
@@ -623,6 +624,13 @@ export async function workAgent(req, flags, ctx) {
   // callers (undefined) fall back to createClient(undefined), which resolves the
   // active profile itself — identical to the old no-arg behaviour.
   const camunda = globalThis.c8ctl.createClient(resolveConnectionProfile(ctx));
+  // Issue #553: per-call GitHub usage of brokered agent `gh` calls → nwf (batched, never blocking).
+  const ghUsage = (() => {
+    try {
+      const ac = ghUsageEnabled() ? resolveAgenticConfig(camunda) : null;
+      return createGhUsageReporter({ url: ghUsageUrl(ac?.url), secret: ac?.secure ? ac.token : '', worker: workerName, logger });
+    } catch { return createGhUsageReporter({ url: null, worker: workerName, logger }); }
+  })();
 
   // #243/#257: precompute the job-independent gates for the harness `--version`
   // probe (the probe itself is DEFERRED to the first external-agent activation
@@ -2403,6 +2411,7 @@ export async function workAgent(req, flags, ctx) {
                     signal: abortSignal,
                     gitPush, gitFetch,
                     pushRoots: provisioned?.workspaceDir ? [provisioned.workspaceDir] : [],
+                    usage: (meta) => ghUsage.begin({ ...meta, jobType, jobKey: job.jobKey }),
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });

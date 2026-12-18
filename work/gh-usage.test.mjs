@@ -1,0 +1,178 @@
+// Issue #553: per-call GitHub usage of brokered agent gh calls.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync, chmodSync, rmSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import {
+  ghCommandClass, ghCommandPool, isRateLimitedText, createGhUsageReporter, ghUsageUrl, usageLogLine, parseRateLimit,
+} from './gh-usage.mjs';
+import { startGhBroker, ghBrokerRequest } from '../gh-broker.mjs';
+
+const COMMAND_RE = /^[a-z][a-z-]*( [a-z][a-z-]*)?$/; // nwf validateAgentCall
+
+test('command normalisation: classes only, no raw args leak', () => {
+  const cases = [
+    [['pr', 'view', '123', '--json', 'title'], 'pr view'],
+    [['pr', 'checks', '7'], 'pr checks'],
+    [['pr', 'create', '--title', 'secret title', '--body', ['ghp', 'x'.repeat(36)].join('_')], 'pr create'],
+    [['issue', 'view', '553', '--comments'], 'issue view'],
+    [['-R', 'o/r', 'issue', 'comment', '1', '--body-file', '-'], 'issue comment'],
+    [['api', 'graphql', '-f', 'query=query { viewer { login } }'], 'api graphql'],
+    [['api', 'repos/o/r/pulls/1', '--paginate'], 'api rest'],
+    [['api', '-X', 'POST', '/graphql'], 'api graphql'],
+    [['run', 'view', '42', '--log'], 'run view'],
+    [['pr', '123'], 'pr'],
+    [['--version'], 'version'],
+    [[], 'other'],
+    [['/etc/passwd'], 'other'],
+    [['Pr', 'view'], 'other'],
+  ];
+  for (const [argv, want] of cases) {
+    const got = ghCommandClass(argv);
+    assert.equal(got, want, argv.join(' '));
+    if (want !== 'other') assert.match(got, COMMAND_RE);
+    for (const a of argv) if (a.length > 3 && !/^[a-z-]+$/.test(a)) assert.ok(!got.includes(a), `leaked ${a}`);
+  }
+});
+
+test('pool guess', () => {
+  assert.equal(ghCommandPool('pr view'), 'graphql');
+  assert.equal(ghCommandPool('issue view'), 'graphql');
+  assert.equal(ghCommandPool('api graphql'), 'graphql');
+  assert.equal(ghCommandPool('api rest'), 'core');
+  assert.equal(ghCommandPool('version'), 'none');
+});
+
+test('rate-limit detection from realistic stderr', () => {
+  assert.ok(isRateLimitedText('GraphQL: API rate limit exceeded for user ID 1234. (viewer)'));
+  assert.ok(isRateLimitedText('gh: API rate limit already exceeded for user ID 1. If you reach out to GitHub Support…'));
+  assert.ok(isRateLimitedText('HTTP 403: You have exceeded a secondary rate limit. Please wait a few minutes (https://api.github.com/graphql)'));
+  assert.ok(isRateLimitedText('{"errors":[{"type":"RATE_LIMITED","message":"API rate limit exceeded"}]}'));
+  assert.ok(!isRateLimitedText('HTTP 404: Not Found (https://api.github.com/repos/o/r)'));
+  assert.ok(!isRateLimitedText('', undefined));
+});
+
+test('url and log line', () => {
+  assert.equal(ghUsageUrl('http://localhost:8080/some/path', {}), 'http://localhost:8080/app/api/agentic/github-usage');
+  assert.equal(ghUsageUrl('wss://example.com', {}), 'https://example.com/app/api/agentic/github-usage');
+  assert.equal(ghUsageUrl('x', { NANO_GH_USAGE_URL: 'https://example.com/i' }), 'https://example.com/i');
+  assert.equal(ghUsageUrl(null, {}), null);
+  assert.match(usageLogLine({ jobType: 't', command: 'pr view', pool: 'graphql', exitCode: 0, rateLimited: false, durationMs: 5 }), /\[gh-usage\] t pr view pool=graphql exit=0 5ms/);
+  assert.deepEqual(parseRateLimit('{"resources":{"graphql":{"used":3,"reset":9}}}'), { graphql: { used: 3, reset: 9 } });
+  assert.equal(parseRateLimit('nope'), null);
+});
+
+function harness(opts = {}) {
+  let t = 1_000_000;
+  const timers = [];
+  const posts = [];
+  const lines = [];
+  let fail = opts.fail ?? false;
+  const r = createGhUsageReporter({
+    url: 'http://localhost/app/api/agentic/github-usage', secret: 's3cret-value', worker: 'w1', host: 'h1',
+    logger: { debug: (l) => lines.push(l) },
+    fetchImpl: async (url, init) => { posts.push({ url, init, body: JSON.parse(init.body) }); if (fail) throw new Error('down'); return { ok: true, status: 200, json: async () => ({ accepted: 1, rejected: [] }) }; },
+    now: () => t, setTimer: (fn, ms) => { const x = { fn, ms }; timers.push(x); return x; }, clearTimer: () => {},
+    ...opts.reporter,
+  });
+  return { r, posts, lines, timers, advance: (ms) => { t += ms; }, setFail: (v) => { fail = v; } };
+}
+const tick = () => new Promise((res) => setImmediate(res));
+
+test('records match the wire contract and log one debug line each', async () => {
+  const h = harness({ reporter: { batchMax: 2 } });
+  const end = h.r.begin({ jobType: 'senior:feature', jobKey: 42, repo: 'o/r' });
+  h.advance(30);
+  end({ argv: ['pr', 'view', '1'], exitCode: 1, stderr: 'GraphQL: API rate limit exceeded for user ID 1.' });
+  h.r.begin({ jobType: 'senior:feature' })({ argv: ['api', 'repos/o/r'], exitCode: 0 });
+  await tick();
+  assert.equal(h.posts.length, 1);
+  const [a, b] = h.posts[0].body.records;
+  assert.deepEqual(a, { ts: new Date(1_000_000).toISOString(), host: 'h1', worker: 'w1', jobType: 'senior:feature', jobKey: '42', repo: 'o/r', command: 'pr view', pool: 'graphql', exitCode: 1, rateLimited: true, durationMs: 30 });
+  assert.equal(b.pool, 'core');
+  assert.equal(h.posts[0].init.headers['x-hook-secret'], 's3cret-value');
+  assert.equal(h.lines.length, 2);
+});
+
+test('batching by time, backoff on failure, bounded buffer with drop count', async () => {
+  const h = harness({ fail: true, reporter: { batchMax: 200, bufferMax: 3, flushMs: 1000 } });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.timers.length, 1);
+  assert.equal(h.timers[0].ms, 1000);
+  h.timers.shift().fn(); await tick(); await tick();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.r.stats().buffered, 1); // requeued
+  // flush while backing off does not post
+  await h.r.flush();
+  assert.equal(h.posts.length, 1);
+  for (let i = 0; i < 5; i++) h.r.begin({ jobType: 'j' })({ argv: ['pr', 'list'], exitCode: 0 });
+  assert.equal(h.r.stats().buffered, 3);
+  assert.equal(h.r.stats().dropped, 3);
+  h.setFail(false); h.advance(10_000);
+  await h.r.flush();
+  assert.equal(h.posts.length, 2);
+  assert.equal(h.posts[1].body.records.length, 3);
+  assert.equal(h.r.stats().buffered, 0);
+});
+
+test('backoff grows exponentially and is capped', async () => {
+  const h = harness({ fail: true, reporter: { flushMs: 1000, backoffMaxMs: 4000 } });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await h.r.flush(); // failure 1
+  for (const w of [1000, 2000, 4000, 4000]) {
+    const n = h.posts.length;
+    h.advance(w - 1); await h.r.flush();
+    assert.equal(h.posts.length, n, `no post before ${w}ms`);
+    h.advance(1); await h.r.flush();
+    assert.equal(h.posts.length, n + 1, `post after ${w}ms`);
+  }
+});
+
+test('cost from an isolated rate_limit delta', async () => {
+  const h = harness({ reporter: { costSampleEvery: 1, batchMax: 1 } });
+  let used = 10;
+  const sample = async () => JSON.stringify({ resources: { graphql: { used, reset: 5 }, core: { used: 0, reset: 5 } } });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0, sample }); // baseline
+  await tick(); await tick();
+  used = 13;
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0, sample });
+  await tick(); await tick();
+  assert.equal(h.posts[0].body.records[0].cost, undefined);
+  assert.equal(h.posts[1].body.records[0].cost, 3);
+  // Overlapping calls are never costed.
+  const e1 = h.r.begin({ jobType: 'j' }); const e2 = h.r.begin({ jobType: 'j' });
+  used = 20;
+  e1({ argv: ['pr', 'view'], exitCode: 0, sample }); e2({ argv: ['pr', 'view'], exitCode: 0, sample });
+  await tick(); await tick();
+  assert.ok(h.posts.slice(2).every((p) => p.body.records[0].cost === undefined));
+});
+
+test('broker: a failing usage hook / ingest never changes the call output or exit', { skip: process.platform === 'win32' }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ghu-')));
+  try {
+    const fake = join(root, 'gh');
+    writeFileSync(fake, '#!/bin/sh\necho "out:$1 $2"\necho "API rate limit exceeded for user ID 1" >&2\nexit 5\n');
+    chmodSync(fake, 0o755);
+    const scope = { repos: ['o/r'], primary: 'o/r', branches: [] };
+    const run = async (usage) => {
+      const sock = join(mkdtempSync(join('/tmp', 'gu-')), 's.sock');
+      const b = await startGhBroker({ socketPath: sock, scope, roots: [root], defaultCwd: root, ghBin: fake, env: {}, logger: { info() {}, warn() {} }, usage });
+      let out = ''; let err = '';
+      const code = await ghBrokerRequest(sock, { argv: ['pr', 'view', '-R', 'o/r', '1'], cwd: root, env: {} }, { onOut: (d) => { out += d; }, onErr: (d) => { err += d; } });
+      await b.close();
+      return { code, out, err };
+    };
+    const base = await run(null);
+    const recs = [];
+    const h = harness({ fail: true });
+    const withReporter = await run((m) => { const e = h.r.begin({ ...m, jobType: 'j' }); return (r) => { recs.push(r); e(r); }; });
+    const throwingBegin = await run(() => { throw new Error('boom'); });
+    const throwingEnd = await run(() => () => { throw new Error('boom'); });
+    for (const r of [withReporter, throwingBegin, throwingEnd]) assert.deepEqual(r, base);
+    assert.equal(recs.length, 1);
+    assert.equal(recs[0].exitCode, 5);
+    assert.ok(isRateLimitedText(recs[0].stderr));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

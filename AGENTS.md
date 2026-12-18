@@ -328,6 +328,17 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`brokerTokenStripNames`); `NANO_GH_BROKER_KEEP_TOKEN=1` (default off) keeps them for
   harnesses that need the token for model auth (e.g. the github-copilot provider).
   `NANO_GH_BROKER=off` disables it; not on Windows or containers.  **Shim-side conveniences (issue #443):** `shimPrepare` (pure) runs in the sandbox before the request is sent: `-q/--jq` and `-t/--template` (not the `-t` title of `pr|issue create|edit`) are stripped and applied LOCALLY to the brokered stdout (`applyShimFilter`: sandbox `jq -r`, or the `renderGoTemplate` subset), `api -F k=@path` is read in the sandbox and sent as `-f k=<contents>`, a missing `-R` on `issue`/`pr`/`run` is inferred from the cwd's git remote (`cwdGitRepo`, still scope-checked), and `gh auth …` (except `auth status`, which reaches the broker) is answered locally; the command path is resolved (`-R` hoisted) before any shim rewrite, and `release create -F`, `secret|variable set -f/--env-file` files are inlined like `--body-file`. The broker policy is unchanged and still denies the raw forms. `withGhBrokerNote` appends a "gh through the broker" note to the job prompt when the broker is active. Tests: `gh-broker.test.mjs`.
+- **GitHub usage of brokered calls (issue #553, `work/gh-usage.mjs`).** For every ALLOWED gh call the
+  broker calls its `usage` hook (`startGhBroker({ usage })`, fire-and-forget; gh-broker.mjs imports
+  nothing for it) and the worker-wide `createGhUsageReporter` records `{ts, host, worker, jobType, jobKey,
+  repo, command, pool, exitCode, rateLimited, durationMs, cost?}` — the nwf wire contract
+  `githubUsage.agentCalls`. `command` is a normalised class (`ghCommandClass`: only `[a-z-]` words, never
+  args), `pool` a guess (`api rest` → core, else graphql), `rateLimited` from stderr. `cost` is a `gh api
+  rate_limit` `used` delta, sampled only for calls with no other brokered call in flight. One `[gh-usage]`
+  debug line per call; batches (200 records / 60s) POST to `<agentic origin>/app/api/agentic/github-usage`
+  (`NANO_GH_USAGE_URL` overrides, `x-hook-secret` = the secure-mode agentic secret), with exponential
+  backoff and a bounded buffer that drops (and counts) the oldest. `NANO_GH_USAGE=off` disables shipping.
+  Tests: `work/gh-usage.test.mjs`.
 - **Secret masking (issue #509, `lib/secret-mask.mjs`).** Every sink that leaves the worker or
   outlives the job is masked with one function (`createSecretMasker`): the transcript relay
   (`relayTap` chunks via `maskChunk`), the durable AgentInstance transcript (`maskDeep` of each ACP

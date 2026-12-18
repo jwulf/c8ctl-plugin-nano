@@ -28,8 +28,8 @@
 // NANO_JS_DEPS_DIRS=a,b (extra workspace dirs relative to the workspace root).
 
 import { spawn, spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { cp, rename, rm } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 
@@ -113,25 +113,67 @@ export function jsDepsPendingMarker(dir, workspaceDir = dir) {
   if (!inGit) return join(dir, '.nano-js-deps-pending');
   return join(gitDir, 'nano-js-deps', `pending-${createHash('sha256').update(relative(workspaceDir, dir) || '.').digest('hex').slice(0, 16)}`);
 }
-function setPending(marker, installer = null) {
+function setPending(marker, installer = null, nonce = null) {
   mkdirSync(dirname(marker), { recursive: true });
   // The installer's identity (pid + start token, so a reused pid is never mistaken for it)
-  // lets the next run tell a surviving detached installer from a dead one (#529).
-  writeFileSync(marker, `${JSON.stringify({ worker: process.pid, ...(installer ? { installer: installer.pid, start: installer.start } : {}) })}\n`);
+  // lets the next run tell a surviving detached installer from a dead one (#529). A launch
+  // nonce marks a launcher handshake; a fresh marker (rename) invalidates a stale launcher.
+  const body = `${JSON.stringify({ worker: process.pid, ...(nonce ? { nonce } : {}), ...(installer ? { installer: installer.pid, start: installer.start } : {}) })}\n`;
+  const tmp = `${marker}.${process.pid}.tmp`;
+  writeFileSync(tmp, body);
+  try { renameSync(tmp, marker); } catch (e) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } throw e; }
 }
 // A stable per-process start token: /proc stat starttime on Linux, else `ps -o lstart`; null if unknown.
+// `ps lstart` renders in the caller's timezone and locale: both are pinned so a worker with
+// different TZ/LANG settings derives the same token for the same process (#529).
+export const START_TOKEN_PS_ENV = Object.freeze({ TZ: 'UTC', LC_ALL: 'C', LANG: 'C' });
 export function processStartToken(pid) {
   try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return `proc:${st.slice(st.lastIndexOf(')') + 2).split(' ')[19]}`; } catch { /* no /proc */ }
-  try { const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 }); const t = r.status === 0 ? r.stdout.trim() : ''; return t ? `ps:${t}` : null; } catch { return null; }
+  try { const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { ...process.env, ...START_TOKEN_PS_ENV } }); const t = r.status === 0 ? r.stdout.trim() : ''; return t ? `ps:${t}` : null; } catch { return null; }
 }
+// A launch handshake (#529) that has not recorded its installer yet is treated as live for
+// this long: the launcher records itself before it starts the package manager, so a
+// worker-only marker past the grace has no installer that could still be writing.
+export const LAUNCH_GRACE_MS = 30_000;
 // True when the marker names an installer that may still be running (alive with a matching
-// start token, or alive with an unknown token: conservative). Legacy pid-only markers: false.
-export function pendingInstallerAlive(marker, { alive = pidAlive, startToken = processStartToken } = {}) {
+// start token, or alive with an unknown token: conservative), or a launch whose launcher may
+// not have recorded itself yet. Legacy pid-only markers: false.
+export function pendingInstallerAlive(marker, { alive = pidAlive, startToken = processStartToken, now = Date.now() } = {}) {
   let m; try { m = JSON.parse(readFileSync(marker, 'utf8')); } catch { return false; }
   const pid = Number(m?.installer);
-  if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) return false;
-  const now = startToken(pid);
-  return !(m.start && now && now !== m.start);
+  if (!Number.isInteger(pid) || pid <= 0) {
+    if (!m?.nonce) return false;
+    if (Number.isInteger(m.worker) && m.worker > 0 && m.worker !== process.pid && alive(m.worker)) return true;
+    let age = Infinity; try { age = now - statSync(marker).mtimeMs; } catch { /* gone */ }
+    return age < LAUNCH_GRACE_MS;
+  }
+  if (!alive(pid)) return false;
+  const cur = startToken(pid);
+  return !(m.start && cur && cur !== m.start);
+}
+// The launcher (#529): records its own pid + start token in the marker (only while the marker
+// still carries its nonce, so a recovery that replaced it wins) BEFORE it starts the package
+// manager, then runs it in its process group and mirrors its exit. A worker killed between the
+// spawn and its own bookkeeping can therefore never leave an unrecorded installer writing.
+const LAUNCHER_SRC = `'use strict';
+const fs = require('fs'); const cp = require('child_process');
+const [marker, nonce, cmd, ...args] = process.argv.slice(1);
+let m; try { m = JSON.parse(fs.readFileSync(marker, 'utf8')); } catch { process.exit(75); }
+if (!m || m.nonce !== nonce) process.exit(75);
+let start = null;
+try { const st = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8'); start = 'proc:' + st.slice(st.lastIndexOf(')') + 2).split(' ')[19]; } catch {
+  try { const r = cp.spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 2000, env: Object.assign({}, process.env, ${JSON.stringify(START_TOKEN_PS_ENV)}) }); const t = r.status === 0 ? r.stdout.trim() : ''; if (t) start = 'ps:' + t; } catch {}
+}
+const tmp = marker + '.' + process.pid + '.tmp';
+try { fs.writeFileSync(tmp, JSON.stringify(Object.assign({}, m, { installer: process.pid, start })) + '\\n'); fs.renameSync(tmp, marker); } catch { try { fs.rmSync(tmp, { force: true }); } catch {} process.exit(75); }
+const c = cp.spawn(cmd, args, { stdio: 'inherit' });
+for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => { try { c.kill(s); } catch {} });
+c.on('error', (e) => { process.stderr.write(String(e && e.code === 'ENOENT' ? cmd + ' not found on PATH' : (e && e.message) || e) + '\\n'); process.exit(127); });
+c.on('exit', (code, sig) => { if (sig) { try { process.kill(process.pid, sig); } catch {} } process.exit(code == null ? 1 : code); });
+`;
+/** Pure: the launcher argv wrapping `cmd args` for `marker`/`nonce` (#529). */
+export function jsInstallLauncherArgv(marker, nonce, cmd, args) {
+  return [process.execPath, ['-e', LAUNCHER_SRC, marker, nonce, cmd, ...args]];
 }
 // Test hook: runs after a cache restore marks the dir pending, before the copy (#529).
 let restoreHook = null;
@@ -441,9 +483,11 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       // A previous run crashed mid-install/restore: drop the partial tree and redo it (#529).
       // A detached installer of the crashed worker may still be writing: defer, never race it.
       if (pendingInstallerAlive(marker)) {
+        // The tree is still changing: the caller must not start the harness against it nor reap
+        // the workspace under it (`unconfirmed`), and no further dir is processed.
         logger?.warn?.(`${prefix} JS deps (${rel}): an installer from an interrupted run is still running; not installed`);
-        out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'previous installer still running' });
-        continue;
+        out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'previous installer still running', unconfirmed: true });
+        break;
       }
       logger?.warn?.(`${prefix} JS deps (${rel}): removing a partial node_modules left by an interrupted install`);
       try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); } catch (e) {
@@ -503,12 +547,17 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       out.push({ dir: rel, manager: need.manager, source: 'sandbox', ok: true, ms: 0, command });
       continue;
     }
-    try { setPending(marker); } catch { /* best effort */ }
+    // The real spawn goes through the launcher handshake (the launcher records itself before the
+    // package manager starts); an injected spawnFn (tests) gets the bare argv.
+    const launch = !spawnFn;
+    const nonce = launch ? randomBytes(12).toString('hex') : null;
+    try { setPending(marker, null, nonce); } catch { /* best effort */ }
     const onInstallerSpawn = (pid) => {
-      try { setPending(marker, { pid, start: processStartToken(pid) }); } catch { /* best effort */ }
+      if (!launch) { try { setPending(marker, { pid, start: processStartToken(pid) }); } catch { /* best effort */ } }
       if (onSpawn) onSpawn(pid);
     };
-    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn: onInstallerSpawn, onExit });
+    const [runCmd, runArgs] = launch ? jsInstallLauncherArgv(marker, nonce, cmd, args) : [cmd, args];
+    const r = await runInstall(runCmd, runArgs, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn: onInstallerSpawn, onExit });
     const ms = now() - t0;
     if (r.ok) {
       // A lockfile with no dependencies installs nothing; keep the result cacheable.

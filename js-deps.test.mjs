@@ -636,3 +636,59 @@ test('#529 cancellation vs cleanup: an aborted install leaves no partial tree on
   await new Promise((r) => setTimeout(r, 100));
   assert.ok(!existsSync(w), 'installer recreated files after cleanup');
 });
+
+test('#529 start token: the ps fallback pins timezone and locale', async () => {
+  const { START_TOKEN_PS_ENV } = await import('./js-deps.mjs');
+  assert.deepEqual({ ...START_TOKEN_PS_ENV }, { TZ: 'UTC', LC_ALL: 'C', LANG: 'C' });
+  const src = readFileSync(new URL('./js-deps.mjs', import.meta.url), 'utf8');
+  assert.match(src, /'lstart=', '-p', String\(pid\)\], \{[^}]*env: \{ \.\.\.process\.env, \.\.\.START_TOKEN_PS_ENV \}/);
+});
+
+test('#529 a live installer from a crashed run stops processing and reports unconfirmed', { skip: process.platform === 'win32' }, async () => {
+  const { jsDepsPendingMarker } = await import('./js-deps.mjs');
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK, 'sub/package.json': PKG, 'sub/package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const live = spawnChild(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+  try {
+    const marker = jsDepsPendingMarker(w, w);
+    mkdirSync(join(marker, '..'), { recursive: true });
+    writeFileSync(marker, JSON.stringify({ worker: 1, installer: live.pid }));
+    mkdirSync(join(w, 'node_modules', 'half'), { recursive: true });
+    const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: { ...resolveJsDepsConfig({ host: true }, { env: {} }), dirs: ['.', 'sub'] }, cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].unconfirmed, true);
+  } finally { live.kill('SIGKILL'); }
+});
+
+test('#529 launch handshake: an unrecorded launch is live within the grace, a stale nonce launcher never installs', { skip: process.platform === 'win32' }, async () => {
+  const { pendingInstallerAlive, jsInstallLauncherArgv, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-launch-'));
+  const marker = join(d, 'pending');
+  // Worker died before its bookkeeping: a fresh nonce marker defers, an old one does not.
+  writeFileSync(marker, JSON.stringify({ worker: 999999999, nonce: 'n1' }));
+  assert.equal(pendingInstallerAlive(marker, { alive: () => false }), true);
+  assert.equal(pendingInstallerAlive(marker, { alive: () => false, now: Date.now() + LAUNCH_GRACE_MS + 1000 }), false);
+  // Legacy/restore markers without a nonce: not live.
+  writeFileSync(marker, JSON.stringify({ worker: 999999999 }));
+  assert.equal(pendingInstallerAlive(marker, { alive: () => false }), false);
+  // The launcher records itself BEFORE the command runs.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'n2' }));
+  const probe = join(d, 'seen');
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'n2', process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(probe)}, require('fs').readFileSync(${JSON.stringify(marker)}, 'utf8'))`]);
+  const r = spawnSync(cmd, args, { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const seen = JSON.parse(readFileSync(probe, 'utf8'));
+  assert.equal(seen.nonce, 'n2');
+  assert.ok(Number.isInteger(seen.installer) && seen.installer > 0);
+  // A recovery replaced the marker (new nonce): the stale launcher exits without running.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'n3' }));
+  rmSync(probe);
+  const r2 = spawnSync(cmd, args, { encoding: 'utf8' });
+  assert.equal(r2.status, 75);
+  assert.ok(!existsSync(probe));
+  // Exit codes are mirrored.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'n4' }));
+  const [c3, a3] = jsInstallLauncherArgv(marker, 'n4', process.execPath, ['-e', 'process.exit(3)']);
+  assert.equal(spawnSync(c3, a3).status, 3);
+  rmSync(d, { recursive: true, force: true });
+});

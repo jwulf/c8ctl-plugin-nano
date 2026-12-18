@@ -1381,6 +1381,25 @@ test('supervisor upgrade: successor adopts the fleet and the old daemon hands ov
   }
   assert.ok(cleared, 'the upgrade status block clears once the predecessor has exited');
 
+  // #476: the adopted worker keeps the predecessor's code/env, so the fleet's
+  // credential isolation is unknown and names it...
+  const staleIds = (s) => s?.credentialIsolation?.staleWorkers || [];
+  const beforeCrash = await mod.supervisorRequest({ op: 'status' });
+  assert.ok(staleIds(beforeCrash).includes(workerId), 'the adopted worker is reported as stale');
+  // ...and once it crashes and the successor recovers it with a fresh spawn,
+  // the replacement runs THIS daemon's code and is no longer stale.
+  process.kill(workerPid, 'SIGKILL');
+  let recovered = null;
+  for (let i = 0; i < 150 && !recovered; i++) {
+    const s = await mod.supervisorRequest({ op: 'status' });
+    const w = (s.workers || []).find((x) => x.id === workerId);
+    if (w && w.state === 'running' && w.pid && w.pid !== workerPid) recovered = s;
+    else await sleep(100);
+  }
+  assert.ok(recovered, 'the successor respawns the crashed adopted worker');
+  assert.ok(!staleIds(recovered).includes(workerId), 'the recovered worker is not reported as stale (#476)');
+  assert.notEqual(recovered.credentialIsolation?.unknown, true, 'fleet credential isolation is known again after recovery');
+
   function isAlive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 });
 

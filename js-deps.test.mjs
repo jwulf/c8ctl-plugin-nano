@@ -796,5 +796,13 @@ test('#529 runInstall: a SIGKILLed launcher never reports a confirmed failure wh
     const r2 = await runInstall(process.execPath, ['-e', 'process.exit(3)'], { cwd: d, env: process.env, timeoutMs: 60_000, groupAlive: () => true });
     assert.equal(r2.ok, false);
     assert.equal(r2.unconfirmed, true);
+    // The group vanishing after the drain deadline still triggers onExit (review r4983204615).
+    let alive = true; let exited = null;
+    const r3 = await runInstall(process.execPath, ['-e', 'process.exit(3)'], { cwd: d, env: process.env, timeoutMs: 60_000, groupAlive: () => alive, onExit: (x) => { exited = x; } });
+    assert.equal(r3.unconfirmed, true);
+    assert.equal(exited, null, 'not unrecorded while the group survives');
+    alive = false;
+    for (let i = 0; i < 100 && exited == null; i++) await new Promise((res) => setTimeout(res, 50));
+    assert.ok(exited, 'onExit fires once the group is confirmed gone');
   } finally { if (pid) { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } } rmSync(d, { recursive: true, force: true }); }
 });

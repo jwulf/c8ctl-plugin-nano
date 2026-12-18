@@ -457,7 +457,18 @@ export function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = s
       // Unrecord the installer PID only once it is gone (a kill may still be in flight on
       // timeout/abort), so a later spawn never sits behind a stale dead PID (#507).
       const unrecord = () => { if (onExit && child?.pid) { try { onExit(child.pid); } catch { /* best effort */ } } };
-      if (keepRecorded) { resolve(r); return; }
+      if (keepRecorded) {
+        // Keep watching the surviving group after reporting `unconfirmed`, and unrecord only
+        // once it is confirmed gone, so the caller's release (onExit) is never lost (#529).
+        const pg = child.pid;
+        const watch = () => {
+          let live = true; try { live = groupAlive(pg); } catch { /* assume live */ }
+          if (!live) { unrecord(); return; }
+          const w = setTimeout(watch, UNCONFIRMED_POLL_MS); w.unref?.();
+        };
+        const w0 = setTimeout(watch, UNCONFIRMED_POLL_MS); w0.unref?.();
+        resolve(r); return;
+      }
       if (child?.pid && child.exitCode == null && child.signalCode == null && typeof child.once === 'function') child.once('exit', unrecord); else unrecord();
       resolve(r);
     }
@@ -467,6 +478,7 @@ export function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = s
   });
 }
 export const KILL_DRAIN_MS = 5000;
+export const UNCONFIRMED_POLL_MS = 1000;
 
 // Shell-quote one word (POSIX single quotes).
 function shq(s) { return /^[\w@%+=:,./-]+$/.test(s) ? s : `'${String(s).replace(/'/g, `'\\''`)}'`; }

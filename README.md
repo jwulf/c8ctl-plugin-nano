@@ -2381,6 +2381,12 @@ c8ctl nano tls status                  # list the CA and node certificates with 
   `127.0.0.1,localhost` (what local peers dial); `--days` to the server's 365.
   Re-running it renews the certificate (the old one is kept if issuing fails);
   restart the cluster to load it.
+- `tls issue-client --name <client> [--san <dns-or-ip>[,...]] [--days <n>] [--alg <alg>] [--out <dir>]`
+  issues a worker client certificate signed by the cluster CA (wraps the
+  server's `cluster-tls issue-client`, nanobpmn with nano-bpm#2631). It writes
+  `<dir>/clients/<client>/<client>.pem` and `<client>-key.pem` (or into `--out`);
+  SANs and algorithm default to the server's. Re-running renews it; `tls status`
+  lists client certificates with their expiry.
 - All files are mode 0600 and the directories 0700.
 - `nano status` shows the cluster TLS mode and, in files mode, the expiry of the
   CA and of every node certificate (flagging those within 30 days).

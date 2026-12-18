@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   readConfigClusterTlsMode, clusterTlsConfigConflict, effectiveClusterTlsPaths,
@@ -383,4 +383,38 @@ test('surrounding whitespace never rejects a valid value', () => {
   assert.equal(cfg('[cluster.mtls]\nmode = " Off\\t"\n').mode, 'off');
   assert.equal(buildClusterTlsArgs('issue', { dir: '/d', node: ' node-1\n' }).outDir, join('/d', 'nodes', 'node-1'));
   assert.equal(resolveClusterTls({ nodeCount: 2, env: { NANOBPMN_CLUSTER_TLS: ' off\n' }, dir: '/x', exists: () => false }).mode, 'off');
+});
+
+// #552: `nano tls issue-client` wraps the server's `cluster-tls issue-client`.
+test('buildClusterTlsClientArgs maps issue-client onto the server CLI', async () => {
+  const { buildClusterTlsClientArgs } = await import('./lib/process.mjs');
+  const dir = '/d';
+  assert.deepEqual(buildClusterTlsClientArgs({ dir, name: 'worker-1' }).args,
+    ['cluster-tls', 'issue-client', '--ca', join(dir, 'ca'), '--name', 'worker-1', '--out', join(dir, 'clients', 'worker-1')]);
+  assert.deepEqual(buildClusterTlsClientArgs({ dir, name: 'w', san: 'a, b', days: '7', alg: 'p384', out: '/o' }).args,
+    ['cluster-tls', 'issue-client', '--ca', join(dir, 'ca'), '--name', 'w', '--san', 'a,b', '--days', '7', '--alg', 'p384', '--out', resolve('/o')]);
+  assert.throws(() => buildClusterTlsClientArgs({ dir }), /--name/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: '../x' }), /invalid --name/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'w', days: '9999' }), /--days/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'w', alg: 'a b' }), /--alg/);
+});
+
+test('tls issue-client runs the binary, stores the client cert 0600 and needs a CA', async () => {
+  const dir = join(tmp(), 'tls');
+  const run = (calls) => (bin, args) => {
+    calls.push([...args]);
+    const out = args[args.indexOf('--out') + 1];
+    mkdirSync(out, { recursive: true });
+    if (args[1] === 'init') { writeFileSync(join(out, 'ca.pem'), 'ca'); writeFileSync(join(out, 'ca-key.pem'), 'k'); }
+    else { const n = args[args.indexOf('--name') + 1]; writeFileSync(join(out, `${n}.pem`), 'c', { mode: 0o644 }); writeFileSync(join(out, `${n}-key.pem`), 'k', { mode: 0o644 }); }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1' }, { run: run([]), binary: '/bin/f' }), /tls init/);
+  const calls = [];
+  await tlsCommand({ positional: ['init'] }, { dir }, { run: run(calls), binary: '/bin/f', cfgWrite: () => {} });
+  await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1' }, { run: run(calls), binary: '/bin/f' });
+  assert.equal(calls[1][1], 'issue-client');
+  const key = join(dir, 'clients', 'w1', 'w1-key.pem');
+  assert.ok(existsSync(key));
+  if (process.platform !== 'win32') assert.equal(statSync(key).mode & 0o777, 0o600);
 });

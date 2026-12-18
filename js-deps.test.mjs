@@ -806,3 +806,11 @@ test('#529 runInstall: a SIGKILLed launcher never reports a confirmed failure wh
     assert.ok(exited, 'onExit fires once the group is confirmed gone');
   } finally { if (pid) { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } } rmSync(d, { recursive: true, force: true }); }
 });
+
+test('#529 runInstall: an already-aborted signal with a failing spawn resolves aborted (no ReferenceError, no unhandled error)', async () => {
+  const { runInstall } = await import('./js-deps.mjs');
+  const ac = new AbortController(); ac.abort();
+  const r = await runInstall('nano-no-such-installer-xyz', [], { cwd: '/nonexistent-nano-dir-529', env: process.env, timeoutMs: 60_000, signal: ac.signal });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /aborted/);
+});

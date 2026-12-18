@@ -428,7 +428,6 @@ export function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = s
     };
     const t = setTimeout(() => killAndWait(`timed out after ${timeoutMs}ms`), timeoutMs);
     const onAbort = () => killAndWait('aborted');
-    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
     // The installer runs detached as a process-group leader: its exit alone does not prove the
     // install stopped (a SIGKILLed launcher can leave the package manager running in its group).
     // Before reporting, kill whatever is left of the group and wait (bounded) for it to be gone;
@@ -475,6 +474,9 @@ export function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = s
     child.stderr?.on('data', (d) => { stderr = (stderr + d).slice(-2000); });
     child.on('error', (e) => { if (!killing) finish({ ok: false, error: e?.code === 'ENOENT' ? `${cmd} not found on PATH` : (e?.message || String(e)) }); });
     child.on('close', (code) => { if (!killing) finish(code === 0 ? { ok: true } : { ok: false, error: `exit ${code}: ${stderr.trim().split('\n').slice(-3).join(' | ')}` }); });
+    // Wire the abort only once every handler and `settling` exist: an already-aborted signal
+    // finishes synchronously, and a failed spawn's 'error' must still be handled (#529).
+    if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
   });
 }
 export const KILL_DRAIN_MS = 5000;

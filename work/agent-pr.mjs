@@ -74,9 +74,16 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = 
   const r = runGit(['rev-list', '--no-merges', '--reverse', tip || 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
   if (r.status !== 0) return fallback.slice();
   const own = (r.stdout || '').trim().split('\n').filter(Boolean);
-  // An empty scan while the fallback has commits (e.g. the base excluded the pushed work
-  // itself): use the fallback minus merge commits so a recovered PR is still opened.
+  // An empty scan is trusted (e.g. a run that only merged the base adds no own work) UNLESS an
+  // excluded ref already contains the walked tip — the base named the pushed work itself, so the
+  // scan proves nothing: then use the fallback minus merge commits so a recovered PR still opens.
   if (!own.length && fallback.length) {
+    const walked = tip || 'HEAD';
+    const tipExcluded = excludes.some((x) => {
+      const ta = budget();
+      return ta > 0 && runGit(['merge-base', '--is-ancestor', walked, x], { cwd: workspaceDir, env: gitEnv, timeoutMs: ta }).status === 0;
+    });
+    if (!tipExcluded) return own;
     const t2 = budget();
     if (t2 <= 0) return fallback.slice();
     const m = runGit(['rev-list', '--no-walk=unsorted', '--no-merges', ...fallback], { cwd: workspaceDir, env: gitEnv, timeoutMs: t2 });

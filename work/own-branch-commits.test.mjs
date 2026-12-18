@@ -130,3 +130,24 @@ test('no origin/main and no baseSha still yields non-empty commits (merges dropp
   assert.ok(own.length > 0);
   assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject).filter((s) => /^Merge/.test(s)), []);
 });
+
+test('a run that only merged the base keeps the empty scan (no upstream commits leak back)', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'main');
+  commit('a', 'chore: initial');
+  git('checkout', '-q', '-b', 'feat/x');
+  commit('b', 'feat: earlier own work');
+  const startSha = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'main');
+  commit('c', 'feat: upstream closes #1');
+  git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'));
+  git('checkout', '-q', 'feat/x');
+  git('merge', '-q', '--no-edit', 'main');
+  const tip = git('rev-parse', 'HEAD');
+  const fallback = git('rev-list', '--reverse', `${startSha}..HEAD`).split('\n').filter(Boolean);
+  assert.ok(fallback.length >= 2);
+  assert.deepEqual(ownBranchCommitsOf(dir, env, { base: 'main', startSha, tip, fallback }), []);
+});

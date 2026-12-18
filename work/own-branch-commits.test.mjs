@@ -106,7 +106,7 @@ test('base equal to the pushed work branch still yields the branch own commits',
   const tip = git('rev-parse', 'HEAD');
   git('update-ref', 'refs/remotes/origin/feat/x', tip);
   const fallback = git('rev-list', '--reverse', `${startSha}..HEAD`).split('\n');
-  const own = ownBranchCommitsOf(dir, env, { base: 'feat/x', startSha, tip, fallback });
+  const own = ownBranchCommitsOf(dir, env, { base: 'feat/x', workBranch: 'feat/x', startSha, tip, fallback });
   assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work', 'fix: follow-up']);
 });
 
@@ -117,6 +117,7 @@ test('no origin/main and no baseSha still yields non-empty commits (merges dropp
   const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
   git('init', '-q', '-b', 'trunk');
   commit('a', 'chore: initial');
+  const startSha = git('rev-parse', 'HEAD');
   git('checkout', '-q', '-b', 'feat/x');
   commit('b', 'feat: own work');
   git('checkout', '-q', 'trunk');
@@ -126,7 +127,7 @@ test('no origin/main and no baseSha still yields non-empty commits (merges dropp
   const tip = git('rev-parse', 'HEAD');
   git('update-ref', 'refs/remotes/origin/feat/x', tip);
   const fallback = git('rev-list', '--reverse', 'HEAD~1..HEAD', 'HEAD~2..HEAD').split('\n').filter(Boolean);
-  const own = ownBranchCommitsOf(dir, env, { base: 'main', startSha: tip, tip, fallback });
+  const own = ownBranchCommitsOf(dir, env, { base: 'main', workBranch: 'feat/x', startSha, tip, fallback });
   assert.ok(own.length > 0);
   assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject).filter((s) => /^Merge/.test(s)), []);
 });
@@ -150,4 +151,44 @@ test('a run that only merged the base keeps the empty scan (no upstream commits 
   const fallback = git('rev-list', '--reverse', `${startSha}..HEAD`).split('\n').filter(Boolean);
   assert.ok(fallback.length >= 2);
   assert.deepEqual(ownBranchCommitsOf(dir, env, { base: 'main', startSha, tip, fallback }), []);
+});
+
+test('a branch that only fast-forwarded to an advanced main keeps the empty scan', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'main');
+  commit('a', 'chore: initial');
+  const startSha = git('rev-parse', 'HEAD');
+  commit('u', 'feat: upstream\n\nCloses #1');
+  git('update-ref', 'refs/remotes/origin/main', git('rev-parse', 'HEAD'));
+  git('checkout', '-q', '-b', 'feat/x');
+  const tip = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/feat/x', tip);
+  const fallback = git('rev-list', '--reverse', `${startSha}..HEAD`).split('\n').filter(Boolean);
+  assert.equal(fallback.length, 1);
+  assert.deepEqual(ownBranchCommitsOf(dir, env, { base: 'main', workBranch: 'feat/x', startSha, tip, fallback }), []);
+  assert.deepEqual(ownBranchCommitsOf(dir, env, { base: 'main', baseSha: git('rev-parse', 'origin/main'), workBranch: 'feat/x', startSha, tip, fallback }), []);
+});
+
+test('isolatedHostFetch never writes through a planted .git/FETCH_HEAD symlink', async (t) => {
+  const { isolatedHostFetch } = await import('./finalize.mjs');
+  const { runGit } = await import('./git-exec.mjs');
+  const { symlinkSync, readFileSync } = await import('node:fs');
+  const root = mkdtempSync(join(tmpdir(), 'iso-fetch-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const up = join(root, 'up'); const dir = join(root, 'ws');
+  const g = (cwd, ...a) => execFileSync('git', a, { cwd, env, encoding: 'utf8' }).trim();
+  execFileSync('git', ['init', '-q', '-b', 'main', up], { env });
+  writeFileSync(join(up, 'a'), 'a'); g(up, 'add', 'a'); g(up, 'commit', '-q', '-m', 'a');
+  const upSha = g(up, 'rev-parse', 'HEAD');
+  execFileSync('git', ['clone', '-q', up, dir], { env });
+  const victim = join(root, 'victim'); writeFileSync(victim, 'keep');
+  rmSync(join(dir, '.git', 'FETCH_HEAD'), { force: true });
+  symlinkSync(victim, join(dir, '.git', 'FETCH_HEAD'));
+  const r = isolatedHostFetch(runGit, ['fetch', '--no-tags', '--end-of-options', 'origin', 'refs/heads/main'], { cwd: dir, env, timeoutMs: 20000 });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.sha, upSha);
+  assert.equal(readFileSync(victim, 'utf8'), 'keep');
 });

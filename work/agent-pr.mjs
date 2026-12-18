@@ -49,7 +49,7 @@ export function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = 
 // base brings upstream commits into `startSha..HEAD`; their subjects/bodies must
 // never become the recovered PR's title or body. Falls back to `fallback` (minus
 // merge commits, when they can be identified) when the scan fails.
-export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = '', startSha = '', tip = '', fallback = [], deadline = 0 } = {}) {
+export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = '', startSha = '', tip = '', workBranch = '', fallback = [], deadline = 0 } = {}) {
   // The budget is recomputed before EVERY synchronous git call (they block heartbeats), so
   // their cumulative duration never exceeds finalization's shared deadline.
   const budget = () => (deadline ? Math.min(10_000, deadline - Date.now()) : 10_000);
@@ -74,16 +74,11 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = 
   const r = runGit(['rev-list', '--no-merges', '--reverse', tip || 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
   if (r.status !== 0) return fallback.slice();
   const own = (r.stdout || '').trim().split('\n').filter(Boolean);
-  // An empty scan is trusted (e.g. a run that only merged the base adds no own work) UNLESS an
-  // excluded ref already contains the walked tip — the base named the pushed work itself, so the
-  // scan proves nothing: then use the fallback minus merge commits so a recovered PR still opens.
-  if (!own.length && fallback.length) {
-    const walked = tip || 'HEAD';
-    const tipExcluded = excludes.some((x) => {
-      const ta = budget();
-      return ta > 0 && runGit(['merge-base', '--is-ancestor', walked, x], { cwd: workspaceDir, env: gitEnv, timeoutMs: ta }).status === 0;
-    });
-    if (!tipExcluded) return own;
+  // An empty scan is trusted (e.g. a run that only merged the base, or fast-forwarded to an
+  // advanced base, adds no own work) UNLESS the base IS the work branch (explicit identity, never
+  // ancestry: a genuine base that contains the tip must keep the empty result) — then the scan
+  // proves nothing, so use the fallback minus merge commits so a recovered PR still opens.
+  if (!own.length && fallback.length && base && workBranch && base === workBranch) {
     const t2 = budget();
     if (t2 <= 0) return fallback.slice();
     const m = runGit(['rev-list', '--no-walk=unsorted', '--no-merges', ...fallback], { cwd: workspaceDir, env: gitEnv, timeoutMs: t2 });

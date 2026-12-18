@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
 import { CLIENT_CERT_CONFIG_RE, scrubCredentialEnv, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
-import { prepareIsolatedFetch, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
+import { prepareIsolatedFetch, readRegularFileNoFollow, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { brokerPushQueues, brokeredPushFailureSummary, credArgs, describeGitFailure, hostGitHttp, isTransientPushDisconnect, oneLineLog, redactToken, runGit, runGitAsyncForPush, runPushAsync, runPushSync, writeAskpass } from './git-exec.mjs';
@@ -291,6 +291,26 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     cleanupIsolatedFetch(fetchIso); // FIRST: never leaves the private git dir behind
     for (const d of [gateDir, credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }
   }
+}
+
+// #481 r7: every host-side fetch finalization runs writes FETCH_HEAD into a PRIVATE git dir
+// (prepareIsolatedFetch) — never the harness-controlled .git/FETCH_HEAD, which a symlink could
+// point at any worker-writable file. The fetched objects still land in the shared store; the
+// fetched tip is read from the private FETCH_HEAD and returned as `sha`. A refused isolation
+// fails the fetch (closed), never falls back to the shared FETCH_HEAD.
+export function isolatedHostFetch(git, args, { cwd, env, timeoutMs }) {
+  const localGit = (a) => git(a, { cwd, env, timeoutMs });
+  const iso = prepareIsolatedFetch(localGit, args, { workTree: cwd });
+  try {
+    if (iso?.refuse) return { status: 1, stdout: '', stderr: `error: isolated fetch refused: ${iso.refuse}\n`, sha: null };
+    const r = git(args, { cwd, env: { ...(env || process.env), ...iso.env }, timeoutMs });
+    let sha = null;
+    if (r?.status === 0) {
+      const m = /^([0-9a-f]{40,64})\b/i.exec(readRegularFileNoFollow(join(iso.privDir, 'FETCH_HEAD')) || '');
+      sha = m ? m[1].toLowerCase() : null;
+    }
+    return { ...r, sha };
+  } finally { cleanupIsolatedFetch(iso); }
 }
 
 export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [] }) {
@@ -658,17 +678,16 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       // 'r', and `--end-of-options` terminates option parsing so the ref can never
       // be reinterpreted as a flag even for future/edge values.
       const bfTimeoutMs = netTimeoutMs();
-      const bf = runGit([...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${baseBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: bfTimeoutMs });
+      const bf = isolatedHostFetch(runGit, [...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${baseBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: bfTimeoutMs });
       if (bf.status === 0) {
-        const fetched = runGit(['rev-parse', '--verify', '--quiet', 'FETCH_HEAD'], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
-        const fetchedSha = fetched.status === 0 ? ((fetched.stdout || '').trim() || null) : null;
+        const fetchedSha = bf.sha;
         fetchedBaseSha = fetchedSha;
         // Measure how far the BASE advanced since we cloned, not how far our post-
         // work HEAD sits behind the new base tip: `beforeSha` is the base ref as of
         // clone, so `beforeSha..FETCH_HEAD` counts exactly the commits the base
         // gained.
         {
-          const ahead = runGit(['rev-list', '--count', `${beforeSha}..FETCH_HEAD`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+          const ahead = fetchedSha ? runGit(['rev-list', '--count', `${beforeSha}..${fetchedSha}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() }) : { status: null, stdout: '' };
           const n = ahead.status === 0 ? parseInt((ahead.stdout || '').trim(), 10) : NaN;
           if (Number.isFinite(n) && n > 0) {
             out.baseAdvanced = n;
@@ -793,7 +812,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
             // objects are local, then test `headSha` is an ancestor of the remote
             // tip. Best-effort: a failed fetch/ancestry check just falls through to
             // the strand path (issue #231, suppressed advisory 4689).
-            const ff = lateScanGit([...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+            const ff = isolatedHostFetch(lateScanGit, [...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
             if (ff.status === 0) {
               // The fetch made `remoteSha`'s object local (via FETCH_HEAD). Record it
               // as the verified remote tip so the strand walk can exclude commits
@@ -943,14 +962,11 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         if (!attempt && !fetchedBaseSha && ownBase && remaining() > 1000) {
           const hasRef = [`refs/remotes/origin/${ownBase}`, `refs/heads/${ownBase}`].some((ref) => runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() }).status === 0);
           if (!hasRef && remaining() > 1000) {
-            const bf = runGit([...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${ownBase}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
-            if (bf.status === 0) {
-              const v = runGit(['rev-parse', '--verify', '--quiet', 'FETCH_HEAD^{commit}'], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
-              if (v.status === 0) fetchedBaseSha = (v.stdout || '').trim() || null;
-            }
+            const bf = isolatedHostFetch(runGit, [...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${ownBase}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+            if (bf.status === 0 && bf.sha) fetchedBaseSha = bf.sha;
           }
         }
-        const own = attempt ? [] : ownBranchCommitsOf(workspaceDir, gitEnv, { baseSha: fetchedBaseSha || '', base: ownBase, startSha, tip: out.headSha || '', fallback: out.commits.slice().reverse(), deadline: netDeadline });
+        const own = attempt ? [] : ownBranchCommitsOf(workspaceDir, gitEnv, { baseSha: fetchedBaseSha || '', base: ownBase, startSha, tip: out.headSha || '', workBranch: workingBranch, fallback: out.commits.slice().reverse(), deadline: netDeadline });
         const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, own, { deadline: netDeadline });
         const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentSucceeded(agentReport, { harnessOk: agentHarnessOk }) });
         if (content && remaining() > 1000) {

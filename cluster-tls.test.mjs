@@ -454,6 +454,22 @@ test('tls issue-client --out replaces only the issued files and refuses CA/node 
     await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'nodes' }, { run, binary: '/bin/f' }), /node certificate/);
     assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
     rmSync(join(dir, 'clients'));
+    // clients/ symlinked to the TLS root's PARENT: --name <tls dir name> would swap the whole root.
+    symlinkSync(join(dir, '..'), join(dir, 'clients'));
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'tls' }, { run, binary: '/bin/f' }), /must not contain/);
+    assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+    rmSync(join(dir, 'clients'));
+  }
+  // Cross-client filename collisions in a shared --out are refused (worker-key.pem is w's key).
+  {
+    const shared = join(tmp(), 'shared2');
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'worker', out: shared }, { run, binary: '/bin/f' });
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'worker-key', out: shared }, { run, binary: '/bin/f' }), /private key of client "worker"/);
+    const shared3 = join(tmp(), 'shared3');
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'a-key', out: shared3 }, { run, binary: '/bin/f' });
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'a', out: shared3 }, { run, binary: '/bin/f' }), /certificate of client "a-key"/);
+    // Renewal of the same client still works.
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'worker', out: shared }, { run, binary: '/bin/f' });
   }
   // Unrelated descendants keep their modes; issued files are 0600.
   if (process.platform !== 'win32') {

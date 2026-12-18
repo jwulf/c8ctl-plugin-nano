@@ -1582,6 +1582,10 @@ export async function workAgent(req, flags, ctx) {
             baseUrl: promptSource.baseUrl || restConfig.baseUrl,
             authHeaders: promptSource.authHeaders,
             token: restConfig.token,
+            // Issue #79: prefer the typed SDK method when the host client has it,
+            // unless NANO_REST_URL steers the fetch to a different base (the typed
+            // call always targets the client's own engine).
+            client: process.env.NANO_REST_URL ? undefined : camunda,
           });
           if (linked) {
             basePromptOverride = linked.basePrompt;

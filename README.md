@@ -1467,6 +1467,10 @@ On Linux, `auto` uses a systemd user scope per run under `nano-agents.slice` (`M
 watchdog samples each run's process tree every second. Container sandboxes get
 `--memory`/`--memory-swap`. The worker logs the effective limits at startup.
 
+For a host running a whole fleet, layer these limits with a fleet cap, `OOMPolicy=continue` and
+OOM-score protection for the engine and operator sessions: see
+[docs/fleet-memory-protection.md](docs/fleet-memory-protection.md).
+
 ## Supervising a fleet of workers: `supervisor`
 
 Running several workers means several `nano work` foreground processes — one

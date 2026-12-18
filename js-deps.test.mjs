@@ -692,3 +692,30 @@ test('#529 launch handshake: an unrecorded launch is live within the grace, a st
   assert.equal(spawnSync(c3, a3).status, 3);
   rmSync(d, { recursive: true, force: true });
 });
+
+test('#529 launch claim: recovery revocation and launcher publication are exclusive; worker pid needs its start token', { skip: process.platform === 'win32' }, async () => {
+  const { pendingInstallerAlive, jsInstallLauncherArgv, revokeLaunch, jsDepsLaunchClaim, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-claim-'));
+  const marker = join(d, 'pending');
+  // A launcher that passed its nonce check but was paused: recovery revokes first, so the launcher exits 75.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'k1' }));
+  assert.equal(revokeLaunch(marker), true);
+  const probe = join(d, 'ran');
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'k1', process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(probe)}, '1')`]);
+  assert.equal(spawnSync(cmd, args).status, 75);
+  assert.ok(!existsSync(probe));
+  // A launcher that claimed first: recovery cannot revoke while it lives.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'k2' }));
+  writeFileSync(jsDepsLaunchClaim(marker, 'k2'), JSON.stringify({ launcher: process.pid, start: null }));
+  assert.equal(revokeLaunch(marker), false);
+  assert.equal(pendingInstallerAlive(marker, { now: Date.now() + LAUNCH_GRACE_MS + 1000 }), true);
+  assert.equal(revokeLaunch(marker, { alive: () => false }), true);
+  // A live worker pid without a matching start token does not extend the grace.
+  writeFileSync(marker, JSON.stringify({ worker: 2, workerStart: 'proc:1', nonce: 'k3' }));
+  const late = Date.now() + LAUNCH_GRACE_MS + 1000;
+  assert.equal(pendingInstallerAlive(marker, { alive: () => true, startToken: () => 'proc:2', now: late }), false);
+  assert.equal(pendingInstallerAlive(marker, { alive: () => true, startToken: () => 'proc:1', now: late }), true);
+  writeFileSync(marker, JSON.stringify({ worker: 2, nonce: 'k4' }));
+  assert.equal(pendingInstallerAlive(marker, { alive: () => true, startToken: () => 'proc:1', now: late }), false);
+  rmSync(d, { recursive: true, force: true });
+});

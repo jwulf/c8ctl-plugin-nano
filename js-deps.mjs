@@ -118,7 +118,7 @@ function setPending(marker, installer = null, nonce = null) {
   // The installer's identity (pid + start token, so a reused pid is never mistaken for it)
   // lets the next run tell a surviving detached installer from a dead one (#529). A launch
   // nonce marks a launcher handshake; a fresh marker (rename) invalidates a stale launcher.
-  const body = `${JSON.stringify({ worker: process.pid, ...(nonce ? { nonce } : {}), ...(installer ? { installer: installer.pid, start: installer.start } : {}) })}\n`;
+  const body = `${JSON.stringify({ worker: process.pid, workerStart: selfStartToken(), ...(nonce ? { nonce } : {}), ...(installer ? { installer: installer.pid, start: installer.start } : {}) })}\n`;
   const tmp = `${marker}.${process.pid}.tmp`;
   writeFileSync(tmp, body);
   try { renameSync(tmp, marker); } catch (e) { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } throw e; }
@@ -130,6 +130,35 @@ export const START_TOKEN_PS_ENV = Object.freeze({ TZ: 'UTC', LC_ALL: 'C', LANG: 
 export function processStartToken(pid) {
   try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return `proc:${st.slice(st.lastIndexOf(')') + 2).split(' ')[19]}`; } catch { /* no /proc */ }
   try { const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000, env: { ...process.env, ...START_TOKEN_PS_ENV } }); const t = r.status === 0 ? r.stdout.trim() : ''; return t ? `ps:${t}` : null; } catch { return null; }
+}
+let selfStart;
+function selfStartToken() { if (selfStart === undefined) selfStart = processStartToken(process.pid); return selfStart; }
+// The launcher's exclusive claim on its launch (#529): created with O_EXCL by EITHER the launcher
+// (before it publishes itself and starts the package manager) OR a recovery revoking that launch.
+// Whoever creates it first wins, so a launcher paused between its nonce check and its publication
+// can never start an installer after a recovery has invalidated the launch.
+export function jsDepsLaunchClaim(marker, nonce) { return `${marker}.claim-${String(nonce).replace(/[^0-9a-zA-Z]/g, '')}`; }
+function readClaim(claim) { try { return JSON.parse(readFileSync(claim, 'utf8')); } catch (e) { return e?.code === 'ENOENT' ? null : {}; } }
+function claimLive(c, alive, startToken) {
+  const pid = Number(c?.launcher);
+  if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) return false;
+  const cur = startToken(pid);
+  return !(c.start && cur && cur !== c.start);
+}
+// Revoke a nonce launch (recovery): true when no launcher holds or can still take the claim.
+export function revokeLaunch(marker, { alive = pidAlive, startToken = processStartToken } = {}) {
+  let m; try { m = JSON.parse(readFileSync(marker, 'utf8')); } catch { return true; }
+  if (!m?.nonce || m.installer) return true;
+  const claim = jsDepsLaunchClaim(marker, m.nonce);
+  try { writeFileSync(claim, `${JSON.stringify({ revoked: true, worker: process.pid })}\n`, { flag: 'wx' }); return true; } catch (e) {
+    if (e?.code !== 'EEXIST') return false;
+    const c = readClaim(claim);
+    if (!c) return false;
+    if (c.revoked === true) return true;
+    if (c.launcher) return !claimLive(c, alive, startToken);
+    // Unreadable/partially written claim: a launcher may be mid-write; revocable past the grace.
+    try { return Date.now() - statSync(claim).mtimeMs >= LAUNCH_GRACE_MS; } catch { return false; }
+  }
 }
 // A launch handshake (#529) that has not recorded its installer yet is treated as live for
 // this long: the launcher records itself before it starts the package manager, so a
@@ -143,7 +172,15 @@ export function pendingInstallerAlive(marker, { alive = pidAlive, startToken = p
   const pid = Number(m?.installer);
   if (!Number.isInteger(pid) || pid <= 0) {
     if (!m?.nonce) return false;
-    if (Number.isInteger(m.worker) && m.worker > 0 && m.worker !== process.pid && alive(m.worker)) return true;
+    // A launcher that claimed the launch is the installer's parent: live while it is.
+    const c = readClaim(jsDepsLaunchClaim(marker, m.nonce));
+    if (c && !c.revoked && c.launcher) return claimLive(c, alive, startToken);
+    // The worker extends the grace only while it is verifiably the same process (start token
+    // recorded and matching): a reused or unverifiable pid falls back to the grace limit.
+    if (Number.isInteger(m.worker) && m.worker > 0 && m.worker !== process.pid && alive(m.worker)) {
+      const cur = m.workerStart ? startToken(m.worker) : null;
+      if (cur && cur === m.workerStart) return true;
+    }
     let age = Infinity; try { age = now - statSync(marker).mtimeMs; } catch { /* gone */ }
     return age < LAUNCH_GRACE_MS;
   }
@@ -164,6 +201,8 @@ let start = null;
 try { const st = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8'); start = 'proc:' + st.slice(st.lastIndexOf(')') + 2).split(' ')[19]; } catch {
   try { const r = cp.spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 2000, env: Object.assign({}, process.env, ${JSON.stringify(START_TOKEN_PS_ENV)}) }); const t = r.status === 0 ? r.stdout.trim() : ''; if (t) start = 'ps:' + t; } catch {}
 }
+const claim = marker + '.claim-' + String(nonce).replace(/[^0-9a-zA-Z]/g, '');
+try { fs.writeFileSync(claim, JSON.stringify({ launcher: process.pid, start }) + '\\n', { flag: 'wx' }); } catch { process.exit(75); }
 const tmp = marker + '.' + process.pid + '.tmp';
 try { fs.writeFileSync(tmp, JSON.stringify(Object.assign({}, m, { installer: process.pid, start })) + '\\n'); fs.renameSync(tmp, marker); } catch { try { fs.rmSync(tmp, { force: true }); } catch {} process.exit(75); }
 const c = cp.spawn(cmd, args, { stdio: 'inherit' });
@@ -178,7 +217,12 @@ export function jsInstallLauncherArgv(marker, nonce, cmd, args) {
 // Test hook: runs after a cache restore marks the dir pending, before the copy (#529).
 let restoreHook = null;
 export function setJsDepsRestoreHook(fn) { restoreHook = fn; }
-function clearPending(marker) { try { rmSync(marker, { force: true }); } catch { /* best effort */ } }
+function clearPending(marker) {
+  // The launch claim of the cleared marker goes with it; revoked claims of older nonces stay so
+  // a paused stale launcher can never take them later.
+  try { const m = JSON.parse(readFileSync(marker, 'utf8')); const c = m?.nonce ? jsDepsLaunchClaim(marker, m.nonce) : null; if (c && readClaim(c)?.launcher) rmSync(c, { force: true }); } catch { /* none */ }
+  try { rmSync(marker, { force: true }); } catch { /* best effort */ }
+}
 
 // The install a dir needs, or null (no lockfile, or node_modules already present).
 // `marker` (see jsDepsPendingMarker): a node_modules under a pending marker counts as absent.
@@ -482,7 +526,9 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     if (existsSync(marker)) {
       // A previous run crashed mid-install/restore: drop the partial tree and redo it (#529).
       // A detached installer of the crashed worker may still be writing: defer, never race it.
-      if (pendingInstallerAlive(marker)) {
+      // Revoke the crashed run's launch first (exclusive claim): a launcher paused after its nonce
+      // check can then never publish itself or start an installer behind this recovery.
+      if (pendingInstallerAlive(marker) || !revokeLaunch(marker)) {
         // The tree is still changing: the caller must not start the harness against it nor reap
         // the workspace under it (`unconfirmed`), and no further dir is processed.
         logger?.warn?.(`${prefix} JS deps (${rel}): an installer from an interrupted run is still running; not installed`);

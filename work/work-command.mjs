@@ -702,6 +702,9 @@ export async function workAgent(req, flags, ctx) {
   // from it, instead of a localhost default that crash-loops when nothing is
   // listening on :8080 (jwulf/c8ctl-plugin-nano#93). Resolved once at startup.
   const restConfig = resolveAutoRestConfig(camunda);
+  // Issue #642: per-route engine read counts in the log (unref'd timer). Started
+  // before the initial `--auto` discovery so its cold-start reads are counted.
+  startEngineReadStatsLog({ logger });
 
   // The desired job-type set. In `--auto` it is engine-read (∪ any --job-type
   // extras); otherwise it is the rank×capability matrix (∪ extras). The initial
@@ -819,8 +822,6 @@ export async function workAgent(req, flags, ctx) {
   // clear it (a ref'd interval would otherwise keep the process alive past
   // SIGTERM/SIGINT — the --auto liveness test relies on the poll timer being
   // the sole keepalive).
-  // Issue #642: per-route engine read counts in the log (unref'd timer).
-  startEngineReadStatsLog({ logger });
   const ghRefreshTimer = startGhAuthTokenRefresh({
     logger,
     isIdle: () => activeJobs.size === 0,

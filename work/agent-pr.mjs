@@ -49,7 +49,7 @@ export function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = 
 // base brings upstream commits into `startSha..HEAD`; their subjects/bodies must
 // never become the recovered PR's title or body. Falls back to `fallback` (minus
 // merge commits, when they can be identified) when the scan fails.
-export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', startSha = '', tip = '', fallback = [], deadline = 0 } = {}) {
+export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = '', startSha = '', tip = '', fallback = [], deadline = 0 } = {}) {
   // The budget is recomputed before EVERY synchronous git call (they block heartbeats), so
   // their cumulative duration never exceeds finalization's shared deadline.
   const budget = () => (deadline ? Math.min(10_000, deadline - Date.now()) : 10_000);
@@ -63,6 +63,9 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', startSha =
       if (v.status === 0 && (v.stdout || '').trim()) { excludes.push((v.stdout || '').trim()); break; }
     }
   }
+  // The base commit finalization fetched (a single-branch clone has no base ref; the
+  // fetch lands only in FETCH_HEAD), so upstream merged via FETCH_HEAD is excluded too.
+  if (baseSha && /^[0-9a-f]{40,64}$/i.test(String(baseSha))) excludes.push(String(baseSha));
   if (startSha) excludes.push(startSha);
   if (!excludes.length) return fallback.slice();
   const t = budget();

@@ -65,3 +65,29 @@ test('walks the pushed tip, not HEAD, when HEAD was left on the base', (t) => {
 test('an expired deadline returns the fallback without running git', () => {
   assert.deepEqual(ownBranchCommitsOf(process.cwd(), process.env, { base: 'main', startSha: 'x', fallback: ['f'], deadline: Date.now() - 1 }), ['f']);
 });
+
+test('single-branch clone without a base ref: the fetched base sha excludes upstream merged via FETCH_HEAD', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-sb-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'main');
+  commit('a', 'chore: initial');
+  git('checkout', '-q', '-b', 'feat/x');
+  commit('b', 'feat: prior work');
+  const startSha = git('rev-parse', 'HEAD');
+  commit('c', 'feat: own work\n\nCloses #9');
+  git('checkout', '-q', 'main');
+  commit('u1', 'feat: upstream one\n\nCloses #1');
+  commit('u2', 'feat: upstream two');
+  const baseSha = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'feat/x');
+  git('merge', '-q', '--no-edit', baseSha);
+  git('branch', '-q', '-D', 'main'); // no refs/heads/main nor refs/remotes/origin/main
+  const leaky = ownBranchCommitsOf(dir, env, { base: 'main', startSha });
+  assert.equal(leaky.length, 3, 'without baseSha the upstream commits leak (the bug)');
+  const own = ownBranchCommitsOf(dir, env, { base: 'main', baseSha, startSha });
+  assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work']);
+  // A malformed baseSha is ignored, never passed to git as an option.
+  assert.equal(ownBranchCommitsOf(dir, env, { base: 'main', baseSha: '--all', startSha }).length, 3);
+});

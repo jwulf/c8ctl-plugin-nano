@@ -295,6 +295,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
 
 export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [] }) {
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
+  let fetchedBaseSha = null; // #481: the base tip the pre-push fetch resolved (FETCH_HEAD), excluded from recovered-PR commits
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
   // unpushedBranchCommits / final stranded) AND the remote-tip VERIFICATION calls
   // (ls-remote / fetch / merge-base in the pushFailed path) are routed through
@@ -661,6 +662,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       if (bf.status === 0) {
         const fetched = runGit(['rev-parse', '--verify', '--quiet', 'FETCH_HEAD'], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
         const fetchedSha = fetched.status === 0 ? ((fetched.stdout || '').trim() || null) : null;
+        fetchedBaseSha = fetchedSha;
         // Measure how far the BASE advanced since we cloned, not how far our post-
         // work HEAD sits behind the new base tip: `beforeSha` is the base ref as of
         // clone, so `beforeSha..FETCH_HEAD` counts exactly the commits the base
@@ -929,7 +931,21 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         // The attempt already supplies the content: no commit reads needed.
         // #481: only this branch's own commits (merge-base..HEAD, no merges) — never
         // upstream commits the branch inherited by merging its base.
-        const own = attempt ? [] : ownBranchCommitsOf(workspaceDir, gitEnv, { base: String(effectiveBase || envelope.branch?.base || envelope.repository?.ref || ''), startSha, tip: out.headSha || '', fallback: out.commits.slice().reverse(), deadline: netDeadline });
+        const ownBase = String(effectiveBase || envelope.branch?.base || envelope.repository?.ref || '');
+        // A single-branch clone has no base ref and the pre-push fetch may have been
+        // skipped: fetch the base tip (FETCH_HEAD only) so upstream merged through
+        // FETCH_HEAD is excluded too. Best-effort, bounded by the shared deadline.
+        if (!attempt && !fetchedBaseSha && ownBase && remaining() > 1000) {
+          const hasRef = [`refs/remotes/origin/${ownBase}`, `refs/heads/${ownBase}`].some((ref) => runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() }).status === 0);
+          if (!hasRef && remaining() > 1000) {
+            const bf = runGit([...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${ownBase}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+            if (bf.status === 0) {
+              const v = runGit(['rev-parse', '--verify', '--quiet', 'FETCH_HEAD^{commit}'], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+              if (v.status === 0) fetchedBaseSha = (v.stdout || '').trim() || null;
+            }
+          }
+        }
+        const own = attempt ? [] : ownBranchCommitsOf(workspaceDir, gitEnv, { baseSha: fetchedBaseSha || '', base: ownBase, startSha, tip: out.headSha || '', fallback: out.commits.slice().reverse(), deadline: netDeadline });
         const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, own, { deadline: netDeadline });
         const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentSucceeded(agentReport, { harnessOk: agentHarnessOk }) });
         if (content && remaining() > 1000) {

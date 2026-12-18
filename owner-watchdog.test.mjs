@@ -85,13 +85,14 @@ test('daemon and worker entrypoints arm the owner watchdog', () => {
 // Real processes: an owner, and a target (stand-in for the daemon) that arms the
 // SAME watchdog with the owner's pid in its env. SIGKILL the owner (no unwind);
 // the target must die. Gated to the platforms where the watcher is real.
-test('SIGKILLed owner → target reaped within the same run', { skip: !supported, timeout: 30_000 }, async () => {
+test('SIGKILLed owner → target reaped within the same run', { skip: !supported, timeout: 30_000 }, async (t) => {
   const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' });
   await sleep(200);
   const mod = new URL('./lib/owner-watchdog.mjs', import.meta.url).href;
   const target = spawn(process.execPath, ['--input-type=module', '-e',
     `import { armOwnerWatchdog } from ${JSON.stringify(mod)}; armOwnerWatchdog({ intervalMs: 100 }); setInterval(() => {}, 1e6);`],
   { stdio: 'ignore', env: { ...process.env, [OWNER_PID_ENV]: String(owner.pid) } });
+  t.after(() => { for (const c of [owner, target]) { try { c.kill('SIGKILL'); } catch { /* gone */ } } });
   const exited = new Promise((r) => target.once('exit', (code, sig) => r(sig)));
   await sleep(1500);
   assert.ok(alive(target.pid), 'target stays up while its owner lives');
@@ -113,4 +114,25 @@ test('target exits normally → watcher exits too', { skip: !supported || platfo
   assert.ok(watcher > 0);
   for (let i = 0; i < 50 && alive(watcher); i++) await sleep(100);
   assert.equal(alive(watcher), false);
+});
+
+test('arm: owner already gone before arming → verified target SIGKILLed, no watcher', () => {
+  const kills = [];
+  const kill = (pid, sig) => { if (sig === 0 || sig === undefined) { if (pid === 7) { const e = new Error('x'); e.code = 'ESRCH'; throw e; } return true; } kills.push([pid, sig]); return true; };
+  const r = armOwnerWatchdog({ env: { [OWNER_PID_ENV]: '7' }, targetPid: 9, platform: 'linux', readToken: (p) => (p === 9 ? 'T9' : null), kill, pause: () => {} });
+  assert.equal(r, null);
+  assert.deepEqual(kills, [[9, 'SIGKILL']]);
+});
+
+test('arm: transient owner identity failure retries instead of disabling protection', () => {
+  let reads = 0;
+  const spawned = [];
+  const r = armOwnerWatchdog({
+    env: { [OWNER_PID_ENV]: '7', PATH: '' }, targetPid: 9, platform: 'linux', kill: () => true, pause: () => {},
+    readToken: (p) => (p === 9 ? 'T9' : (++reads < 3 ? null : 'T7')),
+    spawnFn: (...a) => { spawned.push(a); return { pid: 4242, on() {}, unref() {} }; },
+  });
+  assert.equal(r, 4242);
+  assert.equal(reads, 3);
+  assert.equal(spawned.length, 1);
 });

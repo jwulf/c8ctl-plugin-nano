@@ -887,3 +887,20 @@ test('the worker stops its memory limiter on the common exit path (issue #631)',
   const onExit = src.slice(src.indexOf('onExit: () => {\n        process.removeListener'));
   assert.match(onExit.slice(0, 800), /memoryLimiter\.stop\(\)/);
 });
+
+test('a registration after stop() does not restart stats work (shutdown is latched, issue #631)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    let calls = 0;
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true,
+      containerKill: () => {}, containerUsage: async () => { calls++; return 1 * G; } });
+    l.stop();
+    const h = l.trackContainer('c', { name: 'nano-c' });
+    await l.tick();
+    assert.equal(calls, 0);
+    assert.equal(l.retained().statsCache, 0);
+    assert.equal(l.retained().statsInFlight, 0);
+    h.release();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

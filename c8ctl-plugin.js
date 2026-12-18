@@ -712,7 +712,7 @@ export const commands = {
       dir: { type: 'string', description: 'tls: directory for the cluster CA and node certificates (default <stateHome>/cluster-tls; tls init --dir is remembered)' },
       node: { type: 'string', description: 'tls issue: node name to issue a certificate for (local node i = node-<i>)' }, san: { type: 'string', description: `tls issue: comma-separated DNS names / IPs for the certificate (default ${CLUSTER_TLS_DEFAULT_SANS})` },
       days: { type: 'string', description: 'tls issue/issue-client: certificate validity in days (1-3650, server default 365)' },
-      alg: { type: 'string', description: 'tls issue-client: key algorithm passed to the server (e.g. p384)' }, out: { type: 'string', description: 'tls issue-client: output directory (default <tls dir>/clients/<name>)' },
+      alg: { type: 'string', description: 'tls issue-client: key algorithm passed to the server (e.g. ecdsa-p384)' }, out: { type: 'string', description: 'tls issue-client: output directory (default <tls dir>/clients/<name>)' },
       name: { type: 'string', description: 'work/supervisor add: worker name (auto ‹host›-‹profile›-‹random› if omitted); hire/assign: agent profile name' },
       rank: { type: 'string', description: 'hire: agent rank (principal|senior|junior|decider)' },
       command: { type: 'string', description: 'hire: CLI command that runs the agent harness (e.g. copilot, claude, pi)' },

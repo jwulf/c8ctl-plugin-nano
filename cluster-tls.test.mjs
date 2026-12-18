@@ -391,8 +391,8 @@ test('buildClusterTlsClientArgs maps issue-client onto the server CLI', async ()
   const dir = '/d';
   assert.deepEqual(buildClusterTlsClientArgs({ dir, name: 'worker-1' }).args,
     ['cluster-tls', 'issue-client', '--ca', join(dir, 'ca'), '--name', 'worker-1', '--out', join(dir, 'clients', 'worker-1')]);
-  assert.deepEqual(buildClusterTlsClientArgs({ dir, name: 'w', san: 'a, b', days: '7', alg: 'p384', out: '/o' }).args,
-    ['cluster-tls', 'issue-client', '--ca', join(dir, 'ca'), '--name', 'w', '--san', 'a,b', '--days', '7', '--alg', 'p384', '--out', resolve('/o')]);
+  assert.deepEqual(buildClusterTlsClientArgs({ dir, name: 'w', san: 'a, b', days: '7', alg: 'ecdsa-p384', out: '/o' }).args,
+    ['cluster-tls', 'issue-client', '--ca', join(dir, 'ca'), '--name', 'w', '--san', 'a,b', '--days', '7', '--alg', 'ecdsa-p384', '--out', resolve('/o')]);
   assert.throws(() => buildClusterTlsClientArgs({ dir }), /--name/);
   assert.throws(() => buildClusterTlsClientArgs({ dir, name: '../x' }), /invalid --name/);
   assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'w', days: '9999' }), /--days/);
@@ -446,6 +446,15 @@ test('tls issue-client --out replaces only the issued files and refuses CA/node 
   await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca', out: join(links, 'ca-link') }, { run, binary: '/bin/f' }), /CA directory/);
   await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out: join(links, 'tls-link', 'nodes', 'x') }, { run, binary: '/bin/f' }), /node certificate/);
   assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+  // Default destination: <tls dir>/clients symlinked to <tls dir> must not alias ca/ or nodes/.
+  if (process.platform !== 'win32') {
+    rmSync(join(dir, 'clients'), { recursive: true, force: true });
+    symlinkSync(dir, join(dir, 'clients'));
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca' }, { run, binary: '/bin/f' }), /CA directory/);
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'nodes' }, { run, binary: '/bin/f' }), /node certificate/);
+    assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+    rmSync(join(dir, 'clients'));
+  }
   // Unrelated descendants keep their modes; issued files are 0600.
   if (process.platform !== 'win32') {
     mkdirSync(join(out, 'sub'));

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, spawn as spawnChild } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -489,4 +489,96 @@ test('sandboxInstallCommand: cd survives a dash-leading dir and an inherited CDP
     assert.ok(r.stdout.trim().endsWith('/-pkg'));
     assert.ok(!r.stdout.includes('jsd539-cdpath-'));
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(decoy, { recursive: true, force: true }); }
+});
+
+// #529: crash injection. A child worker runs ensureJsDeps and is SIGKILLed mid-install /
+// mid-publish; the next run in the same workspace / cache must recover.
+const CRASH_CHILD = `
+import { ensureJsDeps, resolveJsDepsConfig } from ${JSON.stringify(new URL('./js-deps.mjs', import.meta.url).href)};
+import { spawn } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [ws, cacheRoot, phase] = process.argv.slice(1);
+const conf = resolveJsDepsConfig({ host: true }, { env: {} });
+const spawnFn = (cmd, args, opts) => {
+  mkdirSync(join(opts.cwd, 'node_modules', 'half'), { recursive: true });
+  writeFileSync(join(opts.cwd, 'node_modules', 'half', 'index.js'), '/* partial */');
+  if (phase === 'install') setImmediate(() => process.kill(process.pid, 'SIGKILL'));
+  return spawn(process.execPath, ['-e', ''], { stdio: ['ignore', 'ignore', 'pipe'] });
+};
+await ensureJsDeps(ws, { platform: 'linux', conf, cacheRoot, spawnFn });
+`;
+function runCrashChild(w, cacheRoot, phase) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', CRASH_CHILD, w, cacheRoot, phase], { encoding: 'utf8', timeout: 20000 });
+}
+
+test('#529 crash injection: a worker killed mid-install leaves a marker; the next run redoes the install', { skip: process.platform === 'win32' }, async () => {
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const cacheRoot = mkdtempSync(join(tmpdir(), 'jsd-crash-cache-'));
+  const r = runCrashChild(w, cacheRoot, 'install');
+  assert.equal(r.signal, 'SIGKILL', r.stderr);
+  assert.ok(existsSync(join(w, 'node_modules', 'half')), 'partial tree left behind');
+  const { jsDepsPendingMarker } = await import('./js-deps.mjs');
+  assert.ok(existsSync(jsDepsPendingMarker(w, w)), 'pending marker survives the crash');
+  assert.ok(!readdirSync(w).some((n) => n.startsWith('.nano-js-deps')), 'marker stays out of the worktree');
+  // Without the marker, the partial node_modules would be taken as installed.
+  let ran = 0;
+  const spawnFn = (cmd, args, opts) => { ran++; assert.ok(!existsSync(join(opts.cwd, 'node_modules', 'half')), 'partial tree removed first'); const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 0)); return c; };
+  const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn });
+  assert.equal(ran, 1);
+  assert.equal(rows[0].ok, true);
+  assert.ok(!existsSync(jsDepsPendingMarker(w, w)), 'marker cleared on success');
+  // A third run sees a complete tree and does nothing.
+  assert.deepEqual(await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } }), []);
+});
+
+test('#529 crash injection: a worker killed mid-publish leaves staging the next run reclaims', { skip: process.platform === 'win32' }, async () => {
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const cacheRoot = mkdtempSync(join(tmpdir(), 'jsd-crash-cache-'));
+  // Staging of a dead worker (crashed between the copy and the publish rename).
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
+  const stg = join(cacheRoot, `.tmp-abc123-${dead}-1`);
+  mkdirSync(join(stg, 'node_modules', 'half'), { recursive: true });
+  const spawnFn = () => { const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 1)); return c; };
+  await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot, spawnFn });
+  assert.ok(!existsSync(stg), 'abandoned staging reclaimed at the start of the next run');
+});
+
+test('#529 crash injection: a restore interrupted by a crash is redone, never taken as installed', { skip: process.platform === 'win32' }, async () => {
+  const { jsDepsPendingMarker } = await import('./js-deps.mjs');
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const cacheRoot = mkdtempSync(join(tmpdir(), 'jsd-crash-cache-'));
+  const conf = resolveJsDepsConfig({ host: true }, { env: {} });
+  const env = { PATH: '/usr/bin:/bin' };
+  const hash = jsInstallHash(detectJsInstall(w), conf, { env: jsInstallEnv(env, {}) });
+  mkdirSync(join(cacheRoot, hash, 'node_modules', 'full'), { recursive: true });
+  writeFileSync(join(cacheRoot, hash, 'node_modules', 'full', 'index.js'), '');
+  // State a restore killed halfway leaves: marker set, partial copy present.
+  const marker = jsDepsPendingMarker(w, w);
+  mkdirSync(join(marker, '..'), { recursive: true }); writeFileSync(marker, '1\n');
+  mkdirSync(join(w, 'node_modules', 'half'), { recursive: true });
+  const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf, cacheRoot, env, spawnFn: () => { throw new Error('must not spawn'); } });
+  assert.equal(rows[0]?.source, 'cache', JSON.stringify(rows));
+  assert.ok(existsSync(join(w, 'node_modules', 'full')));
+  assert.ok(!existsSync(join(w, 'node_modules', 'half')), 'partial restore removed');
+  assert.ok(!existsSync(marker));
+});
+
+test('#529 cancellation vs cleanup: an aborted install leaves no partial tree once ensureJsDeps returns', { skip: process.platform === 'win32' }, async () => {
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const ac = new AbortController();
+  const spawnFn = (cmd, args, opts) => {
+    // A real installer that keeps writing until killed.
+    const child = spawnChild(process.execPath, ['-e', `const fs=require('fs');fs.mkdirSync('node_modules/x',{recursive:true});setInterval(()=>fs.writeFileSync('node_modules/x/'+Date.now(),''),5)`], { cwd: opts.cwd, stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+    setTimeout(() => ac.abort(), 150);
+    return child;
+  };
+  const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn, signal: ac.signal });
+  assert.equal(rows[0].ok, false);
+  // Workspace cleanup right after return must not race a still-writing installer.
+  rmSync(w, { recursive: true, force: true });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!existsSync(w), 'installer recreated files after cleanup');
 });

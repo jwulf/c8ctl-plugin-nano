@@ -39,3 +39,14 @@ sets a program-running key skips the install. Failures only warn.
 
 `NANO_JS_DEPS=off` (or `jsDeps.enabled: false`) disables the feature; `jsDeps.timeoutMs`
 bounds a host install (default 10 minutes). Not on Windows.
+
+## Crash recovery (issue #529)
+
+While the worker installs or restores a directory's `node_modules` on the host it keeps a
+pending marker (`.git/nano-js-deps/pending-<hash>` in the workspace's git dir, or
+`.nano-js-deps-pending` beside `node_modules` without one). If the worker is killed mid-install
+or mid-restore, the next run sees the marker, removes the partial `node_modules` and installs
+(or restores) again instead of treating it as complete. A failed or cancelled install removes its
+partial tree only after the installer has exited, so workspace cleanup never races a live
+installer. Cache staging directories (`.tmp-*`, `.evict-*`) abandoned by a killed worker are
+reclaimed at the start of every host run, before any restore.

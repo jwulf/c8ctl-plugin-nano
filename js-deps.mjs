@@ -29,7 +29,7 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, utimesSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { cp, rename, rm } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 
@@ -102,10 +102,25 @@ export function isModernYarn(dir) {
   try { return /^__metadata:/m.test(readRepoFile(join(dir, 'yarn.lock'), 'utf8').slice(0, 4096)); } catch { return false; }
 }
 
+// Crash recovery (#529): while the worker installs or restores a dir's node_modules a
+// pending marker exists; a node_modules left beside a marker is a crashed, partial tree
+// that the next run removes and redoes. The marker lives in the git dir when the
+// workspace has one (never in the worktree), else beside node_modules.
+export function jsDepsPendingMarker(dir, workspaceDir = dir) {
+  const gitDir = join(workspaceDir, '.git');
+  let inGit = false;
+  try { inGit = statSync(gitDir).isDirectory(); } catch { /* no git dir */ }
+  if (!inGit) return join(dir, '.nano-js-deps-pending');
+  return join(gitDir, 'nano-js-deps', `pending-${createHash('sha256').update(relative(workspaceDir, dir) || '.').digest('hex').slice(0, 16)}`);
+}
+function setPending(marker) { mkdirSync(dirname(marker), { recursive: true }); writeFileSync(marker, `${process.pid}\n`); }
+function clearPending(marker) { try { rmSync(marker, { force: true }); } catch { /* best effort */ } }
+
 // The install a dir needs, or null (no lockfile, or node_modules already present).
-export function detectJsInstall(dir) {
+// `marker` (see jsDepsPendingMarker): a node_modules under a pending marker counts as absent.
+export function detectJsInstall(dir, { marker = null } = {}) {
   if (!isRegularRepoFile(join(dir, 'package.json'))) return null;
-  if (existsSync(join(dir, 'node_modules'))) return null;
+  if (existsSync(join(dir, 'node_modules')) && !(marker && existsSync(marker))) return null;
   for (const l of JS_LOCKFILES) {
     if (!existsSync(join(dir, l.file))) continue;
     if (!isRegularRepoFile(join(dir, l.file))) return null; // nonregular/oversized lockfile: never read it
@@ -377,6 +392,8 @@ async function copyTree(from, to, signal) {
 // Returns one row per dir acted on: { dir, manager, source: 'cache'|'install', ok, ms, error? }.
 export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, onExit = null, now = Date.now, stripNames = [], secretValues = [], harnessEnv = null, platform = process.platform } = {}) {
   const out = [];
+  // A worker killed mid-publish leaves `.tmp-*` staging behind: reclaim before any restore (#529).
+  if (cacheRoot && conf?.enabled && conf.host === true) await reclaimStaging(cacheRoot);
   // Biome's home/log dirs (build-env perRun) must exist before the agent's first `biome` run.
   for (const k of BIOME_DIR_KEYS) if (env?.[k]) { try { mkdirSync(env[k], { recursive: true, mode: 0o700 }); } catch { /* best effort */ } }
   if (!conf?.enabled || !workspaceDir) return out;
@@ -394,8 +411,16 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     if (signal?.aborted) break;
     const real = resolveInsideWorkspace(workspaceDir, rel);
     if (!real) { if (rel !== '.') logger?.warn?.(`${prefix} JS deps (${rel}): skipped, not a directory inside the workspace`); continue; }
-    const need = detectJsInstall(real);
+    let wsReal = workspaceDir; try { wsReal = realpathSync(workspaceDir); } catch { /* keep */ }
+    const marker = jsDepsPendingMarker(real, wsReal);
+    const need = detectJsInstall(real, { marker });
     if (!need) continue;
+    if (existsSync(marker)) {
+      // A previous run crashed mid-install/restore: drop the partial tree and redo it (#529).
+      logger?.warn?.(`${prefix} JS deps (${rel}): removing a partial node_modules left by an interrupted install`);
+      try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); } catch { /* the install overwrites */ }
+      if (!host) clearPending(marker);
+    }
     const argv = jsInstallArgv(need.manager, { scripts: scriptsOn, modernYarn: !!need.modernYarn });
     if (!argv) { logger?.info?.(`${prefix} JS deps (${rel}): Yarn 2+ runs repository code (yarnPath/plugins); not installed while scripts are off`); out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'modern yarn needs jsDeps.scripts' }); continue; }
     if (!scriptsOn) {
@@ -415,18 +440,20 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       try {
         const entry = join(cacheRoot, hash);
         const before = statSync(entry);
+        setPending(marker);
         await copyTree(cached, join(need.dir, 'node_modules'), signal);
         // An eviction (rename-then-delete) or re-publish during the copy changes the entry's
         // identity: the copy may be incomplete, so fall back to installing.
         const after = statSync(entry);
         if (after.ino !== before.ino || after.dev !== before.dev) throw Object.assign(new Error('cache entry changed during restore'), { code: 'ECHANGED' });
+        clearPending(marker);
         try { const d = new Date(); utimesSync(join(cacheRoot, hash), d, d); } catch { /* lru hint */ }
         const ms = now() - t0;
         logger?.info?.(`${prefix} JS deps (${rel}): node_modules restored from cache ${hash.slice(0, 12)} in ${ms}ms`);
         out.push({ dir: rel, manager: need.manager, source: 'cache', ok: true, ms });
         continue;
       } catch (e) {
-        try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); } catch { /* fall through */ }
+        try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); clearPending(marker); } catch { /* fall through; marker kept */ }
         if (signal?.aborted) break;
         logger?.warn?.(`${prefix} JS deps (${rel}): cache restore failed (${e?.code || e?.message}); installing`);
       }
@@ -442,11 +469,13 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       out.push({ dir: rel, manager: need.manager, source: 'sandbox', ok: true, ms: 0, command });
       continue;
     }
+    try { setPending(marker); } catch { /* best effort */ }
     const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn, onExit });
     const ms = now() - t0;
     if (r.ok) {
       // A lockfile with no dependencies installs nothing; keep the result cacheable.
       try { mkdirSync(join(need.dir, 'node_modules'), { recursive: true }); } catch { /* best effort */ }
+      clearPending(marker);
       logger?.info?.(`${prefix} JS deps (${rel}): ${cmd} ${args.join(' ')} took ${ms}ms`);
       if (cached && !hasPnpArtifacts(need.dir)) {
         const tmp = join(cacheRoot, `.tmp-${hash}-${process.pid}-${t0}`);
@@ -458,6 +487,9 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
         } catch { try { await rm(tmp, { recursive: true, force: true }); } catch { /* best effort */ } }
       }
     } else {
+      // A failed/killed install leaves a partial tree: remove it unless the installer may
+      // still be writing (unconfirmed exit), in which case the marker makes the next run redo it.
+      if (!r.unconfirmed) { try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); clearPending(marker); } catch { /* marker kept */ } }
       logger?.warn?.(`${prefix} JS deps (${rel}): ${cmd} ${args.join(' ')} failed after ${ms}ms (${r.error}); the agent starts without node_modules`);
     }
     out.push({ dir: rel, manager: need.manager, source: 'install', ok: !!r.ok, ms, ...(r.ok ? {} : { error: r.error }), ...(r.unconfirmed ? { unconfirmed: true } : {}) });

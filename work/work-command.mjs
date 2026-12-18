@@ -62,6 +62,7 @@ import { githubCloneTokenWithSource, primeGhAuthToken, refreshGhAuthTokenAsync, 
 import { provisionRepo } from './provision.mjs';
 import { brokeredAgentPush, finalizeGit } from './finalize.mjs';
 import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
+import { withWorkerRuntime, formatRuntimeTag } from './worker-runtime.mjs';
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
@@ -448,6 +449,10 @@ export async function workAgent(req, flags, ctx) {
   // the field. `agentCliProbed` latches the once-only semantics.
   let agentCliVersion = null;
   let agentCliProbed = false;
+  // #299: plugin/agent CLI version on every pickup/failure line, errorMessage and settle.
+  const agentCliName = (() => { try { return String(profile?.command || '').split(/[\\/]/).pop().split(/\s+/)[0] || null; } catch { return null; } })();
+  const runtimeInfo = () => ({ plugin: pluginVersion, agentCli: agentCliVersion, agentCliName });
+  const runtimeTag = () => formatRuntimeTag(runtimeInfo());
   let workerNsDir;
   try {
     ({ nsDir: workerNsDir } = allocateWorkerNamespace({
@@ -729,7 +734,7 @@ export async function workAgent(req, flags, ctx) {
     jobTypes = [...new Set([...matrix, ...extraJobTypes])];
   }
 
-  logger.info(`Putting "${name}" [${profile.rank}] to work → ${buildAgentCommandLine(profile.command, effectiveArgs)}`);
+  logger.info(`Putting "${name}" [${profile.rank}] to work → ${buildAgentCommandLine(profile.command, effectiveArgs)} ${runtimeTag()}`);
   logger.info(`  worker: ${workerName}`);
   logger.info(`  model: ${profile.model || '(none)'}; capabilities: ${profile.capabilities.join(', ') || '(none)'}`);
   logger.info(`  sandbox: ${sandbox}${isContainer ? ` (image ${image})` : ''}`);
@@ -1502,10 +1507,10 @@ export async function workAgent(req, flags, ctx) {
       // is still unwinding, so a map lookup could fence the completion with the
       // WRONG (newer) token and clobber the new activation — the very lease bypass
       // this fence exists to prevent. `job.leaseToken` in the closure cannot drift.
-      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(composeFencedSettleJob(settle, job, recordSettlementPending), jobMasker);
+      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(withWorkerRuntime(composeFencedSettleJob(settle, job, recordSettlementPending), runtimeInfo), jobMasker);
       const jobLogger = maskLogger(logger, jobMasker); // #509: job-scoped logs (broker audit, decide runner, …) masked with resolved secrets
       try { const logger = jobLogger; // eslint-disable-line no-shadow
-        logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)}`);
+        logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)} ${runtimeTag()}`);
 
         // #222: setup-abort gate (stage: prompt). If a lock-loss race already won
         // before setup begins, stop now — before the prompt/AgentInstance fetch,
@@ -3366,7 +3371,7 @@ export async function workAgent(req, flags, ctx) {
         const detail = result.error
           || (result.stderr || '').trim() + (result.stderrTruncated && (result.stderr || '').trim() ? ' [stderr truncated]' : '')
           || (result.signal ? `terminated by signal ${result.signal}` : `exit code ${result.exitCode}`);
-        logger.warn(`[${jobType}] job ${job.jobKey} failed (${detail}); retries left ${retries}`);
+        logger.warn(`[${jobType}] job ${job.jobKey} failed (${detail}); retries left ${retries} ${runtimeTag()}`);
         return await settleJob.fail({
           errorMessage: `agent "${profile.name}" failed: ${detail}`.slice(0, 2000),
           retries,

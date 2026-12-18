@@ -210,6 +210,9 @@ export function createGhUsageReporter({
           headers: { ...(auth && typeof auth === 'object' ? auth : {}), 'content-type': 'application/json', ...(secret ? { 'x-hook-secret': secret } : {}) },
           body: JSON.stringify({ records: batch }),
           signal: postSignal(),
+          // Never follow redirects: fetch would forward x-hook-secret / engine auth to the
+          // redirect target, which was never validated. A 3xx is a failed POST (backoff).
+          redirect: 'manual',
         });
         // 4xx other than 408/429 will not get better by retrying: drop the batch.
         ok = res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
@@ -279,12 +282,16 @@ export function createGhUsageReporter({
           rateLimited: isRateLimitedText(stderr, exitCode !== 0 ? stdout : ''),
           durationMs: Math.max(0, now() - start),
         };
-        const finish = () => { logger.debug?.(usageLogLine(rec)); if (url && !stopped) push(rec); };
+        // Idempotent: stop() finalizes a record whose cost sample is still pending (without cost),
+        // and the sample's late completion must not log or enqueue it again.
+        let finished = false;
+        const finish = () => { if (finished) return; finished = true; logger.debug?.(usageLogLine(rec)); if (url && !stopped) push(rec); };
         const isolated = !overlapped && inflight === 0 && rec.pool !== 'none';
         const scope = meta.jobKey != null ? String(meta.jobKey) : null;
         if (isolated && typeof sample === 'function' && costSampleEvery > 0 && (isolatedCount++ % costSampleEvery === 0 || (baseline && baseline.scope === scope && callsSinceBaseline === 1 && now() - baseline.at <= GH_USAGE_BASELINE_MAX_AGE_MS))) {
-          const p = sampleCost(rec, sample, scope).finally(finish);
-          pendingSamples.add(p); p.finally(() => pendingSamples.delete(p));
+          const entry = { finish };
+          pendingSamples.add(entry);
+          sampleCost(rec, sample, scope).finally(() => { pendingSamples.delete(entry); finish(); });
         } else finish();
       } catch { /* never affects the call */ }
     };
@@ -310,7 +317,9 @@ export function createGhUsageReporter({
         t.unref?.();
       });
       const drain = (async () => {
-        try { await Promise.race([Promise.allSettled([...pendingSamples]), deadline]); } catch { /* best effort */ }
+        // Never wait for a cost sample (it may outlive the whole shutdown budget): finalize each
+        // pending record now, without cost, so it is shipped (or counted as dropped) with the rest.
+        for (const e of [...pendingSamples]) { pendingSamples.delete(e); try { e.finish(); } catch { /* best effort */ } }
         stopped = true;
         if (timer) { clearTimer(timer); timer = null; }
         try {

@@ -222,7 +222,7 @@ test('a call begun while a cost sample is pending stays counted (not charged to 
   assert.equal(costs[2], undefined, 'the late call must not be charged for two calls');
 });
 
-test('setUrl ships to the discovered target; stop drains pending samples and the buffer', async () => {
+test('setUrl ships to the discovered target; stop finalizes pending samples without waiting', async () => {
   const h = harness({ reporter: { url: null, costSampleEvery: 1 } });
   h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
   h.r.setUrl('http://localhost/x/app/api/agentic/github-usage');
@@ -230,14 +230,21 @@ test('setUrl ships to the discovered target; stop drains pending samples and the
   let release;
   const slow = () => new Promise((r) => { release = r; });
   h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0, sample: slow });
-  const stopping = h.r.stop();
-  await tick();
-  assert.equal(h.posts.length, 0);
-  release('{}');
-  await stopping;
+  await h.r.stop(); // never waits for the hung sample
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].url, 'http://localhost/x/app/api/agentic/github-usage');
-  assert.equal(h.posts[0].body.records.length, 1, 'the record buffered before the URL was known was never pushed');
+  assert.equal(h.posts[0].body.records.length, 1, 'the pending-sample record ships (the pre-URL one was never pushed)');
+  assert.equal(h.posts[0].body.records[0].cost, undefined);
+  release('{}'); await tick(); await tick();
+  assert.equal(h.posts.length, 1, 'a late sample completion does not enqueue the record again');
+  assert.equal(h.r.stats().dropped, 0);
+});
+
+test('the POST never follows redirects (credential headers stay on the validated origin)', async () => {
+  const h = harness({ reporter: { batchMax: 1 } });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await tick(); await tick();
+  assert.equal(h.posts[0].init.redirect, 'manual');
 });
 
 test('engine auth headers come from the gated resolver, keep x-hook-secret, fail open', async () => {

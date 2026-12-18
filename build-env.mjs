@@ -531,6 +531,10 @@ function isGoVcsRepo(root, dir) {
   return dir === join(root, 'cache', 'vcs');
 }
 
+function isLockFile(name) {
+  return name.endsWith('.lock') || name === 'lock' || name.endsWith('.lck');
+}
+
 // Async, yielding walk (never blocks the worker's event loop for the whole tree):
 // groups files into eviction units keyed by the unit path.
 async function collectUnits(root, unitDepth, include = null) {
@@ -558,6 +562,12 @@ async function collectUnits(root, unitDepth, include = null) {
       const myUnit = unit ?? (typeof unitDepth === 'number' && childDepth >= unitDepth && unitDepth > 0 ? p
         : unitDepth === 'moduleVersion' && e.isDirectory() && (isGoVcsRepo(root, dir) || (e.name.includes('@') && e.name !== '@v')) ? p : null);
       if (e.isDirectory()) { stack.push({ dir: p, depth: childDepth, unit: myUnit }); continue; }
+      // Coordination lock files (Go's cache/vcs/<hash>.lock, cache/download/.../@v/*.lock,
+      // any tool's *.lock) are never evicted on their own: taking a lock does not refresh
+      // its timestamps, and deleting a held lock lets another process recreate the path
+      // and take a separate lock, so two writers could share one repository/module.
+      if (!myUnit && unitDepth !== 'leafDir' && isLockFile(e.name)) continue;
+      if (unitDepth === 'leafDir' && (dir === root || hasSubdir) && isLockFile(e.name)) continue;
       let st;
       try { st = await fsp.lstat(p); } catch { continue; }
       const used = Math.max(st.atimeMs, st.mtimeMs);

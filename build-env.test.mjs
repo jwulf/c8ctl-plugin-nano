@@ -170,6 +170,24 @@ test('#424: Go cache/vcs repositories are evicted whole, never file by file', as
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('#424: coordination lock files are never evicted on their own, even when stale and over cap', async () => {
+  for (const unitDepth of ['moduleVersion', 0]) {
+    const root = tmp();
+    try {
+      const now = Date.now() / 1000;
+      mk(root, 'cache/vcs/abc.lock', 0, now - 99999);
+      mk(root, 'cache/vcs/abc/objects/pack/p.pack', 100, now - 10);
+      mk(root, 'cache/download/example.com/m/@v/v1.0.0.lock', 0, now - 99999);
+      mk(root, 'cache/download/example.com/m/@v/v1.0.0.zip', 100, now - 9000);
+      mk(root, 'stale.lock', 0, now - 99999);
+      await sweepSharedCaches([{ name: 'gomodcache', path: root, capBytes: 1, unitDepth }]);
+      assert.equal(existsSync(join(root, 'cache/vcs/abc.lock')), true, `vcs lock kept (${unitDepth})`);
+      assert.equal(existsSync(join(root, 'cache/download/example.com/m/@v/v1.0.0.lock')), true, `download lock kept (${unitDepth})`);
+      assert.equal(existsSync(join(root, 'stale.lock')), true, `root lock kept (${unitDepth})`);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }
+});
+
 test('gomodcache uses per-module-version units', () => {
   const g = resolveBuildEnvConfig({}, { env: {} }).caches.find((c) => c.name === 'gomodcache');
   assert.equal(g.unitDepth, 'moduleVersion');

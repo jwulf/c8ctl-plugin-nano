@@ -170,6 +170,26 @@ test('#424: Go cache/vcs repositories are evicted whole, never file by file', as
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('#424: Go cache/vcs/<hash>.info shares its repo dir unit; the .lock is never evicted', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    mk(root, 'cache/vcs/abc.info', 10, now - 99999);
+    mk(root, 'cache/vcs/abc.lock', 0, now - 99999);
+    mk(root, 'cache/vcs/abc/objects/pack/p.pack', 100, now - 10);
+    mk(root, 'cache/vcs/old.info', 10, now - 9000);
+    mk(root, 'cache/vcs/old.lock', 0, now - 9000);
+    mk(root, 'cache/vcs/old/objects/pack/q.pack', 100, now - 9000);
+    await sweepSharedCaches([{ name: 'gomodcache', path: root, capBytes: 150, unitDepth: 'moduleVersion' }]);
+    assert.equal(existsSync(join(root, 'cache/vcs/abc.info')), true, 'old .info kept with its recently used repo');
+    assert.equal(existsSync(join(root, 'cache/vcs/abc/objects/pack/p.pack')), true, 'recently used repo kept');
+    assert.equal(existsSync(join(root, 'cache/vcs/old')), false, 'stale repo evicted');
+    assert.equal(existsSync(join(root, 'cache/vcs/old.info')), false, 'stale repo .info evicted with its dir');
+    assert.equal(existsSync(join(root, 'cache/vcs/old.lock')), true, 'lock never evicted');
+    assert.equal(existsSync(join(root, 'cache/vcs/abc.lock')), true, 'lock never evicted');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('#424: coordination lock files are never evicted on their own, even when stale and over cap', async () => {
   for (const unitDepth of ['moduleVersion', 0]) {
     const root = tmp();

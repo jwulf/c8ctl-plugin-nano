@@ -539,10 +539,11 @@ function isLockFile(name) {
 // groups files into eviction units keyed by the unit path.
 async function collectUnits(root, unitDepth, include = null) {
   const units = new Map();
-  const add = (key, size, used) => {
-    const u = units.get(key);
+  const add = (key, size, used, extra = null) => {
+    let u = units.get(key);
     if (u) { u.size += size; u.used = Math.max(u.used, used); }
-    else units.set(key, { path: key, size, used });
+    else units.set(key, (u = { path: key, size, used, extras: [] }));
+    if (extra) u.extras.push(extra);
   };
   const stack = [{ dir: root, depth: 0, unit: null }];
   let n = 0;
@@ -573,8 +574,12 @@ async function collectUnits(root, unitDepth, include = null) {
       const used = Math.max(st.atimeMs, st.mtimeMs);
       // unitDepth 0: each file is its own unit; leafDir: the containing dir (or the
       // file itself at the root); a file shallower than unitDepth is its own unit.
-      const key = unitDepth === 'leafDir' ? (dir === root || hasSubdir ? p : dir) : (myUnit ?? p);
-      add(key, st.size, used);
+      // Go's cache/vcs/<hash>.info belongs to the <hash> repo dir: evicting it alone
+      // makes Go discard and re-clone the (kept) repo, so both share one unit.
+      const vcsRepo = !myUnit && unitDepth === 'moduleVersion' && isGoVcsRepo(root, dir) && e.name.endsWith('.info')
+        && ents.some((d) => d.isDirectory() && d.name === e.name.slice(0, -5)) ? join(dir, e.name.slice(0, -5)) : null;
+      const key = vcsRepo ?? (unitDepth === 'leafDir' ? (dir === root || hasSubdir ? p : dir) : (myUnit ?? p));
+      add(key, st.size, used, vcsRepo ? p : null);
       if (++n % 512 === 0) await new Promise((r) => setImmediate(r));
     }
   }
@@ -619,10 +624,16 @@ export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse
           if (real !== rootReal && !real.startsWith(rootReal + sep)) { failed++; continue; }
           // Every descendant of a directory unit too: a package file read after the
           // walk must not be deleted on its stale timestamp.
-          if ((await unitLastUsed(u.path)) > u.used) continue;
+          let last = await unitLastUsed(u.path);
+          for (const x of u.extras || []) last = Math.max(last, await unitLastUsed(x));
+          if (last > u.used) continue;
           if (u.used >= cutoff()) continue;
         } catch { continue; }
-        try { await rm(u.path); total -= u.size; removed++; } catch { failed++; }
+        try {
+          await rm(u.path);
+          for (const x of u.extras || []) await rm(x);
+          total -= u.size; removed++;
+        } catch { failed++; }
       }
     }
     report.push({ name: c.name, path: c.path, before, after: total, removed, failed, capBytes: c.capBytes });

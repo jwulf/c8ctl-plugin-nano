@@ -180,7 +180,10 @@ test("isAuthError: message text is never classified, only numeric structured sta
   assert.ok(!isAuthError(new SupervisorError("C8 REST x failed: 403 Forbidden")));
   assert.ok(!isAuthError(new Error("HTTP 401")));
   assert.ok(!isAuthError(new Error("fetch failed", { cause: new Error("403 Forbidden") })));
-  assert.ok(!isAuthError(Object.assign(new Error("boom"), { status: "403" })));
+  assert.ok(!isAuthError(Object.assign(new Error("boom"), { code: 401 })));
+  assert.ok(isAuthError(Object.assign(new Error("x"), { response: { data: { status: 403 } } })));
+  assert.ok(isAuthError(Object.assign(new Error("x"), { body: { status: 401 } })));
+  assert.ok(isAuthError(Object.assign(new Error("boom"), { status: "403" })));
   assert.ok(!isAuthError(Object.assign(new Error("boom"), { code: 401 })));
   assert.ok(isAuthError(Object.assign(new Error("boom"), { statusCode: 403 })));
 });

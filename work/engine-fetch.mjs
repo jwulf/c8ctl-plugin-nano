@@ -1,5 +1,6 @@
 // Engine auth resolution, transient fetch retry, auth-failure detection and engine base URLs. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
+import { isHttpAuthError } from '../lib/http-auth-status.mjs';
 import { join } from 'node:path';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -277,13 +278,13 @@ export function withTransientFetchRetry(fetchImpl, opts = {}) {
 }
 
 // Detect a 401/403 authentication/authorization failure from an engine REST
-// error (e.g. `C8 REST process-definitions/search failed: 401 Unauthorized` or
-// `HTTP 403 ...`). Used to surface a loud, distinct auth-misconfigured warning
-// on reconcile / `--auto` initial read instead of a generic transient skip
-// (issue #315).
+// error, used to surface a loud, distinct auth-misconfigured warning on
+// reconcile / `--auto` initial read (issue #315). Classifies ONLY from a
+// structured HTTP status in the cause chain (the C8 REST reader attaches
+// `err.status`), the same rule as the supervisor's `isAuthError` (issue #625):
+// message text such as `HTTP 403` is never inspected.
 export function isEngineAuthError(err) {
-  const msg = String(err && err.message ? err.message : err || '');
-  return /\b(?:401|403)\b/.test(msg);
+  return isHttpAuthError(err);
 }
 
 // Build the live C8 v2 REST reader from the broker REST config. `httpC8RestReader`

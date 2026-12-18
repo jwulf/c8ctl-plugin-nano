@@ -1675,7 +1675,13 @@ export async function gitFetchRemoteOf(cwd, branch, _gitOut = gitOut) {
     const r = String(await _gitOut(cwd, ['config', '--get', `branch.${branch}.remote`])).trim();
     if (r && r !== '.') return r;
   }
-  return 'origin';
+  return soleRemoteOr(cwd, _gitOut);
+}
+
+/** git's last fallback for an unconfigured default remote: the SOLE configured remote, else `origin`. */
+async function soleRemoteOr(cwd, _gitOut) {
+  const remotes = String(await _gitOut(cwd, ['remote']) ?? '').split('\n').map((r) => r.trim()).filter(Boolean);
+  return remotes.length === 1 ? remotes[0] : 'origin';
 }
 
 /** The remote `git push` with no <repository> would use, resolved by git (`%(push:remotename)`). */
@@ -1684,7 +1690,7 @@ export async function gitPushRemoteOf(cwd, branch, _gitOut = gitOut) {
     const r = String(await _gitOut(cwd, ['for-each-ref', '--format=%(push:remotename)', `refs/heads/${branch}`])).trim();
     if (r) return r;
   }
-  return String(await _gitOut(cwd, ['config', '--get', 'remote.pushDefault'])).trim() || 'origin';
+  return String(await _gitOut(cwd, ['config', '--get', 'remote.pushDefault'])).trim() || soleRemoteOr(cwd, _gitOut);
 }
 
 /** The raw (pre-rewrite) url + pushurl values configured for remote `name`. */

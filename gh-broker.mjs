@@ -1247,7 +1247,15 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
           const kill = () => { try { if (sc?.pid) process.kill(-sc.pid, 'SIGKILL'); } catch { try { sc?.kill('SIGKILL'); } catch { /* gone */ } } };
           try {
             if (sig?.aborted || closing) return res('');
-            sc = execFile(ghBin, ['api', 'rate_limit'], { cwd: BROKER_EXEC_CWD, env: runEnv, timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, detached: process.platform !== 'win32' }, (e, out) => { samples.delete(kill); if (onAbort) sig.removeEventListener('abort', onAbort); res(e ? '' : String(out)); });
+            // spawn, not execFile: execFile ignores `detached`, and the kill targets the GROUP so
+            // descendants of the sampler die with it. Output is capped; a timeout kills the group.
+            sc = _spawn(ghBin, ['api', 'rate_limit'], { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
+            let buf = ''; let done = false;
+            const t = setTimeout(kill, 10_000); t.unref?.();
+            const settle = (v) => { if (done) return; done = true; clearTimeout(t); samples.delete(kill); if (onAbort) sig.removeEventListener('abort', onAbort); res(v); };
+            sc.stdout?.on('data', (d) => { if (buf.length < 1024 * 1024) buf += d.toString('utf8'); else kill(); });
+            sc.on('error', () => settle(''));
+            sc.on('close', (code) => settle(code === 0 && buf.length <= 1024 * 1024 ? buf : ''));
             samples.add(kill);
             sc.unref?.(); sc.stdout?.unref?.(); sc.stderr?.unref?.(); sc.stdin?.unref?.();
             if (sig) { onAbort = () => { kill(); res(''); }; sig.addEventListener('abort', onAbort, { once: true }); }

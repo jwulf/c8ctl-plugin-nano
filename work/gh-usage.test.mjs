@@ -419,7 +419,7 @@ test('broker: a slow rate_limit sample child is killed at reporter stop and leav
   try {
     const fake = join(root, 'gh');
     const pidFile = join(root, 'pid');
-    writeFileSync(fake, `#!/bin/sh\nif [ "$2" = rate_limit ]; then echo $$ > '${pidFile}'; sleep 30; fi\necho '{}'\n`);
+    writeFileSync(fake, `#!/bin/sh\nif [ "$2" = rate_limit ]; then sleep 30 & echo $! > '${pidFile}.kid'; echo $$ > '${pidFile}'; wait; fi\necho '{}'\n`);
     chmodSync(fake, 0o755);
     const scope = { repos: ['o/r'], primary: 'o/r', branches: [] };
     const r = createGhUsageReporter({
@@ -438,6 +438,20 @@ test('broker: a slow rate_limit sample child is killed at reporter stop and leav
     let alive = true;
     for (let i = 0; i < 50 && alive; i++) { try { process.kill(pid, 0); await new Promise((s) => setTimeout(s, 20)); } catch { alive = false; } }
     assert.equal(alive, false, 'the slow rate_limit child is gone');
+    const kid = Number(readFileSync(pidFile + '.kid', 'utf8'));
+    let kidAlive = true;
+    for (let i = 0; i < 50 && kidAlive; i++) { try { process.kill(kid, 0); await new Promise((s) => setTimeout(s, 20)); } catch { kidAlive = false; } }
+    assert.equal(kidAlive, false, 'the sampler descendant (its process group) is gone too');
     await b.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('supervisorServiceEnv keeps the usage opt-out and endpoint override (#553)', async () => {
+  const { supervisorServiceEnv } = await import('../supervisor/js/lifecycle.mjs');
+  const { buildSystemdUserUnit } = await import('../supervisor/js/service.mjs');
+  const env = supervisorServiceEnv({ PATH: '/bin', NANO_GH_USAGE: 'off', NANO_GH_USAGE_URL: 'https://example.com/u' });
+  assert.equal(env.NANO_GH_USAGE, 'off');
+  assert.equal(env.NANO_GH_USAGE_URL, 'https://example.com/u');
+  const unit = buildSystemdUserUnit({ exec: '/n', entry: '/e', env });
+  assert.match(unit, /NANO_GH_USAGE=off/);
 });

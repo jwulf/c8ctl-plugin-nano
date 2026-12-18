@@ -529,6 +529,22 @@ test('container stats: release and stop cancel queued and in-flight work (issue 
   hc.release();
 });
 
+for (const how of ['release', 'stop']) {
+  test(`container stats: ${how} during a tick ends the tick's wait at once (issue #631)`, async () => {
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), sample: async () => [],
+      isLocalEngine: () => true, statsDeadlineMs: 60_000, containerUsage: () => new Promise(() => {}) });
+    const h = l.trackContainer('a', { name: 'nano-a' });
+    const t0 = Date.now();
+    const done = l.tick();
+    await new Promise((r) => setImmediate(r));
+    if (how === 'release') h.release(); else l.stop();
+    await done;
+    assert.ok(Date.now() - t0 < 5_000, 'tick did not wait out the stats deadline');
+    if (how === 'stop') h.release(); else l.stop();
+  });
+}
+
 test('containerUsageBytes passes the abort signal and resolves null when already aborted', async () => {
   const ac = new AbortController(); ac.abort();
   let ran = false;
@@ -863,4 +879,11 @@ test('cgroup mode: a failed ps sample keeps PID-based registrations and member i
     assert.deepEqual(kills.map((k) => k.runId), ['foreign'], 'the detached child is still accounted');
     l.stop();
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the worker stops its memory limiter on the common exit path (issue #631)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  const onExit = src.slice(src.indexOf('onExit: () => {\n        process.removeListener'));
+  assert.match(onExit.slice(0, 800), /memoryLimiter\.stop\(\)/);
 });

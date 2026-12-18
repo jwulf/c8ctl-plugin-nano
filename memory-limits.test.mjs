@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
-import {
+import { containerUsageBytes,
   containerCommandEnv,
   applyMemoryVerdict, computeMemoryBudget, containerMemoryArgs, createMemoryLimiter, parseMemorySize,
   MEMORY_CONTROL_ENV_KEYS, orphanGroupMembers, containerOomVerdict, intentionalTermination, parsePsTable, parseEtime, sameStart, planMemoryKills, resolveMemoryLimitsConfig, treeRssBytes, withNodeHeapLimit, parseContainerMemUsage, wrapCommandLineInScope,
@@ -502,6 +502,59 @@ test('container stats: one globally bounded collector; slow samples land in a la
   l.stop();
 });
 
+test('container stats: release and stop cancel queued and in-flight work (issue #631)', async () => {
+  const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+  const pending = []; const aborted = []; let calls = 0;
+  const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), sample: async () => [],
+    isLocalEngine: () => true, statsDeadlineMs: 10, statsConcurrency: 1,
+    containerUsage: (_e, name, { signal } = {}) => { calls++; signal?.addEventListener('abort', () => aborted.push(name)); return new Promise((res) => pending.push(() => res(3 * G))); } });
+  const ha = l.trackContainer('a', { name: 'nano-a' });
+  const hb = l.trackContainer('b', { name: 'nano-b' });
+  const hc = l.trackContainer('c', { name: 'nano-c' });
+  await l.tick(); // a in flight, b + c queued
+  assert.deepEqual(l.retained().statsQueue, 2);
+  hb.release(); // queued work for b is dropped
+  assert.equal(l.retained().statsQueue, 1);
+  ha.release(); // in-flight a is aborted; its late result is not cached
+  assert.deepEqual(aborted, ['nano-a']);
+  pending.shift()(); await new Promise((r) => setImmediate(r));
+  assert.equal(l.retained().statsCache, 0, 'released run does not repopulate the cache');
+  assert.equal(calls, 2, 'the collector moved on to c');
+  l.stop(); // in-flight c aborted, nothing retained
+  assert.deepEqual(aborted, ['nano-a', 'nano-c']);
+  pending.shift()(); await new Promise((r) => setImmediate(r));
+  const r = l.retained();
+  assert.deepEqual([r.statsCache, r.statsPending, r.statsQueue, r.statsInFlight], [0, 0, 0, 0]);
+  assert.equal(calls, 2, 'no stats work starts after stop');
+  hc.release();
+});
+
+for (const how of ['release', 'stop']) {
+  test(`container stats: ${how} during a tick ends the tick's wait at once (issue #631)`, async () => {
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '100%', intervalMs: 60_000 };
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), sample: async () => [],
+      isLocalEngine: () => true, statsDeadlineMs: 60_000, containerUsage: () => new Promise(() => {}) });
+    const h = l.trackContainer('a', { name: 'nano-a' });
+    const t0 = Date.now();
+    const done = l.tick();
+    await new Promise((r) => setImmediate(r));
+    if (how === 'release') h.release(); else l.stop();
+    await done;
+    assert.ok(Date.now() - t0 < 5_000, 'tick did not wait out the stats deadline');
+    if (how === 'stop') h.release(); else l.stop();
+  });
+}
+
+test('containerUsageBytes passes the abort signal and resolves null when already aborted', async () => {
+  const ac = new AbortController(); ac.abort();
+  let ran = false;
+  assert.equal(await containerUsageBytes('docker', 'x', { run: () => { ran = true; }, signal: ac.signal }), null);
+  assert.equal(ran, false);
+  const ac2 = new AbortController(); let opts;
+  await containerUsageBytes('docker', 'x', { run: (_e, _a, o, cb) => { opts = o; cb(null, '1MiB / 2GiB'); }, signal: ac2.signal });
+  assert.equal(opts.signal, ac2.signal);
+});
+
 test('remote container daemons are not accounted in the local pool', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
   try {
@@ -646,7 +699,7 @@ test('watchdog: completed runs leave no per-run entries (bounded memory over day
       table = [];
     }
     await l.tick();
-    assert.deepEqual(l.retained(), { runs: 0, units: 0, foreignMembers: 0, statsCache: 0, statsPending: 0, statsQueue: 0 });
+    assert.deepEqual(l.retained(), { runs: 0, units: 0, foreignMembers: 0, statsCache: 0, statsPending: 0, statsQueue: 0, statsInFlight: 0 });
     assert.deepEqual(readdirSync(dir).filter((n) => n.endsWith('.json')), []);
     l.stop();
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -825,5 +878,29 @@ test('cgroup mode: a failed ps sample keeps PID-based registrations and member i
     const kills = await l.tick();
     assert.deepEqual(kills.map((k) => k.runId), ['foreign'], 'the detached child is still accounted');
     l.stop();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the worker stops its memory limiter on the common exit path (issue #631)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  const onExit = src.slice(src.indexOf('onExit: () => {\n        process.removeListener'));
+  assert.match(onExit.slice(0, 800), /memoryLimiter\.stop\(\)/);
+});
+
+test('a registration after stop() does not restart stats work (shutdown is latched, issue #631)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'memlim-'));
+  try {
+    const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '0', runCeiling: '60%', intervalMs: 60_000 };
+    let calls = 0;
+    const l = createMemoryLimiter({ conf, totalBytes: 10 * G, platform: 'linux', probe: () => ({ ok: false }), registryDir: dir, sample: async () => [], isLocalEngine: () => true,
+      containerKill: () => {}, containerUsage: async () => { calls++; return 1 * G; } });
+    l.stop();
+    const h = l.trackContainer('c', { name: 'nano-c' });
+    await l.tick();
+    assert.equal(calls, 0);
+    assert.equal(l.retained().statsCache, 0);
+    assert.equal(l.retained().statsInFlight, 0);
+    h.release();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

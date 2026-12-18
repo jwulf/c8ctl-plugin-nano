@@ -3743,6 +3743,9 @@ export async function workAgent(req, flags, ctx) {
       onExit: () => {
         process.removeListener('SIGINT', onSigint);
         process.removeListener('SIGTERM', onSigterm);
+        // #631: cancel queued/in-flight container stats (incl. other workers' shared
+        // registrations) so they cannot outlive the worker or delay its exit.
+        try { memoryLimiter.stop(); } catch { /* best effort */ }
         // #393: a worker that exits (e.g. a repeated signal during a stuck force
         // abort) must not leave any harness process tree running behind it.
         try {

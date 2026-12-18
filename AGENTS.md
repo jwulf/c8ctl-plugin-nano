@@ -193,6 +193,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (age-gated, in-flight skipped) and deleted per-job unless `--keep-runs`.
   Container-side cloning
   (strong isolation) is a later increment; container jobs don't clone yet.
+- **Adopting a rebase left off the work branch (issue #673, `work/adopt-rebase.mjs`).** When the harness
+  rebased on a scratch branch / detached HEAD and checked the work branch back out, `finalizeGit` moves the
+  work branch to the stray tip (`adoptRebasedStray`) only when it is unambiguous: exactly one stray tip, no
+  rebase/merge in progress, the tip contains `origin/<base>` while the old work branch does not, and every
+  work-branch commit is in the tip by patch-id (`git cherry`). It then pushes with `--force-with-lease` against
+  the old `origin/<branch>` when needed and records `adoptedStray`. Anything else keeps the refuse-and-preserve
+  path. Host jobs also get a "Stay on your work branch" prompt note (`withWorkBranchNote`).
+  Tests: `work/adopt-rebase.test.mjs`.
 - **Per-job TMPDIR + temp-space shed (issue #336).** Every HOST job's harness gets
   `TMPDIR`/`TMP`/`TEMP` (`jobTmpEnv`) pointing at a private dir inside its run dir
   (`jobTmpDirFor`: `<clone>/.git/nano-tmp` — inside the sandbox-writable workspace

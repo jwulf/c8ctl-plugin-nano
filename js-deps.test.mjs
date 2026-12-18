@@ -475,7 +475,7 @@ _t('sandbox cache lookup honours harnessEnv install overrides (#515)', async () 
   } finally { _rm(d, { recursive: true, force: true }); _rm(cacheRoot, { recursive: true, force: true }); }
 });
 
-test('sandboxInstallCommand: cd survives a dash-leading dir and an inherited CDPATH (#539)', () => {
+test('sandboxInstallCommand: cd survives a dash-leading dir and an inherited CDPATH (#539)', { skip: process.platform === 'win32' }, () => {
   const root = mkdtempSync(join(tmpdir(), 'jsd539-'));
   const decoy = mkdtempSync(join(tmpdir(), 'jsd539-cdpath-'));
   try {

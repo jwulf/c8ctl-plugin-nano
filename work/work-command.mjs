@@ -1065,8 +1065,14 @@ export async function workAgent(req, flags, ctx) {
   const engineHealthTick = () => {
     engineHealth.check();
     if (authRestartRequested || engineHealthStopped || !engineHealth.isAuthRejected() || !profileWatch.changed()) return;
-    if (typeof requestAuthRestart !== 'function') return;
     authRestartRequested = true;
+    // Standalone `nano work` (no supervisor activity file): nothing would respawn
+    // us, so draining would stop the worker for good. Ask the operator to restart.
+    if (!activityFile) {
+      logger.warn(`c8ctl profile changed while the engine rejected its credential — restart this \`nano work\` process to use the updated profile`);
+      return;
+    }
+    if (typeof requestAuthRestart !== 'function') { authRestartRequested = false; return; }
     logger.info(`c8ctl profile changed while the engine rejected its credential — draining this worker so the supervisor restarts it with the updated profile`);
     try { requestAuthRestart(); } catch (err) { authRestartRequested = false; logger.warn(`auth-rejected restart failed: ${err?.message || err}`); }
   };

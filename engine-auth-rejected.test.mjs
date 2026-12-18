@@ -209,3 +209,12 @@ test('a discovery success does not clear an activation auth rejection; an activa
   h2.recordFailure(Object.assign(new Error('x'), { status: 401 }));
   assert.equal(h2.check().state, 'auth-rejected');
 });
+
+test('standalone nano work never drains itself on a profile change (no supervisor to respawn it)', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  const tick = src.slice(src.indexOf('const engineHealthTick'), src.indexOf('const engineHealthTimer'));
+  const guard = tick.indexOf('if (!activityFile)');
+  assert.ok(guard > 0, 'tick must guard on the supervisor activity file');
+  assert.ok(guard < tick.indexOf('requestAuthRestart()'), 'guard must precede the drain');
+});

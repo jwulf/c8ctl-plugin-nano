@@ -461,3 +461,29 @@ test('a stream reopened after close() is closed, not adopted', async () => {
   await assert.rejects(p, (e) => e.falconStalled && !/reopened/.test(e.message));
   assert.equal(f2.stream.closed, true);
 });
+
+test('a closed stream that rejects subscribe() is reopened before setup', async () => {
+  for (const which of ['subscribe']) {
+    const f = fakeStream();
+    const f2 = fakeStream();
+    let reopened = 0;
+    const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, reopen: async () => { reopened++; return f2.stream; } });
+    f.stream.isOpen = false;
+    f.stream.subscribe = () => { throw new Error('stream closed'); };
+    await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /reopened/.test(e.message));
+    assert.equal(reopened, 1, which);
+    f2.push('a', 1);
+    assert.equal((await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 })).length, 1, which);
+  }
+});
+
+test('a subscription grant() that throws on a closed stream triggers reopen (not a pre-check)', async () => {
+  const f = fakeStream();
+  const f2 = fakeStream();
+  let reopened = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, reopen: async () => { reopened++; return f2.stream; } });
+  const origSub = f.stream.subscribe.bind(f.stream);
+  f.stream.subscribe = (o) => { const sub = origSub(o); sub.grant = () => { f.stream.closed = true; throw new Error('stream closed'); }; return sub; };
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled);
+  assert.equal(reopened, 1);
+});

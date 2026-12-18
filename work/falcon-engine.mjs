@@ -197,7 +197,12 @@ export function createFalconEngineClient({
       if (closed) throw new Error('activate: Falcon stream closed');
       const max = Math.max(1, Math.trunc(Number(req.maxJobsToActivate) || 1));
       sweepIdle(req.type);
-      const e = entryFor(req.type, req.lockMs);
+      // A closed stream may reject subscribe()/grant() before the post-activation liveness
+      // check runs: recover (reopen) first so retries never reuse the dead stream.
+      const streamDead = () => stream.closed === true || stream.isOpen === false;
+      if (streamDead()) await checkLiveness();
+      let e;
+      try { e = entryFor(req.type, req.lockMs); } catch (err) { if (!closed && streamDead()) await checkLiveness(); throw err; }
       e.lastAsked = now();
       // Yield one macrotask before taking anything, so a race that another type has already
       // won interrupts this call first: its jobs then stay buffered for the next round
@@ -234,7 +239,7 @@ export function createFalconEngineClient({
         timer = setTimeout(done, Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 10_000);
         e.creditOwner = owner;
         try { e.sub.grant(max); } catch (err) { cleanup(); reject(err); }
-      });
+      }).catch(async (err) => { if (!closed && streamDead()) await checkLiveness(); throw err; });
       // An interrupted (losing) call returns nothing; what it received stays buffered.
       if (!signal?.aborted) await settleTick();
       if (signal?.aborted) return [];

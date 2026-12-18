@@ -408,7 +408,7 @@ export function credentialAliasNames(env = {}, { stripNames = [], secretValues =
   return Object.keys(env || {}).filter((k) => !(k in kept) && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)).sort();
 }
 
-function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, onSpawn = null, onExit = null }) {
+export function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, onSpawn = null, onExit = null, groupAlive = spawnFn === spawn ? pgidAlive : null }) {
   return new Promise((resolve) => {
     let child;
     try { child = spawnFn(cmd, args, { cwd, env, stdio: ['ignore', 'ignore', 'pipe'], detached: process.platform !== 'win32' }); } catch (e) { resolve({ ok: false, error: e?.message || String(e) }); return; }
@@ -429,11 +429,35 @@ function runInstall(cmd, args, { cwd, env, timeoutMs, signal, spawnFn = spawn, o
     const t = setTimeout(() => killAndWait(`timed out after ${timeoutMs}ms`), timeoutMs);
     const onAbort = () => killAndWait('aborted');
     if (signal) { if (signal.aborted) onAbort(); else signal.addEventListener('abort', onAbort, { once: true }); }
+    // The installer runs detached as a process-group leader: its exit alone does not prove the
+    // install stopped (a SIGKILLed launcher can leave the package manager running in its group).
+    // Before reporting, kill whatever is left of the group and wait (bounded) for it to be gone;
+    // a group that outlives the drain is reported `unconfirmed`, never cleaned up under (#529).
+    let settling = false;
     function finish(r) {
+      if (done || settling) return;
+      const pg = child?.pid;
+      if (groupAlive && pg && (() => { try { return groupAlive(pg); } catch { return true; } })()) {
+        settling = true;
+        try { process.kill(-pg, 'SIGKILL'); } catch { /* gone or not ours */ }
+        const until = Date.now() + KILL_DRAIN_MS;
+        const poll = () => {
+          let live = true; try { live = groupAlive(pg); } catch { /* assume live */ }
+          if (!live) { settling = false; complete(r); return; }
+          if (Date.now() >= until) { settling = false; complete({ ok: false, error: `${r.error || 'installer exited'}; installer process group still alive`, unconfirmed: true }, true); return; }
+          setTimeout(poll, 25);
+        };
+        poll();
+        return;
+      }
+      complete(r);
+    }
+    function complete(r, keepRecorded = false) {
       if (done) return; done = true; clearTimeout(t); signal?.removeEventListener?.('abort', onAbort);
       // Unrecord the installer PID only once it is gone (a kill may still be in flight on
       // timeout/abort), so a later spawn never sits behind a stale dead PID (#507).
       const unrecord = () => { if (onExit && child?.pid) { try { onExit(child.pid); } catch { /* best effort */ } } };
+      if (keepRecorded) { resolve(r); return; }
       if (child?.pid && child.exitCode == null && child.signalCode == null && typeof child.once === 'function') child.once('exit', unrecord); else unrecord();
       resolve(r);
     }

@@ -770,3 +770,31 @@ test('#529 a SIGKILLed launcher whose installer child survives keeps the launch 
     assert.equal(revokeLaunch(marker), true);
   } finally { try { process.kill(-launcher.pid, 'SIGKILL'); } catch { /* gone */ } rmSync(d, { recursive: true, force: true }); }
 });
+
+test('#529 runInstall: a SIGKILLed launcher never reports a confirmed failure while its installer child may still write', { skip: process.platform === 'win32' }, async () => {
+  const { runInstall, jsInstallLauncherArgv } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-runinst-'));
+  const marker = join(d, 'pending');
+  const ticks = join(d, 'ticks');
+  writeFileSync(marker, JSON.stringify({ worker: process.pid, nonce: 'r1' }));
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'r1', process.execPath, ['-e', `const fs=require('fs');fs.closeSync(2);setInterval(()=>fs.appendFileSync(${JSON.stringify(ticks)},'.'),20)`]);
+  let pid = null;
+  try {
+    const p = runInstall(cmd, args, { cwd: d, env: process.env, timeoutMs: 60_000, onSpawn: (x) => {
+      pid = x;
+      (async () => { for (let i = 0; i < 200 && !existsSync(ticks); i++) await new Promise((r) => setTimeout(r, 25)); process.kill(x, 'SIGKILL'); })();
+    } });
+    const r = await p;
+    assert.equal(r.ok, false);
+    // Confirmed only once the whole group is gone: the child no longer writes.
+    let groupGone = false; try { process.kill(-pid, 0); } catch { groupGone = true; }
+    assert.equal(groupGone, true, 'installer group gone before runInstall resolves');
+    const n = readFileSync(ticks, 'utf8').length;
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(readFileSync(ticks, 'utf8').length, n, 'no writes after a confirmed failure');
+    // A group that cannot be confirmed gone is reported unconfirmed (cleanup is skipped).
+    const r2 = await runInstall(process.execPath, ['-e', 'process.exit(3)'], { cwd: d, env: process.env, timeoutMs: 60_000, groupAlive: () => true });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.unconfirmed, true);
+  } finally { if (pid) { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } } rmSync(d, { recursive: true, force: true }); }
+});

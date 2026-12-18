@@ -425,3 +425,39 @@ test('a stalled stream (no frame, ping unanswered) fails activate and is reopene
   f2.stream.isOpen = false;
   await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /socket closed/);
 });
+
+test('concurrent stalled activations share one recovery (no healthy replacement closed)', async () => {
+  const f = fakeStream();
+  f.stream.ping = () => new Promise(() => {});
+  let t = 0;
+  let reopened = 0;
+  const made = [];
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => { reopened++; const n = fakeStream(); made.push(n); return n.stream; } });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  await c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  t = 1000;
+  const rs = await Promise.allSettled([
+    c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }),
+    c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 5 }),
+  ]);
+  assert.ok(rs.every((r) => r.status === 'rejected'));
+  assert.equal(reopened, 1);
+  assert.notEqual(made[0].stream.closed, true);
+});
+
+test('a stream reopened after close() is closed, not adopted', async () => {
+  const f = fakeStream();
+  f.stream.ping = () => new Promise(() => {});
+  const f2 = fakeStream();
+  let t = 0;
+  let release;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: () => new Promise((r) => { release = () => r(f2.stream); }) });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  t = 1000;
+  const p = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  while (!release) await new Promise((r) => setTimeout(r, 1));
+  c.close();
+  release();
+  await assert.rejects(p, (e) => e.falconStalled && !/reopened/.test(e.message));
+  assert.equal(f2.stream.closed, true);
+});

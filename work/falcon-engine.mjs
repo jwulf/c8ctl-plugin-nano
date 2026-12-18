@@ -114,7 +114,18 @@ export function createFalconEngineClient({
   };
 
   /** Probe after an empty round; throws when the stream is stalled (after trying to reopen). */
-  const checkLiveness = async () => {
+  // One in-flight probe/recovery shared by every concurrent empty activation: the scheduler
+  // races one activation per type, and independent recoveries would close each other's
+  // healthy replacement stream.
+  let inflightCheck = null;
+  const checkLiveness = () => {
+    if (!inflightCheck) {
+      inflightCheck = probeAndRecover().finally(() => { inflightCheck = null; });
+    }
+    return inflightCheck;
+  };
+  const probeAndRecover = async () => {
+    const probed = stream;
     const dead = stream.closed === true || stream.isOpen === false;
     if (!dead && !(stallMs > 0 && frameAge() > stallMs)) return;
     if (!dead && typeof stream.ping === 'function') {
@@ -135,7 +146,10 @@ export function createFalconEngineClient({
     if (typeof reopen === 'function' && !closed) {
       try {
         const next = await reopen();
-        if (next && typeof next.subscribe === 'function') {
+        if (next && typeof next.subscribe === 'function' && (closed || stream !== probed)) {
+          // Shut down (or already replaced) while reopening: never adopt the new stream.
+          try { next.close(); } catch { /* ignore */ }
+        } else if (next && typeof next.subscribe === 'function') {
           for (const type of [...types.keys()]) dropType(type, 'stream reopened');
           try { stream.close(); } catch { /* ignore */ }
           stream = next;

@@ -54,7 +54,14 @@ test('rate-limit detection from realistic stderr', () => {
 });
 
 test('url and log line', () => {
-  assert.equal(ghUsageUrl('http://localhost:8080/some/path', {}), 'http://localhost:8080/app/api/agentic/github-usage');
+  assert.equal(ghUsageUrl('http://localhost:8080', {}), 'http://localhost:8080/app/api/agentic/github-usage');
+  // A discovered tunnel hub keeps its routing prefix (and drops the WS `/agentic` suffix).
+  assert.equal(ghUsageUrl('https://example.com:8080/console/app-view/Workforce', {}), 'https://example.com:8080/console/app-view/Workforce/app/api/agentic/github-usage');
+  assert.equal(ghUsageUrl('ws://example.com/console/app-view/W/agentic/', {}), 'http://example.com/console/app-view/W/app/api/agentic/github-usage');
+  assert.equal(ghUsageUrl('ftp://example.com', {}), null);
+  // NANO_GH_USAGE=off wins over an explicit ingest URL and over the agentic base.
+  assert.equal(ghUsageUrl('http://localhost:8080', { NANO_GH_USAGE: 'off' }), null);
+  assert.equal(ghUsageUrl(null, { NANO_GH_USAGE: 'off', NANO_GH_USAGE_URL: 'https://example.com/i' }), null);
   assert.equal(ghUsageUrl('wss://example.com', {}), 'https://example.com/app/api/agentic/github-usage');
   assert.equal(ghUsageUrl('x', { NANO_GH_USAGE_URL: 'https://example.com/i' }), 'https://example.com/i');
   assert.equal(ghUsageUrl(null, {}), null);
@@ -175,4 +182,41 @@ test('broker: a failing usage hook / ingest never changes the call output or exi
     assert.equal(recs[0].exitCode, 5);
     assert.ok(isRateLimitedText(recs[0].stderr));
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a call begun while a cost sample is pending stays counted (not charged to the next call)', async () => {
+  const h = harness({ reporter: { costSampleEvery: 1, batchMax: 1 } });
+  let used = 10;
+  let release;
+  const sample = async () => JSON.stringify({ resources: { graphql: { used, reset: 5 } } });
+  const slow = () => new Promise((r) => { release = () => r(JSON.stringify({ resources: { graphql: { used, reset: 5 } } })); });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0, sample }); // baseline
+  await tick(); await tick();
+  used = 12;
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0, sample: slow }); // measured, sample pending
+  const late = h.r.begin({ jobType: 'j' }); // starts during the pending sample
+  used = 15; release(); await tick(); await tick();
+  late({ argv: ['pr', 'view'], exitCode: 0, sample });
+  await tick(); await tick();
+  const costs = h.posts.map((p) => p.body.records[0].cost);
+  assert.equal(costs[1], undefined, 'the sample overlapped another call: not costed');
+  assert.equal(costs[2], undefined, 'the late call must not be charged for two calls');
+});
+
+test('setUrl ships to the discovered target; stop drains pending samples and the buffer', async () => {
+  const h = harness({ reporter: { url: null, costSampleEvery: 1 } });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  h.r.setUrl('http://localhost/x/app/api/agentic/github-usage');
+  assert.equal(h.r.url, 'http://localhost/x/app/api/agentic/github-usage');
+  let release;
+  const slow = () => new Promise((r) => { release = r; });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0, sample: slow });
+  const stopping = h.r.stop();
+  await tick();
+  assert.equal(h.posts.length, 0);
+  release('{}');
+  await stopping;
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].url, 'http://localhost/x/app/api/agentic/github-usage');
+  assert.equal(h.posts[0].body.records.length, 1, 'the record buffered before the URL was known was never pushed');
 });

@@ -336,8 +336,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   args), `pool` a guess (`api rest` → core, else graphql), `rateLimited` from stderr. `cost` is a `gh api
   rate_limit` `used` delta, sampled only for calls with no other brokered call in flight. One `[gh-usage]`
   debug line per call; batches (200 records / 60s) POST to `<agentic origin>/app/api/agentic/github-usage`
-  (`NANO_GH_USAGE_URL` overrides, `x-hook-secret` = the secure-mode agentic secret), with exponential
-  backoff and a bounded buffer that drops (and counts) the oldest. `NANO_GH_USAGE=off` disables shipping.
+  (the discovered hub's URL incl. its routing prefix, or an explicit agentic URL; `NANO_GH_USAGE_URL` overrides, `x-hook-secret` = the secure-mode agentic secret; the buffer is drained, bounded, at worker exit), with exponential
+  backoff and a bounded buffer that drops (and counts) the oldest. `NANO_GH_USAGE=off` disables shipping, even with `NANO_GH_USAGE_URL` set.
   Tests: `work/gh-usage.test.mjs`.
 - **Secret masking (issue #509, `lib/secret-mask.mjs`).** Every sink that leaves the worker or
   outlives the job is masked with one function (`createSecretMasker`): the transcript relay

@@ -79,15 +79,23 @@ export function usageLogLine(r) {
   return `[gh-usage] ${r.jobType}${r.jobKey ? ` job ${r.jobKey}` : ''} ${r.command} pool=${r.pool} exit=${r.exitCode}${r.rateLimited ? ' RATE-LIMITED' : ''} ${r.durationMs}ms${r.cost != null ? ` cost=${r.cost}` : ''}${r.repo ? ` ${r.repo}` : ''}`;
 }
 
-/** The ingest URL: `NANO_GH_USAGE_URL` verbatim, else `<agentic base>/app/api/agentic/github-usage`. */
+/**
+ * The ingest URL, or null when reporting is disabled (`NANO_GH_USAGE=off` wins over every URL):
+ * `NANO_GH_USAGE_URL` verbatim, else `<agentic base><routing prefix>/app/api/agentic/github-usage`.
+ * The base's path is kept as a routing prefix (a tunnel hub is `…/console/app-view/<project>`),
+ * minus a trailing `/agentic` (the WS endpoint suffix).
+ */
 export function ghUsageUrl(agenticUrl, env = process.env) {
+  if (!ghUsageEnabled(env)) return null;
   if (env.NANO_GH_USAGE_URL) return env.NANO_GH_USAGE_URL;
   if (!agenticUrl) return null;
   try {
     const u = new URL(agenticUrl);
     if (u.protocol === 'ws:') u.protocol = 'http:';
-    if (u.protocol === 'wss:') u.protocol = 'https:';
-    return `${u.origin}${GH_USAGE_PATH}`;
+    else if (u.protocol === 'wss:') u.protocol = 'https:';
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const prefix = u.pathname.replace(/\/+$/, '').replace(/\/agentic$/, '');
+    return `${u.origin}${prefix}${GH_USAGE_PATH}`;
   } catch { return null; }
 }
 
@@ -113,6 +121,8 @@ export function createGhUsageReporter({
   let timer = null; let inflightPost = null; let stopped = false;
   let inflight = 0; let callsSinceBaseline = 0; let isolatedCount = 0;
   let baseline = null; // { at, pools }
+  let generation = 0; // monotonic count of calls begun (survives a pending sample)
+  const pendingSamples = new Set();
 
   const push = (rec) => {
     buffer.push(rec);
@@ -165,12 +175,18 @@ export function createGhUsageReporter({
   };
 
   const sampleCost = async (rec, sample) => {
+    const genAtStart = generation;
+    const sinceAtStart = callsSinceBaseline;
     try {
       const pools = parseRateLimit(await sample());
       if (!pools) return;
+      // Calls begun while the sample was pending may already be in `pools`: they stay counted
+      // against the new baseline, and they make this measurement unclean.
+      const startedDuring = generation - genAtStart;
       const prev = baseline;
-      const clean = prev && callsSinceBaseline === 1 && now() - prev.at <= GH_USAGE_BASELINE_MAX_AGE_MS;
-      baseline = { at: now(), pools }; callsSinceBaseline = 0;
+      const clean = startedDuring === 0 && prev && sinceAtStart === 1 && now() - prev.at <= GH_USAGE_BASELINE_MAX_AGE_MS;
+      // A baseline read while another call was running is mid-call: never measure against it.
+      baseline = startedDuring === 0 ? { at: now(), pools } : null; callsSinceBaseline = startedDuring;
       if (!clean) return;
       baseline = null; // measured: the next measurement waits for the next due sample
       const a = prev.pools[rec.pool]; const b = pools[rec.pool];
@@ -180,7 +196,7 @@ export function createGhUsageReporter({
 
   const begin = (meta = {}) => {
     const start = now();
-    inflight++; callsSinceBaseline++;
+    inflight++; callsSinceBaseline++; generation++;
     let overlapped = inflight > 1;
     const mark = () => { overlapped = true; };
     marks.add(mark);
@@ -203,7 +219,8 @@ export function createGhUsageReporter({
         const finish = () => { logger.debug?.(usageLogLine(rec)); if (url && !stopped) push(rec); };
         const isolated = !overlapped && inflight === 0 && rec.pool !== 'none';
         if (isolated && typeof sample === 'function' && costSampleEvery > 0 && (isolatedCount++ % costSampleEvery === 0 || (baseline && callsSinceBaseline === 1 && now() - baseline.at <= GH_USAGE_BASELINE_MAX_AGE_MS))) {
-          sampleCost(rec, sample).finally(finish);
+          const p = sampleCost(rec, sample).finally(finish);
+          pendingSamples.add(p); p.finally(() => pendingSamples.delete(p));
         } else finish();
       } catch { /* never affects the call */ }
     };
@@ -213,7 +230,11 @@ export function createGhUsageReporter({
   return {
     begin,
     flush,
-    async stop() { stopped = true; if (timer) { clearTimer(timer); timer = null; } try { await inflightPost; if (buffer.length) { stopped = false; backoffUntil = 0; await flush(); stopped = true; } } catch { /* best effort */ } },
+    /** Point reporting at a (re)discovered ingest URL; null disables shipping. */
+    setUrl(next) { url = next || null; if (url && buffer.length) schedule(); },
+    get url() { return url; },
+    /** Drain: wait for pending cost samples, then flush what is buffered (call bounded by the caller). */
+    async stop() { try { await Promise.allSettled([...pendingSamples]); } catch { /* best effort */ } stopped = true; if (timer) { clearTimer(timer); timer = null; } try { await inflightPost; if (buffer.length) { stopped = false; backoffUntil = 0; await flush(); stopped = true; } } catch { /* best effort */ } },
     stats: () => ({ buffered: buffer.length, dropped, sent, failures }),
   };
 }

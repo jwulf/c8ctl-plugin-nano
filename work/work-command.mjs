@@ -70,6 +70,7 @@ import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicit
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
 import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
+const GH_USAGE_DRAIN_MS = 5_000;
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
 import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionProfile } from '../lib/worker-names.mjs';
 
@@ -628,7 +629,8 @@ export async function workAgent(req, flags, ctx) {
   const ghUsage = (() => {
     try {
       const ac = ghUsageEnabled() ? resolveAgenticConfig(camunda) : null;
-      return createGhUsageReporter({ url: ghUsageUrl(ac?.url), secret: ac?.secure ? ac.token : '', worker: workerName, logger });
+      // Only an EXPLICIT agentic URL is the nwf app; otherwise the URL is set from discovery below.
+      return createGhUsageReporter({ url: ghUsageUrl(ac?.explicitUrl ? ac.url : null), secret: ac?.secure ? ac.token : '', worker: workerName, logger });
     } catch { return createGhUsageReporter({ url: null, worker: workerName, logger }); }
   })();
 
@@ -1280,6 +1282,12 @@ export async function workAgent(req, flags, ctx) {
   // NANO_AGENTIC=off disables it (see resolveAgenticConfig).
   const agenticDiscoveryCache = new Map();
   const agenticTarget = await resolveAgenticTarget({ camunda, logger, cache: agenticDiscoveryCache });
+  // #553: ship gh usage to the RESOLVED nwf app (discovered hub incl. its routing prefix).
+  const updateGhUsageUrl = (t) => {
+    if (t?.status !== 'connect') return;
+    try { const u = ghUsageUrl(t.config?.authUrl || t.config?.url); if (u && u !== ghUsage.url) ghUsage.setUrl(u); } catch { /* best effort */ }
+  };
+  updateGhUsageUrl(agenticTarget);
   let agenticCfg = null;
   let agenticSelfHeal = false;
   // Self-heal resolver (jwulf/c8ctl-plugin-nano#133): re-run discovery on demand
@@ -1297,6 +1305,7 @@ export async function workAgent(req, flags, ctx) {
   const agenticAuthAliases = createAgenticAuthAliasRegistry();
   const resolveAgenticConnectConfig = async () => {
     const t = await resolveAgenticTarget({ camunda, logger, cache: agenticDiscoveryCache });
+    updateGhUsageUrl(t);
     if (t && t.status === 'connect') {
       agenticAuthAliases.record(t.config);
       return { url: t.config.url, token: t.config.token, credential: t.config.credential };
@@ -3796,7 +3805,11 @@ export async function workAgent(req, flags, ctx) {
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });
-        resolve();
+        // #553: drain buffered gh usage (incl. pending cost samples), bounded so exit never hangs.
+        let drainTimer;
+        Promise.race([ghUsage.stop(), new Promise((r) => { drainTimer = setTimeout(r, GH_USAGE_DRAIN_MS); drainTimer.unref?.(); })])
+          .catch(() => { /* best effort */ })
+          .finally(() => { clearTimeout(drainTimer); resolve(); });
       },
     });
     const onSigint = () => { lifecycle.forceAbort('SIGINT'); };

@@ -24,3 +24,18 @@ test('a full repository envelope is fine', () => {
   const r = classifyRepoEnvelope({}, { 'io.nanobpm.agentTask': { repository: { url: 'https://example.com/o/r.git' }, branch: { create: 'b' } } });
   assert.equal(r.malformed, false);
 });
+
+test('an effectively empty repository block with git intent is a missing-variable failure', () => {
+  for (const repository of [{}, { ref: '' }, { ref: '  ' }]) {
+    const raw = { repository, branch: { create: 'feat/x' } };
+    const r = classifyRepoEnvelope({}, { 'io.nanobpm.agentTask': raw });
+    assert.equal(r.malformed, true, JSON.stringify(repository));
+    assert.equal(r.missing, 'io.nanobpm.agentTask.repository.url');
+  }
+  const r = classifyRepoEnvelope({}, { 'io.nanobpm.agentTask': { repository: {}, task: { allowPr: true } } });
+  assert.equal(r.malformed, true);
+});
+
+test('an empty repository block without git intent still runs', () => {
+  assert.equal(classifyRepoEnvelope({}, { 'io.nanobpm.agentTask': { repository: { ref: '' } } }).malformed, false);
+});

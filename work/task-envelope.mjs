@@ -284,7 +284,12 @@ function workspaceIntentOf(raw) {
 export function classifyRepoEnvelope(customHeaders, variables) {
   const raw = deepMerge(collectEnvelopeFrom(customHeaders), collectEnvelopeFrom(variables));
   const repo = raw.repository;
-  if (!isPlainObject(repo)) {
+  // An effectively empty block (`{}`, or only blank non-url fields) is no
+  // repository at all, so the git-intent check below must apply to it too.
+  const emptyRepo = isPlainObject(repo)
+    && !Object.prototype.hasOwnProperty.call(repo, 'url')
+    && !Object.keys(repo).some((k) => repo[k] != null && String(repo[k]).trim() !== '');
+  if (!isPlainObject(repo) || emptyRepo) {
     // Issue #674: no repository block at all, but the task asks for git work —
     // a branch to create/base on, or permission to open a PR. That job can only
     // run in a checkout; without one the agent starts in the temp cwd and fails
@@ -298,9 +303,6 @@ export function classifyRepoEnvelope(customHeaders, variables) {
   // A `url` key present at all — even blank/whitespace/null — is repository
   // intent, so an envelope carrying only a blank `repository.url` must
   // fail-closed instead of silently running repo-less in the temp cwd.
-  const hasUrlKey = Object.prototype.hasOwnProperty.call(repo, 'url');
-  const hasAnyField = Object.keys(repo).some((k) => repo[k] != null && String(repo[k]).trim() !== '');
-  if (!hasUrlKey && !hasAnyField) return { present: false, url: null, malformed: false };
   const url = repo.url == null ? '' : String(repo.url).trim();
   if (!url) return { present: true, url: null, malformed: true };
   if (!isPlausibleRepoUrl(url)) return { present: true, url, malformed: true };

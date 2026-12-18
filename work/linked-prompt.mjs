@@ -7,7 +7,61 @@ import { ProvisionError } from './git-exec.mjs';
 // Fetch a linked resource's bytes and decode UTF-8. A non-2xx or network error
 // is surfaced as a ProvisionError so the caller fails the job with a clear
 // provisioning message (never runs an agent with a silently-empty prompt).
+//
+// Issue #79: when the host SDK client exposes the typed
+// `getResourceContentBinary({ resourceKey })` (SDK v10+), it is preferred
+// (feature-detected via `opts.client`); otherwise — the pinned ^9.1.0 SDK only
+// has the deprecated getResourceContent, which 406s for generic resources — the
+// raw `/content/binary` fetch below is the fallback. Once c8ctl ships SDK v10
+// everywhere, the fallback can be retired.
+export function hasTypedResourceContent(client) {
+  return !!client && typeof client.getResourceContentBinary === 'function';
+}
+
+async function decodeTypedContent(value) {
+  if (value == null) return '';
+  if (typeof value === 'string') return value;
+  if (typeof value.text === 'function') return await value.text();
+  if (typeof value.arrayBuffer === 'function') return Buffer.from(await value.arrayBuffer()).toString('utf8');
+  if (value instanceof ArrayBuffer) return Buffer.from(value).toString('utf8');
+  if (ArrayBuffer.isView(value)) return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString('utf8');
+  throw new Error(`unexpected content type ${Object.prototype.toString.call(value)}`);
+}
+
+// The typed call honours the same deadline as the raw fetch: on expiry the
+// request is cancelled where the SDK supports it (a cancelable promise) and the
+// job fails as a provisioning error instead of stalling the worker.
+export async function fetchLinkedResourceContentTyped(client, resourceKey, { timeoutMs = 15_000 } = {}) {
+  let value;
+  let timer = null;
+  try {
+    const pending = client.getResourceContentBinary({ resourceKey: String(resourceKey) });
+    if (timeoutMs > 0) {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try { if (pending && typeof pending.cancel === 'function') pending.cancel(); } catch { /* best effort */ }
+          reject(new Error(`timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+      Promise.resolve(pending).catch(() => {});
+      value = await Promise.race([pending, deadline]);
+    } else {
+      value = await pending;
+    }
+  } catch (err) {
+    throw new ProvisionError(`prompt resource ${resourceKey} fetch failed: ${describeFetchError(err)}`);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+  try {
+    return await decodeTypedContent(value);
+  } catch (err) {
+    throw new ProvisionError(`prompt resource ${resourceKey} decode failed: ${err && err.message ? err.message : String(err)}`);
+  }
+}
+
 export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
+  if (hasTypedResourceContent(opts.client)) return fetchLinkedResourceContentTyped(opts.client, resourceKey, { timeoutMs: opts.timeoutMs ?? 15_000 });
   const { baseUrl, token, authHeaders, fetchImpl = fetch, timeoutMs = 15_000, retry, lookup } = opts;
   const retryingFetch = withTransientFetchRetry(fetchImpl, retry || {});
   const url = resourceContentUrl(baseUrl, resourceKey);
@@ -46,11 +100,11 @@ export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
 // prompt resource cannot be fetched — a provisioning failure, not a silent
 // empty-prompt run.
 export async function resolveLinkedPrompt(customHeaders, opts = {}) {
-  const { linkName = DEFAULT_PROMPT_LINK_NAME, baseUrl, token, authHeaders, fetchImpl, timeoutMs } = opts;
+  const { linkName = DEFAULT_PROMPT_LINK_NAME, baseUrl, token, authHeaders, fetchImpl, timeoutMs, client } = opts;
   const entry = pickLinkedResource(parseLinkedResources(customHeaders), linkName);
   if (!entry) return null;
   const resourceKey = entry.resourceKey;
-  const basePrompt = await fetchLinkedResourceContent(resourceKey, { baseUrl, token, authHeaders, fetchImpl, timeoutMs });
+  const basePrompt = await fetchLinkedResourceContent(resourceKey, { baseUrl, token, authHeaders, fetchImpl, timeoutMs, client });
   return { basePrompt, resourceKey, resourceType: entry.resourceType ?? null, linkName: String(linkName) };
 }
 
@@ -98,11 +152,8 @@ export function resolveLinkedPromptBase(camunda, env = process.env) {
 // it falls back to computing the base itself, so standalone callers and tests
 // keep the single-argument behaviour.
 //
-// TODO: once c8ctl bumps @camunda8/orchestration-cluster-api to v10 (10.0.0-alpha
-// exposes the typed camunda.getResourceContentBinary({resourceKey}) → Blob), drop
-// this raw /content/binary fetch and call that method directly. The pinned ^9.1.0
-// SDK only exposes the deprecated getResourceContent, which 406s for generic
-// (Markdown) prompt resources — see camunda/orchestration-cluster-api-js.
+// The typed SDK path (issue #79) is chosen by the caller via `client`; this
+// resolver only feeds the raw /content/binary fallback.
 export async function resolveLinkedPromptSource(camunda, env = process.env, { baseUrl: preResolvedBase } = {}) {
   // The fetch base follows resolveLinkedPromptBase (explicit NANO_REST_URL escape
   // hatch → polling engine base → localhost) so it tracks the broker the job was

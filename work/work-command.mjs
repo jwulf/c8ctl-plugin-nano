@@ -31,7 +31,7 @@ import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identi
 import { SETTLEMENT_PENDING_GHOST_TTL_MS } from '../lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from '../lib/provider-timeout.mjs';
 import { agentCliProbeEnv, agenticInstanceName, buildAgentCommandLine, jobTypeMatrix, parseEnvPairs, parseJobTypeFlags, probeAgentCliVersion, resolveAgenticSetting } from './agent-command.mjs';
-import { killAllProcessGroupsSync, killGraceFor, resolveKillGraceMs, resolveLivenessOverrides } from './liveness.mjs';
+import { killAllProcessGroupsSync, killGraceFor, resolveKillGraceMs, resolveLivenessOverrides, reflectAbort } from './liveness.mjs';
 import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
@@ -2542,6 +2542,9 @@ export async function workAgent(req, flags, ctx) {
               : undefined,
           };
           result = maskAgentResult(await runAgentJob(profile, job, runOpts), jobMasker);
+          // #632: an abort that landed during the forced-reap grace of a completed
+          // turn must take the aborted path (checkpoint promotion + recovery deadline).
+          result = reflectAbort(result, abortSignal);
 
           // #202: a `stop --force`/abort killed the harness mid-run. Do NOT settle
           // here — the worker's force-stop handler yields the job (settle.fail with

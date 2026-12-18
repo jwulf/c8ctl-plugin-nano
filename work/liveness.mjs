@@ -193,9 +193,13 @@ export function groupHasLiveMember(pgid, { platform = process.platform, procRoot
 // #393: an abort that lands while a timed-out/idle/failed run is still shutting
 // down (inside the SIGTERM grace) must still settle as aborted, so aborted-run
 // recovery and cleanup deadlines apply and no retry is consumed. A clean success
-// is left alone.
+// is left alone. #632: a force-reaped turn (`forcedReap`: the harness did not
+// exit on its own and was still being reaped) is NOT a clean exit — an abort that
+// lands during that grace/reap must settle as aborted too, so the worker promotes
+// the aborted-run checkpoint and arms the recovery deadline.
 export function reflectAbort(result, abortSignal) {
-  if (!abortSignal || !abortSignal.aborted || !result || result.ok || result.aborted) return result;
+  if (!abortSignal || !abortSignal.aborted || !result || result.aborted) return result;
+  if (result.ok && !result.forcedReap) return result;
   return { ...result, ok: false, error: 'aborted', aborted: true };
 }
 

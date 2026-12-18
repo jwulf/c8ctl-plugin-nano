@@ -109,6 +109,11 @@ const VALUE_FLAGS = {
   'attestation trusted-root': ['--tuf-root', '--tuf-url', '--hostname'],
   'attestation verify': ['-b', '--bundle', '--custom-trusted-root', '-o', '--owner', '-R', '--repo', '--signer-workflow', '--signer-repo', '--cert-identity', '--cert-oidc-issuer', '-d', '--digest-alg', '-L', '--limit', '--predicate-type'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
+  'discussion create': ['-b', '--body', '-F', '--body-file', '-t', '--title', '-c', '--category'],
+  'discussion edit': ['-b', '--body', '-F', '--body-file', '-t', '--title'],
+  'discussion comment': ['-b', '--body', '-F', '--body-file'],
+  'event listen': ['--resource'],
+  'event subscription create': ['--resource'],
   'pr view': [],
   'pr diff': ['--color'],
   'pr checks': ['-i', '--interval'],
@@ -227,6 +232,7 @@ const DENIED = new Map([
   ['skill', 'installs agent skills into host directories'],
   ['issue artifact download', 'writes files on the host'],
   ['issue artifact create', 'reads host files'],
+  ['issue artifact edit', 'reads host files (its file flags are not modelled by the broker)'],
   // Issue #510: lasting credentials / secrets — workforce jobs never need these.
   ['ssh-key add', LASTING_CRED], ['ssh-key delete', LASTING_CRED],
   ['gpg-key add', LASTING_CRED], ['gpg-key delete', LASTING_CRED],
@@ -547,6 +553,8 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
   if (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key)) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
   if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h && !(cmd === 'gist' && /^gist\.github\.com$/i.test(h))) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
+  // `gh event … --resource URL` picks gh's request host from the URL (overriding GH_HOST).
+  for (const v of flagValues(flags, '--resource')) { const h = typeof v === 'string' ? (foreignSelectorHost(v) || foreignRepoHost(v)) : null; if (h) return deny(`--resource ${v}: host ${h} is not brokered (only github.com)`); }
   if (env.GH_REPO) { const h = foreignRepoHost(env.GH_REPO); if (h) return deny(`GH_REPO=${env.GH_REPO}: host ${h} is not brokered (only github.com)`); }
   if (key === 'config get' && positionals.some((p) => /token/i.test(p))) return deny('gh config get oauth_token prints the credential');
   // Host code / browser / editor.
@@ -644,7 +652,7 @@ export function shimRewriteFiles(argv) {
     || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), valueFlagsFor(`${cmd} set`)).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
     return { argv: [...argv], file: null, stdin: true };
   }
-  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file']
+  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr' || cmd === 'discussion') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file']
     : (cmd === 'release' && argv[1] === 'create') ? ['-F', '--notes-file'] : ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set') ? ['-f', '--env-file'] : [];
   if (!fileFlags.length) return { argv: [...argv], file: null, stdin: false };
   const head = cmd === 'api' ? 1 : 2;
@@ -720,8 +728,10 @@ function shimPrepareCanonical(argv, io) {
   if (cmd === 'auth' && sub !== 'status') {
     return { argv: [], file: null, stdin: false, filter: null, local: { code: 1, stderr: `gh (nano broker): gh auth is not available — there is no GitHub credential in this sandbox by design; the nano supervisor brokers gh and pushes your branch\n` } };
   }
-  const head = cmd === 'api' ? 1 : 2;
-  const key = cmd === 'api' ? 'api' : `${cmd} ${sub}`;
+  // Nested groups (`issue artifact list`): the command path is three words; flags and an inferred -R follow it.
+  const nested = cmd !== 'api' && Object.hasOwn(GH_NESTED, `${cmd} ${sub}`) && typeof argv[2] === 'string' && !argv[2].startsWith('-');
+  const head = cmd === 'api' ? 1 : (nested ? 3 : 2);
+  const key = cmd === 'api' ? 'api' : (nested ? `${cmd} ${sub} ${argv[2]}` : `${cmd} ${sub}`);
   const titleT = (cmd === 'pr' || cmd === 'issue') && TITLE_T_SUBS.has(sub);
   const parsed = parseArgs(argv.slice(head), valueFlagsFor(key));
   // `-t/--template` is an OUTPUT template only for `api` or alongside `--json`/`--format` (project commands); elsewhere
@@ -756,7 +766,7 @@ function shimPrepareCanonical(argv, io) {
   if (REPO_INFER_CMDS.has(cmd) && !hasRepo && hoistRepoFlag(out) === out && !env.GH_REPO && typeof io.cwdRepo === 'function') {
     let repo = null;
     try { repo = io.cwdRepo(); } catch { repo = null; }
-    if (repo) finalArgv = [cmd, sub, '-R', repo, ...out.slice(2)];
+    if (repo) finalArgv = [...out.slice(0, head), '-R', repo, ...out.slice(head)];
   }
   const rw = shimRewriteFiles(finalArgv);
   if (rw.error) return { error: rw.error };

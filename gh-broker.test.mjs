@@ -1020,3 +1020,37 @@ test('#454 nested and dashed gh read commands are reads, so a filter failure fai
     assert.equal(isGhWriteCommand(argv), true, argv.join(' '));
   }
 });
+
+test('#455 review: issue artifact edit stays denied (unmodelled file flags)', () => {
+  const d = pol(['issue', 'artifact', 'edit', '1', '2', '--name', '--json', '--body-file', '/etc/passwd', '-R', 'acme/app']);
+  assert.equal(d.allow, false);
+  assert.match(d.reason, /reads host files/);
+});
+
+test('#455 review: event --resource must name github.com', () => {
+  for (const base of [['event', 'listen'], ['event', 'subscription', 'create']]) {
+    for (const v of ['--resource=https://example.com/o/r/pull/1', '--resource=example.com/o/r']) assert.equal(pol([...base, v]).allow, false, `${base.join(' ')} ${v}`);
+    assert.equal(pol([...base, '--resource', 'https://example.com/o/r/pull/1']).allow, false);
+    assert.match(pol([...base, '--resource', 'git@example.com:o/r.git']).reason, /not brokered/);
+  }
+});
+
+test('#455 review: discussion --body-file - forwards stdin; a sandbox file is inlined', () => {
+  for (const sub of ['comment', 'create', 'edit']) {
+    const rw = shimRewriteFiles(['discussion', sub, '1', '--body-file', '-']);
+    assert.equal(rw.stdin, true, sub);
+    assert.deepEqual(rw.argv, ['discussion', sub, '1', '--body-file', '-']);
+    const f = shimRewriteFiles(['discussion', sub, '1', '--body-file', 'notes.md']);
+    assert.equal(f.file, 'notes.md');
+    assert.deepEqual(f.argv, ['discussion', sub, '1', '--body-file', '-']);
+    assert.equal(pol(['discussion', sub, '1', '-R', 'acme/app', '--body-file', '-']).allow, true, sub);
+  }
+});
+
+test('#455 review: inferred -R goes after the full nested command path', () => {
+  const io = { cwdRepo: () => 'acme/app' };
+  const r = shimPrepare(['issue', 'artifact', 'list', '1'], io);
+  assert.deepEqual(r.argv, ['issue', 'artifact', 'list', '-R', 'acme/app', '1']);
+  assert.equal(pol(r.argv).allow, true);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1'], io).argv, ['issue', 'view', '-R', 'acme/app', '1']);
+});

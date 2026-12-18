@@ -46,11 +46,15 @@ export function ghCommandDrift({ help = (p) => ghHelp(p), table = GH_COMMAND_TAB
     if (!table.builtins.has(cmd)) { missing.push(cmd); continue; }
     const subs = table.subcommands[cmd];
     if (table.leaves.has(cmd) || !subs) continue; // wholly denied groups (codespace, skill) need no list
-    for (const sub of parseGhHelpCommands(help([cmd]) ?? '')) {
+    const groupHelp = help([cmd]);
+    if (groupHelp == null) return { available: false, missing }; // a partial inspection must never pass
+    for (const sub of parseGhHelpCommands(groupHelp)) {
       if (!subs.includes(sub)) { missing.push(`${cmd} ${sub}`); continue; }
-      const leaves = table.nested[`${cmd} ${sub}`];
-      if (!leaves) continue;
-      for (const leaf of parseGhHelpCommands(help([cmd, sub]) ?? '')) if (!leaves.includes(leaf)) missing.push(`${cmd} ${sub} ${leaf}`);
+      const subHelp = help([cmd, sub]);
+      if (subHelp == null) return { available: false, missing };
+      // A subcommand exposing children with no nested entry is drift too (compare against []).
+      const leaves = table.nested[`${cmd} ${sub}`] || [];
+      for (const leaf of parseGhHelpCommands(subHelp)) if (!leaves.includes(leaf)) missing.push(`${cmd} ${sub} ${leaf}`);
     }
   }
   return { available: true, missing };

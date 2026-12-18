@@ -71,8 +71,18 @@ test('#455 every table command path is ALLOWed or denied with a reason other tha
 // gh fails instead of skipping. A failure here means a gh release added built-ins: add them to
 // GH_BUILTINS / GH_SUBCOMMANDS / GH_NESTED in gh-broker.mjs (and DENIED when they touch host files).
 const required = process.env.NANO_GH_DRIFT_REQUIRED === '1';
-test('#455 built-in command table matches the installed gh', { skip: !required && ghHelp([]) == null ? 'gh not installed' : false }, () => {
-  const d = ghCommandDrift();
+// Outside CI an unreadable help page (no gh, or a gh broker refusing a group) skips; CI fails instead.
+const drift = ghHelp([]) == null ? { available: false, missing: [] } : ghCommandDrift();
+test('#455 built-in command table matches the installed gh', { skip: !required && !drift.available ? 'gh not installed or its help is not fully readable' : false }, () => {
+  const d = drift;
   assert.equal(d.available, true, 'gh is not installed or `gh help` failed');
   assert.deepEqual(d.missing, [], `gh built-ins missing from the broker table: ${d.missing.join(', ')}`);
+});
+
+test('#455 review: failed group/subcommand help is unavailable; unlisted nested children are drift', () => {
+  const top = 'CORE COMMANDS\n  repo: x\n';
+  assert.equal(ghCommandDrift({ help: (p) => (p.length === 0 ? top : null) }).available, false);
+  assert.equal(ghCommandDrift({ help: (p) => (p.length <= 1 ? (p.length ? 'GENERAL COMMANDS\n  view: x\n' : top) : null) }).available, false);
+  const d = ghCommandDrift({ help: (p) => ({ '': top, repo: 'GENERAL COMMANDS\n  view: x\n', 'repo view': 'AVAILABLE COMMANDS\n  child: y\n' })[p.join(' ')] ?? '' });
+  assert.deepEqual(d.missing, ['repo view child']);
 });

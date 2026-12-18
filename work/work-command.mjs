@@ -622,6 +622,9 @@ export async function workAgent(req, flags, ctx) {
   // silently-ignored-`--profile` gap (jwulf/c8ctl-plugin-nano#189). ctx-less
   // callers (undefined) fall back to createClient(undefined), which resolves the
   // active profile itself — identical to the old no-arg behaviour.
+  // #502: baseline the profile files BEFORE the client reads them, so a change
+  // during startup (client creation, initial --auto discovery) still triggers a restart.
+  const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, hostC8ctlDataDir()) });
   const camunda = globalThis.c8ctl.createClient(resolveConnectionProfile(ctx));
 
   // #243/#257: precompute the job-independent gates for the harness `--version`
@@ -1055,7 +1058,6 @@ export async function workAgent(req, flags, ctx) {
   // once they change, drain and exit so the supervisor restarts this worker with
   // the new credential (the SDK client reads the profile only at creation).
   // `requestAuthRestart` is late-bound to the graceful drain once it exists.
-  const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, hostC8ctlDataDir()) });
   let requestAuthRestart = null;
   let authRestartRequested = false;
   const engineHealthTick = () => {

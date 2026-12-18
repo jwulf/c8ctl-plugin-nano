@@ -135,12 +135,15 @@ test('supervisor status: STATE auth-rejected, ENGINE AUTH column, JSON field, fi
   assert.equal(coerced.state, 'auth-rejected');
   assert.equal(coerced.authStatus, 401);
   assert.deepEqual(engineAuthOf(coerced), { state: 'rejected', status: 401, sinceMs: coerced.sinceMs });
-  const w = { id: 'w1', profile: 'prod', state: 'running', restarts: 0, uptimeMs: 1, activity: { state: 'idle', jobs: [] }, engine: 'http://127.0.0.1:1', engineHealth: coerced };
+  const w = { id: 'w1', profile: 'coder', args: ['--profile', 'prod'], state: 'running', restarts: 0, uptimeMs: 1, activity: { state: 'idle', jobs: [] }, engine: 'http://127.0.0.1:1', engineHealth: coerced };
   assert.match(supervisorEngineAuthCell(w), /^REJECTED 401 since \d\d:\d\dZ$/);
   const text = formatSupervisorStatus({ running: true, daemon: {}, workers: [w] });
   assert.match(text, /ENGINE AUTH/);
   assert.match(text, /auth-rejected/);
   assert.match(supervisorBlockedLines([w]).join('\n'), /w1 auth-rejected.*c8ctl add profile prod/);
+  assert.doesNotMatch(supervisorBlockedLines([w]).join('\n'), /add profile coder/);
+  assert.match(supervisorBlockedLines([{ ...w, args: ['--profile=prod'] }]).join('\n'), /c8ctl add profile prod/);
+  assert.match(supervisorBlockedLines([{ ...w, args: [] }]).join('\n'), /c8ctl add profile <profile>/);
   const ok = { ...w, engineHealth: coerceEngineHealth({ state: 'reachable' }) };
   assert.equal(supervisorEngineAuthCell(ok), 'ok');
   assert.equal(supervisorEngineAuthCell({ ...w, engineHealth: coerceEngineHealth({ state: 'unreachable' }) }), '?');
@@ -160,4 +163,36 @@ test('profile change watch: fingerprint of profiles.json/session.json, hashes on
     assert.equal(watch.changed(), true);
     assert.equal(createProfileChangeWatch({ read: () => { throw new Error('EACCES'); } }).changed(), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('auth-rejected worker still becomes unreachable on a non-auth outage (failure count and time)', () => {
+  let t = 0;
+  const h = createEngineHealth({ authFailures: 1, failures: 3, afterMs: 1000, now: () => t });
+  h.recordFailure(Object.assign(new Error('x'), { status: 401 }));
+  assert.equal(h.check().state, 'auth-rejected');
+  const refused = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+  for (let i = 0; i < 3; i += 1) h.recordFailure(refused);
+  assert.equal(h.check().state, 'unreachable');
+  const h2 = createEngineHealth({ authFailures: 1, failures: 100, afterMs: 1000, now: () => t });
+  h2.recordFailure(Object.assign(new Error('x'), { status: 403 }));
+  h2.recordFailure(refused);
+  t = 2000;
+  assert.equal(h2.check().state, 'unreachable');
+});
+
+test('a discovery success does not clear an activation auth rejection; an activation success does', () => {
+  const h = createEngineHealth({ authFailures: 1 });
+  h.recordFailure(Object.assign(new Error('x'), { status: 401 }));
+  assert.equal(h.check().state, 'auth-rejected');
+  h.recordSuccess({ source: 'discovery' });
+  assert.equal(h.check().state, 'auth-rejected');
+  assert.equal(h.check().authStatus, 401);
+  h.recordSuccess();
+  assert.equal(h.check().state, 'reachable');
+  // Below the threshold: a discovery success must not reset the activation streak either.
+  const h2 = createEngineHealth({ authFailures: 2 });
+  h2.recordFailure(Object.assign(new Error('x'), { status: 401 }));
+  h2.recordSuccess({ source: 'discovery' });
+  h2.recordFailure(Object.assign(new Error('x'), { status: 401 }));
+  assert.equal(h2.check().state, 'auth-rejected');
 });

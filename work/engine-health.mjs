@@ -126,7 +126,9 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     // #502: rejections are counted, not timed out by the stall/failure rules below
     // (those count only non-auth failures); re-check the auth time threshold here.
     if (consecutiveAuthFailures > 0 && status !== 'auth-rejected' && now() - authStreakStartAt >= authAfterMs) { set('auth-rejected'); return snapshot(); }
-    if (status === 'auth-rejected') return snapshot();
+    // Auth-rejected stays put unless non-auth failures (an outage) now apply:
+    // those still flow into the unreachable thresholds below.
+    if (status === 'auth-rejected' && consecutiveFailures === 0 && pending.size === 0) return snapshot();
     // Time threshold applies only while failures are actually observed: a worker
     // that is merely idle (successful empty long polls) is never flagged.
     // Measured from the first failure of the CURRENT streak (no success since),
@@ -147,14 +149,19 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       // ANY successful probe (activation or discovery) proves the engine answers:
       // it resets the failure streak and the stall debounce, so recovery can only
       // fire after N consecutive failures with no success in between.
-      if (!isDiscovery(opts)) activationSeen = true;
+      const discovery = isDiscovery(opts);
+      if (!discovery) activationSeen = true;
       consecutiveFailures = 0;
       streakStartAt = null;
       stallStreak = 0;
+      lastSuccessAt = now();
+      // #502: once activations run, only a successful ACTIVATION proves the
+      // credential is accepted; a discovery read (maybe another endpoint or
+      // credential) must not clear an activation auth rejection.
+      if (discovery && activationSeen && (consecutiveAuthFailures > 0 || status === 'auth-rejected')) return;
       consecutiveAuthFailures = 0;
       authStreakStartAt = null;
       authStatus = null;
-      lastSuccessAt = now();
       lastError = null;
       set('reachable');
     },

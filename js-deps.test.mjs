@@ -719,3 +719,28 @@ test('#529 launch claim: recovery revocation and launcher publication are exclus
   assert.equal(pendingInstallerAlive(marker, { alive: () => true, startToken: () => 'proc:1', now: late }), false);
   rmSync(d, { recursive: true, force: true });
 });
+
+test('#529 revokeLaunch: an installer recorded in the marker never bypasses a live claim; an unreadable claim is unconfirmed', { skip: process.platform === 'win32' }, async () => {
+  const { revokeLaunch, jsDepsLaunchClaim, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const { utimesSync } = await import('node:fs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-claim2-'));
+  const marker = join(d, 'pending');
+  // Launcher published (installer + live claim) between the liveness check and the reread.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'p1', installer: process.pid, start: null }));
+  writeFileSync(jsDepsLaunchClaim(marker, 'p1'), JSON.stringify({ launcher: process.pid, start: null }));
+  assert.equal(revokeLaunch(marker), false);
+  assert.equal(revokeLaunch(marker, { alive: () => false }), true);
+  // Unreadable claim, however old: never revocable.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'p2' }));
+  const c = jsDepsLaunchClaim(marker, 'p2');
+  writeFileSync(c, '{"launc');
+  const old = (Date.now() - LAUNCH_GRACE_MS * 4) / 1000;
+  utimesSync(c, old, old);
+  assert.equal(revokeLaunch(marker), false);
+  // A fresh nonce launch is revoked with a complete claim, no temp left behind.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'p3' }));
+  assert.equal(revokeLaunch(marker), true);
+  assert.equal(JSON.parse(readFileSync(jsDepsLaunchClaim(marker, 'p3'), 'utf8')).revoked, true);
+  assert.ok(!readdirSync(d).some((f) => f.endsWith('.tmp')));
+  rmSync(d, { recursive: true, force: true });
+});

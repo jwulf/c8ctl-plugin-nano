@@ -29,7 +29,7 @@
 
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { cp, rename, rm } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 
@@ -138,6 +138,13 @@ function selfStartToken() { if (selfStart === undefined) selfStart = processStar
 // Whoever creates it first wins, so a launcher paused between its nonce check and its publication
 // can never start an installer after a recovery has invalidated the launch.
 export function jsDepsLaunchClaim(marker, nonce) { return `${marker}.claim-${String(nonce).replace(/[^0-9a-zA-Z]/g, '')}`; }
+// Atomic exclusive publish: write a private temp file, then hard-link it into place (EEXIST when
+// taken). A reader never sees a partially written claim.
+function publishExclusive(path, body) {
+  const tmp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  writeFileSync(tmp, body, { flag: 'wx' });
+  try { linkSync(tmp, path); } finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
+}
 function readClaim(claim) { try { return JSON.parse(readFileSync(claim, 'utf8')); } catch (e) { return e?.code === 'ENOENT' ? null : {}; } }
 function claimLive(c, alive, startToken) {
   const pid = Number(c?.launcher);
@@ -148,16 +155,19 @@ function claimLive(c, alive, startToken) {
 // Revoke a nonce launch (recovery): true when no launcher holds or can still take the claim.
 export function revokeLaunch(marker, { alive = pidAlive, startToken = processStartToken } = {}) {
   let m; try { m = JSON.parse(readFileSync(marker, 'utf8')); } catch { return true; }
-  if (!m?.nonce || m.installer) return true;
+  // Every nonce launch goes through its claim, even when the marker already names an installer:
+  // a launcher that publishes between the liveness check and this reread holds a live claim (#529).
+  if (!m?.nonce) return true;
   const claim = jsDepsLaunchClaim(marker, m.nonce);
-  try { writeFileSync(claim, `${JSON.stringify({ revoked: true, worker: process.pid })}\n`, { flag: 'wx' }); return true; } catch (e) {
+  try { publishExclusive(claim, `${JSON.stringify({ revoked: true, worker: process.pid })}\n`); return true; } catch (e) {
     if (e?.code !== 'EEXIST') return false;
     const c = readClaim(claim);
     if (!c) return false;
     if (c.revoked === true) return true;
     if (c.launcher) return !claimLive(c, alive, startToken);
-    // Unreadable/partially written claim: a launcher may be mid-write; revocable past the grace.
-    try { return Date.now() - statSync(claim).mtimeMs >= LAUNCH_GRACE_MS; } catch { return false; }
+    // Claims are published atomically (written then hard-linked), so an unreadable one was not
+    // written by a known launcher: unconfirmed, never assumed dead from its age.
+    return false;
   }
 }
 // A launch handshake (#529) that has not recorded its installer yet is treated as live for
@@ -202,7 +212,9 @@ try { const st = fs.readFileSync('/proc/' + process.pid + '/stat', 'utf8'); star
   try { const r = cp.spawnSync('ps', ['-o', 'lstart=', '-p', String(process.pid)], { encoding: 'utf8', timeout: 2000, env: Object.assign({}, process.env, ${JSON.stringify(START_TOKEN_PS_ENV)}) }); const t = r.status === 0 ? r.stdout.trim() : ''; if (t) start = 'ps:' + t; } catch {}
 }
 const claim = marker + '.claim-' + String(nonce).replace(/[^0-9a-zA-Z]/g, '');
-try { fs.writeFileSync(claim, JSON.stringify({ launcher: process.pid, start }) + '\\n', { flag: 'wx' }); } catch { process.exit(75); }
+const ctmp = claim + '.' + process.pid + '.' + Date.now() + '.tmp';
+try { fs.writeFileSync(ctmp, JSON.stringify({ launcher: process.pid, start }) + '\\n', { flag: 'wx' }); fs.linkSync(ctmp, claim); } catch { try { fs.rmSync(ctmp, { force: true }); } catch {} process.exit(75); }
+try { fs.rmSync(ctmp, { force: true }); } catch {}
 const tmp = marker + '.' + process.pid + '.tmp';
 try { fs.writeFileSync(tmp, JSON.stringify(Object.assign({}, m, { installer: process.pid, start })) + '\\n'); fs.renameSync(tmp, marker); } catch { try { fs.rmSync(tmp, { force: true }); } catch {} process.exit(75); }
 const c = cp.spawn(cmd, args, { stdio: 'inherit' });

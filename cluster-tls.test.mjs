@@ -2,7 +2,7 @@
 // the `nano status` cluster TLS line.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync, rmSync, symlinkSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -439,4 +439,21 @@ test('tls issue-client --out replaces only the issued files and refuses CA/node 
   await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca', out: join(dir, 'ca') }, { run, binary: '/bin/f' }), /CA directory/);
   await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out: join(dir, 'nodes', 'n') }, { run, binary: '/bin/f' }), /node certificate/);
   assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+  // Symlinked --out (direct and via an ancestor) aliasing the CA/node dirs is refused.
+  const links = tmp();
+  symlinkSync(join(dir, 'ca'), join(links, 'ca-link'));
+  symlinkSync(dir, join(links, 'tls-link'));
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca', out: join(links, 'ca-link') }, { run, binary: '/bin/f' }), /CA directory/);
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out: join(links, 'tls-link', 'nodes', 'x') }, { run, binary: '/bin/f' }), /node certificate/);
+  assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+  // Unrelated descendants keep their modes; issued files are 0600.
+  if (process.platform !== 'win32') {
+    mkdirSync(join(out, 'sub'));
+    writeFileSync(join(out, 'sub', 'run.sh'), '#!/bin/sh'); chmodSync(join(out, 'sub', 'run.sh'), 0o755);
+    chmodSync(join(out, 'unrelated.txt'), 0o644);
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1', out }, { run, binary: '/bin/f' });
+    assert.equal(statSync(join(out, 'sub', 'run.sh')).mode & 0o777, 0o755);
+    assert.equal(statSync(join(out, 'unrelated.txt')).mode & 0o777, 0o644);
+    assert.equal(statSync(join(out, 'w1-key.pem')).mode & 0o777, 0o600);
+  }
 });

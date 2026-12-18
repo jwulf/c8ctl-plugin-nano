@@ -142,6 +142,25 @@ test('sweep leafDir units evict a whole Maven artifact version (jar + pom togeth
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('#424: Go module cache evicts per module version, not per host grouping', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    mk(root, 'github.com/a/old@v1.0.0/x.go', 100, now - 9000);
+    mk(root, 'github.com/a/old@v1.0.0/go.mod', 10, now - 9000);
+    mk(root, 'github.com/a/new@v2.0.0/x.go', 100, now - 10);
+    mk(root, 'github.com/a/new@v2.0.0/sub/y.go', 10, now - 8000);
+    await sweepSharedCaches([{ name: 'gomodcache', path: root, capBytes: 150, unitDepth: 'moduleVersion' }]);
+    assert.equal(existsSync(join(root, 'github.com/a/old@v1.0.0')), false, 'stale module version evicted whole');
+    assert.equal(existsSync(join(root, 'github.com/a/new@v2.0.0/sub/y.go')), true, 'live module version kept whole');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('gomodcache uses per-module-version units', () => {
+  const g = resolveBuildEnvConfig({}, { env: {} }).caches.find((c) => c.name === 'gomodcache');
+  assert.equal(g.unitDepth, 'moduleVersion');
+});
+
 test('leafDir units are disjoint: artifact-level metadata never takes a protected version dir', async () => {
   const root = tmp();
   try {
@@ -292,10 +311,23 @@ test('two concurrent per-run sccache servers are isolated and stop cleanly', { s
   }
 });
 
-test('no Gradle daemon is left behind under the job env', { skip: !findOnPath('gradle') && 'gradle not installed' }, () => {
-  const env = buildJobEnv(resolveBuildEnvConfig({}, { env: {} }), { buildDir: tmp() });
-  const r = spawnSync('gradle', ['--status'], { env: { ...process.env, ...env }, encoding: 'utf8', timeout: 60_000 });
-  assert.doesNotMatch(r.stdout || '', /BUSY|IDLE/);
+test('no Gradle daemon is left behind after a build under the job env', { skip: !findOnPath('gradle') && 'gradle not installed' }, () => {
+  const proj = tmp();
+  const gHome = tmp();
+  try {
+    writeFileSync(join(proj, 'settings.gradle'), "rootProject.name = 'probe'\n");
+    writeFileSync(join(proj, 'build.gradle'), "tasks.register('hello') { doLast { println 'hello' } }\n");
+    const env = { ...process.env, ...buildJobEnv(resolveBuildEnvConfig({}, { env: {} }), { buildDir: tmp() }), GRADLE_USER_HOME: gHome };
+    const b = spawnSync('gradle', ['-q', 'hello'], { cwd: proj, env, encoding: 'utf8', timeout: 300_000 });
+    assert.equal(b.status, 0, b.stderr);
+    assert.match(b.stdout, /hello/);
+    const r = spawnSync('gradle', ['--status'], { cwd: proj, env, encoding: 'utf8', timeout: 60_000 });
+    assert.doesNotMatch(r.stdout || '', /BUSY|IDLE/, 'the build left a daemon running');
+  } finally {
+    spawnSync('gradle', ['--stop'], { env: { ...process.env, GRADLE_USER_HOME: gHome }, timeout: 60_000 });
+    rmSync(proj, { recursive: true, force: true });
+    rmSync(gHome, { recursive: true, force: true });
+  }
 });
 
 test('worker releases the build env on every exit path, before the TMPDIR (holding the sccache UDS) goes', async () => {

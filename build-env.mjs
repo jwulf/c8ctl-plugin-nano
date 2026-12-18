@@ -35,7 +35,10 @@ const GiB = 1024 ** 3;
 // one file inside a package corrupts it for every later build. The LRU sweep
 // therefore deletes whole units: the entry `unitDepth` levels below the cache root
 // (0 = single files — ONLY for truly content-addressed caches), or 'leafDir' = the
-// directory that directly holds the files (variable-depth layouts like Maven).
+// directory that directly holds the files (variable-depth layouts like Maven), or
+// 'moduleVersion' = the nearest directory whose name holds '@' (Go's extracted
+// `<module>@<version>` dirs), so each module version ages out on its own; files
+// outside such a dir (e.g. cache/download/…/@v/*) are single-file units.
 // Unknown / unset → 1 (coarse but never corrupting).
 // `shared[*].path` is relative to $HOME unless absolute; `env` (optional) is the
 // variable that points the tool at it (unset = the tool's default already is that
@@ -64,7 +67,7 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
     perRun: {},
     shared: {
       gocache: { env: 'GOCACHE', path: '.cache/go-build', capBytes: 10 * GiB, unitDepth: 0 },
-      gomodcache: { env: 'GOMODCACHE', path: 'go/pkg/mod', capBytes: 10 * GiB, unitDepth: 1 },
+      gomodcache: { env: 'GOMODCACHE', path: 'go/pkg/mod', capBytes: 10 * GiB, unitDepth: 'moduleVersion' },
     },
     daemonEnv: {},
   },
@@ -516,7 +519,7 @@ export function killSccacheServersFor(socket, { procDir = '/proc', kill = (pid) 
 // --- LRU size cap ---------------------------------------------------------
 
 export function normalizeUnitDepth(v) {
-  if (v === 'leafDir') return 'leafDir';
+  if (v === 'leafDir' || v === 'moduleVersion') return v;
   const n = Number(v);
   return Number.isInteger(n) && n >= 0 ? n : 1;
 }
@@ -545,7 +548,8 @@ async function collectUnits(root, unitDepth, include = null) {
     for (const e of ents) {
       const p = join(dir, e.name);
       const childDepth = depth + 1;
-      const myUnit = unit ?? (typeof unitDepth === 'number' && childDepth >= unitDepth && unitDepth > 0 ? p : null);
+      const myUnit = unit ?? (typeof unitDepth === 'number' && childDepth >= unitDepth && unitDepth > 0 ? p
+        : unitDepth === 'moduleVersion' && e.isDirectory() && e.name.includes('@') && e.name !== '@v' ? p : null);
       if (e.isDirectory()) { stack.push({ dir: p, depth: childDepth, unit: myUnit }); continue; }
       let st;
       try { st = await fsp.lstat(p); } catch { continue; }

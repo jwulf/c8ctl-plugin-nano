@@ -153,3 +153,15 @@ test('an oversized first page with one stamp is not accepted unverified (byte-li
   await assert.rejects(readHistoryNewest(fn, { filter: {} }, undefined, {}), /byte budget|budget/);
   assert.ok(sorts.some((s) => s !== 'DESC'), 'fell back to the verified drain');
 });
+
+test('a budgeted cache entry never satisfies a full read or a larger budget (PR #644 review)', async () => {
+  const e = fakeEngine();
+  await readPriorTranscript({ camunda: e.camunda, job });
+  const pages = e.calls.history;
+  const full = await readPriorTranscript({ camunda: e.camunda, job, env: { NANO_AGENT_RESUME_HISTORY: 'full' } });
+  assert.ok(e.calls.history > pages, 'full read misses the budgeted cache entry');
+  assert.equal(full.historyCount, e.total, 'full read returns every turn');
+  const before = e.calls.history;
+  await readPriorTranscript({ camunda: e.camunda, job, capChars: RESUME_CONTEXT_CAP_CHARS * 4 });
+  assert.ok(e.calls.history > before, 'a larger capChars misses the smaller-budget entry');
+});

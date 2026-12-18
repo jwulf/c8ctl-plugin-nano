@@ -854,7 +854,10 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
         // returns EMPTY — no history via that name — still advances to the next alias.)
         const cacheKey = (() => {
           const marker = instanceChangeMarker(match);
-          return marker ? `${aik}|${eik}|${marker}` : null;
+          // The read MODE and BUDGET are part of the key: a budgeted read caches only the
+          // newest pages, so it must never satisfy a full read or a larger capChars.
+          const mode = fullHistory ? 'full' : `newest:${Number.isFinite(capChars) ? capChars : 'default'}`;
+          return marker ? `${aik}|${eik}|${marker}|${mode}` : null;
         })();
         const cached = cacheGet(cacheKey);
         if (cached) { countEngineRead('agent-instance-history:cached'); return cached; }

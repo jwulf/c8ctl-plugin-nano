@@ -1,8 +1,8 @@
 // Issue #507: JS dependency pre-install and Biome home redirect.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync, readFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, mkdirSync, existsSync, rmSync, readdirSync, readFileSync, chmodSync } from 'node:fs';
+import { spawnSync, spawn as spawnChild } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -489,4 +489,328 @@ test('sandboxInstallCommand: cd survives a dash-leading dir and an inherited CDP
     assert.ok(r.stdout.trim().endsWith('/-pkg'));
     assert.ok(!r.stdout.includes('jsd539-cdpath-'));
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(decoy, { recursive: true, force: true }); }
+});
+
+// #529: crash injection. A child worker runs ensureJsDeps and is SIGKILLed mid-install /
+// mid-publish; the next run in the same workspace / cache must recover.
+const CRASH_CHILD = `
+import { ensureJsDeps, resolveJsDepsConfig, setJsDepsRestoreHook } from ${JSON.stringify(new URL('./js-deps.mjs', import.meta.url).href)};
+import { spawn } from 'node:child_process';
+import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const [ws, cacheRoot, phase] = process.argv.slice(1);
+const conf = resolveJsDepsConfig({ host: true }, { env: {} });
+// Mid-restore: the production restore sets its own marker, then the worker dies mid-copy.
+setJsDepsRestoreHook(({ dir }) => {
+  mkdirSync(join(dir, 'node_modules', 'half'), { recursive: true });
+  if (phase === 'restore') process.kill(process.pid, 'SIGKILL');
+});
+const spawnFn = (cmd, args, opts) => {
+  mkdirSync(join(opts.cwd, 'node_modules', 'half'), { recursive: true });
+  writeFileSync(join(opts.cwd, 'node_modules', 'half', 'index.js'), '/* partial */');
+  if (phase === 'install') setImmediate(() => process.kill(process.pid, 'SIGKILL'));
+  return spawn(process.execPath, ['-e', ''], { stdio: ['ignore', 'ignore', 'pipe'] });
+};
+await ensureJsDeps(ws, { platform: 'linux', conf, cacheRoot, env: { PATH: '/usr/bin:/bin' }, spawnFn });
+`;
+function runCrashChild(w, cacheRoot, phase) {
+  return spawnSync(process.execPath, ['--input-type=module', '-e', CRASH_CHILD, w, cacheRoot, phase], { encoding: 'utf8', timeout: 20000 });
+}
+
+test('#529 crash injection: a worker killed mid-install leaves a marker; the next run redoes the install', { skip: process.platform === 'win32' }, async () => {
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const cacheRoot = mkdtempSync(join(tmpdir(), 'jsd-crash-cache-'));
+  const r = runCrashChild(w, cacheRoot, 'install');
+  assert.equal(r.signal, 'SIGKILL', r.stderr);
+  assert.ok(existsSync(join(w, 'node_modules', 'half')), 'partial tree left behind');
+  const { jsDepsPendingMarker } = await import('./js-deps.mjs');
+  assert.ok(existsSync(jsDepsPendingMarker(w, w)), 'pending marker survives the crash');
+  assert.ok(!readdirSync(w).some((n) => n.startsWith('.nano-js-deps')), 'marker stays out of the worktree');
+  // The crashed worker's detached installer outlives it briefly: recovery waits for it.
+  const { pendingInstallerAlive } = await import('./js-deps.mjs');
+  for (let i = 0; i < 100 && pendingInstallerAlive(jsDepsPendingMarker(w, w)); i++) await new Promise((res) => setTimeout(res, 50));
+  // Without the marker, the partial node_modules would be taken as installed.
+  let ran = 0;
+  const spawnFn = (cmd, args, opts) => { ran++; assert.ok(!existsSync(join(opts.cwd, 'node_modules', 'half')), 'partial tree removed first'); const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 0)); return c; };
+  const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn });
+  assert.equal(ran, 1);
+  assert.equal(rows[0].ok, true);
+  assert.ok(!existsSync(jsDepsPendingMarker(w, w)), 'marker cleared on success');
+  // A third run sees a complete tree and does nothing.
+  assert.deepEqual(await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } }), []);
+});
+
+test('#529 crash injection: a worker killed mid-publish leaves staging the next run reclaims', { skip: process.platform === 'win32' }, async () => {
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const cacheRoot = mkdtempSync(join(tmpdir(), 'jsd-crash-cache-'));
+  // Staging of a dead worker (crashed between the copy and the publish rename).
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout;
+  const stg = join(cacheRoot, `.tmp-abc123-${dead}-1`);
+  mkdirSync(join(stg, 'node_modules', 'half'), { recursive: true });
+  const spawnFn = () => { const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 1)); return c; };
+  await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot, spawnFn });
+  assert.ok(!existsSync(stg), 'abandoned staging reclaimed at the start of the next run');
+});
+
+test('#529 crash injection: a restore interrupted by a crash is redone, never taken as installed', { skip: process.platform === 'win32' }, async () => {
+  const { jsDepsPendingMarker } = await import('./js-deps.mjs');
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const cacheRoot = mkdtempSync(join(tmpdir(), 'jsd-crash-cache-'));
+  const conf = resolveJsDepsConfig({ host: true }, { env: {} });
+  const env = { PATH: '/usr/bin:/bin' };
+  const hash = jsInstallHash(detectJsInstall(w), conf, { env: jsInstallEnv(env, {}) });
+  mkdirSync(join(cacheRoot, hash, 'node_modules', 'full'), { recursive: true });
+  writeFileSync(join(cacheRoot, hash, 'node_modules', 'full', 'index.js'), '');
+  // A real worker killed mid-restore: the marker must come from the production path.
+  const r = runCrashChild(w, cacheRoot, 'restore');
+  assert.equal(r.signal, 'SIGKILL', r.stderr);
+  const marker = jsDepsPendingMarker(w, w);
+  assert.ok(existsSync(marker), 'the restore path sets the pending marker before copying');
+  assert.ok(existsSync(join(w, 'node_modules', 'half')));
+  const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf, cacheRoot, env, spawnFn: () => { throw new Error('must not spawn'); } });
+  assert.equal(rows[0]?.source, 'cache', JSON.stringify(rows));
+  assert.ok(existsSync(join(w, 'node_modules', 'full')));
+  assert.ok(!existsSync(join(w, 'node_modules', 'half')), 'partial restore removed');
+  assert.ok(!existsSync(marker));
+});
+
+test('#529 recovery defers while the crashed run\'s installer is still alive', { skip: process.platform === 'win32' }, async () => {
+  const { jsDepsPendingMarker, processStartToken } = await import('./js-deps.mjs');
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const live = spawnChild(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+  try {
+    const marker = jsDepsPendingMarker(w, w);
+    mkdirSync(join(marker, '..'), { recursive: true });
+    writeFileSync(marker, JSON.stringify({ worker: 1, installer: live.pid, start: processStartToken(live.pid) }));
+    mkdirSync(join(w, 'node_modules', 'half'), { recursive: true });
+    const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
+    assert.equal(rows[0]?.source, 'skipped');
+    assert.ok(existsSync(join(w, 'node_modules', 'half')), 'tree left alone while the installer lives');
+    assert.ok(existsSync(marker));
+    // A reused pid (different start token) is not the installer: recovery proceeds.
+    writeFileSync(marker, JSON.stringify({ worker: 1, installer: live.pid, start: 'proc:1' }));
+    let ran = 0;
+    const spawnFn = () => { ran++; const c = new EventEmitter(); c.stderr = new EventEmitter(); setImmediate(() => c.emit('close', 0)); return c; };
+    await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn });
+    assert.equal(ran, 1);
+    assert.ok(!existsSync(join(w, 'node_modules', 'half')));
+  } finally { live.kill('SIGKILL'); }
+});
+
+test('#529 recovery keeps the marker and skips when the partial tree cannot be removed', { skip: process.platform === 'win32' || process.getuid?.() === 0 }, async () => {
+  const { jsDepsPendingMarker } = await import('./js-deps.mjs');
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const marker = jsDepsPendingMarker(w, w);
+  mkdirSync(join(marker, '..'), { recursive: true }); writeFileSync(marker, '1\n');
+  const locked = join(w, 'node_modules', 'pkg');
+  mkdirSync(join(locked, 'sub'), { recursive: true });
+  chmodSync(locked, 0o500);
+  try {
+    const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
+    assert.equal(rows[0]?.source, 'skipped', JSON.stringify(rows));
+    assert.ok(existsSync(marker), 'marker kept');
+  } finally { chmodSync(locked, 0o700); }
+});
+
+test('#529 cancellation vs cleanup: an aborted install leaves no partial tree once ensureJsDeps returns', { skip: process.platform === 'win32' }, async () => {
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK });
+  const ac = new AbortController();
+  let installer = null;
+  const spawnFn = (cmd, args, opts) => {
+    // A real installer that keeps writing until killed.
+    const child = installer = spawnChild(process.execPath, ['-e', `const fs=require('fs');fs.mkdirSync('node_modules/x',{recursive:true});setInterval(()=>fs.writeFileSync('node_modules/x/'+Date.now(),''),5)`], { cwd: opts.cwd, stdio: ['ignore', 'ignore', 'pipe'], detached: true });
+    setTimeout(() => ac.abort(), 150);
+    return child;
+  };
+  const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: resolveJsDepsConfig({ host: true }, { env: {} }), cacheRoot: null, spawnFn, signal: ac.signal });
+  assert.equal(rows[0].ok, false);
+  // On return the installer has exited and the partial tree is already gone.
+  assert.ok(installer.exitCode != null || installer.signalCode != null, 'installer still running');
+  assert.ok(!existsSync(join(w, 'node_modules')), 'partial node_modules not cleaned up');
+  // Workspace cleanup right after return must not race a still-writing installer.
+  rmSync(w, { recursive: true, force: true });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!existsSync(w), 'installer recreated files after cleanup');
+});
+
+test('#529 start token: the ps fallback pins timezone and locale', async () => {
+  const { START_TOKEN_PS_ENV } = await import('./js-deps.mjs');
+  assert.deepEqual({ ...START_TOKEN_PS_ENV }, { TZ: 'UTC', LC_ALL: 'C', LANG: 'C' });
+  const src = readFileSync(new URL('./js-deps.mjs', import.meta.url), 'utf8');
+  assert.match(src, /'lstart=', '-p', String\(pid\)\], \{[^}]*env: \{ \.\.\.process\.env, \.\.\.START_TOKEN_PS_ENV \}/);
+});
+
+test('#529 a live installer from a crashed run stops processing and reports unconfirmed', { skip: process.platform === 'win32' }, async () => {
+  const { jsDepsPendingMarker } = await import('./js-deps.mjs');
+  const w = ws({ 'package.json': PKG, 'package-lock.json': LOCK, 'sub/package.json': PKG, 'sub/package-lock.json': LOCK });
+  mkdirSync(join(w, '.git'));
+  const live = spawnChild(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { stdio: 'ignore' });
+  try {
+    const marker = jsDepsPendingMarker(w, w);
+    mkdirSync(join(marker, '..'), { recursive: true });
+    writeFileSync(marker, JSON.stringify({ worker: 1, installer: live.pid }));
+    mkdirSync(join(w, 'node_modules', 'half'), { recursive: true });
+    const rows = await ensureJsDeps(w, { platform: INSTALL_PLATFORM, conf: { ...resolveJsDepsConfig({ host: true }, { env: {} }), dirs: ['.', 'sub'] }, cacheRoot: null, spawnFn: () => { throw new Error('must not spawn'); } });
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].unconfirmed, true);
+  } finally { live.kill('SIGKILL'); }
+});
+
+test('#529 launch handshake: an unrecorded launch is live within the grace, a stale nonce launcher never installs', { skip: process.platform === 'win32' }, async () => {
+  const { pendingInstallerAlive, jsInstallLauncherArgv, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-launch-'));
+  const marker = join(d, 'pending');
+  // Worker died before its bookkeeping: a fresh nonce marker defers, an old one does not.
+  writeFileSync(marker, JSON.stringify({ worker: 999999999, nonce: 'n1' }));
+  assert.equal(pendingInstallerAlive(marker, { alive: () => false }), true);
+  assert.equal(pendingInstallerAlive(marker, { alive: () => false, now: Date.now() + LAUNCH_GRACE_MS + 1000 }), false);
+  // Legacy/restore markers without a nonce: not live.
+  writeFileSync(marker, JSON.stringify({ worker: 999999999 }));
+  assert.equal(pendingInstallerAlive(marker, { alive: () => false }), false);
+  // The launcher records itself BEFORE the command runs.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'n2' }));
+  const probe = join(d, 'seen');
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'n2', process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(probe)}, require('fs').readFileSync(${JSON.stringify(marker)}, 'utf8'))`]);
+  const r = spawnSync(cmd, args, { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const seen = JSON.parse(readFileSync(probe, 'utf8'));
+  assert.equal(seen.nonce, 'n2');
+  assert.ok(Number.isInteger(seen.installer) && seen.installer > 0);
+  // A recovery replaced the marker (new nonce): the stale launcher exits without running.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'n3' }));
+  rmSync(probe);
+  const r2 = spawnSync(cmd, args, { encoding: 'utf8' });
+  assert.equal(r2.status, 75);
+  assert.ok(!existsSync(probe));
+  // Exit codes are mirrored.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'n4' }));
+  const [c3, a3] = jsInstallLauncherArgv(marker, 'n4', process.execPath, ['-e', 'process.exit(3)']);
+  assert.equal(spawnSync(c3, a3).status, 3);
+  rmSync(d, { recursive: true, force: true });
+});
+
+test('#529 launch claim: recovery revocation and launcher publication are exclusive; worker pid needs its start token', { skip: process.platform === 'win32' }, async () => {
+  const { pendingInstallerAlive, jsInstallLauncherArgv, revokeLaunch, jsDepsLaunchClaim, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-claim-'));
+  const marker = join(d, 'pending');
+  // A launcher that passed its nonce check but was paused: recovery revokes first, so the launcher exits 75.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'k1' }));
+  assert.equal(revokeLaunch(marker), true);
+  const probe = join(d, 'ran');
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'k1', process.execPath, ['-e', `require('fs').writeFileSync(${JSON.stringify(probe)}, '1')`]);
+  assert.equal(spawnSync(cmd, args).status, 75);
+  assert.ok(!existsSync(probe));
+  // A launcher that claimed first: recovery cannot revoke while it lives.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'k2' }));
+  writeFileSync(jsDepsLaunchClaim(marker, 'k2'), JSON.stringify({ launcher: process.pid, start: null }));
+  assert.equal(revokeLaunch(marker), false);
+  assert.equal(pendingInstallerAlive(marker, { now: Date.now() + LAUNCH_GRACE_MS + 1000 }), true);
+  assert.equal(revokeLaunch(marker, { alive: () => false }), true);
+  // A live worker pid without a matching start token does not extend the grace.
+  writeFileSync(marker, JSON.stringify({ worker: 2, workerStart: 'proc:1', nonce: 'k3' }));
+  const late = Date.now() + LAUNCH_GRACE_MS + 1000;
+  assert.equal(pendingInstallerAlive(marker, { alive: () => true, startToken: () => 'proc:2', now: late }), false);
+  assert.equal(pendingInstallerAlive(marker, { alive: () => true, startToken: () => 'proc:1', now: late }), true);
+  writeFileSync(marker, JSON.stringify({ worker: 2, nonce: 'k4' }));
+  assert.equal(pendingInstallerAlive(marker, { alive: () => true, startToken: () => 'proc:1', now: late }), false);
+  rmSync(d, { recursive: true, force: true });
+});
+
+test('#529 revokeLaunch: an installer recorded in the marker never bypasses a live claim; an unreadable claim is unconfirmed', { skip: process.platform === 'win32' }, async () => {
+  const { revokeLaunch, jsDepsLaunchClaim, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const { utimesSync } = await import('node:fs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-claim2-'));
+  const marker = join(d, 'pending');
+  // Launcher published (installer + live claim) between the liveness check and the reread.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'p1', installer: process.pid, start: null }));
+  writeFileSync(jsDepsLaunchClaim(marker, 'p1'), JSON.stringify({ launcher: process.pid, start: null }));
+  assert.equal(revokeLaunch(marker), false);
+  assert.equal(revokeLaunch(marker, { alive: () => false }), true);
+  // Unreadable claim, however old: never revocable.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'p2' }));
+  const c = jsDepsLaunchClaim(marker, 'p2');
+  writeFileSync(c, '{"launc');
+  const old = (Date.now() - LAUNCH_GRACE_MS * 4) / 1000;
+  utimesSync(c, old, old);
+  assert.equal(revokeLaunch(marker), false);
+  // A fresh nonce launch is revoked with a complete claim, no temp left behind.
+  writeFileSync(marker, JSON.stringify({ worker: 1, nonce: 'p3' }));
+  assert.equal(revokeLaunch(marker), true);
+  assert.equal(JSON.parse(readFileSync(jsDepsLaunchClaim(marker, 'p3'), 'utf8')).revoked, true);
+  assert.ok(!readdirSync(d).some((f) => f.endsWith('.tmp')));
+  rmSync(d, { recursive: true, force: true });
+});
+
+test('#529 a SIGKILLed launcher whose installer child survives keeps the launch live until the group is gone', { skip: process.platform === 'win32' }, async () => {
+  const { pendingInstallerAlive, revokeLaunch, jsInstallLauncherArgv, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-orphan-'));
+  const marker = join(d, 'pending');
+  const ticks = join(d, 'ticks');
+  writeFileSync(marker, JSON.stringify({ worker: 999999999, nonce: 'o1' }));
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'o1', process.execPath, ['-e', `const fs=require('fs');setInterval(()=>fs.appendFileSync(${JSON.stringify(ticks)},'.'),20)`]);
+  const launcher = spawnChild(cmd, args, { detached: true, stdio: 'ignore' });
+  try {
+    for (let i = 0; i < 200 && !existsSync(ticks); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(existsSync(ticks), 'installer child started');
+    launcher.kill('SIGKILL');
+    await new Promise((r) => launcher.once('exit', r));
+    const before = readFileSync(ticks, 'utf8').length;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(readFileSync(ticks, 'utf8').length > before, 'child still writing after launcher death');
+    const late = Date.now() + LAUNCH_GRACE_MS + 1000;
+    assert.equal(pendingInstallerAlive(marker, { now: late }), true);
+    assert.equal(revokeLaunch(marker), false);
+    process.kill(-launcher.pid, 'SIGKILL');
+    for (let i = 0; i < 100; i++) { try { process.kill(-launcher.pid, 0); } catch { break; } await new Promise((r) => setTimeout(r, 20)); }
+    assert.equal(pendingInstallerAlive(marker, { now: late }), false);
+    assert.equal(revokeLaunch(marker), true);
+  } finally { try { process.kill(-launcher.pid, 'SIGKILL'); } catch { /* gone */ } rmSync(d, { recursive: true, force: true }); }
+});
+
+test('#529 runInstall: a SIGKILLed launcher never reports a confirmed failure while its installer child may still write', { skip: process.platform === 'win32' }, async () => {
+  const { runInstall, jsInstallLauncherArgv } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-runinst-'));
+  const marker = join(d, 'pending');
+  const ticks = join(d, 'ticks');
+  writeFileSync(marker, JSON.stringify({ worker: process.pid, nonce: 'r1' }));
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'r1', process.execPath, ['-e', `const fs=require('fs');fs.closeSync(2);setInterval(()=>fs.appendFileSync(${JSON.stringify(ticks)},'.'),20)`]);
+  let pid = null;
+  try {
+    const p = runInstall(cmd, args, { cwd: d, env: process.env, timeoutMs: 60_000, onSpawn: (x) => {
+      pid = x;
+      (async () => { for (let i = 0; i < 200 && !existsSync(ticks); i++) await new Promise((r) => setTimeout(r, 25)); process.kill(x, 'SIGKILL'); })();
+    } });
+    const r = await p;
+    assert.equal(r.ok, false);
+    // Confirmed only once the whole group is gone: the child no longer writes.
+    let groupGone = false; try { process.kill(-pid, 0); } catch { groupGone = true; }
+    assert.equal(groupGone, true, 'installer group gone before runInstall resolves');
+    const n = readFileSync(ticks, 'utf8').length;
+    await new Promise((res) => setTimeout(res, 120));
+    assert.equal(readFileSync(ticks, 'utf8').length, n, 'no writes after a confirmed failure');
+    // A group that cannot be confirmed gone is reported unconfirmed (cleanup is skipped).
+    const r2 = await runInstall(process.execPath, ['-e', 'process.exit(3)'], { cwd: d, env: process.env, timeoutMs: 60_000, groupAlive: () => true });
+    assert.equal(r2.ok, false);
+    assert.equal(r2.unconfirmed, true);
+    // The group vanishing after the drain deadline still triggers onExit (review r4983204615).
+    let alive = true; let exited = null;
+    const r3 = await runInstall(process.execPath, ['-e', 'process.exit(3)'], { cwd: d, env: process.env, timeoutMs: 60_000, groupAlive: () => alive, onExit: (x) => { exited = x; } });
+    assert.equal(r3.unconfirmed, true);
+    assert.equal(exited, null, 'not unrecorded while the group survives');
+    alive = false;
+    for (let i = 0; i < 100 && exited == null; i++) await new Promise((res) => setTimeout(res, 50));
+    assert.ok(exited, 'onExit fires once the group is confirmed gone');
+  } finally { if (pid) { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } } rmSync(d, { recursive: true, force: true }); }
+});
+
+test('#529 runInstall: an already-aborted signal with a failing spawn resolves aborted (no ReferenceError, no unhandled error)', async () => {
+  const { runInstall } = await import('./js-deps.mjs');
+  const ac = new AbortController(); ac.abort();
+  const r = await runInstall('nano-no-such-installer-xyz', [], { cwd: '/nonexistent-nano-dir-529', env: process.env, timeoutMs: 60_000, signal: ac.signal });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /aborted/);
 });

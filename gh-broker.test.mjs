@@ -738,7 +738,24 @@ const CORPUS = [
   ['run', 'view', '123', '-R', 'acme/app', '--log-failed'],
   ['pr', '-R', 'acme/app', 'view', '451'],
   ['issue', '--repo', 'acme/app', 'comment', '449', '--body', 'x'],
+  // #455 follow-up from the review of https://github.com/jwulf/c8ctl-plugin-nano/pull/451
+  ['workflow', 'run', 'ci.yml', '-R', 'acme/app', '--ref', 'feat/x', '-f', 'key=value', '-f', 'other=a b'],
+  ['workflow', 'run', 'ci.yml', '-R', 'acme/app', '--json'],
+  ['pr', 'create', '-R', 'acme/app', '--draft', '--base', 'main', '--head', 'feat/x', '--title', 'feat: x', '--body-file', '-'],
+  ['pr', 'merge', '451', '-R', 'acme/app', '--squash', '--auto'],
+  ['release', 'create', 'v1.2.3', '-R', 'acme/app', '--title', 'v1.2.3', '--notes-file', '-'],
+  ['release', 'view', 'v1.2.3', '-R', 'acme/app'],
+  ['repo', 'read-file', 'README.md', '-R', 'acme/app', '--ref', 'main'],
 ];
+
+test('#455 corpus: release upload reads host files and stays denied (credential isolation)', () => {
+  const d = pol(['release', 'upload', 'v1.2.3', 'dist/app.tgz', '-R', 'acme/app']);
+  assert.equal(d.allow, false);
+  assert.match(d.reason, /reads host files.*credential isolation/);
+  assert.equal(pol(['repo', 'read-file', 'README.md', '-R', 'acme/app', '-o', 'out.md']).allow, false);
+  assert.match(pol(['skill', 'install', 'x']).reason, /host directories/);
+  assert.match(pol(['issue', 'artifact', 'download', '1', '-R', 'acme/app']).reason, /writes files on the host/);
+});
 
 test('#455 corpus: common agent commands are ALLOWed with argv unchanged', () => {
   for (const argv of CORPUS) {
@@ -773,7 +790,7 @@ test('#455 corpus e2e: byte-exact argv and stdin forwarding', { skip: !posix }, 
       const r = await run(argv, stdin);
       assert.equal(r.status, 0, `${argv.join(' ')}: ${r.stderr}`);
       const expArgs = Buffer.from(argv.map((a) => `A:${a}\0`).join(''), 'utf8');
-      const consumesStdin = argv.includes('-');
+      const consumesStdin = argv.includes('-') || (argv[0] === 'workflow' && argv[1] === 'run' && argv.includes('--json'));
       const exp = Buffer.concat([expArgs, Buffer.from('STDIN:'), consumesStdin ? stdin : Buffer.alloc(0)]);
       assert.ok(r.stdout.equals(exp), `${argv.join(' ')}\n got: ${r.stdout.toString('utf8')}`);
     }

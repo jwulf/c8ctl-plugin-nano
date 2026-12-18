@@ -156,6 +156,20 @@ test('#424: Go module cache evicts per module version, not per host grouping', a
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('#424: Go cache/vcs repositories are evicted whole, never file by file', async () => {
+  const root = tmp();
+  try {
+    const now = Date.now() / 1000;
+    mk(root, 'cache/vcs/abc/objects/pack/p.pack', 100, now - 9000);
+    mk(root, 'cache/vcs/abc/objects/pack/p.idx', 10, now - 10);
+    mk(root, 'cache/vcs/abc/config', 10, now - 10);
+    mk(root, 'cache/vcs/old/objects/pack/q.pack', 100, now - 8000);
+    await sweepSharedCaches([{ name: 'gomodcache', path: root, capBytes: 150, unitDepth: 'moduleVersion' }]);
+    assert.equal(existsSync(join(root, 'cache/vcs/abc/objects/pack/p.pack')), true, 'packfile kept with its recently-used index');
+    assert.equal(existsSync(join(root, 'cache/vcs/old')), false, 'stale repo evicted whole');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('gomodcache uses per-module-version units', () => {
   const g = resolveBuildEnvConfig({}, { env: {} }).caches.find((c) => c.name === 'gomodcache');
   assert.equal(g.unitDepth, 'moduleVersion');

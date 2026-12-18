@@ -524,6 +524,13 @@ export function normalizeUnitDepth(v) {
   return Number.isInteger(n) && n >= 0 ? n : 1;
 }
 
+// Go keeps reusable git repositories under GOMODCACHE/cache/vcs/<hash> (no '@' in
+// the path): each <hash> dir is one unit, so a packfile is never evicted apart
+// from its index and repository metadata.
+function isGoVcsRepo(root, dir) {
+  return dir === join(root, 'cache', 'vcs');
+}
+
 // Async, yielding walk (never blocks the worker's event loop for the whole tree):
 // groups files into eviction units keyed by the unit path.
 async function collectUnits(root, unitDepth, include = null) {
@@ -549,7 +556,7 @@ async function collectUnits(root, unitDepth, include = null) {
       const p = join(dir, e.name);
       const childDepth = depth + 1;
       const myUnit = unit ?? (typeof unitDepth === 'number' && childDepth >= unitDepth && unitDepth > 0 ? p
-        : unitDepth === 'moduleVersion' && e.isDirectory() && e.name.includes('@') && e.name !== '@v' ? p : null);
+        : unitDepth === 'moduleVersion' && e.isDirectory() && (isGoVcsRepo(root, dir) || (e.name.includes('@') && e.name !== '@v')) ? p : null);
       if (e.isDirectory()) { stack.push({ dir: p, depth: childDepth, unit: myUnit }); continue; }
       let st;
       try { st = await fsp.lstat(p); } catch { continue; }

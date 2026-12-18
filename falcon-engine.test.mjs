@@ -487,3 +487,30 @@ test('a subscription grant() that throws on a closed stream triggers reopen (not
   await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled);
   assert.equal(reopened, 1);
 });
+
+test('a frame that arrives while the ping is pending prevents a reopen', async () => {
+  const f = fakeStream();
+  let t = 0;
+  f.stream.ping = () => { t = 1000; f.stream.lastFrameAt = 1000; return new Promise(() => {}); };
+  let reopened = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => { reopened++; return fakeStream().stream; } });
+  t = 500;
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  assert.equal(reopened, 0);
+  assert.notEqual(f.stream.closed, true);
+  c.close();
+});
+
+test('idle types are swept without any further activate (last type removed)', async () => {
+  const f = fakeStream();
+  const warns = [];
+  let t = 1_000_000;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn: (m) => warns.push(m) }, typeIdleMs: 20, stallMs: 0, now: () => t });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  f.subs.get('a').onJob({ jobKey: '9', type: 'a', retries: 3 });
+  t += 5000;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(f.subs.get('a').closed, true);
+  assert.match(warns.join('\n'), /type a \(type no longer activated\): 9/);
+  c.close();
+});

@@ -113,6 +113,11 @@ export function createFalconEngineClient({
     }
   };
 
+  // Sweep independently of activation: when reconciliation removes a worker's last type the
+  // scheduler stops calling activate, and idle subscriptions/buffers must still expire.
+  const sweepTimer = typeIdleMs > 0 ? setInterval(() => { if (!closed) sweepIdle(); }, Math.max(10, Math.min(typeIdleMs, 60_000))) : null;
+  sweepTimer?.unref?.();
+
   /** Probe after an empty round; throws when the stream is stalled (after trying to reopen). */
   // One in-flight probe/recovery shared by every concurrent empty activation: the scheduler
   // races one activation per type, and independent recoveries would close each other's
@@ -129,6 +134,7 @@ export function createFalconEngineClient({
     const dead = stream.closed === true || stream.isOpen === false;
     if (!dead && !(stallMs > 0 && frameAge() > stallMs)) return;
     if (!dead && typeof stream.ping === 'function') {
+      const probeStart = now();
       let timer;
       try {
         await Promise.race([
@@ -138,6 +144,10 @@ export function createFalconEngineClient({
         lastFrame = now();
         return;
       } catch { /* stalled */ } finally { clearTimeout(timer); }
+      // A frame that arrived while the ping was pending proves the stream is alive: never
+      // drop every subscription for a ping that merely lost the race.
+      const stillDead = stream.closed === true || stream.isOpen === false;
+      if (stream !== probed || (!stillDead && frameAge() <= now() - probeStart)) return;
     } else if (!dead) {
       return; // no way to tell an idle stream from a stalled one without a ping
     }
@@ -284,6 +294,7 @@ export function createFalconEngineClient({
     releaseJob(jobKey, leaseToken) { const ent = entryOf(jobKey, leaseToken); if (ent) forget(jobKey, ent); },
     close() {
       closed = true;
+      if (sweepTimer) clearInterval(sweepTimer);
       for (const e of types.values()) for (const w of [...e.waiters]) w();
       try { stream.close(); } catch { /* idempotent */ }
       try { rest.close?.(); } catch { /* best effort */ }

@@ -23,6 +23,12 @@ test('command normalisation: classes only, no raw args leak', () => {
     [['api', '-X', 'POST', '/graphql'], 'api graphql'],
     [['run', 'view', '42', '--log'], 'run view'],
     [['pr', '123'], 'pr'],
+    [['pr', '-R', 'o/r', 'view', '123'], 'pr view'],
+    [['pr', '--repo', 'o/r', 'checks', '7'], 'pr checks'],
+    [['pr', '--repo=o/r', 'create', '--title', 't'], 'pr create'],
+    [['pr', '-Ro/r', 'view'], 'pr view'],
+    [['issue', '--hostname', 'example.com', '-R', 'o/r', 'list'], 'issue list'],
+    [['pr', '--json', 'title'], 'pr'],
     [['--version'], 'version'],
     [[], 'other'],
     [['/etc/passwd'], 'other'],
@@ -219,4 +225,52 @@ test('setUrl ships to the discovered target; stop drains pending samples and the
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].url, 'http://localhost/x/app/api/agentic/github-usage');
   assert.equal(h.posts[0].body.records.length, 1, 'the record buffered before the URL was known was never pushed');
+});
+
+test('engine auth headers come from the gated resolver, keep x-hook-secret, fail open', async () => {
+  const seen = [];
+  const h = harness({ reporter: { batchMax: 1, authHeaders: async (u) => { seen.push(u); return { Authorization: 'Basic abc', 'x-hook-secret': 'spoof' }; } } });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await tick(); await tick();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].init.headers.Authorization, 'Basic abc');
+  assert.equal(h.posts[0].init.headers['x-hook-secret'], 's3cret-value');
+  assert.deepEqual(seen, ['http://localhost/app/api/agentic/github-usage']);
+  const g = harness({ reporter: { batchMax: 1, authHeaders: async () => undefined } });
+  g.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await tick(); await tick();
+  assert.equal(g.posts[0].init.headers.Authorization, undefined, 'gate refused: no engine credential');
+  const f = harness({ reporter: { batchMax: 1, authHeaders: async () => { throw new Error('x'); } } });
+  f.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await tick(); await tick();
+  assert.equal(f.posts.length, 1, 'a throwing resolver still ships');
+});
+
+test('stop drains every buffered batch, and stops on a failed POST', async () => {
+  const h = harness({ reporter: { batchMax: 2, bufferMax: 100, flushMs: 1000 } });
+  let hold;
+  const gate = new Promise((r) => { hold = r; });
+  const origPosts = h.posts;
+  // Make the first POST pending while the backlog grows past several batches.
+  let first = true;
+  const r = createGhUsageReporter({
+    url: 'http://localhost/i', worker: 'w', host: 'h', logger: {}, batchMax: 2, bufferMax: 100,
+    fetchImpl: async (url, init) => { if (first) { first = false; await gate; } origPosts.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({}) }; },
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  for (let k = 0; k < 7; k++) r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  const stopping = r.stop();
+  hold();
+  await stopping;
+  assert.equal(origPosts.reduce((n, b) => n + b.records.length, 0), 7);
+  assert.equal(r.stats().buffered, 0);
+  const posts = [];
+  const bad = createGhUsageReporter({
+    url: 'http://localhost/i', worker: 'w', host: 'h', logger: {}, batchMax: 2, flushMs: 1e9,
+    fetchImpl: async () => { posts.push(1); throw new Error('down'); }, setTimer: () => ({}), clearTimer: () => {},
+  });
+  bad.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await bad.stop();
+  assert.equal(posts.length, 1, 'a failed POST ends the drain');
+  assert.equal(bad.stats().buffered, 1);
 });

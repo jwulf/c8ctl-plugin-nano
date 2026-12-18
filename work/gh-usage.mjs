@@ -47,7 +47,16 @@ export function ghCommandClass(argv) {
   if (!first || !WORD.test(first)) return 'other';
   if (first === 'version') return 'version';
   if (first === 'api') return args.slice(i + 1).some((a) => a === 'graphql' || /^\/?graphql(\?|$)/.test(a)) ? 'api graphql' : 'api rest';
-  const verb = args[i + 1];
+  // The broker keeps `gh pr -R o/r view 1` in that order: skip interspersed repo/host flags
+  // (`-R x`, `--repo x`, `--repo=x`, `-Rx`, `--hostname[=]x`) before reading the verb.
+  let j = i + 1;
+  while (j < args.length && args[j].startsWith('-')) {
+    const a = args[j];
+    if (LEADING_VALUE_FLAGS.has(a)) j += 2;
+    else if (/^(--repo|--hostname)=/.test(a) || /^-R./.test(a)) j += 1;
+    else break;
+  }
+  const verb = args[j];
   return verb && WORD.test(verb) ? `${first} ${verb}` : first;
 }
 
@@ -110,7 +119,7 @@ export function ghUsageEnabled(env = process.env) {
  * every failure is swallowed: reporting never changes what the agent sees.
  */
 export function createGhUsageReporter({
-  url = null, secret = '', worker = 'worker', host = hostname(), logger = console,
+  url = null, secret = '', authHeaders = null, worker = 'worker', host = hostname(), logger = console,
   fetchImpl = globalThis.fetch, batchMax = GH_USAGE_BATCH_MAX, flushMs = GH_USAGE_FLUSH_MS,
   bufferMax = GH_USAGE_BUFFER_MAX, backoffMaxMs = GH_USAGE_BACKOFF_MAX_MS,
   costSampleEvery = GH_USAGE_COST_SAMPLE_EVERY, now = () => Date.now(),
@@ -142,9 +151,13 @@ export function createGhUsageReporter({
     inflightPost = (async () => {
       let ok = false;
       try {
+        // Engine auth for an app-view target behind an authenticated engine. The resolver owns the
+        // same-origin gate (no engine credentials to a foreign override URL); it is fail-open.
+        let auth;
+        try { auth = typeof authHeaders === 'function' ? await authHeaders(url) : undefined; } catch { auth = undefined; }
         const res = await fetchImpl(url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', ...(secret ? { 'x-hook-secret': secret } : {}) },
+          headers: { ...(auth && typeof auth === 'object' ? auth : {}), 'content-type': 'application/json', ...(secret ? { 'x-hook-secret': secret } : {}) },
           body: JSON.stringify({ records: batch }),
           signal: AbortSignal.timeout?.(15_000),
         });
@@ -233,8 +246,25 @@ export function createGhUsageReporter({
     /** Point reporting at a (re)discovered ingest URL; null disables shipping. */
     setUrl(next) { url = next || null; if (url && buffer.length) schedule(); },
     get url() { return url; },
-    /** Drain: wait for pending cost samples, then flush what is buffered (call bounded by the caller). */
-    async stop() { try { await Promise.allSettled([...pendingSamples]); } catch { /* best effort */ } stopped = true; if (timer) { clearTimer(timer); timer = null; } try { await inflightPost; if (buffer.length) { stopped = false; backoffUntil = 0; await flush(); stopped = true; } } catch { /* best effort */ } },
+    /**
+     * Drain: wait for pending cost samples, then flush batch after batch until the buffer is
+     * empty or a POST fails (the caller bounds the whole drain with its shutdown deadline).
+     */
+    async stop() {
+      try { await Promise.allSettled([...pendingSamples]); } catch { /* best effort */ }
+      stopped = true;
+      if (timer) { clearTimer(timer); timer = null; }
+      try {
+        await inflightPost;
+        backoffUntil = 0;
+        while (buffer.length && url) {
+          const before = failures;
+          const n = buffer.length;
+          await flush();
+          if (failures > before || buffer.length >= n) break;
+        }
+      } catch { /* best effort */ }
+    },
     stats: () => ({ buffered: buffer.length, dropped, sent, failures }),
   };
 }

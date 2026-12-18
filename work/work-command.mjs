@@ -626,11 +626,15 @@ export async function workAgent(req, flags, ctx) {
   // active profile itself — identical to the old no-arg behaviour.
   const camunda = globalThis.c8ctl.createClient(resolveConnectionProfile(ctx));
   // Issue #553: per-call GitHub usage of brokered agent `gh` calls → nwf (batched, never blocking).
+  let ghUsageAuthAlias = null; // the discovered target's { url, authUrl } for the credential gate
   const ghUsage = (() => {
     try {
       const ac = ghUsageEnabled() ? resolveAgenticConfig(camunda) : null;
       // Only an EXPLICIT agentic URL is the nwf app; otherwise the URL is set from discovery below.
-      return createGhUsageReporter({ url: ghUsageUrl(ac?.explicitUrl ? ac.url : null), secret: ac?.secure ? ac.token : '', worker: workerName, logger });
+      return createGhUsageReporter({ url: ghUsageUrl(ac?.explicitUrl ? ac.url : null), secret: ac?.secure ? ac.token : '', worker: workerName, logger,
+        // Engine auth (Basic/OAuth) for an app-view target on an authenticated engine, behind the
+        // same-origin gate of the agentic channel (never sent to a foreign NANO_GH_USAGE_URL).
+        authHeaders: (u) => resolveAgenticWsAuthHeaders(u, { camunda, authUrl: ghUsageAuthAlias?.authUrl, routedUrl: ghUsageAuthAlias?.url }) });
     } catch { return createGhUsageReporter({ url: null, worker: workerName, logger }); }
   })();
 
@@ -1285,7 +1289,7 @@ export async function workAgent(req, flags, ctx) {
   // #553: ship gh usage to the RESOLVED nwf app (discovered hub incl. its routing prefix).
   const updateGhUsageUrl = (t) => {
     if (t?.status !== 'connect') return;
-    try { const u = ghUsageUrl(t.config?.authUrl || t.config?.url); if (u && u !== ghUsage.url) ghUsage.setUrl(u); } catch { /* best effort */ }
+    try { ghUsageAuthAlias = { url: t.config?.url, authUrl: t.config?.authUrl }; const u = ghUsageUrl(t.config?.authUrl || t.config?.url); if (u && u !== ghUsage.url) ghUsage.setUrl(u); } catch { /* best effort */ }
   };
   updateGhUsageUrl(agenticTarget);
   let agenticCfg = null;

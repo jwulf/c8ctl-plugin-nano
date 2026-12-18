@@ -309,3 +309,61 @@ t3('containerCpusetArgs fails closed on remote daemons and non-default contexts 
   assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H }, readFile: rf('{"currentContext":"default"}') }), ['--cpuset-cpus', '0-3']);
   assert3.deepEqual(containerCpusetArgs({ ...base, env: { ...H, DOCKER_HOST: 'unix:///var/run/docker.sock' }, readFile: rf(null) }), ['--cpuset-cpus', '0-3']);
 });
+
+test('procThreadsCpuList checks every thread mask (#541)', async () => {
+  const { procThreadsCpuList } = await import('./lib/cpu-affinity.mjs');
+  const masks = { '1/task/1': '0-1', '1/task/2': '0-7' };
+  const rf = (p) => { const k = String(p).replace(/^\/proc\//, '').replace(/\/status$/, ''); if (k in masks) return `Cpus_allowed_list:\t${masks[k]}\n`; if (k === '1') return 'Cpus_allowed_list:\t0-1\n'; throw new Error('x'); };
+  const mixed = procThreadsCpuList(1, { readDir: () => ['1', '2'], readFile: rf });
+  assert.match(mixed, /^mixed:/);
+  masks['1/task/2'] = '0,1';
+  assert.equal(procThreadsCpuList(1, { readDir: () => ['1', '2'], readFile: rf }), '0-1');
+  assert.equal(procThreadsCpuList(1, { readDir: () => { throw new Error('x'); }, readFile: rf }), '0-1');
+});
+
+test('setter re-pins a cached pid when one thread has a wider mask (#541)', async () => {
+  const ran = [];
+  let live = '0-1';
+  const set = makeSetAffinity({ tree: (p) => [p], startTime: () => '1', actual: () => live, run: async (p, l) => { ran.push([p, l]); live = l; return true; } });
+  await set(5, '0-1');
+  const before = ran.length;
+  await set(5, '0-1');
+  assert.equal(ran.length, before);
+  live = 'mixed:0-1|0-7'; // a thread widened its mask
+  await set(5, '0-1');
+  assert.equal(ran.length, before + 1);
+});
+
+test('rootless docker without cpuset delegation degrades with a warning (#541)', async () => {
+  const { containerCpusetArgs } = await import('./lib/cpu-affinity.mjs');
+  const warns = [];
+  const rf = (p) => { p = String(p); if (p.includes('cgroup.controllers')) return 'cpu memory'; if (p.endsWith('config.json')) { const e = new Error('x'); e.code = 'ENOENT'; throw e; } return 'Cpus_allowed_list:\t0-3\n'; };
+  const args = containerCpusetArgs({ enabled: true, hostCpuIds: () => 8, engine: 'docker', uid: 1000, env: { HOME: '/h', DOCKER_HOST: 'unix:///run/user/1000/docker.sock' }, readFile: rf, warn: (m) => warns.push(m) });
+  assert.deepEqual(args, []);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /rootless/);
+  const ok = containerCpusetArgs({ enabled: true, hostCpuIds: () => 8, engine: 'docker', uid: 1000, env: { HOME: '/h', DOCKER_HOST: 'unix:///run/user/1000/docker.sock' }, readFile: (p) => String(p).includes('cgroup.controllers') ? 'cpu cpuset' : rf(p), warn: (m) => warns.push(m) });
+  assert.deepEqual(ok, ['--cpuset-cpus', '0-3']);
+});
+
+test('docker endpoint resolution: named contexts and DOCKER_HOST + DOCKER_CONTEXT (#541)', async () => {
+  const { containerEndpoint } = await import('./lib/cpu-affinity.mjs');
+  const { createHash } = await import('node:crypto');
+  const metas = { remote: 'ssh://u@example.com', localctx: 'unix:///var/run/docker.sock', rl: 'unix:///run/user/1000/docker.sock' };
+  const rf = (p) => {
+    p = String(p);
+    for (const [n, h] of Object.entries(metas)) if (p.endsWith(`/contexts/meta/${createHash('sha256').update(n).digest('hex')}/meta.json`)) return JSON.stringify({ Name: n, Endpoints: { docker: { Host: h } } });
+    if (p.endsWith('/config.json')) return JSON.stringify({ currentContext: 'localctx' });
+    throw Object.assign(new Error('x'), { code: 'ENOENT' });
+  };
+  const H = { HOME: '/h' };
+  const ep = (env) => containerEndpoint({ engine: 'docker', env: { ...H, ...env }, readFile: rf });
+  assert.equal(ep({}), 'local'); // currentContext resolved via its meta
+  assert.equal(ep({ DOCKER_CONTEXT: 'remote' }), 'unknown');
+  assert.equal(ep({ DOCKER_CONTEXT: 'rl' }), 'rootless');
+  assert.equal(ep({ DOCKER_CONTEXT: 'missing' }), 'unknown');
+  // remote context + local host: never local
+  assert.equal(ep({ DOCKER_CONTEXT: 'remote', DOCKER_HOST: 'unix:///var/run/docker.sock' }), 'unknown');
+  assert.equal(ep({ DOCKER_CONTEXT: 'localctx', DOCKER_HOST: 'unix:///var/run/docker.sock' }), 'local');
+  assert.equal(ep({ DOCKER_CONTEXT: 'default', DOCKER_HOST: 'tcp://example.com:2376' }), 'unknown');
+});

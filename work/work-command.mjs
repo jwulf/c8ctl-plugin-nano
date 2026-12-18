@@ -58,6 +58,7 @@ import { resolveAutoJobTypes } from './auto-job-types.mjs';
 import { composeFencedSettleJob, createSupervisorDeps } from './supervisor-deps.mjs';
 import { resolveLinkedPrompt, resolveLinkedPromptBase, resolveLinkedPromptSource } from './linked-prompt.mjs';
 import { checkWorkerSecrets, credentialValuesFor, resolveJobSecrets } from './job-secrets.mjs';
+import { startEngineReadStatsLog } from '../lib/engine-read-stats.mjs';
 import { githubCloneTokenWithSource, primeGhAuthToken, refreshGhAuthTokenAsync, startGhAuthTokenRefresh } from './gh-token.mjs';
 import { provisionRepo } from './provision.mjs';
 import { brokeredAgentPush, finalizeGit } from './finalize.mjs';
@@ -818,6 +819,8 @@ export async function workAgent(req, flags, ctx) {
   // clear it (a ref'd interval would otherwise keep the process alive past
   // SIGTERM/SIGINT — the --auto liveness test relies on the poll timer being
   // the sole keepalive).
+  // Issue #642: per-route engine read counts in the log (unref'd timer).
+  startEngineReadStatsLog({ logger });
   const ghRefreshTimer = startGhAuthTokenRefresh({
     logger,
     isIdle: () => activeJobs.size === 0,
@@ -1900,7 +1903,8 @@ export async function workAgent(req, flags, ctx) {
           // reactivation to replay — repeating side effects. Gate resume off it exactly
           // like NANO_AGENT_INSTANCE=off (review round 4).
           const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
-          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, containerMode: isContainer, logger });
+          const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
+          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, containerMode: isContainer, logger });
           effectiveEnvelope = resumed.envelope;
           resumePlan = resumed.plan ?? null;
           if (resumed.resumed) {

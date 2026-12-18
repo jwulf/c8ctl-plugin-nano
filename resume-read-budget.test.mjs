@@ -1,0 +1,96 @@
+// Issue #642: resume reads only the newest history it needs, caches it per agent
+// instance + change marker, and skips the read when no prior instance exists.
+import { beforeEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  RESUME_CONTEXT_CAP_CHARS,
+  clearResumeHistoryCache,
+  readPriorTranscript,
+  resolveEffectiveEnvelope,
+} from './agent-resume.mjs';
+
+beforeEach(() => clearResumeHistoryCache());
+
+const PAGES = 10;
+const PER_PAGE = 5;
+const TURN_TEXT = 'y'.repeat(Math.ceil(RESUME_CONTEXT_CAP_CHARS / (PER_PAGE * 1.5)));
+
+// A 10-page history, served newest-first when asked for DESC, oldest-first otherwise.
+function fakeEngine({ lastUpdatedDate = '2026-01-01T00:00:00Z', honourSort = true } = {}) {
+  const total = PAGES * PER_PAGE;
+  const turns = Array.from({ length: total }, (_, i) => ({
+    role: 'ASSISTANT',
+    producedAt: new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString(),
+    content: [{ contentType: 'TEXT', text: `turn-${i} ${TURN_TEXT}` }],
+  }));
+  const calls = { search: 0, history: 0, sorts: [] };
+  const camunda = {
+    searchAgentInstances: async () => {
+      calls.search += 1;
+      return { items: [{ elementInstanceKeys: ['42'], agentInstanceKey: 'ai-42', lastUpdatedDate: engine.lastUpdatedDate }] };
+    },
+    searchAgentInstanceHistory: async (q) => {
+      calls.history += 1;
+      calls.sorts.push(q.sort?.[0]?.order);
+      const desc = honourSort && q.sort?.[0]?.order === 'DESC';
+      const ordered = desc ? [...turns].reverse() : turns;
+      const page = Number(q.page?.after ?? 0);
+      const items = ordered.slice(page * PER_PAGE, (page + 1) * PER_PAGE);
+      const more = (page + 1) * PER_PAGE < total;
+      return { items, page: { endCursor: more ? String(page + 1) : null } };
+    },
+  };
+  const engine = { camunda, calls, lastUpdatedDate, total };
+  return engine;
+}
+
+const job = { elementInstanceKey: '42', leaseToken: 'lease' };
+
+test('a 10-page history re-activation reads at most 2 pages, keeping the newest turn', async () => {
+  const e = fakeEngine();
+  const got = await readPriorTranscript({ camunda: e.camunda, job });
+  assert.ok(got, 'resumes');
+  assert.ok(e.calls.history <= 2, `read ${e.calls.history} pages`);
+  assert.equal(e.calls.sorts[0], 'DESC');
+  assert.ok(got.text.includes(`turn-${e.total - 1} `), 'the newest turn is in the seed');
+  // Chronological: the newest turn renders last.
+  assert.ok(got.text.lastIndexOf(`turn-${e.total - 1} `) > got.text.lastIndexOf(`turn-${e.total - 2} `));
+});
+
+test('a second activation of an unchanged instance issues no history request (cached)', async () => {
+  const e = fakeEngine();
+  const first = await readPriorTranscript({ camunda: e.camunda, job });
+  const pages = e.calls.history;
+  const second = await readPriorTranscript({ camunda: e.camunda, job });
+  assert.equal(e.calls.history, pages, 'no history page on the cached re-activation');
+  assert.equal(second.text, first.text);
+});
+
+test('a changed instance (new lastUpdatedDate) re-reads the history', async () => {
+  const e = fakeEngine();
+  await readPriorTranscript({ camunda: e.camunda, job });
+  const pages = e.calls.history;
+  e.lastUpdatedDate = '2026-01-02T00:00:00Z';
+  await readPriorTranscript({ camunda: e.camunda, job });
+  assert.ok(e.calls.history > pages, 'a new change marker misses the cache');
+});
+
+test('a server that ignores the DESC sort falls back to the full oldest-first drain', async () => {
+  const e = fakeEngine({ honourSort: false });
+  const got = await readPriorTranscript({ camunda: e.camunda, job });
+  assert.ok(got);
+  assert.ok(got.text.includes(`turn-${e.total - 1} `), 'the newest turn survives the fallback');
+  assert.ok(e.calls.sorts.includes('ASC'), 'fell back to ascending');
+});
+
+test('resolveEffectiveEnvelope skips the read entirely when the producer minted a new instance', async () => {
+  let reads = 0;
+  const envelope = { task: { prompt: 'go' } };
+  const out = await resolveEffectiveEnvelope({
+    envelope, job, env: {}, noPriorInstance: true,
+    readPrior: async () => { reads += 1; return { text: 'x', historyCount: 1 }; },
+  });
+  assert.equal(reads, 0);
+  assert.equal(out.resumed, false);
+  assert.equal(out.envelope, envelope);
+});

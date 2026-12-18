@@ -31,6 +31,11 @@ import {
 import { buildPlanContent } from './agent-instance.mjs';
 
 // A minimal AgentHistory turn factory mirroring agent-instance.mjs's wire shape.
+// These tests pin the full oldest-first history drain (issue #245), which issue #642
+// keeps behind NANO_AGENT_RESUME_HISTORY=full and as the fallback when the newest-first
+// order can't be verified. The newest-first read is covered by resume-read-budget.test.mjs.
+process.env.NANO_AGENT_RESUME_HISTORY = 'full';
+
 const textTurn = (role, text) => ({ role, content: [{ contentType: 'TEXT', text }] });
 const configTurn = () => ({ role: 'CONFIGURATION', content: [], systemPrompt: [{ contentType: 'TEXT', text: 'sys' }] });
 const toolCallTurn = (name, args) => ({ role: 'ASSISTANT', content: [], toolCalls: [{ toolCallId: 'c1', toolName: name, arguments: args }] });

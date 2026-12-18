@@ -752,6 +752,7 @@ export function createAgentInstanceProducer(opts = {}) {
   // (issue #289 review).
   let permanentCreateStatus = null;
   let agentInstanceKey = null;
+  let freshlyMinted = false;
   // Create-retry bookkeeping. `creating` dedups a concurrent in-flight attempt;
   // `createAttempts` / `lastCreateAttemptAt` pace the exponential backoff so a
   // failing create is re-attempted (idempotently, on the ACP hot path) without
@@ -1234,6 +1235,9 @@ export function createAgentInstanceProducer(opts = {}) {
       agentInstanceKey = key;
       loopIteration = 1;
       activatedAt = now();
+      // Issue #642: a fresh create proves no prior instance exists for this element
+      // (a prior one would have answered 409), so there is no history to resume.
+      freshlyMinted = true;
       logger?.info?.(
         `AgentInstance ${agentInstanceKey} minted for element instance ${elementInstanceKey} ` +
           `(job ${jobKey}, attempt ${attempt}) ${correlation()} ` +
@@ -1725,6 +1729,13 @@ export function createAgentInstanceProducer(opts = {}) {
     },
     get agentInstanceKey() {
       return agentInstanceKey;
+    },
+    /**
+     * True when THIS activation minted a new AgentInstance (no 409 adopt): no prior
+     * instance exists for the element, so a resume read has nothing to find (issue #642).
+     */
+    get freshlyMinted() {
+      return freshlyMinted;
     },
     /**
      * Count of AgentHistory turns the engine actually created for this instance

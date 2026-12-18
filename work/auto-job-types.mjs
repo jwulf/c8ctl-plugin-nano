@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { countEngineRead } from '../lib/engine-read-stats.mjs';
 // `nano work --auto` engine-read enrolment: agent task leaves, engine REST auth and readers. Moved from c8ctl-plugin.js.
 
 import { DEFAULT_XML_FETCH_CONCURRENCY, mapSettledBounded } from '../xml-cache.mjs';
@@ -221,10 +222,76 @@ export function withEngineAuthFetch(fetchImpl, authOpts) {
 }
 
 
+// ---- Definition search cache (issue #642) -----------------------------------
+// The supervisor reconciles every 30 s on every host, and each reconcile paged the
+// whole `process-definitions/search` list. The deployed set changes only on a
+// deploy, so the key list is cached per engine for `NANO_DEFINITION_SEARCH_TTL_MS`
+// (default 5 min, 0 disables): every worker and reconcile in one process (the
+// supervisor daemon) shares one search per TTL, and a deployment is picked up within
+// one TTL. Concurrent callers share one in-flight search; a failed search is not
+// cached. Definition XML is immutable per key, so it is cached in memory too
+// (on top of the disk cache) and fetched only for keys not seen before.
+export const DEFINITION_SEARCH_TTL_MS = 300_000;
+const DEFINITION_XML_MEMORY_MAX = 2_000;
+const definitionSearchCaches = new Map();
+
+export function definitionSearchTtlMs(env = process.env) {
+  const raw = env?.NANO_DEFINITION_SEARCH_TTL_MS;
+  if (raw === undefined || String(raw).trim() === '') return DEFINITION_SEARCH_TTL_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFINITION_SEARCH_TTL_MS;
+}
+
+export function clearDefinitionSearchCache() {
+  definitionSearchCaches.clear();
+}
+
+export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definitionSearchTtlMs(), now = Date.now } = {}) {
+  let state = definitionSearchCaches.get(cacheKey);
+  if (!state) {
+    state = { keys: null, at: 0, inflight: null, xml: new Map() };
+    definitionSearchCaches.set(cacheKey, state);
+  }
+  const search = (signal) => {
+    countEngineRead('POST /v2/process-definitions/search');
+    return reader.searchProcessDefinitionKeys(signal);
+  };
+  return {
+    ...reader,
+    searchProcessDefinitionKeys(signal) {
+      if (!(ttlMs > 0)) return search(signal);
+      if (state.keys && now() - state.at < ttlMs) {
+        countEngineRead('process-definitions/search:cached');
+        return Promise.resolve(state.keys.slice());
+      }
+      if (!state.inflight) {
+        const p = Promise.resolve().then(() => search(signal));
+        state.inflight = p;
+        p.then((keys) => {
+          if (Array.isArray(keys)) { state.keys = keys.slice(); state.at = now(); }
+        }, () => {}).finally(() => { if (state.inflight === p) state.inflight = null; });
+      } else {
+        countEngineRead('process-definitions/search:cached');
+      }
+      return state.inflight.then((keys) => (Array.isArray(keys) ? keys.slice() : keys));
+    },
+    async getProcessDefinitionXml(key, signal) {
+      const k = String(key);
+      if (state.xml.has(k)) return state.xml.get(k);
+      const xml = await reader.getProcessDefinitionXml(key, signal);
+      if (typeof xml === 'string') {
+        state.xml.set(k, xml);
+        while (state.xml.size > DEFINITION_XML_MEMORY_MAX) state.xml.delete(state.xml.keys().next().value);
+      }
+      return xml;
+    },
+  };
+}
+
 // Per-call box recording the last HTTP status seen by the reader's fetch (issue #466).
 const readerStatusScope = new AsyncLocalStorage();
 
-export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot } = {}) {
+export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot, env = process.env } = {}) {
   const { demand } = await import('../agentic.mjs');
   const base = String(restConfig?.baseUrl || DEFAULT_NANO_URL).replace(/\/+$/, '');
   const authedFetch = withEngineAuthFetch(fetchImpl, {
@@ -259,12 +326,14 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
     restAddress: `${base}/v2`,
     fetch: scopedFetch,
   });
-  return withXmlCacheRoot({
+  return withDefinitionSearchCache(withXmlCacheRoot({
     searchProcessDefinitionKeys: (callSignal) =>
       withStatus(callSignal, () => inner.searchProcessDefinitionKeys()),
-    getProcessDefinitionXml: (key, callSignal) =>
-      withStatus(callSignal, () => inner.getProcessDefinitionXml(key)),
-  }, xmlCacheRoot, `${base}/v2`);
+    getProcessDefinitionXml: (key, callSignal) => {
+      countEngineRead('GET /v2/process-definitions/{key}/xml');
+      return withStatus(callSignal, () => inner.getProcessDefinitionXml(key));
+    },
+  }, xmlCacheRoot, `${base}/v2`), `${base}/v2`, { ttlMs: definitionSearchTtlMs(env) });
 }
 
 // Resolve the desired job-type set for `--auto`: all deployed agent job types

@@ -13,7 +13,11 @@
  */
 import "./test-support/hermetic-state-home.mjs"; // issue #499: no real config.json
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
+import { clearDefinitionSearchCache } from "./work/auto-job-types.mjs";
+
+// Issue #642: the definition search is cached per engine URL; isolate each test.
+beforeEach(() => clearDefinitionSearchCache());
 import {
   createEngineAuthResolver,
   createSupervisorDeps,

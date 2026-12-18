@@ -173,3 +173,34 @@ test('a stale lock from a crashed holder is broken', async () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('memory XML is dropped when the cache root is reset and evicted for undeployed keys (PR #644 review)', async () => {
+  const { mkdtempSync, rmSync, mkdirSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const base = mkdtempSync(join(tmpdir(), 'defroot-'));
+  const root = join(base, 'xml-cache');
+  mkdirSync(root);
+  try {
+    let now = 0;
+    let gen = 'a';
+    const raw = fakeReader(['1', '2']);
+    raw.getProcessDefinitionXml = async (k) => { raw.calls.xml.push(k); return `<xml ${k} ${gen}/>`; };
+    const r = withDefinitionSearchCache(raw, 'http://reset/v2', { ttlMs: 1000, now: () => now, diskRoot: root });
+    for (const k of await r.searchProcessDefinitionKeys()) await r.getProcessDefinitionXml(k);
+    // Variant 1: a key that disappears is evicted, so a later re-mint is re-fetched.
+    raw.keys.splice(1, 1);
+    now += 1000;
+    assert.deepEqual(await r.searchProcessDefinitionKeys(), ['1']);
+    raw.keys.push('2'); gen = 'b';
+    now += 1000;
+    await r.searchProcessDefinitionKeys();
+    assert.equal(await r.getProcessDefinitionXml('2'), '<xml 2 b/>');
+    // Variant 2: `nano clean` removes the cache root (other process); same keys re-minted.
+    rmSync(root, { recursive: true, force: true }); gen = 'c';
+    assert.equal(await r.getProcessDefinitionXml('1'), '<xml 1 c/>', 'reset detected on XML read');
+    now += 1000;
+    await r.searchProcessDefinitionKeys();
+    assert.equal(await r.getProcessDefinitionXml('2'), '<xml 2 c/>', 'reset detected on key refresh');
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});

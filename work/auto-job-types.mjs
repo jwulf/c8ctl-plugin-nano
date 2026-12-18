@@ -264,6 +264,12 @@ function diskKeysPath(diskRoot, cacheKey) {
   return join(String(diskRoot), `definition-keys-${createHash('sha256').update(String(cacheKey)).digest('hex').slice(0, 16)}.json`);
 }
 
+// Identity of the cache root directory: changes when it is removed (and recreated).
+function cacheRootSignature(diskRoot) {
+  if (!diskRoot) return 'none';
+  try { const st = statSync(String(diskRoot)); return `${st.dev}:${st.ino}:${st.birthtimeMs}`; } catch { return 'missing'; }
+}
+
 function readDiskKeys(file, ttlMs, nowMs) {
   if (!file) return null;
   try {
@@ -321,10 +327,22 @@ function sleepAbortable(ms, signal) {
 export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definitionSearchTtlMs(), now = Date.now, diskRoot = null, countRequests = true, lockStaleMs = DEFINITION_LOCK_STALE_MS, lockWaitMs = DEFINITION_LOCK_WAIT_MS, lockPollMs = 200 } = {}) {
   let state = definitionSearchCaches.get(cacheKey);
   if (!state) {
-    state = { keys: null, at: 0, inflight: null, xml: new Map() };
+    state = { keys: null, at: 0, inflight: null, xml: new Map(), rootSig: undefined };
     definitionSearchCaches.set(cacheKey, state);
   }
   const diskFile = diskKeysPath(diskRoot, cacheKey);
+  // Keep the memory XML cache consistent with a freshly adopted key list: a reset of the
+  // cache root (`nano clean` / `stop --purge`, possibly by another process) means the
+  // engine may re-mint the same keys for different definitions, so drop everything;
+  // otherwise evict XML for keys that are no longer deployed.
+  const adoptKeys = (keys) => {
+    const sig = cacheRootSignature(diskRoot);
+    if (state.rootSig !== undefined && sig !== state.rootSig) state.xml.clear();
+    state.rootSig = sig;
+    if (!Array.isArray(keys)) return;
+    const live = new Set(keys.map(String));
+    for (const k of [...state.xml.keys()]) if (!live.has(k)) state.xml.delete(k);
+  };
   const lockFile = diskFile ? `${diskFile}.lock` : null;
   const search = (signal) => {
     // A reader that counts its own HTTP requests (pages, retries) sets countRequests=false.
@@ -368,6 +386,7 @@ export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definition
         const shared = readDiskKeys(diskFile, ttlMs, now());
         if (shared) {
           state.keys = shared.keys; state.at = shared.at;
+          adoptKeys(shared.keys);
           countEngineRead('process-definitions/search:cached');
           markCachedRead();
           return shared.keys.slice();
@@ -375,7 +394,7 @@ export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definition
         const p = refresh(signal);
         state.inflight = p;
         p.then((r) => {
-          if (Array.isArray(r.keys)) { state.keys = r.keys.slice(); state.at = r.at; }
+          if (Array.isArray(r.keys)) { state.keys = r.keys.slice(); state.at = r.at; adoptKeys(r.keys); }
         }, () => {}).finally(() => { if (state.inflight === p) state.inflight = null; });
       } else {
         countEngineRead('process-definitions/search:cached');
@@ -386,9 +405,11 @@ export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definition
     },
     async getProcessDefinitionXml(key, signal) {
       const k = String(key);
+      if (state.xml.has(k) && cacheRootSignature(diskRoot) !== state.rootSig) state.xml.clear();
       if (state.xml.has(k)) { markCachedRead(); return state.xml.get(k); }
       const xml = await reader.getProcessDefinitionXml(key, signal);
       if (typeof xml === 'string') {
+        if (state.rootSig === undefined) state.rootSig = cacheRootSignature(diskRoot);
         state.xml.set(k, xml);
         while (state.xml.size > DEFINITION_XML_MEMORY_MAX) state.xml.delete(state.xml.keys().next().value);
       }

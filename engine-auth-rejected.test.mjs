@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, mkdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -162,6 +162,19 @@ test('profile change watch: fingerprint of profiles.json/session.json, hashes on
     writeFileSync(join(dir, 'profiles.json'), JSON.stringify({ prod: { password: NEW } }));
     assert.equal(watch.changed(), true);
     assert.equal(createProfileChangeWatch({ read: () => { throw new Error('EACCES'); } }).changed(), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('profile change watch: an unreadable profile file is unknown (null), never a change', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nano-auth-'));
+  try {
+    writeFileSync(join(dir, 'profiles.json'), '{}');
+    const read = () => c8ctlProfileFingerprint(fingerprintC8ctlState, dir);
+    const watch = createProfileChangeWatch({ read });
+    rmSync(join(dir, 'profiles.json'));
+    mkdirSync(join(dir, 'profiles.json')); // exists but readFileSync throws (EISDIR), like EACCES
+    assert.equal(read(), null);
+    assert.equal(watch.changed(), false);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

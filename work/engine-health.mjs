@@ -361,6 +361,8 @@ export function createProfileChangeWatch({ read } = {}) {
 /** Fingerprint of the credential-bearing c8ctl state files (`profiles.json`, `session.json`). */
 export function c8ctlProfileFingerprint(fingerprint, dir) {
   const fp = fingerprint(dir, { files: ['profiles.json', 'session.json'] });
+  // An unreadable file (EACCES, …) is unknown, not "missing": null never counts as a change.
+  if (Object.values(fp).some((v) => v?.readError)) return null;
   return Object.entries(fp).map(([f, v]) => `${f}:${v.exists ? v.hash : '-'}`).join('|');
 }
 

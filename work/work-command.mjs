@@ -1049,8 +1049,10 @@ export async function workAgent(req, flags, ctx) {
       const line = engineHealthTransitionLine(cur, { engine: workerEngine, previous: prev, profile: resolveConnectionProfile(ctx) });
       if (cur.state === 'unreachable' || cur.state === 'auth-rejected') logger.warn(line); else logger.info(line);
       try { writeActivityRef?.(); } catch { /* best effort */ }
+      // The engine is answering again (even if it rejects our credential): stop any
+      // running recovery so it cannot restart an engine that is already up.
+      if (engineUnreachableHook && (cur.state === 'reachable' || cur.state === 'auth-rejected')) engineUnreachableHook.cancel();
       // Never run recovery on a stopping worker (a late probe result after shutdown).
-      if (engineUnreachableHook && cur.state === 'reachable') engineUnreachableHook.cancel();
       if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
     },
   });

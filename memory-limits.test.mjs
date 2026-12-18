@@ -904,3 +904,45 @@ test('a registration after stop() does not restart stats work (shutdown is latch
     h.release();
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('issue #639: a child that left the group but kept the session is accounted, even after its parent exited unsampled', async () => {
+  const { OOM_GROUP_ARM } = await import('./lib/memory-limits.mjs');
+  assert.ok(OOM_GROUP_ARM);
+  const t = parsePsTable(' 10 1 10 1024 00:10 10\n 20 1 20 4096 00:05 10\n 30 1 30 8 00:05 30\n', 100_000);
+  assert.equal(t[1].sid, 10);
+  // Root alive: pid 20 (own group, reparented to 1, never seen before) is in the run's session.
+  const live = treeRssBytes(10, t, null, { rootAlive: true });
+  assert.deepEqual(live.pids.sort((a, b) => a - b), [10, 20]);
+  // Root dead: the session member is adopted once corroborated by a retained member.
+  const dead = t.filter((p) => p.pid !== 10);
+  assert.deepEqual(orphanGroupMembers(10, 0, dead, live.members).map((p) => p.pid), [20]);
+  assert.deepEqual(orphanGroupMembers(10, 0, dead, null), []);
+});
+
+test('issue #639: the scope wrapper arms memory.oom.group in-scope before the command, and reports failure', () => {
+  const line = wrapCommandLineInScope('echo hi', { ceilingBytes: 1, unit: 'nano-run-x' });
+  const bin = mkdtempSync(join(tmpdir(), 'memsr-'));
+  try {
+    writeFileSync(join(bin, 'systemd-run'), '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift\nexec "$@"\n', { mode: 0o755 });
+    const r = spawnSync('sh', ['-c', line], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'hi\n');
+    // Without a unit (probe / test wraps) nothing is armed.
+    assert.ok(!wrapCommandLineInScope('true', { ceilingBytes: 1 }).includes('oom'));
+  } finally { rmSync(bin, { recursive: true, force: true }); }
+});
+
+test('issue #639 (real Linux ps): a grandchild in its own group whose parent exited is still in the run session', { skip: process.platform !== 'linux' || spawnSync('python3', ['-c', '1']).status !== 0 }, async () => {
+  const { spawn: sp, execFileSync: ef } = await import('node:child_process');
+  // Root (session leader via detached) starts a middle shell that starts a sleep in a NEW
+  // group (`set -m`) and exits at once, before any sample: the sleep is reparented.
+  const root = sp('sh', ['-c', 'sh -c "python3 -c \\"import os; os.setpgid(0, 0); os.execvp(\'sleep\', [\'sleep\', \'5\'])\\" & echo \\$!" ; sleep 5'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  try {
+    const gpid = Number(await new Promise((res) => root.stdout.once('data', (d) => res(String(d).trim()))));
+    await new Promise((r) => setTimeout(r, 200));
+    const table = parsePsTable(ef('ps', ['-A', '-o', 'pid=,ppid=,pgid=,rss=,etime=,sid='], { encoding: 'utf8' }));
+    const g = table.find((p) => p.pid === gpid);
+    assert.ok(g && g.pgid !== root.pid && g.ppid !== root.pid, JSON.stringify(g));
+    assert.ok(treeRssBytes(root.pid, table).pids.includes(gpid));
+  } finally { try { process.kill(-root.pid, 'SIGKILL'); } catch {} try { ef('pkill', ['-KILL', '-s', String(root.pid)]); } catch {} }
+});

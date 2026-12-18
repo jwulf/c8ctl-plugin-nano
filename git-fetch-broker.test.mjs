@@ -177,8 +177,10 @@ test('#505 review: a bare git fetch validates the branch remote, not always orig
   assert.equal(d.remote, 'fork');
   assert.equal(d.repo, 'me/app');
   assert.equal(await gitFetchRemoteOf('/w', 'feat', async (_c, a) => (a[2] === 'branch.feat.remote' ? 'fork\n' : '')), 'fork');
-  assert.equal(await gitFetchRemoteOf('/w', 'feat', async () => '.\n'), 'origin');
-  assert.equal(await gitFetchRemoteOf('/w', null, async () => assert.fail('no lookup')), 'origin');
+  assert.equal(await gitFetchRemoteOf('/w', 'feat', async (_c, a) => (a[0] === 'remote' ? 'origin\nfork\n' : '.\n')), 'origin');
+  // No branch config: git falls back to the SOLE remote, else origin (issue #456).
+  assert.equal(await gitFetchRemoteOf('/w', null, async (_c, a) => (a[0] === 'remote' ? 'origin\nfork\n' : assert.fail('no branch lookup'))), 'origin');
+  assert.equal(await gitFetchRemoteOf('/w', null, async (_c, a) => (a[0] === 'remote' ? 'upstream\n' : assert.fail('no branch lookup'))), 'upstream');
 });
 
 test('#505 review r4: host fetch refuses remote groups and fsck skip lists, pins fetch.all=false', { skip: process.platform === 'win32' }, async () => {

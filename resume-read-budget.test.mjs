@@ -94,3 +94,10 @@ test('resolveEffectiveEnvelope skips the read entirely when the producer minted 
   assert.equal(out.resumed, false);
   assert.equal(out.envelope, envelope);
 });
+
+test('newest-first history read breaks producedAt ties by historyItemKey DESC (PR #644 review)', async () => {
+  const { readHistoryNewest } = await import('./agent-resume.mjs');
+  let seen;
+  await readHistoryNewest(async (req) => { seen = req; return { items: [] }; }, { filter: {} }, undefined, {});
+  assert.deepEqual(seen.sort, [{ field: 'producedAt', order: 'DESC' }, { field: 'historyItemKey', order: 'DESC' }]);
+});

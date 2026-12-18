@@ -79,3 +79,38 @@ test('formatEngineReadStats reports per-route deltas and rates', () => {
   assert.equal(line, '[engine-reads] a=3 (3.0/min), b=2 (2.0/min)');
   assert.equal(formatEngineReadStats({ a: 1 }, 60_000, { a: 1 }), '');
 });
+
+test('separate processes share the key list through the disk cache (PR #644 review)', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const root = mkdtempSync(join(tmpdir(), 'defkeys-'));
+  try {
+    let now = 1_000;
+    const raw = fakeReader(['1', '2']);
+    const a = withDefinitionSearchCache(raw, 'http://localhost/v2', { ttlMs: 300_000, now: () => now, diskRoot: root });
+    assert.deepEqual(await a.searchProcessDefinitionKeys(), ['1', '2']);
+    clearDefinitionSearchCache({ disk: false }); // a fresh process: no in-memory state
+    const b = withDefinitionSearchCache(raw, 'http://localhost/v2', { ttlMs: 300_000, now: () => now, diskRoot: root });
+    assert.deepEqual(await b.searchProcessDefinitionKeys(), ['1', '2']);
+    assert.equal(raw.calls.search, 1);
+    clearDefinitionSearchCache({ disk: false });
+    now += 300_000; // stale on disk too
+    const c = withDefinitionSearchCache(raw, 'http://localhost/v2', { ttlMs: 300_000, now: () => now, diskRoot: root });
+    await c.searchProcessDefinitionKeys();
+    assert.equal(raw.calls.search, 2);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('engine read stats label each outgoing request (pages and retries counted per fetch)', async () => {
+  const { engineReadRouteOf } = await import('./work/auto-job-types.mjs');
+  assert.equal(engineReadRouteOf('http://h/x/v2/process-definitions/search', { method: 'post' }), 'POST /v2/process-definitions/search');
+  assert.equal(engineReadRouteOf('http://h/v2/process-definitions/2251799813685249/xml'), 'GET /v2/process-definitions/{key}/xml');
+});
+
+test('countRequests=false leaves request counting to the fetch layer', async () => {
+  const raw = fakeReader(['1']);
+  const r = withDefinitionSearchCache(raw, 'http://localhost/v2', { ttlMs: 0, countRequests: false });
+  await r.searchProcessDefinitionKeys();
+  assert.equal(engineReadStats()['POST /v2/process-definitions/search'], undefined);
+});

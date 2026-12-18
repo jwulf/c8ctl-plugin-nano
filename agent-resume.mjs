@@ -598,7 +598,10 @@ function renderedLength(turn) {
 }
 
 export async function readHistoryNewest(fn, baseReq, signal, { capChars = RESUME_CONTEXT_CAP_CHARS, onPage } = {}) {
-  const descReq = { ...baseReq, sort: [{ field: 'producedAt', order: 'DESC' }] };
+  // The engine breaks `producedAt` ties by ascending key, so an explicit `historyItemKey`
+  // DESC tie-breaker keeps same-millisecond turns newest-first (reversing the response
+  // must not reorder them) and the cursor stable across a tied group spanning pages.
+  const descReq = { ...baseReq, sort: [{ field: 'producedAt', order: 'DESC' }, { field: 'historyItemKey', order: 'DESC' }] };
   const newestFirst = [];
   let rendered = 0;
   let bytes = 0;
@@ -671,6 +674,13 @@ function cacheGet(key) {
 
 function cachePut(key, turns) {
   if (!key) return;
+  // Never retain an oversized transcript: the render cap trims only the prompt, so a
+  // raw history above the read budget would otherwise stay resident per entry.
+  let bytes = 0;
+  for (const t of turns) {
+    bytes += approxTurnBytes(t);
+    if (bytes > RESUME_MAX_HISTORY_BYTES) return;
+  }
   resumeHistoryCache.set(key, turns.slice());
   while (resumeHistoryCache.size > RESUME_CACHE_MAX_ENTRIES) {
     resumeHistoryCache.delete(resumeHistoryCache.keys().next().value);

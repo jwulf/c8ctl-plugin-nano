@@ -153,6 +153,19 @@ test('reflectAbort leaves a clean success and an un-aborted failure alone', asyn
   assert.equal(reflectAbort(fail, ac.signal).aborted, true);
 });
 
+test('reflectAbort settles a force-reaped success as aborted when the abort landed (#632)', async () => {
+  const { reflectAbort } = await import('./liveness.mjs');
+  const ac = new AbortController();
+  const reaped = { ok: true, exitCode: null, signal: 'SIGKILL', forcedReap: true };
+  assert.equal(reflectAbort(reaped, ac.signal), reaped, 'no abort: the reaped turn stays a success');
+  ac.abort();
+  const r = reflectAbort(reaped, ac.signal);
+  assert.equal(r.ok, false);
+  assert.equal(r.aborted, true);
+  assert.equal(r.error, 'aborted');
+  assert.equal(r.forcedReap, true);
+});
+
 test('alive() treats a zombie as dead (Linux)', { skip: process.platform !== 'linux' }, async () => {
   // sh backgrounds a short child then execs sleep, which never waits: the child becomes a zombie.
   const parent = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });

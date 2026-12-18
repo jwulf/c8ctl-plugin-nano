@@ -1643,3 +1643,38 @@ test('spawnCaptureAcp: the hard cap firing during a post-turn reap does not turn
     rmSync(resDir, { recursive: true, force: true });
   }
 });
+
+// #632: an abort that lands while a completed-but-hanging agent is in the
+// post-turn grace or being force-reaped must still settle as `aborted`, so the
+// worker promotes the aborted-run checkpoint and arms the recovery deadline.
+for (const [label, afterTurnMs] of [['during the post-turn grace', 50], ['during the forced reap', 450]]) {
+  test(`spawnCaptureAcp settles as aborted when the abort lands ${label} (#632)`, async () => {
+    const resDir = mkdtempSync(join(tmpdir(), 'acp-res-'));
+    const resultFile = join(resDir, 'result.json');
+    const prev = { g: process.env.NANO_ACP_POST_TURN_GRACE_MS, k: process.env.NANO_KILL_GRACE_MS };
+    process.env.NANO_ACP_POST_TURN_GRACE_MS = '300';
+    process.env.NANO_KILL_GRACE_MS = '1000';
+    const ac = new AbortController();
+    const poll = setInterval(() => {
+      if (existsSync(resultFile)) { clearInterval(poll); setTimeout(() => ac.abort(), afterTurnMs); }
+    }, 10);
+    try {
+      const result = await spawnCaptureAcp({
+        command: 'node', args: [FAKE_AGENT], cwd: workRoot,
+        env: { ...baseEnv(), AGENT_RESULT_FILE: resultFile, FAKE_HANG_AFTER_TURN: '1', FAKE_IGNORE_SIGTERM: '1' },
+        stdinData: JSON.stringify({ prompt: 'do the thing' }),
+        timeoutMs: 20_000,
+        permission: 'yolo',
+        abortSignal: ac.signal,
+      });
+      assert.equal(ac.signal.aborted, true);
+      assert.equal(result.aborted, true, 'an abort during the grace/reap must settle as aborted');
+      assert.equal(result.ok, false);
+      assert.equal(result.error, 'aborted');
+    } finally {
+      clearInterval(poll);
+      for (const [k, v] of [['NANO_ACP_POST_TURN_GRACE_MS', prev.g], ['NANO_KILL_GRACE_MS', prev.k]]) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      rmSync(resDir, { recursive: true, force: true });
+    }
+  });
+}

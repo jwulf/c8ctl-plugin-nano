@@ -9,6 +9,7 @@ import { SUPERVISOR_SERVICE_STOP_TIMEOUT_SECS, defaultStateHome, expandHome, get
 import { coerceBool } from '../../lib/hires.mjs';
 import { defaultSecretsFilePath, readSecretsFile, updateSecretsFile } from '../../lib/secrets-file.mjs';
 import { SUPERVISOR_SERVICE_LABEL_PREFIX } from '../../lib/supervisor-client.mjs';
+import { summarizePath } from '../../lib/path-summary.mjs';
 
 // ---------------------------------------------------------------------------
 // Session-independent supervisor service (issue #196).
@@ -145,7 +146,7 @@ export function withGhOnPath(env = process.env, { exists = (f) => { try { return
   return { env, ghPath: null, addedDir: null };
 }
 export function ghPathNotice({ ghPath, addedDir }, env = process.env) {
-  if (!ghPath) return { level: 'warn', text: `gh not found on PATH (PATH=${env.PATH || ''}) — workers cannot read a GitHub token via gh auth token; install gh, or set GITHUB_TOKEN with c8ctl nano supervisor secret set GITHUB_TOKEN.` };
+  if (!ghPath) return { level: 'warn', text: `gh not found — workers cannot read a GitHub token via gh auth token. Fix: install gh and run gh auth login, or set GITHUB_TOKEN with c8ctl nano supervisor secret set GITHUB_TOKEN. (searched PATH: ${summarizePath(env.PATH)})` };
   if (addedDir) return { level: 'info', text: `gh found at ${ghPath}; added ${addedDir} to the supervisor PATH.` };
   return null;
 }

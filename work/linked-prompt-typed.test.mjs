@@ -33,3 +33,12 @@ test('falls back to the raw /content/binary fetch without the typed method', asy
   assert.equal(urls.length, 1);
   assert.match(String(urls[0]), /\/resources\/42\/content\/binary$/);
 });
+
+test('typed path honours timeoutMs and cancels the request', async () => {
+  let cancelled = false;
+  const pending = new Promise(() => {});
+  pending.cancel = () => { cancelled = true; };
+  const client = { getResourceContentBinary: () => pending };
+  await assert.rejects(fetchLinkedResourceContent('9', { client, timeoutMs: 20 }), /prompt resource 9 fetch failed: .*timed out/);
+  assert.equal(cancelled, true);
+});

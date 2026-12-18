@@ -28,12 +28,30 @@ async function decodeTypedContent(value) {
   throw new Error(`unexpected content type ${Object.prototype.toString.call(value)}`);
 }
 
-export async function fetchLinkedResourceContentTyped(client, resourceKey) {
+// The typed call honours the same deadline as the raw fetch: on expiry the
+// request is cancelled where the SDK supports it (a cancelable promise) and the
+// job fails as a provisioning error instead of stalling the worker.
+export async function fetchLinkedResourceContentTyped(client, resourceKey, { timeoutMs = 15_000 } = {}) {
   let value;
+  let timer = null;
   try {
-    value = await client.getResourceContentBinary({ resourceKey: String(resourceKey) });
+    const pending = client.getResourceContentBinary({ resourceKey: String(resourceKey) });
+    if (timeoutMs > 0) {
+      const deadline = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          try { if (pending && typeof pending.cancel === 'function') pending.cancel(); } catch { /* best effort */ }
+          reject(new Error(`timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+      Promise.resolve(pending).catch(() => {});
+      value = await Promise.race([pending, deadline]);
+    } else {
+      value = await pending;
+    }
   } catch (err) {
     throw new ProvisionError(`prompt resource ${resourceKey} fetch failed: ${describeFetchError(err)}`);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
   try {
     return await decodeTypedContent(value);
@@ -43,7 +61,7 @@ export async function fetchLinkedResourceContentTyped(client, resourceKey) {
 }
 
 export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
-  if (hasTypedResourceContent(opts.client)) return fetchLinkedResourceContentTyped(opts.client, resourceKey);
+  if (hasTypedResourceContent(opts.client)) return fetchLinkedResourceContentTyped(opts.client, resourceKey, { timeoutMs: opts.timeoutMs ?? 15_000 });
   const { baseUrl, token, authHeaders, fetchImpl = fetch, timeoutMs = 15_000, retry, lookup } = opts;
   const retryingFetch = withTransientFetchRetry(fetchImpl, retry || {});
   const url = resourceContentUrl(baseUrl, resourceKey);

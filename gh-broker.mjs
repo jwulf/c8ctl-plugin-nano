@@ -109,11 +109,11 @@ const VALUE_FLAGS = {
   'attestation trusted-root': ['--tuf-root', '--tuf-url', '--hostname'],
   'attestation verify': ['-b', '--bundle', '--custom-trusted-root', '-o', '--owner', '-R', '--repo', '--signer-workflow', '--signer-repo', '--cert-identity', '--cert-oidc-issuer', '-d', '--digest-alg', '-L', '--limit', '--predicate-type'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
-  'discussion create': ['-b', '--body', '-F', '--body-file', '-t', '--title', '-c', '--category'],
-  'discussion edit': ['-b', '--body', '-F', '--body-file', '-t', '--title'],
+  'discussion create': ['-b', '--body', '-F', '--body-file', '-t', '--title', '-c', '--category', '-l', '--label'],
+  'discussion edit': ['-b', '--body', '-F', '--body-file', '-t', '--title', '-c', '--category', '--add-label', '--remove-label'],
   'discussion comment': ['-b', '--body', '-F', '--body-file'],
-  'event listen': ['--resource'],
-  'event subscription create': ['--resource'],
+  'event listen': ['--resource', '--event', '--subscription', '--count', '--timeout'],
+  'event subscription create': ['--resource', '--event'],
   'pr view': [],
   'pr diff': ['--color'],
   'pr checks': ['-i', '--interval'],
@@ -302,6 +302,23 @@ const GH_NESTED = {
 };
 /** Commands whose positional operand is a repository ([HOST/]OWNER/REPO, any host label). */
 const REPO_OPERAND_CMDS = new Set(['repo', 'label clone', 'issue transfer']);
+/** Commands whose positionals are repository-internal paths, never repo/host selectors. */
+const PATH_OPERAND_CMDS = new Set(['repo read-file', 'repo read-dir']);
+
+/**
+ * The host gh sends an event request to for a --resource value, mirroring gh's ResourceHost
+ * (Go url.Parse: any `scheme://host` or scheme-relative `//host` names a host). Foreign hosts
+ * and unparseable authorities are returned (deny); host-less values fall back to the selector checks.
+ */
+function foreignResourceHost(value) {
+  const s = String(value).trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || s.startsWith('//')) {
+    let u; try { u = new URL(s.startsWith('//') ? `https:${s}` : s); } catch { return s; }
+    if (!u.hostname) return s;
+    return isGithubHost(u.hostname) ? null : u.hostname;
+  }
+  return foreignSelectorHost(s) || foreignRepoHost(s);
+}
 
 const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${DENY_HINT}`, ...extra });
 const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
@@ -551,10 +568,11 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   for (const h of flagValues(flags, '--hostname', ...(keyValueFlags.includes('-h') ? ['-h'] : []))) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
   for (const r of flagValues(flags, '-R', '--repo', ...(own(REPO_VALUE_FLAGS, key) || []))) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
   // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
-  if (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key)) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
-  if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h && !(cmd === 'gist' && /^gist\.github\.com$/i.test(h))) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
+  const pathOperands = PATH_OPERAND_CMDS.has(key);
+  if (!pathOperands && (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key))) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
+  if (!isApi && !pathOperands) for (const p of positionals) { const h = foreignSelectorHost(p); if (h && !(cmd === 'gist' && /^gist\.github\.com$/i.test(h))) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
   // `gh event … --resource URL` picks gh's request host from the URL (overriding GH_HOST).
-  for (const v of flagValues(flags, '--resource')) { const h = typeof v === 'string' ? (foreignSelectorHost(v) || foreignRepoHost(v)) : null; if (h) return deny(`--resource ${v}: host ${h} is not brokered (only github.com)`); }
+  for (const v of flagValues(flags, '--resource')) { const h = typeof v === 'string' ? foreignResourceHost(v) : null; if (h) return deny(`--resource ${v}: host ${h} is not brokered (only github.com)`); }
   if (env.GH_REPO) { const h = foreignRepoHost(env.GH_REPO); if (h) return deny(`GH_REPO=${env.GH_REPO}: host ${h} is not brokered (only github.com)`); }
   if (key === 'config get' && positionals.some((p) => /token/i.test(p))) return deny('gh config get oauth_token prints the credential');
   // Host code / browser / editor.

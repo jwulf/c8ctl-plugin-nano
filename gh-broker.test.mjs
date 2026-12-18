@@ -1035,6 +1035,32 @@ test('#455 review: event --resource must name github.com', () => {
   }
 });
 
+test('#455 round 4: event value flags cannot hide --resource; scheme-relative resources are host-checked', () => {
+  for (const base of [['event', 'listen'], ['event', 'subscription', 'create']]) {
+    for (const v of ['//example.com/o/r/pull/1', 'HTTPS://example.com/o/r/pull/1', 'ftp://example.com/x']) {
+      assert.equal(pol([...base, '--resource', v]).allow, false, `${base.join(' ')} ${v}`);
+      assert.equal(pol([...base, `--resource=${v}`]).allow, false);
+    }
+    assert.equal(pol([...base, '--event', '--json', '--resource=https://example.com/o/r/pull/1']).allow, false);
+    assert.equal(pol([...base, '--event', 'pull_request', '--resource', '//github.com/o/r/pull/1']).allow, true);
+  }
+  for (const f of ['--subscription', '--count', '--timeout']) assert.equal(pol(['event', 'listen', f, '--json', '--resource=https://example.com/o/r/pull/1']).allow, false, f);
+});
+
+test('#455 round 4: discussion label/category operands cannot hide --body-file', () => {
+  for (const [sub, f] of [['edit', '--add-label'], ['edit', '--remove-label'], ['edit', '-c'], ['edit', '--category'], ['create', '-l'], ['create', '--label'], ['create', '-c']]) {
+    const d = pol(['discussion', sub, '1', f, '--json', '--body-file', '/path/to/host-secret', '-R', 'acme/app']);
+    assert.equal(d.allow, false, `${sub} ${f}`);
+  }
+});
+
+test('#455 round 4: repo read-file/read-dir take nested repository paths, -R still checked', () => {
+  for (const sub of ['read-file', 'read-dir']) {
+    for (const p of ['src/lib/config.mjs', 'src/lib/utils', 'a.b/c/d']) assert.equal(pol(['repo', sub, p, '-R', 'acme/app']).allow, true, `${sub} ${p}`);
+    assert.equal(pol(['repo', sub, 'src/x', '-R', 'example.com/o/r']).allow, false);
+  }
+});
+
 test('#455 review: discussion --body-file - forwards stdin; a sandbox file is inlined', () => {
   for (const sub of ['comment', 'create', 'edit']) {
     const rw = shimRewriteFiles(['discussion', sub, '1', '--body-file', '-']);

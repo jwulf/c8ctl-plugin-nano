@@ -54,11 +54,12 @@ import { createSecretMasker, maskChunk, maskTranscriptChunk, secretValuesFromEnv
  * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
  */
 export async function runDecideJob(profile, job, opts = {}) {
-  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '', memoryLimiter = null } = opts;
+  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '', memoryLimiter = null, runtimeTag = '' } = opts;
+  const rtTag = runtimeTag ? ` ${runtimeTag}` : ''; // #299: every decision-failure line names the plugin version
   const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
   const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
   if (!req.ok) {
-    logger?.warn(`${logPrefix} decision input invalid — ${req.error}`);
+    logger?.warn(`${logPrefix} decision input invalid — ${req.error}${rtTag}`);
     return { kind: 'fail', fail: { errorMessage: req.error.slice(0, 2000), retries: 0 } };
   }
   // #470: decide harnesses are host harnesses too — strip credential env and
@@ -72,7 +73,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
   const leak = credentialSentinel(decideEnv, credValues);
   if (leak) {
-    logger?.warn(`${logPrefix} ${leak}`);
+    logger?.warn(`${logPrefix} ${leak}${rtTag}`);
     return { kind: 'fail', fail: { errorMessage: leak, retries: 0 } };
   }
   const started = Date.now();
@@ -112,7 +113,7 @@ export async function runDecideJob(profile, job, opts = {}) {
     } else memHandle?.release();
   }
   if (run.ok === false && run.error && /^out-of-memory:/.test(run.error)) {
-    logger?.warn(`${logPrefix} ${run.error}`);
+    logger?.warn(`${logPrefix} ${run.error}${rtTag}`);
     return { kind: 'fail', fail: { errorMessage: run.error.slice(0, 2000), retries: retriesLeft, retryBackOff: 15_000 } };
   }
   if (run.aborted) {
@@ -127,7 +128,7 @@ export async function runDecideJob(profile, job, opts = {}) {
     return { kind: 'complete', variables: outcome.variables };
   }
   const retries = outcome.retryable ? retriesLeft : 0;
-  logger?.warn(`${logPrefix} decision failed after ${ms}ms — ${outcome.message}; retries left ${retries}`);
+  logger?.warn(`${logPrefix} decision failed after ${ms}ms — ${outcome.message}; retries left ${retries}${rtTag}`);
   return { kind: 'fail', fail: { errorMessage: outcome.message.slice(0, 2000), retries, ...(outcome.retryable ? { retryBackOff: 15_000 } : {}) } };
 }
 

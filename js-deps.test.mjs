@@ -744,3 +744,29 @@ test('#529 revokeLaunch: an installer recorded in the marker never bypasses a li
   assert.ok(!readdirSync(d).some((f) => f.endsWith('.tmp')));
   rmSync(d, { recursive: true, force: true });
 });
+
+test('#529 a SIGKILLed launcher whose installer child survives keeps the launch live until the group is gone', { skip: process.platform === 'win32' }, async () => {
+  const { pendingInstallerAlive, revokeLaunch, jsInstallLauncherArgv, LAUNCH_GRACE_MS } = await import('./js-deps.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'jsd-orphan-'));
+  const marker = join(d, 'pending');
+  const ticks = join(d, 'ticks');
+  writeFileSync(marker, JSON.stringify({ worker: 999999999, nonce: 'o1' }));
+  const [cmd, args] = jsInstallLauncherArgv(marker, 'o1', process.execPath, ['-e', `const fs=require('fs');setInterval(()=>fs.appendFileSync(${JSON.stringify(ticks)},'.'),20)`]);
+  const launcher = spawnChild(cmd, args, { detached: true, stdio: 'ignore' });
+  try {
+    for (let i = 0; i < 200 && !existsSync(ticks); i++) await new Promise((r) => setTimeout(r, 25));
+    assert.ok(existsSync(ticks), 'installer child started');
+    launcher.kill('SIGKILL');
+    await new Promise((r) => launcher.once('exit', r));
+    const before = readFileSync(ticks, 'utf8').length;
+    await new Promise((r) => setTimeout(r, 120));
+    assert.ok(readFileSync(ticks, 'utf8').length > before, 'child still writing after launcher death');
+    const late = Date.now() + LAUNCH_GRACE_MS + 1000;
+    assert.equal(pendingInstallerAlive(marker, { now: late }), true);
+    assert.equal(revokeLaunch(marker), false);
+    process.kill(-launcher.pid, 'SIGKILL');
+    for (let i = 0; i < 100; i++) { try { process.kill(-launcher.pid, 0); } catch { break; } await new Promise((r) => setTimeout(r, 20)); }
+    assert.equal(pendingInstallerAlive(marker, { now: late }), false);
+    assert.equal(revokeLaunch(marker), true);
+  } finally { try { process.kill(-launcher.pid, 'SIGKILL'); } catch { /* gone */ } rmSync(d, { recursive: true, force: true }); }
+});

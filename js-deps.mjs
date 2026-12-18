@@ -146,14 +146,24 @@ function publishExclusive(path, body) {
   try { linkSync(tmp, path); } finally { try { rmSync(tmp, { force: true }); } catch { /* best effort */ } }
 }
 function readClaim(claim) { try { return JSON.parse(readFileSync(claim, 'utf8')); } catch (e) { return e?.code === 'ENOENT' ? null : {}; } }
-function claimLive(c, alive, startToken) {
-  const pid = Number(c?.launcher);
-  if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) return false;
-  const cur = startToken(pid);
-  return !(c.start && cur && cur !== c.start);
+// The launcher runs detached (a process-group leader), so the package manager it starts shares
+// its pgid. A launcher SIGKILLed while that child survives leaves the group alive: the install is
+// live until the whole group is gone. A pgid is never reused as a pid while the group exists, so a
+// dead launcher pid with a live group is still our installer; a live pid with a mismatched start
+// token is a reused pid (its group, if any, is not ours) (#529).
+function launcherLive(pid, start, alive, startToken, groupAlive) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (alive(pid)) {
+    const cur = startToken(pid);
+    return !(start && cur && cur !== start);
+  }
+  return groupAlive(pid);
+}
+function claimLive(c, alive, startToken, groupAlive) {
+  return launcherLive(Number(c?.launcher), c?.start, alive, startToken, groupAlive);
 }
 // Revoke a nonce launch (recovery): true when no launcher holds or can still take the claim.
-export function revokeLaunch(marker, { alive = pidAlive, startToken = processStartToken } = {}) {
+export function revokeLaunch(marker, { alive = pidAlive, startToken = processStartToken, groupAlive = pgidAlive } = {}) {
   let m; try { m = JSON.parse(readFileSync(marker, 'utf8')); } catch { return true; }
   // Every nonce launch goes through its claim, even when the marker already names an installer:
   // a launcher that publishes between the liveness check and this reread holds a live claim (#529).
@@ -164,7 +174,7 @@ export function revokeLaunch(marker, { alive = pidAlive, startToken = processSta
     const c = readClaim(claim);
     if (!c) return false;
     if (c.revoked === true) return true;
-    if (c.launcher) return !claimLive(c, alive, startToken);
+    if (c.launcher) return !claimLive(c, alive, startToken, groupAlive);
     // Claims are published atomically (written then hard-linked), so an unreadable one was not
     // written by a known launcher: unconfirmed, never assumed dead from its age.
     return false;
@@ -177,14 +187,14 @@ export const LAUNCH_GRACE_MS = 30_000;
 // True when the marker names an installer that may still be running (alive with a matching
 // start token, or alive with an unknown token: conservative), or a launch whose launcher may
 // not have recorded itself yet. Legacy pid-only markers: false.
-export function pendingInstallerAlive(marker, { alive = pidAlive, startToken = processStartToken, now = Date.now() } = {}) {
+export function pendingInstallerAlive(marker, { alive = pidAlive, startToken = processStartToken, groupAlive = pgidAlive, now = Date.now() } = {}) {
   let m; try { m = JSON.parse(readFileSync(marker, 'utf8')); } catch { return false; }
   const pid = Number(m?.installer);
   if (!Number.isInteger(pid) || pid <= 0) {
     if (!m?.nonce) return false;
     // A launcher that claimed the launch is the installer's parent: live while it is.
     const c = readClaim(jsDepsLaunchClaim(marker, m.nonce));
-    if (c && !c.revoked && c.launcher) return claimLive(c, alive, startToken);
+    if (c && !c.revoked && c.launcher) return claimLive(c, alive, startToken, groupAlive);
     // The worker extends the grace only while it is verifiably the same process (start token
     // recorded and matching): a reused or unverifiable pid falls back to the grace limit.
     if (Number.isInteger(m.worker) && m.worker > 0 && m.worker !== process.pid && alive(m.worker)) {
@@ -194,9 +204,7 @@ export function pendingInstallerAlive(marker, { alive = pidAlive, startToken = p
     let age = Infinity; try { age = now - statSync(marker).mtimeMs; } catch { /* gone */ }
     return age < LAUNCH_GRACE_MS;
   }
-  if (!alive(pid)) return false;
-  const cur = startToken(pid);
-  return !(m.start && cur && cur !== m.start);
+  return launcherLive(pid, m.start, alive, startToken, groupAlive);
 }
 // The launcher (#529): records its own pid + start token in the marker (only while the marker
 // still carries its nonce, so a recovery that replaced it wins) BEFORE it starts the package
@@ -465,6 +473,11 @@ export function withJsDepsNote(envelope, rows = []) {
 const STAGING_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
+}
+// True while any process of the group `pgid` exists (never on Windows: no process groups).
+function pgidAlive(pgid) {
+  if (process.platform === 'win32') return false;
+  try { process.kill(-pgid, 0); return true; } catch (e) { return e?.code === 'EPERM'; }
 }
 // Owner pid of a `.tmp-<hash>-<pid>-<t0>` / `.evict-<pid>-…` staging dir, else null.
 export function stagingOwnerPid(name) {

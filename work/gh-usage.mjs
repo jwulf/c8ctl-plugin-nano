@@ -31,6 +31,22 @@ export const GH_USAGE_COST_SAMPLE_EVERY = 10;
 export const GH_USAGE_BASELINE_MAX_AGE_MS = 120_000;
 
 const WORD = /^[a-z][a-z-]*$/;
+// gh command groups that take a subcommand verb. Any other command is a leaf: no verb is read.
+const GH_GROUPS = new Set([
+  'agent-task', 'alias', 'attestation', 'auth', 'cache', 'codespace', 'config', 'extension', 'ext',
+  'gist', 'gpg-key', 'issue', 'label', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset',
+  'run', 'search', 'secret', 'ssh-key', 'variable', 'workflow',
+]);
+/** `graphql`, `/graphql`, or an absolute URL whose pathname ends in `/graphql` (query ignored). */
+function isGraphqlEndpoint(a) {
+  if (a === 'graphql' || /^\/?graphql(\?|$)/.test(a)) return true;
+  if (!/^https?:\/\//i.test(a)) return false;
+  try { return /\/graphql\/?$/.test(new URL(a).pathname); } catch { return false; }
+}
+// Pool table, mirroring nwf `app/githubUsage.ts` (the one per-command-class pool table).
+const REST_GROUPS = new Set(['run', 'workflow', 'cache', 'release', 'gist', 'secret', 'variable', 'ruleset', 'ssh-key', 'gpg-key', 'attestation', 'codespace']);
+const REST_COMMANDS = new Set(['pr diff']);
+const GRAPHQL_COMMANDS = new Set(['release list', 'gist list', 'ruleset list']);
 // gh global/value flags that may precede the command word (`-R o/r pr view`).
 const LEADING_VALUE_FLAGS = new Set(['-R', '--repo', '--hostname']);
 
@@ -49,7 +65,9 @@ export function ghCommandClass(argv) {
   const first = args[i];
   if (!first || !WORD.test(first)) return 'other';
   if (first === 'version') return 'version';
-  if (first === 'api') return args.slice(i + 1).some((a) => a === 'graphql' || /^\/?graphql(\?|$)/.test(a)) ? 'api graphql' : 'api rest';
+  if (first === 'api') return args.slice(i + 1).some(isGraphqlEndpoint) ? 'api graphql' : 'api rest';
+  // A leaf command (`status`, `browse`, …) has no verb: its positionals are arguments, never class.
+  if (!GH_GROUPS.has(first)) return first;
   // The broker keeps `gh pr -R o/r view 1` in that order: skip interspersed repo/host flags
   // (`-R x`, `--repo x`, `--repo=x`, `-Rx`, `--hostname[=]x`) before reading the verb.
   let j = i + 1;
@@ -63,10 +81,12 @@ export function ghCommandClass(argv) {
   return verb && WORD.test(verb) ? `${first} ${verb}` : first;
 }
 
-/** The quota pool a command class spends (best guess): REST `gh api` → core; pr/issue/repo… → graphql. */
+/** The quota pool a command class spends, per nwf's table: REST `gh api` + REST-backed porcelain → core; else graphql. */
 export function ghCommandPool(command) {
   if (command === 'version' || command === 'other') return 'none';
-  return command === 'api rest' ? 'core' : 'graphql';
+  if (command === 'api rest' || REST_COMMANDS.has(command)) return 'core';
+  if (GRAPHQL_COMMANDS.has(command)) return 'graphql';
+  return REST_GROUPS.has(command.split(' ')[0]) ? 'core' : 'graphql';
 }
 
 const RATE_LIMIT_RE = /API rate limit (exceeded|already exceeded)|secondary rate limit|\bRATE_LIMITED\b|rate limit exceeded/i;
@@ -153,8 +173,9 @@ export function createGhUsageReporter({
   const buffer = [];
   let dropped = 0; let sent = 0; let failures = 0; let backoffUntil = 0;
   let timer = null; let inflightPost = null; let stopped = false;
+  let inflightBatch = null; let abandonedBatch = null; // the POSTing batch; the one stop() wrote off
   let inflight = 0; let callsSinceBaseline = 0; let isolatedCount = 0;
-  let baseline = null; // { at, pools }
+  let baseline = null; // { at, pools, scope } — scope = the job whose broker (credential) read it
   let generation = 0; // monotonic count of calls begun (survives a pending sample)
   const pendingSamples = new Set();
 
@@ -176,6 +197,7 @@ export function createGhUsageReporter({
     // Pin the destination: setUrl() may run while auth is awaited, and headers resolved for one
     // origin must never be sent to another.
     const dest = url;
+    inflightBatch = batch;
     inflightPost = (async () => {
       let ok = false;
       try {
@@ -191,7 +213,7 @@ export function createGhUsageReporter({
         });
         // 4xx other than 408/429 will not get better by retrying: drop the batch.
         ok = res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
-        if (res.ok) {
+        if (abandonedBatch === batch) { /* written off by stop()'s deadline: already counted */ } else if (res.ok) {
           sent += batch.length;
           const body = await res.json().catch(() => null);
           if (body?.rejected?.length) logger.debug?.(`[gh-usage] nwf rejected ${body.rejected.length} record(s): ${body.rejected[0]?.error ?? ''}`);
@@ -200,8 +222,7 @@ export function createGhUsageReporter({
           logger.debug?.(`[gh-usage] nwf ingest refused the batch (HTTP ${res.status}); dropped ${batch.length}`);
         }
       } catch { ok = false; }
-      if (ok) { failures = 0; backoffUntil = 0; }
-      else {
+      if (abandonedBatch === batch) { /* stop() dropped and logged it: never requeue after stop */ } else if (ok) { failures = 0; backoffUntil = 0; } else {
         // Requeue at the front (oldest first), still bounded.
         buffer.unshift(...batch);
         while (buffer.length > bufferMax) { buffer.shift(); dropped++; }
@@ -209,13 +230,13 @@ export function createGhUsageReporter({
         backoffUntil = now() + Math.min(backoffMaxMs, flushMs * 2 ** Math.min(failures - 1, 10));
       }
     })().finally(() => {
-      inflightPost = null;
+      inflightPost = null; inflightBatch = null;
       if (buffer.length && !stopped) schedule(failures === 0 ? (buffer.length >= batchMax ? 0 : flushMs) : Math.max(0, backoffUntil - now()));
     });
     return inflightPost;
   };
 
-  const sampleCost = async (rec, sample) => {
+  const sampleCost = async (rec, sample, scope) => {
     const genAtStart = generation;
     const sinceAtStart = callsSinceBaseline;
     try {
@@ -225,9 +246,10 @@ export function createGhUsageReporter({
       // against the new baseline, and they make this measurement unclean.
       const startedDuring = generation - genAtStart;
       const prev = baseline;
-      const clean = startedDuring === 0 && prev && sinceAtStart === 1 && now() - prev.at <= GH_USAGE_BASELINE_MAX_AGE_MS;
+      // Each job's broker may use a different GitHub credential: never diff counters across jobs.
+      const clean = startedDuring === 0 && prev && prev.scope === scope && sinceAtStart === 1 && now() - prev.at <= GH_USAGE_BASELINE_MAX_AGE_MS;
       // A baseline read while another call was running is mid-call: never measure against it.
-      baseline = startedDuring === 0 ? { at: now(), pools } : null; callsSinceBaseline = startedDuring;
+      baseline = startedDuring === 0 ? { at: now(), pools, scope } : null; callsSinceBaseline = startedDuring;
       if (!clean) return;
       baseline = null; // measured: the next measurement waits for the next due sample
       const a = prev.pools[rec.pool]; const b = pools[rec.pool];
@@ -259,8 +281,9 @@ export function createGhUsageReporter({
         };
         const finish = () => { logger.debug?.(usageLogLine(rec)); if (url && !stopped) push(rec); };
         const isolated = !overlapped && inflight === 0 && rec.pool !== 'none';
-        if (isolated && typeof sample === 'function' && costSampleEvery > 0 && (isolatedCount++ % costSampleEvery === 0 || (baseline && callsSinceBaseline === 1 && now() - baseline.at <= GH_USAGE_BASELINE_MAX_AGE_MS))) {
-          const p = sampleCost(rec, sample).finally(finish);
+        const scope = meta.jobKey != null ? String(meta.jobKey) : null;
+        if (isolated && typeof sample === 'function' && costSampleEvery > 0 && (isolatedCount++ % costSampleEvery === 0 || (baseline && baseline.scope === scope && callsSinceBaseline === 1 && now() - baseline.at <= GH_USAGE_BASELINE_MAX_AGE_MS))) {
+          const p = sampleCost(rec, sample, scope).finally(finish);
           pendingSamples.add(p); p.finally(() => pendingSamples.delete(p));
         } else finish();
       } catch { /* never affects the call */ }
@@ -306,10 +329,13 @@ export function createGhUsageReporter({
       stopped = true;
       if (timer) { clearTimer(timer); timer = null; }
       if (timedOut) stopCtl.abort();
-      const left = buffer.length;
+      // A batch still POSTing at the deadline is written off too (its fetch was just aborted).
+      const lost = timedOut && inflightBatch ? inflightBatch.length : 0;
+      if (lost) abandonedBatch = inflightBatch;
+      const left = buffer.length + lost;
       if (left) {
         buffer.length = 0; dropped += left;
-        try { logger.warn?.(`[gh-usage] ${timedOut ? `shutdown deadline (${deadlineMs}ms) passed` : 'drain ended'}: dropped ${left} buffered usage record(s)`); } catch { /* never throws */ }
+        try { logger.warn?.(`[gh-usage] ${timedOut ? `shutdown deadline (${deadlineMs}ms) passed` : 'drain ended'}: dropped ${left} usage record(s)${lost ? ` (${lost} in flight)` : ''}`); } catch { /* never throws */ }
       }
     },
     stats: () => ({ buffered: buffer.length, dropped, sent, failures }),

@@ -33,6 +33,16 @@ test('command normalisation: classes only, no raw args leak', () => {
     [[], 'other'],
     [['/etc/passwd'], 'other'],
     [['Pr', 'view'], 'other'],
+    // Leaf commands: positionals are arguments, never part of the class.
+    [['status', 'confidential'], 'status'],
+    [['browse', 'secret-path'], 'browse'],
+    [['completion', 'bash'], 'completion'],
+    [['-R', 'o/r', 'status', 'confidential-word'], 'status'],
+    // Absolute endpoint URLs are classified by their pathname.
+    [['api', 'https://api.github.com/graphql', '-f', 'query=x'], 'api graphql'],
+    [['api', 'https://api.github.com/graphql?x=1'], 'api graphql'],
+    [['api', 'https://api.github.com/repos/o/r'], 'api rest'],
+    [['api', 'https://api.github.com/repos/o/graphql-tools'], 'api rest'],
   ];
   for (const [argv, want] of cases) {
     const got = ghCommandClass(argv);
@@ -48,6 +58,9 @@ test('pool guess', () => {
   assert.equal(ghCommandPool('api graphql'), 'graphql');
   assert.equal(ghCommandPool('api rest'), 'core');
   assert.equal(ghCommandPool('version'), 'none');
+  // nwf's pool table: REST-backed porcelain and its GraphQL exceptions.
+  for (const c of ['run view', 'workflow list', 'cache list', 'release view', 'gist view', 'secret list', 'variable list', 'ruleset view', 'ssh-key list', 'gpg-key list', 'attestation verify', 'codespace list', 'pr diff']) assert.equal(ghCommandPool(c), 'core', c);
+  for (const c of ['release list', 'gist list', 'ruleset list', 'pr list', 'repo view', 'status']) assert.equal(ghCommandPool(c), 'graphql', c);
 });
 
 test('rate-limit detection from realistic stderr', () => {
@@ -292,7 +305,7 @@ test('shutdown completes within the deadline when the credential lookup hangs', 
   assert.equal(authSignal.aborted, true, 'the lookup was cancelled through its AbortSignal');
   // Aborted auth fails open; the POST may or may not have run, but nothing is left buffered.
   assert.equal(r.stats().buffered, 0);
-  if (!posts.length) assert.match(warns.join('\n'), /dropped 1 buffered usage record/);
+  if (!posts.length) assert.match(warns.join('\n'), /dropped 1 usage record/);
 });
 
 test('a hung credential lookup times out and later batches still ship', async () => {
@@ -325,7 +338,7 @@ test('shutdown completes within the deadline when the usage endpoint hangs', asy
   assert.equal(postSignal.aborted, true, 'the POST was cancelled through its AbortSignal');
   assert.equal(r.stats().buffered, 0);
   assert.equal(r.stats().dropped, 3);
-  assert.match(warns.join('\n'), /shutdown deadline \(100ms\) passed: dropped 3 buffered usage record/);
+  assert.match(warns.join('\n'), /shutdown deadline \(100ms\) passed: dropped 3 usage record/);
 });
 
 test('a setUrl during the auth await never sends one origin\'s headers to another', async () => {
@@ -339,4 +352,38 @@ test('a setUrl during the auth await never sends one origin\'s headers to anothe
   await tick(); await tick(); await tick();
   assert.equal(h.posts.length, 1);
   assert.equal(h.posts[0].url, asked[0], 'the POST goes where the headers were resolved for');
+});
+
+test('a cost baseline is never reused across jobs (different credentials)', async () => {
+  const h = harness({ reporter: { costSampleEvery: 1, batchMax: 1 } });
+  let used = 10;
+  const sample = async () => JSON.stringify({ resources: { graphql: { used, reset: 5 } } });
+  h.r.begin({ jobType: 'j', jobKey: 1 })({ argv: ['pr', 'view'], exitCode: 0, sample });
+  await tick(); await tick();
+  used = 13;
+  h.r.begin({ jobType: 'j', jobKey: 2 })({ argv: ['pr', 'view'], exitCode: 0, sample });
+  await tick(); await tick();
+  assert.equal(h.posts[1].body.records[0].cost, undefined, 'job 2 not measured against job 1\'s baseline');
+  used = 15;
+  h.r.begin({ jobType: 'j', jobKey: 2 })({ argv: ['pr', 'view'], exitCode: 0, sample });
+  await tick(); await tick();
+  assert.equal(h.posts[2].body.records[0].cost, 2, 'same job still measured');
+});
+
+test('a batch in flight at the stop deadline is counted, logged and never requeued', async () => {
+  const warns = []; let reject;
+  const r = createGhUsageReporter({
+    url: 'http://localhost/i', worker: 'w', host: 'h', logger: { warn: (m) => warns.push(m) }, batchMax: 1000,
+    // Ignores the abort signal and fails only later, after stop() returned.
+    fetchImpl: () => new Promise((_, rej) => { reject = rej; }),
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  for (let k = 0; k < 2; k++) r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await r.stop({ deadlineMs: 50 });
+  assert.equal(r.stats().dropped, 2);
+  assert.match(warns.join('\n'), /dropped 2 usage record\(s\) \(2 in flight\)/);
+  reject(new Error('late'));
+  await tick(); await tick();
+  assert.equal(r.stats().buffered, 0, 'a late failure does not requeue into a stopped reporter');
+  assert.equal(r.stats().dropped, 2);
 });

@@ -43,8 +43,14 @@ Put this in the plugin's `config.json`
 Workers read this at startup. Roll them onto it without aborting jobs:
 
 ```bash
-c8ctl nano supervisor reload     # busy workers drain first, then swap
+c8ctl nano supervisor reload     # start replacements, then drain the old workers
 ```
+
+The reload surges before it drains: each replacement worker starts and takes new jobs while
+the old worker finishes its in-flight jobs, and those jobs keep the limits (or lack of them)
+they started with. During the roll the host can therefore run up to twice the usual number of
+jobs, the old ones unlimited. On a host that is already short of memory, reload when the fleet
+is quiet, or pause intake first, so the rollout has temporary headroom.
 
 Each worker then logs a line like:
 
@@ -75,6 +81,13 @@ Apply it live, without restarting anything:
 systemctl --user daemon-reload
 systemctl --user show c8ctl-nano-supervisor-<id>.service -p MemoryHigh,MemoryMax,OOMPolicy
 ```
+
+In `cgroup` mode the two budgets are independent: run scopes live under
+`nano-agents.slice`, outside the supervisor unit, so the unit's `MemoryMax` does not count
+them. Size the supervisor cap to fit inside `reserve`, after allowing for the OS and any other
+services on the host (with the 6 GB reserve above, something like `MemoryHigh=2G`,
+`MemoryMax=3G`). The larger example above only applies when runs stay inside the service,
+i.e. in `watchdog` mode or with memory limits `off`.
 
 Leave enough below `MemoryMax` for everything outside the unit. A cap set too close to the
 host's RAM does not help: a runaway reaches the host-wide OOM before the cgroup's limit.

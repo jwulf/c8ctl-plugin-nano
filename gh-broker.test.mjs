@@ -738,7 +738,24 @@ const CORPUS = [
   ['run', 'view', '123', '-R', 'acme/app', '--log-failed'],
   ['pr', '-R', 'acme/app', 'view', '451'],
   ['issue', '--repo', 'acme/app', 'comment', '449', '--body', 'x'],
+  // #455 follow-up from the review of https://github.com/jwulf/c8ctl-plugin-nano/pull/451
+  ['workflow', 'run', 'ci.yml', '-R', 'acme/app', '--ref', 'feat/x', '-f', 'key=value', '-f', 'other=a b'],
+  ['workflow', 'run', 'ci.yml', '-R', 'acme/app', '--json'],
+  ['pr', 'create', '-R', 'acme/app', '--draft', '--base', 'main', '--head', 'feat/x', '--title', 'feat: x', '--body-file', '-'],
+  ['pr', 'merge', '451', '-R', 'acme/app', '--squash', '--auto'],
+  ['release', 'create', 'v1.2.3', '-R', 'acme/app', '--title', 'v1.2.3', '--notes-file', '-'],
+  ['release', 'view', 'v1.2.3', '-R', 'acme/app'],
+  ['repo', 'read-file', 'README.md', '-R', 'acme/app', '--ref', 'main'],
 ];
+
+test('#455 corpus: release upload reads host files and stays denied (credential isolation)', () => {
+  const d = pol(['release', 'upload', 'v1.2.3', 'dist/app.tgz', '-R', 'acme/app']);
+  assert.equal(d.allow, false);
+  assert.match(d.reason, /reads host files.*credential isolation/);
+  assert.equal(pol(['repo', 'read-file', 'README.md', '-R', 'acme/app', '-o', 'out.md']).allow, false);
+  assert.match(pol(['skill', 'install', 'x']).reason, /host directories/);
+  assert.match(pol(['issue', 'artifact', 'download', '1', '-R', 'acme/app']).reason, /writes files on the host/);
+});
 
 test('#455 corpus: common agent commands are ALLOWed with argv unchanged', () => {
   for (const argv of CORPUS) {
@@ -773,7 +790,7 @@ test('#455 corpus e2e: byte-exact argv and stdin forwarding', { skip: !posix }, 
       const r = await run(argv, stdin);
       assert.equal(r.status, 0, `${argv.join(' ')}: ${r.stderr}`);
       const expArgs = Buffer.from(argv.map((a) => `A:${a}\0`).join(''), 'utf8');
-      const consumesStdin = argv.includes('-');
+      const consumesStdin = argv.includes('-') || (argv[0] === 'workflow' && argv[1] === 'run' && argv.includes('--json'));
       const exp = Buffer.concat([expArgs, Buffer.from('STDIN:'), consumesStdin ? stdin : Buffer.alloc(0)]);
       assert.ok(r.stdout.equals(exp), `${argv.join(' ')}\n got: ${r.stdout.toString('utf8')}`);
     }
@@ -1002,4 +1019,76 @@ test('#454 nested and dashed gh read commands are reads, so a filter failure fai
   for (const argv of [['repo', 'autolink', 'create', 'x'], ['repo', 'deploy-key', 'add', 'k'], ['variable', 'set', 'X'], ['project', 'item-add', '1'], ['repo', 'create', 'list']]) {
     assert.equal(isGhWriteCommand(argv), true, argv.join(' '));
   }
+});
+
+test('#455 review: issue artifact edit stays denied (unmodelled file flags)', () => {
+  const d = pol(['issue', 'artifact', 'edit', '1', '2', '--name', '--json', '--body-file', '/etc/passwd', '-R', 'acme/app']);
+  assert.equal(d.allow, false);
+  assert.match(d.reason, /reads host files/);
+});
+
+test('#455 review: event --resource must name github.com', () => {
+  for (const base of [['event', 'listen'], ['event', 'subscription', 'create']]) {
+    for (const v of ['--resource=https://example.com/o/r/pull/1', '--resource=example.com/o/r']) assert.equal(pol([...base, v]).allow, false, `${base.join(' ')} ${v}`);
+    assert.equal(pol([...base, '--resource', 'https://example.com/o/r/pull/1']).allow, false);
+    assert.match(pol([...base, '--resource', 'git@example.com:o/r.git']).reason, /not brokered/);
+  }
+});
+
+test('#455 round 4: event value flags cannot hide --resource; scheme-relative resources are host-checked', () => {
+  for (const base of [['event', 'listen'], ['event', 'subscription', 'create']]) {
+    for (const v of ['//example.com/o/r/pull/1', 'HTTPS://example.com/o/r/pull/1', 'ftp://example.com/x']) {
+      assert.equal(pol([...base, '--resource', v]).allow, false, `${base.join(' ')} ${v}`);
+      assert.equal(pol([...base, `--resource=${v}`]).allow, false);
+    }
+    assert.equal(pol([...base, '--event', '--json', '--resource=https://example.com/o/r/pull/1']).allow, false);
+    assert.equal(pol([...base, '--event', 'pull_request', '--resource', '//github.com/o/r/pull/1']).allow, true);
+  }
+  for (const f of ['--subscription', '--count', '--timeout']) assert.equal(pol(['event', 'listen', f, '--json', '--resource=https://example.com/o/r/pull/1']).allow, false, f);
+});
+
+test('#455 round 4: discussion label/category operands cannot hide --body-file', () => {
+  for (const [sub, f] of [['edit', '--add-label'], ['edit', '--remove-label'], ['edit', '-c'], ['edit', '--category'], ['create', '-l'], ['create', '--label'], ['create', '-c']]) {
+    const d = pol(['discussion', sub, '1', f, '--json', '--body-file', '/path/to/host-secret', '-R', 'acme/app']);
+    assert.equal(d.allow, false, `${sub} ${f}`);
+  }
+});
+
+test('#455 round 4: repo read-file/read-dir take nested repository paths, -R still checked', () => {
+  for (const sub of ['read-file', 'read-dir']) {
+    for (const p of ['src/lib/config.mjs', 'src/lib/utils', 'a.b/c/d']) assert.equal(pol(['repo', sub, p, '-R', 'acme/app']).allow, true, `${sub} ${p}`);
+    assert.equal(pol(['repo', sub, 'src/x', '-R', 'example.com/o/r']).allow, false);
+  }
+});
+
+test('#455 review: discussion --body-file - forwards stdin; a sandbox file is inlined', () => {
+  for (const sub of ['comment', 'create', 'edit']) {
+    const rw = shimRewriteFiles(['discussion', sub, '1', '--body-file', '-']);
+    assert.equal(rw.stdin, true, sub);
+    assert.deepEqual(rw.argv, ['discussion', sub, '1', '--body-file', '-']);
+    const f = shimRewriteFiles(['discussion', sub, '1', '--body-file', 'notes.md']);
+    assert.equal(f.file, 'notes.md');
+    assert.deepEqual(f.argv, ['discussion', sub, '1', '--body-file', '-']);
+    assert.equal(pol(['discussion', sub, '1', '-R', 'acme/app', '--body-file', '-']).allow, true, sub);
+  }
+});
+
+test('#455 review: inferred -R goes after the full nested command path', () => {
+  const io = { cwdRepo: () => 'acme/app' };
+  const r = shimPrepare(['issue', 'artifact', 'list', '1'], io);
+  assert.deepEqual(r.argv, ['issue', 'artifact', 'list', '-R', 'acme/app', '1']);
+  assert.equal(pol(r.argv).allow, true);
+  assert.deepEqual(shimPrepare(['issue', 'view', '1'], io).argv, ['issue', 'view', '-R', 'acme/app', '1']);
+});
+
+test('#455 round 6: discussion list/view and repo read-file/read-dir value flags cannot hide operands', () => {
+  for (const f of ['-A', '--author', '-c', '--category', '-l', '--label', '-s', '--state', '-L', '--limit', '--sort', '--order', '-S', '--search', '--after']) {
+    assert.equal(pol(['discussion', 'list', f, '--json', '--web', '-R', 'acme/app']).allow, false, `list ${f} --web`);
+    assert.equal(pol(['discussion', 'list', f, '--json', '-R', 'example.com/o/r']).allow, false, `list ${f} -R`);
+  }
+  for (const f of ['-L', '--limit', '--after', '--order']) assert.equal(pol(['discussion', 'view', '1', f, '--json', '--web', '-R', 'acme/app']).allow, false, `view ${f}`);
+  assert.equal(pol(['repo', 'read-file', 'README.md', '-R', 'acme/app', '--ref', '--json', '-o/tmp/payload', '--ref=main', '--clobber']).allow, false);
+  assert.equal(pol(['repo', 'read-dir', 'src', '--ref', '--json', '-R', 'example.com/o/r']).allow, false);
+  assert.equal(pol(['repo', 'read-file', 'README.md', '--ref', 'main', '-R', 'acme/app']).allow, true);
+  assert.equal(pol(['discussion', 'list', '-S', 'bug', '-L', '5', '-R', 'acme/app']).allow, true);
 });

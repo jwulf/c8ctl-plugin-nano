@@ -39,6 +39,9 @@ jobs:
 
       - name: Test
         run: npm test
+        env:
+          # Issue #455: fail (not skip) the gh built-in command drift check; the runner ships gh.
+          NANO_GH_DRIFT_REQUIRED: '1'
 
   # Issue #560: the end-of-job/startup process sweeps use `ps eww` + `lsof` on
   # macOS (and /proc on Linux, covered by the job above), so run them on macOS too.

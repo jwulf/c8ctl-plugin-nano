@@ -109,6 +109,15 @@ const VALUE_FLAGS = {
   'attestation trusted-root': ['--tuf-root', '--tuf-url', '--hostname'],
   'attestation verify': ['-b', '--bundle', '--custom-trusted-root', '-o', '--owner', '-R', '--repo', '--signer-workflow', '--signer-repo', '--cert-identity', '--cert-oidc-issuer', '-d', '--digest-alg', '-L', '--limit', '--predicate-type'],
   'issue comment': ['-b', '--body', '-F', '--body-file'],
+  'discussion create': ['-b', '--body', '-F', '--body-file', '-t', '--title', '-c', '--category', '-l', '--label'],
+  'discussion edit': ['-b', '--body', '-F', '--body-file', '-t', '--title', '-c', '--category', '--add-label', '--remove-label'],
+  'discussion comment': ['-b', '--body', '-F', '--body-file'],
+  'discussion list': ['-A', '--author', '-c', '--category', '-l', '--label', '-s', '--state', '-L', '--limit', '--sort', '--order', '-S', '--search', '--after'],
+  'discussion view': ['-L', '--limit', '--after', '--order'],
+  'repo read-file': ['--ref', '-o', '--output'],
+  'repo read-dir': ['--ref'],
+  'event listen': ['--resource', '--event', '--subscription', '--count', '--timeout'],
+  'event subscription create': ['--resource', '--event'],
   'pr view': [],
   'pr diff': ['--color'],
   'pr checks': ['-i', '--interval'],
@@ -189,7 +198,7 @@ export function parseArgs(tokens, valueFlags) {
 export const DENY_HINT = 'denied by the nano gh broker (credential isolation); everything else in gh works normally';
 
 /** gh built-in top-level commands. Anything else is an alias or extension (host code) — denied. */
-const GH_BUILTINS = new Set(['agent-task', 'api', 'attestation', 'auth', 'browse', 'cache', 'codespace', 'completion', 'config', 'gist', 'gpg-key', 'issue', 'label', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset', 'run', 'search', 'secret', 'ssh-key', 'status', 'variable', 'workflow']);
+const GH_BUILTINS = new Set(['agent-task', 'api', 'attestation', 'auth', 'browse', 'cache', 'codespace', 'completion', 'config', 'discussion', 'event', 'gist', 'gpg-key', 'issue', 'label', 'licenses', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset', 'run', 'search', 'secret', 'skill', 'ssh-key', 'status', 'variable', 'workflow']);
 
 const OPERATOR_ONLY = 'the operator must do this, not an agent job';
 const LASTING_CRED = `creates or changes a lasting credential on the operator's account; ${OPERATOR_ONLY}`;
@@ -224,6 +233,10 @@ const DENIED = new Map([
   ['run download', 'writes files on the host'],
   ['attestation download', 'writes files on the host'],
   ['gist clone', 'clones into a host directory'],
+  ['skill', 'installs agent skills into host directories'],
+  ['issue artifact download', 'writes files on the host'],
+  ['issue artifact create', 'reads host files'],
+  ['issue artifact edit', 'reads host files (its file flags are not modelled by the broker)'],
   // Issue #510: lasting credentials / secrets — workforce jobs never need these.
   ['ssh-key add', LASTING_CRED], ['ssh-key delete', LASTING_CRED],
   ['gpg-key add', LASTING_CRED], ['gpg-key delete', LASTING_CRED],
@@ -235,7 +248,7 @@ const DENIED = new Map([
 /** Commands where a bare positional names a host file (only stdin `-` is allowed). */
 const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'repo deploy-key add', 'gpg-key add', 'attestation verify']);
 /** Host file/dir flags per command (read or write a host path regardless of value). */
-const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'], 'attestation trusted-root': ['--tuf-root'], 'attestation verify': ['-b', '--bundle', '--custom-trusted-root'] };
+const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'], 'attestation trusted-root': ['--tuf-root'], 'attestation verify': ['-b', '--bundle', '--custom-trusted-root'], 'repo read-file': ['-o', '--output'] };
 /** Flags whose value names a repository (possibly HOST/OWNER/REPO) besides -R/--repo. */
 function valueFlagsFor(key) {
   const bool = Object.hasOwn(BOOLEAN_OVERRIDES, key) ? BOOLEAN_OVERRIDES[key] : [];
@@ -258,20 +271,23 @@ const GH_SUBCOMMANDS = {
   auth: ['login', 'logout', 'refresh', 'setup-git', 'status', 'switch', 'token', 'git-credential'],
   cache: ['delete', 'list'],
   config: ['get', 'set', 'list', 'clear-cache'],
+  discussion: ['comment', 'create', 'edit', 'list', 'view'],
+  event: ['listen', 'subscription'],
   gist: ['clone', 'create', 'delete', 'edit', 'list', 'rename', 'view'],
   'gpg-key': ['add', 'delete', 'list'],
-  issue: ['close', 'comment', 'create', 'delete', 'develop', 'edit', 'list', 'lock', 'pin', 'reopen', 'status', 'transfer', 'unlock', 'unpin', 'view'],
+  issue: ['artifact', 'close', 'comment', 'create', 'delete', 'develop', 'edit', 'list', 'lock', 'pin', 'reopen', 'status', 'transfer', 'unlock', 'unpin', 'view'],
   label: ['clone', 'create', 'delete', 'edit', 'list'],
   org: ['list'],
   pr: ['checkout', 'checks', 'close', 'comment', 'create', 'diff', 'edit', 'list', 'lock', 'merge', 'ready', 'reopen', 'revert', 'review', 'status', 'unlock', 'update-branch', 'view'],
   preview: ['prompter'],
   project: ['close', 'copy', 'create', 'delete', 'edit', 'field-create', 'field-delete', 'field-list', 'item-add', 'item-archive', 'item-create', 'item-delete', 'item-edit', 'item-list', 'link', 'list', 'mark-template', 'unlink', 'view'],
   release: ['create', 'delete', 'delete-asset', 'download', 'edit', 'list', 'upload', 'view', 'verify', 'verify-asset'],
-  repo: ['archive', 'autolink', 'clone', 'create', 'delete', 'deploy-key', 'edit', 'fork', 'gitignore', 'license', 'list', 'rename', 'set-default', 'sync', 'unarchive', 'view'],
+  repo: ['archive', 'autolink', 'clone', 'create', 'delete', 'deploy-key', 'edit', 'fork', 'gitignore', 'license', 'list', 'read-dir', 'read-file', 'rename', 'set-default', 'sync', 'unarchive', 'view'],
   ruleset: ['check', 'list', 'view'],
   run: ['cancel', 'delete', 'download', 'list', 'rerun', 'view', 'watch'],
   search: ['code', 'commits', 'issues', 'prs', 'repos'],
   secret: ['delete', 'list', 'set'],
+  skill: ['install', 'list', 'preview', 'publish', 'search', 'update'],
   'ssh-key': ['add', 'delete', 'list'],
   variable: ['delete', 'get', 'list', 'set'],
   workflow: ['disable', 'enable', 'list', 'run', 'view'],
@@ -281,6 +297,8 @@ const SUB_ALIASES = { new: 'create', ls: 'list', co: 'checkout', remove: 'delete
 const HELP_RE = /^(--help|-h)(=.*)?$/;
 /** Nested built-in groups → their executable leaves (unknown leaves are aliases: fail closed). */
 const GH_NESTED = {
+  'event subscription': ['create', 'delete', 'list', 'view'],
+  'issue artifact': ['create', 'delete', 'download', 'edit', 'list', 'view'],
   'repo autolink': ['create', 'delete', 'list', 'view'],
   'repo deploy-key': ['add', 'delete', 'list'],
   'repo gitignore': ['list', 'view'],
@@ -288,13 +306,30 @@ const GH_NESTED = {
 };
 /** Commands whose positional operand is a repository ([HOST/]OWNER/REPO, any host label). */
 const REPO_OPERAND_CMDS = new Set(['repo', 'label clone', 'issue transfer']);
+/** Commands whose positionals are repository-internal paths, never repo/host selectors. */
+const PATH_OPERAND_CMDS = new Set(['repo read-file', 'repo read-dir']);
+
+/**
+ * The host gh sends an event request to for a --resource value, mirroring gh's ResourceHost
+ * (Go url.Parse: any `scheme://host` or scheme-relative `//host` names a host). Foreign hosts
+ * and unparseable authorities are returned (deny); host-less values fall back to the selector checks.
+ */
+function foreignResourceHost(value) {
+  const s = String(value).trim();
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(s) || s.startsWith('//')) {
+    let u; try { u = new URL(s.startsWith('//') ? `https:${s}` : s); } catch { return s; }
+    if (!u.hostname) return s;
+    return isGithubHost(u.hostname) ? null : u.hostname;
+  }
+  return foreignSelectorHost(s) || foreignRepoHost(s);
+}
 
 const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${DENY_HINT}`, ...extra });
 const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
 const flagValues = (flags, ...names) => flags.filter((f) => names.includes(f.name)).map((f) => f.value);
 const hasFlag = (flags, ...names) => flags.some((f) => names.includes(f.name));
 /** Top-level gh commands that are leaves (take flags directly); every other built-in is a group. */
-const GH_LEAF_CMDS = new Set(['api', 'status', 'completion']);
+const GH_LEAF_CMDS = new Set(['api', 'status', 'completion', 'licenses']);
 const isGithubHost = (h) => /^(www\.)?github\.com$/i.test(String(h).trim());
 
 /** A `-R/--repo` value naming a non-github.com host. */
@@ -537,8 +572,11 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   for (const h of flagValues(flags, '--hostname', ...(keyValueFlags.includes('-h') ? ['-h'] : []))) if (!isGithubHost(h)) return deny(`--hostname ${h}: only github.com is brokered`);
   for (const r of flagValues(flags, '-R', '--repo', ...(own(REPO_VALUE_FLAGS, key) || []))) { const h = foreignRepoHost(r); if (h) return deny(`repo ${r}: host ${h} is not brokered (only github.com)`); }
   // Host-bearing selectors (issue/PR/repo URLs, HOST/OWNER/REPO) pick gh's host themselves.
-  if (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key)) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
-  if (!isApi) for (const p of positionals) { const h = foreignSelectorHost(p); if (h && !(cmd === 'gist' && /^gist\.github\.com$/i.test(h))) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
+  const pathOperands = PATH_OPERAND_CMDS.has(key);
+  if (!pathOperands && (REPO_OPERAND_CMDS.has(cmd) || REPO_OPERAND_CMDS.has(key))) for (const p of positionals) { const h = foreignRepoHost(p); if (h) return deny(`repo ${p}: host ${h} is not brokered (only github.com)`); }
+  if (!isApi && !pathOperands) for (const p of positionals) { const h = foreignSelectorHost(p); if (h && !(cmd === 'gist' && /^gist\.github\.com$/i.test(h))) return deny(`selector ${p}: host ${h} is not brokered (only github.com)`); }
+  // `gh event … --resource URL` picks gh's request host from the URL (overriding GH_HOST).
+  for (const v of flagValues(flags, '--resource')) { const h = typeof v === 'string' ? foreignResourceHost(v) : null; if (h) return deny(`--resource ${v}: host ${h} is not brokered (only github.com)`); }
   if (env.GH_REPO) { const h = foreignRepoHost(env.GH_REPO); if (h) return deny(`GH_REPO=${env.GH_REPO}: host ${h} is not brokered (only github.com)`); }
   if (key === 'config get' && positionals.some((p) => /token/i.test(p))) return deny('gh config get oauth_token prints the credential');
   // Host code / browser / editor.
@@ -630,11 +668,13 @@ export function shimRewriteFiles(argv) {
     || ((cmd === 'ssh-key' || cmd === 'gpg-key') && argv[1] === 'add' && argv.slice(2).includes('-'))
     || (cmd === 'repo' && argv[1] === 'deploy-key' && argv[2] === 'add' && argv.slice(3).includes('-'))
     || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && parseArgs(argv.slice(2), valueFlagsFor(`${cmd} set`)).flags.some((f) => (f.name === '-f' || f.name === '--env-file') && f.value === '-'))
+    // Issue #455: `gh workflow run --json` reads the workflow inputs as JSON from stdin.
+    || (cmd === 'workflow' && argv[1] === 'run' && parseArgs(argv.slice(2), valueFlagsFor('workflow run')).flags.some((f) => f.name === '--json'))
     || (cmd === 'release' && argv[1] === 'create' && parseArgs(argv.slice(2), valueFlagsFor('release create')).flags.some((f) => (f.name === '-F' || f.name === '--notes-file') && f.value === '-'))
     || ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set' && !parseArgs(argv.slice(2), valueFlagsFor(`${cmd} set`)).flags.some((f) => ['-b', '--body', '-f', '--env-file'].includes(f.name)))) {
     return { argv: [...argv], file: null, stdin: true };
   }
-  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file']
+  const fileFlags = cmd === 'api' ? ['--input'] : (cmd === 'issue' || cmd === 'pr' || cmd === 'discussion') ? ['-F', '--body-file'] : (cmd === 'agent-task' && argv[1] === 'create') ? ['-F', '--from-file']
     : (cmd === 'release' && argv[1] === 'create') ? ['-F', '--notes-file'] : ((cmd === 'secret' || cmd === 'variable') && argv[1] === 'set') ? ['-f', '--env-file'] : [];
   if (!fileFlags.length) return { argv: [...argv], file: null, stdin: false };
   const head = cmd === 'api' ? 1 : 2;
@@ -710,8 +750,10 @@ function shimPrepareCanonical(argv, io) {
   if (cmd === 'auth' && sub !== 'status') {
     return { argv: [], file: null, stdin: false, filter: null, local: { code: 1, stderr: `gh (nano broker): gh auth is not available — there is no GitHub credential in this sandbox by design; the nano supervisor brokers gh and pushes your branch\n` } };
   }
-  const head = cmd === 'api' ? 1 : 2;
-  const key = cmd === 'api' ? 'api' : `${cmd} ${sub}`;
+  // Nested groups (`issue artifact list`): the command path is three words; flags and an inferred -R follow it.
+  const nested = cmd !== 'api' && Object.hasOwn(GH_NESTED, `${cmd} ${sub}`) && typeof argv[2] === 'string' && !argv[2].startsWith('-');
+  const head = cmd === 'api' ? 1 : (nested ? 3 : 2);
+  const key = cmd === 'api' ? 'api' : (nested ? `${cmd} ${sub} ${argv[2]}` : `${cmd} ${sub}`);
   const titleT = (cmd === 'pr' || cmd === 'issue') && TITLE_T_SUBS.has(sub);
   const parsed = parseArgs(argv.slice(head), valueFlagsFor(key));
   // `-t/--template` is an OUTPUT template only for `api` or alongside `--json`/`--format` (project commands); elsewhere
@@ -746,7 +788,7 @@ function shimPrepareCanonical(argv, io) {
   if (REPO_INFER_CMDS.has(cmd) && !hasRepo && hoistRepoFlag(out) === out && !env.GH_REPO && typeof io.cwdRepo === 'function') {
     let repo = null;
     try { repo = io.cwdRepo(); } catch { repo = null; }
-    if (repo) finalArgv = [cmd, sub, '-R', repo, ...out.slice(2)];
+    if (repo) finalArgv = [...out.slice(0, head), '-R', repo, ...out.slice(head)];
   }
   const rw = shimRewriteFiles(finalArgv);
   if (rw.error) return { error: rw.error };
@@ -2293,3 +2335,12 @@ export function viewCommentsNote(argv, { exitCode, stdoutBytes } = {}) {
   }
   return `gh (nano broker): without a terminal, \`gh ${cmd} view --comments\` prints only the comments (no title or body); run \`gh ${cmd} view\` without --comments for the body.\n`;
 }
+
+/** Issue #455: the built-in command table, for the drift check against the installed gh (`gh-command-drift.mjs`). */
+export const GH_COMMAND_TABLE = Object.freeze({
+  builtins: GH_BUILTINS,
+  subcommands: GH_SUBCOMMANDS,
+  nested: GH_NESTED,
+  leaves: GH_LEAF_CMDS,
+  denied: new Set([...DENIED.keys()].filter((k) => !k.includes(' '))),
+});

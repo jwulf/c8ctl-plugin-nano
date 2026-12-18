@@ -52,9 +52,20 @@ export interface ReconcileResult {
 
 const AUTH_CODES = new Set([401, 403]);
 
-/** A structured HTTP status: a NUMERIC integer in 100..599 only (issue #466 scope decision). */
-const structuredStatus = (v: unknown): number | undefined =>
-  typeof v === "number" && Number.isInteger(v) && v >= 100 && v <= 599 ? v : undefined;
+/**
+ * A structured HTTP status (issue #625): a number, or a string of exactly three
+ * digits, in 100..599. A `code` field is never read as a status.
+ */
+const structuredStatus = (v: unknown): number | undefined => {
+  let n: number;
+  if (typeof v === "number") n = v;
+  else if (typeof v === "string" && /^\s*\d{3}\s*$/.test(v)) n = Number(v.trim());
+  else return undefined;
+  return Number.isInteger(n) && n >= 100 && n <= 599 ? n : undefined;
+};
+
+const asObj = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === "object" ? (v as Record<string, unknown>) : undefined;
 
 /**
  * Render an error message plus the first `code`/`message` found in its bounded
@@ -75,25 +86,28 @@ export function describeErrorWithCause(err: unknown): string {
 }
 
 /**
- * The ONE auth classifier (issue #466): decides ONLY from a structured, numeric
- * HTTP status (`status`, `statusCode`, `response.status`, `response.statusCode`)
- * found in the bounded cause chain. The first one found decides: 401/403 => auth,
- * any other status => not auth. No structured status => not auth. Message text is
- * never inspected (deep classification is out of scope for #466).
+ * The ONE auth classifier (issues #466, #625): decides ONLY from a structured
+ * HTTP status found in the bounded cause chain, checked per link in this order:
+ * `status`, `statusCode`, `response.status`, `response.statusCode`,
+ * `response.data.status`, `response.body.status`, `data.status`, `body.status`
+ * (problem-detail bodies). The first one found decides: 401/403 => auth, any
+ * other status => not auth. No structured status => not auth. Message text and
+ * `code` fields are never inspected; sources attach the status instead.
+ * Raw-JS twin: lib/http-auth-status.mjs (`isHttpAuthError`), table-tested
+ * against this one in http-auth-status.test.mjs.
  * Shared by reconcile's representative-error pick and the supervisor's backoff.
  */
 export const isAuthError = (err: unknown): boolean => {
   if (!(err instanceof Error)) return false;
   let cur: unknown = err;
-  for (let i = 0; cur && typeof cur === "object" && i < 7; i++) {
-    const c = cur as {
-      status?: unknown;
-      statusCode?: unknown;
-      response?: { status?: unknown; statusCode?: unknown } | null;
-      cause?: unknown;
-    };
-    const r = c.response && typeof c.response === "object" ? c.response : undefined;
-    for (const v of [c.status, c.statusCode, r?.status, r?.statusCode]) {
+  for (let i = 0; asObj(cur) && i < 7; i++) {
+    const c = asObj(cur)!;
+    const r = asObj(c.response);
+    const candidates = [
+      c.status, c.statusCode, r?.status, r?.statusCode,
+      asObj(r?.data)?.status, asObj(r?.body)?.status, asObj(c.data)?.status, asObj(c.body)?.status,
+    ];
+    for (const v of candidates) {
       const n = structuredStatus(v);
       if (n !== undefined) return AUTH_CODES.has(n);
     }

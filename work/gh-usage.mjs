@@ -151,6 +151,8 @@ export function createGhUsageReporter({
 } = {}) {
   // Aborted by stop() when its deadline passes: cancels the in-flight auth lookup and POST.
   const stopCtl = new AbortController();
+  // Aborted as soon as stop() starts: kills every pending cost-sample child (it is finalized without cost).
+  const sampleCtl = new AbortController();
   // Resolve engine auth headers, bounded: a hung resolver (or a stop deadline) yields no headers
   // (fail open, the same as a throwing resolver) so the in-flight POST always settles.
   const boundedAuth = (dest) => {
@@ -243,7 +245,7 @@ export function createGhUsageReporter({
     const genAtStart = generation;
     const sinceAtStart = callsSinceBaseline;
     try {
-      const pools = parseRateLimit(await sample());
+      const pools = parseRateLimit(await sample({ signal: sampleCtl.signal }));
       if (!pools) return;
       // Calls begun while the sample was pending may already be in `pools`: they stay counted
       // against the new baseline, and they make this measurement unclean.
@@ -319,6 +321,7 @@ export function createGhUsageReporter({
       const drain = (async () => {
         // Never wait for a cost sample (it may outlive the whole shutdown budget): finalize each
         // pending record now, without cost, so it is shipped (or counted as dropped) with the rest.
+        sampleCtl.abort();
         for (const e of [...pendingSamples]) { pendingSamples.delete(e); try { e.finish(); } catch { /* best effort */ } }
         stopped = true;
         if (timer) { clearTimer(timer); timer = null; }

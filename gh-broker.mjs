@@ -1087,6 +1087,7 @@ export function redactText(text, secrets = []) {
 export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, gitPush = null, gitFetch = null, pushRoots = null, usage = null, _spawn = spawn, _cwdContext = cwdContext }) {
   try { rmSync(socketPath, { force: true }); } catch { /* fresh */ }
   const children = new Set();
+  const samples = new Set(); // kill() of each pending cost-sample child (issue #553)
   const sockets = new Set();
   let closing = false;
   const activePushes = new Set();
@@ -1239,7 +1240,19 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       const reportUsage = (exitCode) => {
         if (!usageEnd) return;
         const end = usageEnd; usageEnd = null;
-        const sample = () => new Promise((res) => { try { execFile(ghBin, ['api', 'rate_limit'], { cwd: BROKER_EXEC_CWD, env: runEnv, timeout: 10_000, maxBuffer: 1024 * 1024 }, (e, out) => res(e ? '' : String(out))); } catch { res(''); } });
+        // The cost sample is tracked (killed with its process group on close() or when the usage
+        // reporter aborts `signal` at stop) and unref'd, so it can never keep a drained worker alive.
+        const sample = ({ signal: sig = null } = {}) => new Promise((res) => {
+          let sc = null; let onAbort = null;
+          const kill = () => { try { if (sc?.pid) process.kill(-sc.pid, 'SIGKILL'); } catch { try { sc?.kill('SIGKILL'); } catch { /* gone */ } } };
+          try {
+            if (sig?.aborted || closing) return res('');
+            sc = execFile(ghBin, ['api', 'rate_limit'], { cwd: BROKER_EXEC_CWD, env: runEnv, timeout: 10_000, killSignal: 'SIGKILL', maxBuffer: 1024 * 1024, detached: process.platform !== 'win32' }, (e, out) => { samples.delete(kill); if (onAbort) sig.removeEventListener('abort', onAbort); res(e ? '' : String(out)); });
+            samples.add(kill);
+            sc.unref?.(); sc.stdout?.unref?.(); sc.stderr?.unref?.(); sc.stdin?.unref?.();
+            if (sig) { onAbort = () => { kill(); res(''); }; sig.addEventListener('abort', onAbort, { once: true }); }
+          } catch { res(''); }
+        });
         try { end({ argv: decision.argv, exitCode, stderr: tails.err, stdout: tails.out, sample }); } catch { /* never affects the call */ }
       };
       let child;
@@ -1273,6 +1286,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       for (const k of pushAborts) { try { k(); } catch { /* gone */ } }
       for (const so of sockets) { try { so.destroy(); } catch { /* gone */ } }
       for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
+      for (const k of [...samples]) { samples.delete(k); try { k(); } catch { /* gone */ } }
       server.close(() => res());
       try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
       setTimeout(res, 1000).unref?.();

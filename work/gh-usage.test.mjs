@@ -1,7 +1,7 @@
 // Issue #553: per-call GitHub usage of brokered agent gh calls.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, chmodSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, readFileSync, chmodSync, rmSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -393,4 +393,51 @@ test('a batch in flight at the stop deadline is counted, logged and never requeu
   await tick(); await tick();
   assert.equal(r.stats().buffered, 0, 'a late failure does not requeue into a stopped reporter');
   assert.equal(r.stats().dropped, 2);
+});
+
+test('stop: a never-resolving cost sample is aborted, stop meets its deadline, record ships without cost', async () => {
+  let sig = null;
+  const sample = ({ signal } = {}) => { sig = signal; return new Promise(() => {}); };
+  const posts = [];
+  const r = createGhUsageReporter({
+    url: 'http://localhost/i', worker: 'w', host: 'h', logger: {}, costSampleEvery: 1,
+    fetchImpl: async (u, o) => { posts.push(JSON.parse(o.body)); return { ok: true, status: 200 }; },
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0, sample });
+  assert.ok(sig && !sig.aborted);
+  const t0 = Date.now();
+  await r.stop({ deadlineMs: 50 });
+  assert.ok(Date.now() - t0 < 1000);
+  assert.equal(sig.aborted, true, 'the pending sample is told to die');
+  assert.equal(posts.flatMap((p) => p.records).length, 1);
+  assert.equal(posts[0].records[0].cost, undefined);
+});
+
+test('broker: a slow rate_limit sample child is killed at reporter stop and leaves nothing behind', { skip: process.platform === 'win32' }, async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'ghu-')));
+  try {
+    const fake = join(root, 'gh');
+    const pidFile = join(root, 'pid');
+    writeFileSync(fake, `#!/bin/sh\nif [ "$2" = rate_limit ]; then echo $$ > '${pidFile}'; sleep 30; fi\necho '{}'\n`);
+    chmodSync(fake, 0o755);
+    const scope = { repos: ['o/r'], primary: 'o/r', branches: [] };
+    const r = createGhUsageReporter({
+      url: 'http://localhost/i', worker: 'w', host: 'h', logger: {}, costSampleEvery: 1,
+      fetchImpl: async () => ({ ok: true, status: 200 }), setTimer: () => ({}), clearTimer: () => {},
+    });
+    const sock = join(mkdtempSync(join('/tmp', 'gu-')), 's.sock');
+    const b = await startGhBroker({ socketPath: sock, scope, roots: [root], defaultCwd: root, ghBin: fake, env: { PATH: process.env.PATH }, logger: { info() {}, warn() {} }, usage: (m) => r.begin({ ...m, jobType: 'j' }) });
+    await ghBrokerRequest(sock, { argv: ['pr', 'view', '-R', 'o/r', '1'], cwd: root, env: {} }, {});
+    let pid = null;
+    for (let i = 0; i < 100 && !pid; i++) { await new Promise((s) => setTimeout(s, 20)); try { pid = Number(readFileSync(pidFile, 'utf8')); } catch { /* not yet */ } }
+    assert.ok(pid, 'the sample child started');
+    const t0 = Date.now();
+    await r.stop({ deadlineMs: 5000 });
+    assert.ok(Date.now() - t0 < 5000, 'stop is within the budget');
+    let alive = true;
+    for (let i = 0; i < 50 && alive; i++) { try { process.kill(pid, 0); await new Promise((s) => setTimeout(s, 20)); } catch { alive = false; } }
+    assert.equal(alive, false, 'the slow rate_limit child is gone');
+    await b.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

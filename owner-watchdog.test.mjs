@@ -53,10 +53,10 @@ test('watch: unreadable self re-check retries instead of failing open', async ()
   const kills = [];
   const r = await runOwnerWatch({
     ownerPid: 1, targetPid: 2, probe: (pid) => (pid === 1 ? seq.owner : seq.target).shift() ?? 'alive',
-    kill: (pid, sig) => kills.push([pid, sig]), sleep: async () => {}, maxIterations: 50, graceMs: 0,
+    kill: (pid, sig) => kills.push([pid, sig]), sleep: async () => {}, maxIterations: 50, graceMs: 0, secondGraceMs: 0,
   });
   assert.equal(r, 'reaped');
-  assert.deepEqual(kills, [[2, 'SIGTERM'], [2, 'SIGKILL']]);
+  assert.deepEqual(kills, [[2, 'SIGTERM'], [2, 'SIGTERM'], [2, 'SIGKILL']]);
 });
 
 test('watch: unreadable owner keeps monitoring; recycled target is never signalled', async () => {
@@ -73,9 +73,9 @@ test('watch: unreadable owner keeps monitoring; recycled target is never signall
 
 test('watch: owner recycled → target reaped; target gone first → no signal', async () => {
   const kills = [];
-  assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'changed' : 'alive'), kill: (p) => kills.push(p), sleep: async () => {}, graceMs: 0 }), 'reaped');
+  assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'changed' : 'alive'), kill: (p) => kills.push(p), sleep: async () => {}, graceMs: 0, secondGraceMs: 0 }), 'reaped');
   assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'gone' : 'gone'), kill: (p) => kills.push(p), sleep: async () => {} }), 'target-exited');
-  assert.deepEqual(kills, [2, 2]);
+  assert.deepEqual(kills, [2, 2, 2]);
 });
 
 test('daemon and worker entrypoints arm the owner watchdog', () => {
@@ -160,6 +160,36 @@ test('watch: after the grace a recycled target pid is never SIGKILLed', async ()
   });
   assert.equal(r, 'reaped');
   assert.deepEqual(kills, ['SIGTERM']);
+});
+
+test('watch: default first grace outlasts the worker teardown budget', async () => {
+  const { DEFAULT_OWNER_GRACE_MS } = await import('./lib/owner-watchdog.mjs');
+  const { DEFAULT_WORKER_TEARDOWN_TIMEOUT_MS } = await import('./work/worker-lifecycle.mjs');
+  assert.ok(DEFAULT_OWNER_GRACE_MS > DEFAULT_WORKER_TEARDOWN_TIMEOUT_MS);
+});
+
+test('watch: stuck teardown gets a second SIGTERM (exit-hook path) before SIGKILL', async () => {
+  const kills = [];
+  let terms = 0;
+  const r = await runOwnerWatch({
+    ownerPid: 1, targetPid: 2, graceMs: 0, secondGraceMs: 0,
+    probe: (p) => (p === 1 ? 'gone' : (terms >= 2 ? 'gone' : 'alive')),
+    kill: (_p, sig) => { kills.push(sig); if (sig === 'SIGTERM') terms++; }, sleep: async () => {},
+  });
+  assert.equal(r, 'reaped');
+  assert.deepEqual(kills, ['SIGTERM', 'SIGTERM'], 'a worker exiting on the second SIGTERM is never SIGKILLed');
+});
+
+test('watch: target recycled during the second grace is never SIGKILLed', async () => {
+  const kills = [];
+  let terms = 0;
+  const r = await runOwnerWatch({
+    ownerPid: 1, targetPid: 2, graceMs: 0, secondGraceMs: 0,
+    probe: (p) => (p === 1 ? 'gone' : (terms >= 2 ? 'changed' : 'alive')),
+    kill: (_p, sig) => { kills.push(sig); if (sig === 'SIGTERM') terms++; }, sleep: async () => {},
+  });
+  assert.equal(r, 'reaped');
+  assert.deepEqual(kills, ['SIGTERM', 'SIGTERM']);
 });
 
 test('sweep: a socket replaced while its staleness probe ran is not unlinked', async () => {

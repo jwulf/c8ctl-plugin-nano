@@ -43,6 +43,30 @@ export function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = 
   return outList;
 }
 
+// #481: the commits that are THIS branch's own work, oldest first: reachable from
+// HEAD but not from the base (`merge-base..HEAD`, i.e. `HEAD --not origin/<base>`)
+// nor the clone's start commit, and never merge commits. A branch that merged the
+// base brings upstream commits into `startSha..HEAD`; their subjects/bodies must
+// never become the recovered PR's title or body. Falls back to `fallback` (minus
+// merge commits, when they can be identified) when the scan fails.
+export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', startSha = '', fallback = [], deadline = 0 } = {}) {
+  const left = deadline ? deadline - Date.now() : 10_000;
+  if (left <= 0) return fallback.slice();
+  const t = Math.min(10_000, left);
+  const excludes = [];
+  if (base) {
+    for (const ref of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
+      const v = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
+      if (v.status === 0 && (v.stdout || '').trim()) { excludes.push((v.stdout || '').trim()); break; }
+    }
+  }
+  if (startSha) excludes.push(startSha);
+  if (!excludes.length) return fallback.slice();
+  const r = runGit(['rev-list', '--no-merges', '--reverse', 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
+  if (r.status !== 0) return fallback.slice();
+  return (r.stdout || '').trim().split('\n').filter(Boolean);
+}
+
 // #477: open the recovered-delivery PR with the agent's own title/body (body on stdin,
 // never argv-interpolated into a shell). Ready unless `draft`.
 export function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false, timeoutMs = 30_000, repo = null }) {

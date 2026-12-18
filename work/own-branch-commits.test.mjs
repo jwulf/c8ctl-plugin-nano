@@ -1,0 +1,45 @@
+// Issue #481: a recovered PR's title/body come only from the branch's own commits.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { commitMessagesOf, ownBranchCommitsOf } from './agent-pr.mjs';
+import { buildRecoveredPrContent } from '../recovered-pr.mjs';
+
+const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' };
+
+test('a branch that merged main: only its own commits feed the recovered PR', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'main');
+  commit('a', 'chore: initial');
+  const startSha = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-b', 'feat/x');
+  commit('b', 'feat: own work\n\nCloses #9');
+  git('checkout', '-q', 'main');
+  commit('c', 'feat: upstream change\n\nCloses #1');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git('checkout', '-q', 'feat/x');
+  git('merge', '-q', '--no-edit', 'main');
+  commit('d', 'fix: own follow-up');
+
+  // startSha..HEAD (the old source) includes the upstream commit and the merge.
+  const naive = git('rev-list', `${startSha}..HEAD`).split('\n');
+  assert.equal(naive.length, 4);
+
+  const own = ownBranchCommitsOf(dir, env, { base: 'main', startSha });
+  const msgs = commitMessagesOf(dir, env, own);
+  assert.deepEqual(msgs.map((m) => m.subject), ['feat: own work', 'fix: own follow-up']);
+  const content = buildRecoveredPrContent({ commits: msgs, succeeded: true });
+  assert.equal(content.title, 'feat: own work');
+  assert.doesNotMatch(content.body, /upstream|#1\b|Merge/);
+  assert.match(content.body, /Closes #9/);
+});
+
+test('falls back to the given list when nothing can be excluded', () => {
+  assert.deepEqual(ownBranchCommitsOf('/nonexistent', process.env, { fallback: ['a'] }), ['a']);
+});

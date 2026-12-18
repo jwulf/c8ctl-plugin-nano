@@ -12,7 +12,7 @@ import { coerceBool } from '../lib/hires.mjs';
 import { brokerPushQueues, brokeredPushFailureSummary, credArgs, describeGitFailure, hostGitHttp, isTransientPushDisconnect, oneLineLog, redactToken, runGit, runGitAsyncForPush, runPushAsync, runPushSync, writeAskpass } from './git-exec.mjs';
 import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { isGitAuthFailure } from './git-identity.mjs';
-import { commitMessagesOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
+import { commitMessagesOf, ownBranchCommitsOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
 
@@ -927,7 +927,10 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     if (provider === 'github' && out.pr && !out.pr.found && !out.pr.error && out.pushed && out.commits.length && wantsPr && remaining() > 1000) {
       try {
         // The attempt already supplies the content: no commit reads needed.
-        const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, out.commits.slice().reverse(), { deadline: netDeadline });
+        // #481: only this branch's own commits (merge-base..HEAD, no merges) — never
+        // upstream commits the branch inherited by merging its base.
+        const own = attempt ? [] : ownBranchCommitsOf(workspaceDir, gitEnv, { base: String(effectiveBase || envelope.branch?.base || envelope.repository?.ref || ''), startSha, fallback: out.commits.slice().reverse(), deadline: netDeadline });
+        const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, own, { deadline: netDeadline });
         const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentSucceeded(agentReport, { harnessOk: agentHarnessOk }) });
         if (content && remaining() > 1000) {
           const base = attempt?.base || effectiveBase || envelope.branch?.base || envelope.repository?.baseRef || null;

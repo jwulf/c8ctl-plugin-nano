@@ -11,6 +11,7 @@ import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from '.
 import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createSandboxLineScanner, resultRootFor } from '../agent-result-path.mjs';
 import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
+import { createFirstTokenDeadline, resolveFirstTokenTimeoutMs } from '../first-token-deadline.mjs';
 
 // ---- ACP capture (C3 #110 — the third harness path, "minimal mode") ---------
 // Some ACP agents are native (`copilot --acp`, `qwen --experimental-acp`,
@@ -105,7 +106,7 @@ export function ensureAcpFlag(commandLine) {
 }
 
 
-export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, idleTimeoutMs, recoveryWindowMs, relayTap = null, stream = false, streamPrefix = '', onStreamOut, onStreamErr, permission = 'yolo', shell = false, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null }) {
+export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeoutMs, idleTimeoutMs, recoveryWindowMs, relayTap = null, stream = false, streamPrefix = '', onStreamOut, onStreamErr, permission = 'yolo', shell = false, onAcpUpdate = null, abortSignal = null, onSpawn = null, resumePlan = null, secretMasker = null, firstTokenTimeoutMs }) {
   // #509: diagnostics are masked BEFORE any cut, so a truncation never leaves an
   // unrecognisable fragment of a known secret behind.
   const maskDiag = (text, clipped = false) => {
@@ -128,6 +129,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
     let settled = false;
     let timer = null;
     let idleMon = null;
+    let firstToken = null;
     let detachSteer = null;
     let child;
     let onAbort = null;
@@ -249,6 +251,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       settled = true;
       if (timer) clearTimeout(timer);
       if (idleMon) idleMon.stop();
+      if (firstToken) firstToken.stop();
       if (settleTimer) { clearTimeout(settleTimer); settleTimer = null; }
       if (detachSteer) { try { detachSteer(); } catch { /* best effort */ } detachSteer = null; }
       if (onAbort && abortSignal) { try { abortSignal.removeEventListener('abort', onAbort); } catch { /* best effort */ } onAbort = null; }
@@ -412,6 +415,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       // A real `session/update` reached us — agent work, distinct from the synthetic
       // floor below (thread 4118913047).
       sawRealTranscript = true;
+      if (firstToken) firstToken.satisfy();
       const chunk = encodeTranscriptChunk(update);
       if (chunk && relayTap && typeof relayTap.relayTranscriptChunk === 'function') {
         // Only skip the text fallback when the chunk publish ACTUALLY succeeded.
@@ -588,6 +592,20 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       },
     });
     armIdle();
+
+    // #155: bound a run that never gets a first token (a hung provider request
+    // keeps the idle monitor busy/re-armed but produces no session/update).
+    const ftMs = resolveFirstTokenTimeoutMs(firstTokenTimeoutMs);
+    firstToken = createFirstTokenDeadline({
+      deadlineMs: ftMs,
+      isSettled: () => settled || forcedReapStarted,
+      onExpire: () => {
+        try { logger?.info?.(`[first-token] no agent session/update within ${ftMs}ms of spawn; killing the stalled harness`); } catch { /* best effort */ }
+        try { reaping = killTreeFor(child, abortSignal); } catch { /* best effort */ }
+        finish({ ok: false, exitCode: null, stdout: humanStdout(), stderr: joinCapped(stderrChunks), error: `no first token from the agent within ${ftMs}ms (stalled request)`, timedOut: true, idle: true, firstTokenTimeout: true, truncated: humanTruncated, stderrTruncated });
+      },
+    });
+    firstToken.start();
 
     // Newline-delimited JSON-RPC parser over stdout. Progress on stdout re-arms
     // the idle liveness timer (every frame counts as progress). A StringDecoder
@@ -770,6 +788,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       // End-of-turn: the main session/prompt request resolved. Mark it so the
       // `close` handler can tell a completed turn from an early/handshake exit.
       promptResolved = true;
+      if (firstToken) firstToken.satisfy();
       // The agent has written $AGENT_RESULT_FILE; close stdin so it can flush and
       // exit, then let the child's `close` event settle the promise. Settling on
       // the real exit (not here) avoids racing the caller's result-file read and
@@ -787,6 +806,7 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
           // reap must not settle a delivered turn as a timeout. Abort still wins.
           if (timer) { clearTimeout(timer); timer = null; }
           if (idleMon) idleMon.stop();
+          if (firstToken) firstToken.stop();
           try { reaping = killTreeFor(child, abortSignal); } catch { /* best effort */ }
           // The turn completed and the result file is already written, so this
           // is still a success — but the child did NOT exit on its own; we

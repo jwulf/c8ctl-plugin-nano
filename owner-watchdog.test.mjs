@@ -214,3 +214,21 @@ test('sweep: a socket replaced while its staleness probe ran is not unlinked', a
     await new Promise((r) => live.close(r));
   } finally { rm(dir, { recursive: true, force: true }); }
 });
+
+test('watch: unreadable target past the grace deadline keeps the poll interval (no zero-delay spin)', async () => {
+  const sleeps = [];
+  let n = 0;
+  const r = await runOwnerWatch({
+    ownerPid: 1, targetPid: 2, intervalMs: 500, graceMs: 0, secondGraceMs: 0,
+    probe: (p) => {
+      if (p === 1) return 'gone';
+      n++;
+      if (n <= 2) return 'alive';
+      return n < 8 ? 'unreadable' : 'gone';
+    },
+    kill: () => {}, sleep: async (ms) => { sleeps.push(ms); },
+  });
+  assert.equal(r, 'reaped');
+  assert.ok(sleeps.length > 0);
+  for (const ms of sleeps) assert.equal(ms, 500, `slept ${ms}ms past the deadline`);
+});

@@ -148,14 +148,17 @@ export function createGhUsageReporter({
     if (!url || !fetchImpl || buffer.length === 0) return Promise.resolve();
     if (now() < backoffUntil) { schedule(backoffUntil - now()); return Promise.resolve(); }
     const batch = buffer.splice(0, batchMax);
+    // Pin the destination: setUrl() may run while auth is awaited, and headers resolved for one
+    // origin must never be sent to another.
+    const dest = url;
     inflightPost = (async () => {
       let ok = false;
       try {
         // Engine auth for an app-view target behind an authenticated engine. The resolver owns the
         // same-origin gate (no engine credentials to a foreign override URL); it is fail-open.
         let auth;
-        try { auth = typeof authHeaders === 'function' ? await authHeaders(url) : undefined; } catch { auth = undefined; }
-        const res = await fetchImpl(url, {
+        try { auth = typeof authHeaders === 'function' ? await authHeaders(dest) : undefined; } catch { auth = undefined; }
+        const res = await fetchImpl(dest, {
           method: 'POST',
           headers: { ...(auth && typeof auth === 'object' ? auth : {}), 'content-type': 'application/json', ...(secret ? { 'x-hook-secret': secret } : {}) },
           body: JSON.stringify({ records: batch }),

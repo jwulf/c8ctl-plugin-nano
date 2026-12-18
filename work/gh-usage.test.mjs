@@ -274,3 +274,16 @@ test('stop drains every buffered batch, and stops on a failed POST', async () =>
   assert.equal(posts.length, 1, 'a failed POST ends the drain');
   assert.equal(bad.stats().buffered, 1);
 });
+
+test('a setUrl during the auth await never sends one origin\'s headers to another', async () => {
+  let release; const asked = [];
+  const h = harness({ reporter: { batchMax: 1, url: 'http://localhost/a/app/api/agentic/github-usage',
+    authHeaders: (u) => { asked.push(u); return new Promise((r) => { release = () => r({ Authorization: 'Basic eA==' }); }); } } });
+  h.r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await tick();
+  h.r.setUrl('http://example.com/b/app/api/agentic/github-usage');
+  release();
+  await tick(); await tick(); await tick();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0].url, asked[0], 'the POST goes where the headers were resolved for');
+});

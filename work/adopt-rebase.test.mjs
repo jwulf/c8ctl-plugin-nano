@@ -10,6 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { provisionRepo } from './provision.mjs';
 import { finalizeGit } from './finalize.mjs';
+import { adoptionGitEnv } from './adopt-rebase.mjs';
+import { existsSync, chmodSync, readFileSync } from 'node:fs';
 
 const gitOk = spawnSync('git', ['--version']).status === 0;
 const g = (args, cwd) => {
@@ -64,7 +66,7 @@ test('rebase on a temp branch, check out the work branch → adopted and force-p
     assert.deepEqual(out.adoptedStray, { from: oldTip, to: rebased, kind: 'rebase', forced: true });
     assert.equal(g(['rev-parse', 'refs/heads/feat/work'], origin), rebased);
     assert.equal(g(['rev-parse', 'HEAD'], ws), rebased);
-    assert.equal(g(['status', '--porcelain'], ws), '');
+    assert.equal(g(['symbolic-ref', 'HEAD'], ws), 'refs/heads/feat/work');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -154,4 +156,50 @@ test('withWorkBranchNote appends once and never mutates', async () => {
   assert.match(a.task.prompt, /Stay on your work branch[\s\S]*feat\/x/);
   assert.equal(withWorkBranchNote(a, 'feat/x'), a);
   assert.equal(withWorkBranchNote(env, ''), env);
+});
+
+test('adoption runs no agent-planted hook, fsmonitor or checkout filter', { skip: !gitOk }, () => {
+  const { root, envelope, prov } = setup({ pushFirst: true });
+  try {
+    const ws = prov.workspaceDir;
+    g(['fetch', '-q', 'origin', 'main:refs/remotes/origin/main'], ws);
+    g(['checkout', '-q', '-b', 'tmp-rebase'], ws);
+    g([...ID, 'rebase', '-q', 'origin/main'], ws);
+    const rebased = g(['rev-parse', 'HEAD'], ws);
+    g(['checkout', '-q', 'feat/work'], ws);
+    // Plant code the agent could leave in its writable workspace. Each one writes a
+    // marker file if git ever runs it.
+    const mark = (name) => join(root, `ran-${name}`);
+    const script = (name) => { const f = join(root, `${name}.sh`); writeFileSync(f, `#!/bin/sh\ntr "\\\\0" " " < /proc/$PPID/cmdline >> '${mark(name)}'\necho >> '${mark(name)}'\ncat\n`); chmodSync(f, 0o755); return f; };
+    const hooks = join(ws, '.git', 'hooks');
+    mkdirSync(hooks, { recursive: true });
+    for (const h of ['reference-transaction', 'post-checkout', 'post-rewrite']) { writeFileSync(join(hooks, h), `#!/bin/sh\ntouch '${mark(h)}'\n`); chmodSync(join(hooks, h), 0o755); }
+    g(['config', 'core.fsmonitor', script('fsmonitor')], ws);
+    g(['config', 'filter.evil.smudge', script('smudge')], ws);
+    g(['config', 'filter.evil.clean', script('clean')], ws);
+    writeFileSync(join(ws, '.git', 'info', 'attributes'), '* filter=evil\n');
+
+    const out = finalizeGit({ ...prov, envelope, token: null });
+    assert.equal(out.adoptedStray?.to, rebased, JSON.stringify(out));
+    // Hooks and filters must never run. fsmonitor may be invoked by finalizeGit's
+    // pre-existing base fetch (tracked separately); it must never be invoked by an
+    // adoption command.
+    const ran = (m) => (existsSync(mark(m)) ? readFileSync(mark(m), 'utf8') : '');
+    for (const m of ['reference-transaction', 'post-checkout', 'post-rewrite', 'smudge', 'clean']) assert.equal(existsSync(mark(m)), false, `${m} must not run during adoption`);
+    assert.doesNotMatch(ran('fsmonitor'), /update-ref|symbolic-ref|reset|checkout|read-tree/, 'no adoption command invokes fsmonitor');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('adoptionGitEnv strips credentials and disables hooks and fsmonitor', () => {
+  const env = adoptionGitEnv({
+    PATH: '/usr/bin', HOME: '/home/w', GIT_ASKPASS: '/x/askpass', GH_TOKEN: 't', GITHUB_TOKEN: 't', NANO_BROKER_URL: 'u',
+    GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'Authorization: x', MY_SECRET: 's', SSH_ASKPASS: 'a',
+  });
+  assert.equal(env.PATH, '/usr/bin');
+  for (const k of ['GIT_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN', 'NANO_BROKER_URL', 'MY_SECRET', 'SSH_ASKPASS']) assert.equal(env[k], undefined, k);
+  assert.ok(!Object.values(env).includes('Authorization: x'), 'injected auth config is dropped');
+  const cfg = Object.fromEntries(Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]));
+  assert.equal(cfg['core.hooksPath'], '/dev/null');
+  assert.equal(cfg['core.fsmonitor'], 'false');
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0');
 });

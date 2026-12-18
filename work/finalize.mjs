@@ -14,7 +14,7 @@ import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { isGitAuthFailure } from './git-identity.mjs';
 import { commitMessagesOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
-import { adoptRebasedStray } from './adopt-rebase.mjs';
+import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
 
 /**
@@ -448,7 +448,9 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // fast-forward) of the work branch, adopt it instead of refusing the push.
   let adoptLeaseSha = null;
   if (workingBranch && !noCommitYet && !scanFailed && offBranchStray.length > 0 && coerceBool(envelope.branch?.push, true)) {
-    const git = (args) => runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+    // Credential-free, hook-free runner: the workspace is agent-writable (see adoptionGitEnv).
+    const adoptEnv = adoptionGitEnv(gitEnv);
+    const git = (args) => runGit(args, { cwd: workspaceDir, env: adoptEnv, timeoutMs: netTimeoutMs() });
     const adopt = adoptRebasedStray({ workspaceDir, workingBranch, baseBranch: String(effectiveBase || envelope.branch?.base || ''), strays: offBranchStray, git });
     if (adopt.adopted) {
       adoptLeaseSha = adopt.leaseSha;

@@ -73,14 +73,19 @@ export function adoptRebasedStray({ workspaceDir, workingBranch, baseBranch = ''
   const remoteTip = one(git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${workingBranch}^{commit}`]));
   if (remoteTip && !isAncestor(remoteTip, from) && !isAncestor(remoteTip, to)) return no('the remote work branch has commits absent from the work branch and the stray tip');
   const kind = isAncestor(from, to) ? 'fast-forward' : 'rebase';
-  // Move the branch. Keep the worktree consistent with where HEAD points.
+  // Move the branch with REF-ONLY operations (thread: adoption sandbox escape). The
+  // workspace is agent-writable, so any worktree-touching command (`reset`, `checkout`,
+  // `read-tree -u`) could run agent-planted fsmonitor, checkout-filter or hook code
+  // outside the sandbox. `update-ref` and `symbolic-ref` never touch the worktree; the
+  // caller also runs them with hooks disabled and no credentials (see
+  // `adoptionGitEnv`). The index and worktree are left as they were: the work branch
+  // is pushed by ref and the workspace is then reaped, or preserved for recovery
+  // (where `git status` shows the adopted tip's diff against the old worktree).
   const head = one(git(['symbolic-ref', '-q', 'HEAD']));
-  if (head === `refs/heads/${workingBranch}`) {
-    if (git(['reset', '-q', '--keep', to]).status !== 0) return no('could not move the work branch (local changes)');
-  } else {
-    if (git(['update-ref', '-m', 'nano: adopt rebased commits', `refs/heads/${workingBranch}`, to, from]).status !== 0) return no('could not move the work branch');
-    const headSha = one(git(['rev-parse', 'HEAD']));
-    if (headSha === to && !head) git(['checkout', '-q', workingBranch]); // detached at the tip: re-attach (same tree)
+  if (git(['update-ref', '-m', 'nano: adopt rebased commits', `refs/heads/${workingBranch}`, to, from]).status !== 0) return no('could not move the work branch');
+  if (!head && one(git(['rev-parse', 'HEAD'])) === to) {
+    // Detached at the adopted tip: re-attach HEAD to the work branch (same commit).
+    if (git(['symbolic-ref', '-m', 'nano: adopt rebased commits', 'HEAD', `refs/heads/${workingBranch}`]).status !== 0) return no('could not re-attach HEAD to the work branch');
   }
   const leaseSha = remoteTip && !isAncestor(remoteTip, to) ? remoteTip : null;
   return { adopted: true, from, to, kind, leaseSha };
@@ -100,4 +105,30 @@ export function withWorkBranchNote(envelope, workingBranch) {
     'commits left off the work branch may not be published.',
   ].join('\n');
   return { ...envelope, task: { ...envelope.task, prompt: `${envelope.task.prompt}\n${note}` } };
+}
+
+/** Keys never passed to the adoption runner: credentials and anything that could
+ * carry them (askpass helpers, injected `-c` config such as credential helpers or
+ * auth headers, broker endpoints). */
+const ADOPTION_ENV_DROP = /^(GIT_ASKPASS|SSH_ASKPASS|GIT_SSH|GIT_SSH_COMMAND|GIT_CONFIG_COUNT|GIT_CONFIG_KEY_\d+|GIT_CONFIG_VALUE_\d+|GIT_CONFIG_PARAMETERS|GIT_PROXY_COMMAND)$|TOKEN|SECRET|PASSW|CREDENTIAL|NANO_|^GH_|^GITHUB_/i;
+
+/**
+ * The environment for the adoption runner: the worker's git env minus every
+ * credential, with hooks and fsmonitor disabled through env-injected config (which
+ * the agent-writable repo config cannot override, because command-line/env config
+ * wins), global and system config ignored, and prompts off. Adoption runs only
+ * local ref commands, so it needs no credentials at all.
+ * @param {Record<string,string|undefined>} gitEnv
+ * @returns {Record<string,string>}
+ */
+export function adoptionGitEnv(gitEnv) {
+  const env = {};
+  for (const [k, v] of Object.entries(gitEnv || {})) if (v != null && !ADOPTION_ENV_DROP.test(k)) env[k] = String(v);
+  const cfg = [['core.hooksPath', '/dev/null'], ['core.fsmonitor', 'false'], ['protocol.allow', 'never']];
+  env.GIT_CONFIG_COUNT = String(cfg.length);
+  cfg.forEach(([k, v], i) => { env[`GIT_CONFIG_KEY_${i}`] = k; env[`GIT_CONFIG_VALUE_${i}`] = v; });
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_CONFIG_GLOBAL = '/dev/null';
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
 }

@@ -140,6 +140,10 @@ export function buildResultEnvelope(result, { sandbox, image, git, result: agent
     // consumer needs to route recovery — the SHAs alone don't say which ref they sit
     // on. Without this the mismatch reason is dropped from io.nanobpm.agentResult.
     if (git.branchMismatch) env.branchMismatch = git.branchMismatch;
+    // #673: a rebase the harness left off the work branch that finalizeGit adopted
+    // (branch moved from -> to, and `forced` when pushed with --force-with-lease).
+    // The durable io.nanobpm.agentResult must record that automatic rewrite.
+    if (git.adoptedStray) env.adoptedStray = git.adoptedStray;
     if (git.pr) env.pr = git.pr;
     if (git.error) env.gitError = git.error;
     // #295: a durable recovery ref (refs/nano/recovered/<eik>) an SLA-cancelled or

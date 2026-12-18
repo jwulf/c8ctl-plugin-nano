@@ -1348,6 +1348,12 @@ test('buildResultEnvelope merges the git block when a repo was provisioned', () 
   );
   assert.equal(incompleteScan.pushFailed, true);
   assert.equal(incompleteScan.scanError, 'rev-list --branches --not --remotes exited 128', 'scanError is forwarded so an incomplete scan is distinguishable from a rejected push');
+  // #673: an adopted off-branch rebase is recorded in the durable result envelope.
+  const adopted = buildResultEnvelope(
+    { ok: true, stdout: 'done', exitCode: 0 },
+    { sandbox: 'none', git: { remote: 'https://github.com/o/r.git', branch: 'feat/x', baseSha: 'aaa', headSha: 'ccc', commits: ['ccc'], pushed: true, adoptedStray: { from: 'bbb', to: 'ccc', kind: 'rebase', forced: true } } },
+  );
+  assert.deepEqual(adopted.adoptedStray, { from: 'bbb', to: 'ccc', kind: 'rebase', forced: true }, 'adoptedStray is forwarded to io.nanobpm.agentResult');
   assert.equal('pushError' in incompleteScan, false, 'an incomplete scan attempted no push, so it carries no pushError');
   // The plain rejected push above must NOT look like an incomplete scan.
   assert.equal('scanError' in rejected, false, 'a genuinely rejected push carries no scanError — the two are distinguishable');

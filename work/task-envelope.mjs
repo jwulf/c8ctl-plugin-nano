@@ -269,10 +269,32 @@ export function isPlausibleRepoUrl(url) {
 //   - malformed — repository intent is expected but unusable: the block is
 //                 present with fields but the `url` is absent/blank, or the `url`
 //                 is a non-empty string that isn't a plausible clone target.
+// Which raw envelope fields imply the job needs a git checkout (issue #674).
+// Returns a short description, or null when nothing does.
+function workspaceIntentOf(raw) {
+  const set = (v) => v != null && String(v).trim() !== '';
+  const b = isPlainObject(raw.branch) ? raw.branch : {};
+  if (set(b.create)) return 'branch.create is set';
+  if (set(b.base)) return 'branch.base is set';
+  const t = isPlainObject(raw.task) ? raw.task : {};
+  if (coerceBool(t.allowPr, false)) return 'task.allowPr is true';
+  return null;
+}
+
 export function classifyRepoEnvelope(customHeaders, variables) {
   const raw = deepMerge(collectEnvelopeFrom(customHeaders), collectEnvelopeFrom(variables));
   const repo = raw.repository;
-  if (!isPlainObject(repo)) return { present: false, url: null, malformed: false };
+  if (!isPlainObject(repo)) {
+    // Issue #674: no repository block at all, but the task asks for git work —
+    // a branch to create/base on, or permission to open a PR. That job can only
+    // run in a checkout; without one the agent starts in the temp cwd and fails
+    // with "no provisioned workspace". This happens when the repository.url was
+    // set as a LOCAL variable on a sibling scope (e.g. the task subprocess) and
+    // is not visible from the job's own scope (e.g. a review round).
+    const workspaceIntent = workspaceIntentOf(raw);
+    if (workspaceIntent) return { present: false, url: null, malformed: true, missing: 'io.nanobpm.agentTask.repository.url', reason: workspaceIntent };
+    return { present: false, url: null, malformed: false };
+  }
   // A `url` key present at all — even blank/whitespace/null — is repository
   // intent, so an envelope carrying only a blank `repository.url` must
   // fail-closed instead of silently running repo-less in the temp cwd.

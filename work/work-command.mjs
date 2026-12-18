@@ -1933,6 +1933,12 @@ export async function workAgent(req, flags, ctx) {
         if (!isContainer) {
           const repoIntent = classifyRepoEnvelope(job.customHeaders ?? {}, job.variables ?? {});
           if (repoIntent.malformed) {
+            if (repoIntent.missing) {
+              // #674: retrying cannot help — the variable is absent from the job's scope.
+              const msg = `cannot provision: ${repoIntent.missing} is missing (${repoIntent.reason}, so the job needs a checkout; the variable is not visible from this job's scope — set it on the element or a parent scope)`;
+              logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; raising an incident`);
+              return failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+            }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const why = repoIntent.url
               ? `repository.url ${JSON.stringify(repoIntent.url)} is not a usable clone target`

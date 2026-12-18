@@ -58,3 +58,15 @@ export function createFirstTokenDeadline({ deadlineMs, onExpire, isSettled, setT
     stop() { clear(); },
   };
 }
+
+// Only substantive agent progress disarms the deadline. Setup metadata a harness
+// may send before its first provider request (`available_commands_update`,
+// `current_mode_update`, …) and any unknown kind do NOT: fail closed, so a stall
+// after metadata is still bounded.
+export const FIRST_TOKEN_PROGRESS_KINDS = Object.freeze(new Set([
+  'agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan',
+]));
+export function isFirstTokenProgress(update) {
+  const kind = update && typeof update === 'object' ? update.sessionUpdate : undefined;
+  return typeof kind === 'string' && FIRST_TOKEN_PROGRESS_KINDS.has(kind);
+}

@@ -11,7 +11,7 @@ import { AGENT_RESULT_FILE_ENV, acpStopReasonFrom, readAgentResultFile } from '.
 import { ACP_INTERRUPT_BYTE, ACP_MAX_LINE_BYTES, MAX_CAPTURE_BYTES, acpOutcomeFrom, acpPostTurnGraceMs, acpSessionNewParams, commandStartIndex, locateShellWrapperScript, unquoteShellWord } from '../harness-shell.mjs';
 import { createSandboxLineScanner, resultRootFor } from '../agent-result-path.mjs';
 import { createIdleLivenessMonitor } from '../idle-liveness.mjs';
-import { createFirstTokenDeadline, resolveFirstTokenTimeoutMs } from '../first-token-deadline.mjs';
+import { createFirstTokenDeadline, isFirstTokenProgress, resolveFirstTokenTimeoutMs } from '../first-token-deadline.mjs';
 
 // ---- ACP capture (C3 #110 — the third harness path, "minimal mode") ---------
 // Some ACP agents are native (`copilot --acp`, `qwen --experimental-acp`,
@@ -415,7 +415,8 @@ export function spawnCaptureAcp({ command, args = [], cwd, env, stdinData, timeo
       // A real `session/update` reached us — agent work, distinct from the synthetic
       // floor below (thread 4118913047).
       sawRealTranscript = true;
-      if (firstToken) firstToken.satisfy();
+      // Only substantive progress disarms it; setup metadata does not (#155 review).
+      if (firstToken && isFirstTokenProgress(update)) firstToken.satisfy();
       const chunk = encodeTranscriptChunk(update);
       if (chunk && relayTap && typeof relayTap.relayTranscriptChunk === 'function') {
         // Only skip the text fallback when the chunk publish ACTUALLY succeeded.

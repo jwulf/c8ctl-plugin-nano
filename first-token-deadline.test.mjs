@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { spawnCaptureAcp } from './work/capture/acp.mjs';
-import { createFirstTokenDeadline, resolveFirstTokenTimeoutMs, DEFAULT_FIRST_TOKEN_TIMEOUT_MS, FIRST_TOKEN_TIMEOUT_ENV } from './work/first-token-deadline.mjs';
+import { isFirstTokenProgress, createFirstTokenDeadline, resolveFirstTokenTimeoutMs, DEFAULT_FIRST_TOKEN_TIMEOUT_MS, FIRST_TOKEN_TIMEOUT_ENV } from './work/first-token-deadline.mjs';
 
 // Fake ACP agent: completes the handshake, then on session/prompt hangs without
 // a single session/update (a request stuck after connecting). It keeps writing
@@ -26,6 +26,10 @@ process.stdin.on('data', (d) => {
     const m = JSON.parse(line);
     if (m.method === 'initialize') send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
     else if (m.method === 'session/new') send({ jsonrpc: '2.0', id: m.id, result: { sessionId: 's1' } });
+    else if (m.method === 'session/prompt' && process.env.FAKE_METADATA) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'available_commands_update', availableCommands: [] } } });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'current_mode_update', currentModeId: 'x' } } });
+    }
     else if (m.method === 'session/prompt' && process.env.FAKE_ONE_UPDATE) {
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'hi' } } } });
     }
@@ -87,5 +91,23 @@ test('spawnCaptureAcp does not apply the deadline once a first token arrived (#1
     assert.equal(result.ok, false);
     assert.notEqual(result.firstTokenTimeout, true);
     assert.match(result.error, /timed out after 1500ms/);
+  });
+});
+
+test('isFirstTokenProgress: setup metadata and unknown kinds do not disarm', () => {
+  for (const k of ['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan']) assert.equal(isFirstTokenProgress({ sessionUpdate: k }), true, k);
+  for (const k of ['available_commands_update', 'current_mode_update', 'user_message_chunk', 'mystery']) assert.equal(isFirstTokenProgress({ sessionUpdate: k }), false, k);
+  assert.equal(isFirstTokenProgress(null), false);
+  assert.equal(isFirstTokenProgress({}), false);
+});
+
+test('spawnCaptureAcp: metadata updates before a hung prompt do not disarm the deadline', async () => {
+  await withAgent(async (file) => {
+    const result = await spawnCaptureAcp({
+      command: process.execPath, args: [file], env: { ...process.env, FAKE_METADATA: '1' },
+      stdinData: 'do it', idleTimeoutMs: 60_000, timeoutMs: 30_000, firstTokenTimeoutMs: 300,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.firstTokenTimeout, true);
   });
 });

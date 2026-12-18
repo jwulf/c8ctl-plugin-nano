@@ -311,7 +311,10 @@ export function sandboxInstallCommand(rel, argv, stripNames = []) {
   const [cmd, args] = argv;
   const words = ['env', ...names.flatMap((n) => ['-u', n]), ...Object.entries(JS_INSTALL_COREPACK_LOCK).map(([k, v]) => `${k}=${v}`), cmd, ...args];
   const run = words.map(shq).join(' ');
-  return rel === '.' ? run : `(cd ${shq(rel)} && ${run})`;
+  // `CDPATH=` so an inherited CDPATH cannot redirect the cd; `--` and a `./` prefix so a
+  // directory name beginning with '-' is never parsed as an option (#539).
+  const dir = rel.startsWith('/') || rel.startsWith('./') ? rel : `./${rel}`;
+  return rel === '.' ? run : `(CDPATH= cd -- ${shq(dir)} && ${run})`;
 }
 
 export const JS_DEPS_NOTE_HEADING = '## JavaScript dependencies';

@@ -474,3 +474,19 @@ _t('sandbox cache lookup honours harnessEnv install overrides (#515)', async () 
     _assert.ok(rows.some((r) => r.source === 'sandbox'), JSON.stringify(rows));
   } finally { _rm(d, { recursive: true, force: true }); _rm(cacheRoot, { recursive: true, force: true }); }
 });
+
+test('sandboxInstallCommand: cd survives a dash-leading dir and an inherited CDPATH (#539)', () => {
+  const root = mkdtempSync(join(tmpdir(), 'jsd539-'));
+  const decoy = mkdtempSync(join(tmpdir(), 'jsd539-cdpath-'));
+  try {
+    mkdirSync(join(root, '-pkg'));
+    mkdirSync(join(decoy, '-pkg'));
+    const cmd = sandboxInstallCommand('-pkg', ['pwd', []]);
+    assert.match(cmd, /CDPATH= cd -- \.\/-pkg && /);
+    const script = cmd.replace(/ env .* pwd\)$/, ' pwd)');
+    const r = spawnSync('sh', ['-c', script], { cwd: root, encoding: 'utf8', env: { ...process.env, CDPATH: decoy } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stdout.trim().endsWith('/-pkg'));
+    assert.ok(!r.stdout.includes('jsd539-cdpath-'));
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(decoy, { recursive: true, force: true }); }
+});

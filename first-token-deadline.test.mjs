@@ -111,3 +111,13 @@ test('spawnCaptureAcp: metadata updates before a hung prompt do not disarm the d
     assert.equal(result.firstTokenTimeout, true);
   });
 });
+
+test('supervisorServiceEnv forwards NANO_FIRST_TOKEN_TIMEOUT_MS to the generated service (#155)', async () => {
+  const { supervisorServiceEnv } = await import('./supervisor/js/lifecycle.mjs');
+  const { buildLaunchAgentPlist } = await import('./supervisor/js/service.mjs');
+  for (const v of ['off', '1800000']) {
+    const env = supervisorServiceEnv({ PATH: '/bin', NANO_FIRST_TOKEN_TIMEOUT_MS: v });
+    assert.equal(env.NANO_FIRST_TOKEN_TIMEOUT_MS, v);
+    assert.match(buildLaunchAgentPlist({ label: 'l', exec: 'node', entry: 'e', env, stdoutPath: '/o', stderrPath: '/e' }), new RegExp(`<string>${v}</string>`));
+  }
+});

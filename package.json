@@ -72,6 +72,7 @@
     "node": ">=22.6"
   },
   "c8ctl": {
+    "minVersion": "4.8.0-alpha.104",
     "defaults": {
       "basePort": 8080,
       "nanobpmnRepo": "~/workspace/nanobpmn"

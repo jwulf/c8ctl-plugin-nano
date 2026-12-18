@@ -196,6 +196,13 @@ function settleError(verb, jobKey, err) {
 }
 
 /**
+ * The first c8ctl release whose bundled SDK (@camunda8/orchestration-cluster-api
+ * 11.0.0-alpha.54) exposes `openJobStream` (camunda/c8ctl#1507). From this version on,
+ * `auto` uses Falcon on a Nano engine; mirrored by `c8ctl.minVersion` in package.json.
+ */
+export const MIN_C8CTL_FOR_FALCON = '4.8.0-alpha.104';
+
+/**
  * Choose the engine client for `mode` (`rest` | `auto` | `falcon`), like the SDK's
  * `CAMUNDA_WORKER_TRANSPORT`. Returns `{ client, transport, reason? }`; `transport` is the one
  * actually in use (`rest` or `falcon`). `auto` falls back to REST (with a reason) when the
@@ -209,7 +216,7 @@ export async function selectEngineTransport({ mode = 'auto', camunda, rest, work
     return { client: rest, transport: 'rest', reason };
   };
   if (!camunda || typeof camunda.openJobStream !== 'function') {
-    return fallback('the host c8ctl SDK has no Falcon job stream (openJobStream); upgrade c8ctl');
+    return fallback(`the host c8ctl SDK has no Falcon job stream (openJobStream); upgrade c8ctl to >= ${MIN_C8CTL_FOR_FALCON}`);
   }
   let stream;
   try {

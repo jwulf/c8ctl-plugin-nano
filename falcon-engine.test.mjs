@@ -2,7 +2,8 @@
 // over both transports.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createFalconEngineClient, isOutcomeUnknown, resolveWorkerTransport, selectEngineTransport } from './work/falcon-engine.mjs';
+import { readFileSync } from 'node:fs';
+import { MIN_C8CTL_FOR_FALCON, createFalconEngineClient, isOutcomeUnknown, resolveWorkerTransport, selectEngineTransport } from './work/falcon-engine.mjs';
 import { settleRunError } from './work/git-exec.mjs';
 import { normalizeStoredProfile } from './lib/hires.mjs';
 import { buildActivityPayload } from './work/agentic.mjs';
@@ -333,4 +334,25 @@ test('failProvisioningJob sends no fallback fail after an outcome-unknown reject
   let plain = 0;
   await failProvisioningJob({ fail: async () => { plain++; throw new Error('rejected'); } }, { errorMessage: 'm', retries: 2 }, { logger });
   assert.equal(plain, 2, 'an ordinary rejection still retries once');
+});
+
+test('Falcon is the default on Nano: auto picks Falcon when the SDK has openJobStream, REST otherwise (issue #636)', async () => {
+  const rest = fakeRest();
+  const mode = resolveWorkerTransport({ env: {} });
+  assert.equal(mode, 'auto');
+  const f = fakeStream();
+  const onNano = await selectEngineTransport({ mode, camunda: { openJobStream: async () => f.stream }, rest });
+  assert.equal(onNano.transport, 'falcon');
+  assert.notEqual(onNano.client, rest);
+  onNano.client.close?.();
+  const oldSdk = await selectEngineTransport({ mode, camunda: {}, rest });
+  assert.equal(oldSdk.transport, 'rest');
+  assert.equal(oldSdk.client, rest);
+  assert.match(oldSdk.reason, new RegExp(`>= ${MIN_C8CTL_FOR_FALCON.replace(/\./g, '\\.')}`));
+});
+
+test('minimum c8ctl for Falcon matches package.json c8ctl.minVersion', () => {
+  const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
+  assert.equal(pkg.c8ctl.minVersion, MIN_C8CTL_FOR_FALCON);
+  assert.equal(MIN_C8CTL_FOR_FALCON, '4.8.0-alpha.104');
 });

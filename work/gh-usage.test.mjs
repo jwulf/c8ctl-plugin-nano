@@ -272,7 +272,60 @@ test('stop drains every buffered batch, and stops on a failed POST', async () =>
   bad.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
   await bad.stop();
   assert.equal(posts.length, 1, 'a failed POST ends the drain');
-  assert.equal(bad.stats().buffered, 1);
+  assert.equal(bad.stats().buffered, 0, 'what a failed drain leaves is dropped and logged');
+  assert.equal(bad.stats().dropped, 1);
+});
+
+test('shutdown completes within the deadline when the credential lookup hangs', async () => {
+  const warns = []; const posts = []; let authSignal;
+  const r = createGhUsageReporter({
+    url: 'http://localhost/i', worker: 'w', host: 'h', logger: { warn: (m) => warns.push(m) }, batchMax: 1000,
+    authTimeoutMs: 60_000,
+    authHeaders: (_u, { signal }) => { authSignal = signal; return new Promise(() => {}); },
+    fetchImpl: async () => { posts.push(1); return { ok: true, status: 200, json: async () => ({}) }; },
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  const t0 = Date.now();
+  await r.stop({ deadlineMs: 100 });
+  assert.ok(Date.now() - t0 < 1000, 'stop settled near the deadline');
+  assert.equal(authSignal.aborted, true, 'the lookup was cancelled through its AbortSignal');
+  // Aborted auth fails open; the POST may or may not have run, but nothing is left buffered.
+  assert.equal(r.stats().buffered, 0);
+  if (!posts.length) assert.match(warns.join('\n'), /dropped 1 buffered usage record/);
+});
+
+test('a hung credential lookup times out and later batches still ship', async () => {
+  const posts = [];
+  const r = createGhUsageReporter({
+    url: 'http://localhost/i', worker: 'w', host: 'h', logger: {}, batchMax: 1, authTimeoutMs: 20,
+    authHeaders: () => new Promise(() => {}),
+    fetchImpl: async (_u, init) => { posts.push(init.headers); return { ok: true, status: 200, json: async () => ({}) }; },
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await r.flush();
+  r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  await r.flush();
+  assert.equal(posts.length, 2);
+  assert.equal(posts[0].Authorization, undefined, 'timed-out lookup fails open without auth');
+});
+
+test('shutdown completes within the deadline when the usage endpoint hangs', async () => {
+  const warns = []; let postSignal;
+  const r = createGhUsageReporter({
+    url: 'http://localhost/i', worker: 'w', host: 'h', logger: { warn: (m) => warns.push(m) }, batchMax: 1000,
+    fetchImpl: (_u, init) => { postSignal = init.signal; return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted')))); },
+    setTimer: () => ({}), clearTimer: () => {},
+  });
+  for (let k = 0; k < 3; k++) r.begin({ jobType: 'j' })({ argv: ['pr', 'view'], exitCode: 0 });
+  const t0 = Date.now();
+  await r.stop({ deadlineMs: 100 });
+  assert.ok(Date.now() - t0 < 1000, 'stop settled near the deadline');
+  assert.equal(postSignal.aborted, true, 'the POST was cancelled through its AbortSignal');
+  assert.equal(r.stats().buffered, 0);
+  assert.equal(r.stats().dropped, 3);
+  assert.match(warns.join('\n'), /shutdown deadline \(100ms\) passed: dropped 3 buffered usage record/);
 });
 
 test('a setUrl during the auth await never sends one origin\'s headers to another', async () => {

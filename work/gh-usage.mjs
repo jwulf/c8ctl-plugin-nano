@@ -22,6 +22,9 @@ export const GH_USAGE_BATCH_MAX = 200;
 export const GH_USAGE_FLUSH_MS = 60_000;
 export const GH_USAGE_BUFFER_MAX = 5_000;
 export const GH_USAGE_BACKOFF_MAX_MS = 10 * 60_000;
+export const GH_USAGE_AUTH_TIMEOUT_MS = 3_000;
+export const GH_USAGE_POST_TIMEOUT_MS = 15_000;
+export const GH_USAGE_DRAIN_DEFAULT_MS = 5_000;
 /** Cost is sampled (rate_limit read after an isolated call) once every N isolated calls. */
 export const GH_USAGE_COST_SAMPLE_EVERY = 10;
 /** A cost baseline older than this is not used (other clients' spend would dominate). */
@@ -124,7 +127,29 @@ export function createGhUsageReporter({
   bufferMax = GH_USAGE_BUFFER_MAX, backoffMaxMs = GH_USAGE_BACKOFF_MAX_MS,
   costSampleEvery = GH_USAGE_COST_SAMPLE_EVERY, now = () => Date.now(),
   setTimer = (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return t; }, clearTimer = clearTimeout,
+  authTimeoutMs = GH_USAGE_AUTH_TIMEOUT_MS, postTimeoutMs = GH_USAGE_POST_TIMEOUT_MS,
 } = {}) {
+  // Aborted by stop() when its deadline passes: cancels the in-flight auth lookup and POST.
+  const stopCtl = new AbortController();
+  // Resolve engine auth headers, bounded: a hung resolver (or a stop deadline) yields no headers
+  // (fail open, the same as a throwing resolver) so the in-flight POST always settles.
+  const boundedAuth = (dest) => {
+    if (typeof authHeaders !== 'function') return Promise.resolve(undefined);
+    return new Promise((resolve) => {
+      let t = null;
+      const done = (v) => { if (t) clearTimeout(t); stopCtl.signal.removeEventListener('abort', onAbort); resolve(v); };
+      const onAbort = () => done(undefined);
+      if (stopCtl.signal.aborted) return done(undefined);
+      stopCtl.signal.addEventListener('abort', onAbort, { once: true });
+      t = setTimeout(() => { logger.debug?.(`[gh-usage] auth header lookup exceeded ${authTimeoutMs}ms; posting without engine auth`); done(undefined); }, authTimeoutMs);
+      t.unref?.();
+      Promise.resolve().then(() => authHeaders(dest, { signal: stopCtl.signal })).then(done, () => done(undefined));
+    });
+  };
+  const postSignal = () => {
+    const parts = [stopCtl.signal, AbortSignal.timeout?.(postTimeoutMs)].filter(Boolean);
+    return AbortSignal.any ? AbortSignal.any(parts) : parts[parts.length - 1];
+  };
   const buffer = [];
   let dropped = 0; let sent = 0; let failures = 0; let backoffUntil = 0;
   let timer = null; let inflightPost = null; let stopped = false;
@@ -157,12 +182,12 @@ export function createGhUsageReporter({
         // Engine auth for an app-view target behind an authenticated engine. The resolver owns the
         // same-origin gate (no engine credentials to a foreign override URL); it is fail-open.
         let auth;
-        try { auth = typeof authHeaders === 'function' ? await authHeaders(dest) : undefined; } catch { auth = undefined; }
+        try { auth = await boundedAuth(dest); } catch { auth = undefined; }
         const res = await fetchImpl(dest, {
           method: 'POST',
           headers: { ...(auth && typeof auth === 'object' ? auth : {}), 'content-type': 'application/json', ...(secret ? { 'x-hook-secret': secret } : {}) },
           body: JSON.stringify({ records: batch }),
-          signal: AbortSignal.timeout?.(15_000),
+          signal: postSignal(),
         });
         // 4xx other than 408/429 will not get better by retrying: drop the batch.
         ok = res.ok || (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429);
@@ -251,22 +276,41 @@ export function createGhUsageReporter({
     get url() { return url; },
     /**
      * Drain: wait for pending cost samples, then flush batch after batch until the buffer is
-     * empty or a POST fails (the caller bounds the whole drain with its shutdown deadline).
+     * empty or a POST fails. Bounded by `deadlineMs` (tie it to the worker shutdown deadline):
+     * when it passes, the in-flight auth lookup and POST are aborted through an AbortSignal and
+     * the records still buffered are dropped and logged. Never throws; always settles.
      */
-    async stop() {
-      try { await Promise.allSettled([...pendingSamples]); } catch { /* best effort */ }
+    async stop({ deadlineMs = GH_USAGE_DRAIN_DEFAULT_MS } = {}) {
+      let timedOut = false; let t = null;
+      const deadline = new Promise((r) => {
+        t = setTimeout(() => { timedOut = true; stopCtl.abort(); r(); }, Math.max(0, deadlineMs));
+        t.unref?.();
+      });
+      const drain = (async () => {
+        try { await Promise.race([Promise.allSettled([...pendingSamples]), deadline]); } catch { /* best effort */ }
+        stopped = true;
+        if (timer) { clearTimer(timer); timer = null; }
+        try {
+          await inflightPost;
+          backoffUntil = 0;
+          while (buffer.length && url && !timedOut) {
+            const before = failures;
+            const n = buffer.length;
+            await flush();
+            if (failures > before || buffer.length >= n) break;
+          }
+        } catch { /* best effort */ }
+      })();
+      try { await Promise.race([drain, deadline]); } catch { /* best effort */ }
+      clearTimeout(t);
       stopped = true;
       if (timer) { clearTimer(timer); timer = null; }
-      try {
-        await inflightPost;
-        backoffUntil = 0;
-        while (buffer.length && url) {
-          const before = failures;
-          const n = buffer.length;
-          await flush();
-          if (failures > before || buffer.length >= n) break;
-        }
-      } catch { /* best effort */ }
+      if (timedOut) stopCtl.abort();
+      const left = buffer.length;
+      if (left) {
+        buffer.length = 0; dropped += left;
+        try { logger.warn?.(`[gh-usage] ${timedOut ? `shutdown deadline (${deadlineMs}ms) passed` : 'drain ended'}: dropped ${left} buffered usage record(s)`); } catch { /* never throws */ }
+      }
     },
     stats: () => ({ buffered: buffer.length, dropped, sent, failures }),
   };

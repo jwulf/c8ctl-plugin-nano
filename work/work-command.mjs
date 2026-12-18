@@ -3809,9 +3809,10 @@ export async function workAgent(req, flags, ctx) {
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });
-        // #553: drain buffered gh usage (incl. pending cost samples), bounded so exit never hangs.
+        // #553: drain buffered gh usage (incl. pending cost samples). stop() aborts its auth lookup and
+        // POST and drops (logging) what is left at the deadline; the race is only a backstop.
         let drainTimer;
-        Promise.race([ghUsage.stop(), new Promise((r) => { drainTimer = setTimeout(r, GH_USAGE_DRAIN_MS); drainTimer.unref?.(); })])
+        Promise.race([ghUsage.stop({ deadlineMs: GH_USAGE_DRAIN_MS }), new Promise((r) => { drainTimer = setTimeout(r, GH_USAGE_DRAIN_MS + 250); drainTimer.unref?.(); })])
           .catch(() => { /* best effort */ })
           .finally(() => { clearTimeout(drainTimer); resolve(); });
       },

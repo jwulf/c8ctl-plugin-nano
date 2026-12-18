@@ -41,3 +41,31 @@ test('fail path tags errorMessage and variables (no AgentInstance needed)', asyn
 test('workerRuntimeVariable defaults', () => {
   assert.deepEqual(workerRuntimeVariable({ host: 'h' }), { plugin: null, agentCli: null, host: 'h' });
 });
+
+// Review on PR 671: runtime fields are added inside maskSettleJob, so they must be masked themselves.
+import { createSecretMasker, maskSettleJob } from '../lib/secret-mask.mjs';
+import { runtimeFailOptions } from './worker-runtime.mjs';
+
+const LEAK = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';
+test('composed mask+runtime wrappers mask the runtime snapshot on complete and fail', async () => {
+  for (const kind of ['complete', 'fail']) {
+    const s = fakeSettler();
+    const masker = createSecretMasker();
+    const wrapped = maskSettleJob(withWorkerRuntime(s, () => ({ plugin: '1.0.0', agentCli: `bad ${LEAK}` }), { masker }), masker);
+    if (kind === 'complete') await wrapped.complete({});
+    else await wrapped.fail({ errorMessage: 'x'.repeat(3000) });
+    const out = JSON.stringify(s.calls[0][1]);
+    assert.ok(!out.includes(LEAK), `${kind} leaked`);
+    if (kind === 'fail') assert.ok(s.calls[0][1].errorMessage.length <= 2000);
+  }
+});
+
+test('runtimeFailOptions (shutdown yield) adds tag + workerRuntime, keeps leaseToken, masks', () => {
+  const o = runtimeFailOptions({ errorMessage: 'yielded', retries: 2, leaseToken: 'lt' }, { plugin: '1.0.0', agentCli: LEAK }, { masker: createSecretMasker() });
+  assert.equal(o.leaseToken, 'lt');
+  assert.equal(o.retries, 2);
+  assert.match(o.errorMessage, /^yielded \[c8ctl-plugin-nano@1\.0\.0/);
+  assert.equal(o.workerRuntime, undefined);
+  assert.equal(o.variables.workerRuntime.plugin, '1.0.0');
+  assert.ok(!JSON.stringify(o).includes(LEAK));
+});

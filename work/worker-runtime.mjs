@@ -21,23 +21,37 @@ export function workerRuntimeVariable({ plugin, agentCli, host } = {}) {
 function safeHost() { try { return hostname(); } catch { return null; } }
 
 /**
- * Wrap a settler so every completion carries `workerRuntime` and every failure
- * carries it too, plus a runtime tag appended to the errorMessage (kept within
- * the 2000-char cap by trimming the message, never the tag).
- * `getRuntime` is called at settle time (the agent CLI version is probed lazily).
+ * Decorate fail options with the runtime tag (appended to errorMessage, kept
+ * within the cap by trimming the message, never the tag) and `workerRuntime`.
+ * With a `masker`, the runtime snapshot is masked BEFORE it is attached, so a
+ * credential in a probed version string never reaches a durable sink.
  */
-export function withWorkerRuntime(settleJob, getRuntime, { maxMessage = 2000 } = {}) {
+export function runtimeFailOptions(opts, runtime, { maxMessage = 2000, masker } = {}) {
+  const r = maskRuntime(runtime, masker);
+  const o = { ...(opts || {}) };
+  const tag = ` ${formatRuntimeTag(r)}`;
+  if (typeof o.errorMessage === 'string') o.errorMessage = o.errorMessage.slice(0, Math.max(0, maxMessage - tag.length)) + tag;
+  o.variables = { ...(o.variables && typeof o.variables === 'object' ? o.variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(r) };
+  return o;
+}
+
+function maskRuntime(runtime, masker) {
+  const r = runtime && typeof runtime === 'object' ? runtime : {};
+  if (!masker) return r;
+  try { const m = masker.maskDeep(r); return m && typeof m === 'object' ? m : {}; } catch { return {}; }
+}
+
+/**
+ * Wrap a settler so every completion and failure carries `workerRuntime`, and
+ * every failure a runtime tag in its errorMessage. `getRuntime` is called at
+ * settle time (the agent CLI version is probed lazily). Pass the job `masker`:
+ * an outer maskSettleJob runs BEFORE these fields are added, so they are masked here.
+ */
+export function withWorkerRuntime(settleJob, getRuntime, { maxMessage = 2000, masker } = {}) {
   const rt = () => { try { return getRuntime() || {}; } catch { return {}; } };
   return {
     ...settleJob,
-    complete: (variables) => settleJob.complete({ ...(variables && typeof variables === 'object' ? variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(rt()) }),
-    fail: (opts) => {
-      const r = rt();
-      const o = { ...(opts || {}) };
-      const tag = ` ${formatRuntimeTag(r)}`;
-      if (typeof o.errorMessage === 'string') o.errorMessage = o.errorMessage.slice(0, Math.max(0, maxMessage - tag.length)) + tag;
-      o.variables = { ...(o.variables && typeof o.variables === 'object' ? o.variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(r) };
-      return settleJob.fail(o);
-    },
+    complete: (variables) => settleJob.complete({ ...(variables && typeof variables === 'object' ? variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(maskRuntime(rt(), masker)) }),
+    fail: (opts) => settleJob.fail(runtimeFailOptions(opts, rt(), { maxMessage, masker })),
   };
 }

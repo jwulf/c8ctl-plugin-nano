@@ -62,7 +62,7 @@ import { githubCloneTokenWithSource, primeGhAuthToken, refreshGhAuthTokenAsync, 
 import { provisionRepo } from './provision.mjs';
 import { brokeredAgentPush, finalizeGit } from './finalize.mjs';
 import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
-import { withWorkerRuntime, formatRuntimeTag } from './worker-runtime.mjs';
+import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worker-runtime.mjs';
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
@@ -1507,7 +1507,7 @@ export async function workAgent(req, flags, ctx) {
       // is still unwinding, so a map lookup could fence the completion with the
       // WRONG (newer) token and clobber the new activation — the very lease bypass
       // this fence exists to prevent. `job.leaseToken` in the closure cannot drift.
-      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(withWorkerRuntime(composeFencedSettleJob(settle, job, recordSettlementPending), runtimeInfo), jobMasker);
+      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(withWorkerRuntime(composeFencedSettleJob(settle, job, recordSettlementPending), runtimeInfo, { masker: jobMasker }), jobMasker);
       const jobLogger = maskLogger(logger, jobMasker); // #509: job-scoped logs (broker audit, decide runner, …) masked with resolved secrets
       try { const logger = jobLogger; // eslint-disable-line no-shadow
         logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)} ${runtimeTag()}`);
@@ -3730,12 +3730,14 @@ export async function workAgent(req, flags, ctx) {
         // preserved). Best-effort: a failed yield just lets the lock lapse.
         for (const { jobKey, retries, leaseToken } of inflight) {
           try {
-            await SupervisorEffect.runPromise(settle.fail(jobKey, {
+            // #299: shutdown yields carry the runtime tag + workerRuntime too
+            // (masked), replacing any stale value from an earlier attempt.
+            await SupervisorEffect.runPromise(settle.fail(jobKey, runtimeFailOptions({
               errorMessage: `worker force-stopped (${signal}); job yielded for retry`,
               retries: Number.isFinite(retries) && retries > 0 ? retries : 1,
               retryBackOff: 0,
               leaseToken,
-            }));
+            }, runtimeInfo(), { masker: createJobSecretMasker() })));
             logger.info(`  yielded job ${jobKey} for immediate retry.`);
           } catch (err) {
             logger.warn(`  could not yield job ${jobKey} (${err?.message || err}); its lock will lapse and the broker will reclaim it.`);

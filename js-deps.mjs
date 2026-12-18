@@ -27,7 +27,7 @@
 // timeoutMs?, cacheEntries? }. Env: NANO_JS_DEPS=off, NANO_JS_DEPS_SCRIPTS=on,
 // NANO_JS_DEPS_DIRS=a,b (extra workspace dirs relative to the workspace root).
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { cp, rename, rm } from 'node:fs/promises';
@@ -113,7 +113,29 @@ export function jsDepsPendingMarker(dir, workspaceDir = dir) {
   if (!inGit) return join(dir, '.nano-js-deps-pending');
   return join(gitDir, 'nano-js-deps', `pending-${createHash('sha256').update(relative(workspaceDir, dir) || '.').digest('hex').slice(0, 16)}`);
 }
-function setPending(marker) { mkdirSync(dirname(marker), { recursive: true }); writeFileSync(marker, `${process.pid}\n`); }
+function setPending(marker, installer = null) {
+  mkdirSync(dirname(marker), { recursive: true });
+  // The installer's identity (pid + start token, so a reused pid is never mistaken for it)
+  // lets the next run tell a surviving detached installer from a dead one (#529).
+  writeFileSync(marker, `${JSON.stringify({ worker: process.pid, ...(installer ? { installer: installer.pid, start: installer.start } : {}) })}\n`);
+}
+// A stable per-process start token: /proc stat starttime on Linux, else `ps -o lstart`; null if unknown.
+export function processStartToken(pid) {
+  try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return `proc:${st.slice(st.lastIndexOf(')') + 2).split(' ')[19]}`; } catch { /* no /proc */ }
+  try { const r = spawnSync('ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', timeout: 2000 }); const t = r.status === 0 ? r.stdout.trim() : ''; return t ? `ps:${t}` : null; } catch { return null; }
+}
+// True when the marker names an installer that may still be running (alive with a matching
+// start token, or alive with an unknown token: conservative). Legacy pid-only markers: false.
+export function pendingInstallerAlive(marker, { alive = pidAlive, startToken = processStartToken } = {}) {
+  let m; try { m = JSON.parse(readFileSync(marker, 'utf8')); } catch { return false; }
+  const pid = Number(m?.installer);
+  if (!Number.isInteger(pid) || pid <= 0 || !alive(pid)) return false;
+  const now = startToken(pid);
+  return !(m.start && now && now !== m.start);
+}
+// Test hook: runs after a cache restore marks the dir pending, before the copy (#529).
+let restoreHook = null;
+export function setJsDepsRestoreHook(fn) { restoreHook = fn; }
 function clearPending(marker) { try { rmSync(marker, { force: true }); } catch { /* best effort */ } }
 
 // The install a dir needs, or null (no lockfile, or node_modules already present).
@@ -417,8 +439,19 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
     if (!need) continue;
     if (existsSync(marker)) {
       // A previous run crashed mid-install/restore: drop the partial tree and redo it (#529).
+      // A detached installer of the crashed worker may still be writing: defer, never race it.
+      if (pendingInstallerAlive(marker)) {
+        logger?.warn?.(`${prefix} JS deps (${rel}): an installer from an interrupted run is still running; not installed`);
+        out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'previous installer still running' });
+        continue;
+      }
       logger?.warn?.(`${prefix} JS deps (${rel}): removing a partial node_modules left by an interrupted install`);
-      try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); } catch { /* the install overwrites */ }
+      try { await rm(join(need.dir, 'node_modules'), { recursive: true, force: true }); } catch (e) {
+        // Restoring/installing over a partial tree would leave stale files: keep the marker, skip.
+        logger?.warn?.(`${prefix} JS deps (${rel}): could not remove the partial node_modules (${e?.code || e?.message}); not installed`);
+        out.push({ dir: rel, manager: need.manager, source: 'skipped', ok: false, ms: 0, error: 'partial node_modules could not be removed' });
+        continue;
+      }
       if (!host) clearPending(marker);
     }
     const argv = jsInstallArgv(need.manager, { scripts: scriptsOn, modernYarn: !!need.modernYarn });
@@ -441,6 +474,7 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
         const entry = join(cacheRoot, hash);
         const before = statSync(entry);
         setPending(marker);
+        if (restoreHook) await restoreHook({ dir: need.dir, marker });
         await copyTree(cached, join(need.dir, 'node_modules'), signal);
         // An eviction (rename-then-delete) or re-publish during the copy changes the entry's
         // identity: the copy may be incomplete, so fall back to installing.
@@ -470,7 +504,11 @@ export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = proces
       continue;
     }
     try { setPending(marker); } catch { /* best effort */ }
-    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn, onExit });
+    const onInstallerSpawn = (pid) => {
+      try { setPending(marker, { pid, start: processStartToken(pid) }); } catch { /* best effort */ }
+      if (onSpawn) onSpawn(pid);
+    };
+    const r = await runInstall(cmd, args, { cwd: need.dir, env: installEnv, timeoutMs: conf.timeoutMs, signal, spawnFn, onSpawn: onInstallerSpawn, onExit });
     const ms = now() - t0;
     if (r.ok) {
       // A lockfile with no dependencies installs nothing; keep the result cacheable.

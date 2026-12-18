@@ -192,3 +192,18 @@ test('isolatedHostFetch never writes through a planted .git/FETCH_HEAD symlink',
   assert.equal(r.sha, upSha);
   assert.equal(readFileSync(victim, 'utf8'), 'keep');
 });
+
+test('isolatedHostFetch shares one deadline across its probes and the fetch', async () => {
+  const { isolatedHostFetch } = await import('./finalize.mjs');
+  const seen = [];
+  let now = 1_000_000; const realNow = Date.now; Date.now = () => now;
+  try {
+    // Each probe "takes" 400ms of a 1000ms budget: later calls must get less, then none.
+    const fake = (args, { timeoutMs }) => { seen.push({ args, timeoutMs }); now += 400; return { status: 0, stdout: '/nonexistent\n', stderr: '' }; };
+    const r = isolatedHostFetch(fake, ['fetch', 'origin'], { cwd: undefined, env: {}, timeoutMs: 1000 });
+    assert.equal(seen[0].timeoutMs, 1000);
+    for (let i = 1; i < seen.length; i++) assert.ok(seen[i].timeoutMs < seen[i - 1].timeoutMs, JSON.stringify(seen));
+    assert.ok(!seen.some((c) => c.args[0] === 'fetch'), 'the fetch must not run once the deadline has passed');
+    assert.equal(r.status, 1);
+  } finally { Date.now = realNow; }
+});

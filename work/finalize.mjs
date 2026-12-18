@@ -299,11 +299,17 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
 // fetched tip is read from the private FETCH_HEAD and returned as `sha`. A refused isolation
 // fails the fetch (closed), never falls back to the shared FETCH_HEAD.
 export function isolatedHostFetch(git, args, { cwd, env, timeoutMs }) {
-  const localGit = (a) => git(a, { cwd, env, timeoutMs });
+  // One deadline for the probes AND the fetch (lease safety): each call gets only what remains.
+  const deadline = timeoutMs > 0 ? Date.now() + timeoutMs : 0;
+  const left = () => (deadline ? Math.max(0, deadline - Date.now()) : timeoutMs);
+  const expired = () => ({ status: 1, stdout: '', stderr: 'error: isolated fetch deadline expired\n' });
+  const localGit = (a) => { const t = left(); return deadline && t <= 0 ? expired() : git(a, { cwd, env, timeoutMs: t }); };
   const iso = prepareIsolatedFetch(localGit, args, { workTree: cwd });
   try {
     if (iso?.refuse) return { status: 1, stdout: '', stderr: `error: isolated fetch refused: ${iso.refuse}\n`, sha: null };
-    const r = git(args, { cwd, env: { ...(env || process.env), ...iso.env }, timeoutMs });
+    const t = left();
+    if (deadline && t <= 0) return { ...expired(), sha: null };
+    const r = git(args, { cwd, env: { ...(env || process.env), ...iso.env }, timeoutMs: t });
     let sha = null;
     if (r?.status === 0) {
       const m = /^([0-9a-f]{40,64})\b/i.exec(readRegularFileNoFollow(join(iso.privDir, 'FETCH_HEAD')) || '');

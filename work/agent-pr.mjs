@@ -73,7 +73,18 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = 
   // Walk the pushed work-branch tip when known: the harness may leave HEAD on the base.
   const r = runGit(['rev-list', '--no-merges', '--reverse', tip || 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
   if (r.status !== 0) return fallback.slice();
-  return (r.stdout || '').trim().split('\n').filter(Boolean);
+  const own = (r.stdout || '').trim().split('\n').filter(Boolean);
+  // An empty scan while the fallback has commits (e.g. the base excluded the pushed work
+  // itself): use the fallback minus merge commits so a recovered PR is still opened.
+  if (!own.length && fallback.length) {
+    const t2 = budget();
+    if (t2 <= 0) return fallback.slice();
+    const m = runGit(['rev-list', '--no-walk=unsorted', '--no-merges', ...fallback], { cwd: workspaceDir, env: gitEnv, timeoutMs: t2 });
+    if (m.status !== 0) return fallback.slice();
+    const keep = new Set((m.stdout || '').trim().split('\n').filter(Boolean));
+    return fallback.filter((sha) => keep.has(sha));
+  }
+  return own;
 }
 
 // #477: open the recovered-delivery PR with the agent's own title/body (body on stdin,

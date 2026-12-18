@@ -931,7 +931,12 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         // The attempt already supplies the content: no commit reads needed.
         // #481: only this branch's own commits (merge-base..HEAD, no merges) — never
         // upstream commits the branch inherited by merging its base.
-        const ownBase = String(effectiveBase || envelope.branch?.base || envelope.repository?.ref || '');
+        // Never the work branch itself (after the push origin/<branch> holds every work
+        // commit) nor a tag; prefer repository.baseRef over repository.ref.
+        const refCand = String(envelope.repository?.ref || '');
+        const refIsTag = !!refCand && (refCand.startsWith('refs/tags/') || runGit(['rev-parse', '--verify', '--quiet', `refs/tags/${refCand}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() }).status === 0);
+        const ownBase = [effectiveBase, envelope.branch?.base, envelope.repository?.baseRef, refIsTag ? '' : refCand]
+          .map((b) => String(b || '')).find((b) => b && b !== workingBranch) || '';
         // A single-branch clone has no base ref and the pre-push fetch may have been
         // skipped: fetch the base tip (FETCH_HEAD only) so upstream merged through
         // FETCH_HEAD is excluded too. Best-effort, bounded by the shared deadline.

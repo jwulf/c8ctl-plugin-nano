@@ -91,3 +91,42 @@ test('single-branch clone without a base ref: the fetched base sha excludes upst
   // A malformed baseSha is ignored, never passed to git as an option.
   assert.equal(ownBranchCommitsOf(dir, env, { base: 'main', baseSha: '--all', startSha }).length, 3);
 });
+
+test('base equal to the pushed work branch still yields the branch own commits', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'main');
+  commit('a', 'chore: initial');
+  const startSha = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-b', 'feat/x');
+  commit('b', 'feat: own work');
+  commit('c', 'fix: follow-up');
+  const tip = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/feat/x', tip);
+  const fallback = git('rev-list', '--reverse', `${startSha}..HEAD`).split('\n');
+  const own = ownBranchCommitsOf(dir, env, { base: 'feat/x', startSha, tip, fallback });
+  assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work', 'fix: follow-up']);
+});
+
+test('no origin/main and no baseSha still yields non-empty commits (merges dropped)', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'trunk');
+  commit('a', 'chore: initial');
+  git('checkout', '-q', '-b', 'feat/x');
+  commit('b', 'feat: own work');
+  git('checkout', '-q', 'trunk');
+  commit('c', 'chore: side');
+  git('checkout', '-q', 'feat/x');
+  git('merge', '-q', '--no-edit', 'trunk');
+  const tip = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/feat/x', tip);
+  const fallback = git('rev-list', '--reverse', 'HEAD~1..HEAD', 'HEAD~2..HEAD').split('\n').filter(Boolean);
+  const own = ownBranchCommitsOf(dir, env, { base: 'main', startSha: tip, tip, fallback });
+  assert.ok(own.length > 0);
+  assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject).filter((s) => /^Merge/.test(s)), []);
+});

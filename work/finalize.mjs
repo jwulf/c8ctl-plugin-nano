@@ -929,7 +929,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         // The attempt already supplies the content: no commit reads needed.
         // #481: only this branch's own commits (merge-base..HEAD, no merges) — never
         // upstream commits the branch inherited by merging its base.
-        const own = attempt ? [] : ownBranchCommitsOf(workspaceDir, gitEnv, { base: String(effectiveBase || envelope.branch?.base || envelope.repository?.ref || ''), startSha, fallback: out.commits.slice().reverse(), deadline: netDeadline });
+        const own = attempt ? [] : ownBranchCommitsOf(workspaceDir, gitEnv, { base: String(effectiveBase || envelope.branch?.base || envelope.repository?.ref || ''), startSha, tip: out.headSha || '', fallback: out.commits.slice().reverse(), deadline: netDeadline });
         const commits = attempt ? [] : commitMessagesOf(workspaceDir, gitEnv, own, { deadline: netDeadline });
         const content = buildRecoveredPrContent({ attempt, commits, report: agentReport, succeeded: agentSucceeded(agentReport, { harnessOk: agentHarnessOk }) });
         if (content && remaining() > 1000) {

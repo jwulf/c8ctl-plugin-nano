@@ -44,25 +44,31 @@ export function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = 
 }
 
 // #481: the commits that are THIS branch's own work, oldest first: reachable from
-// HEAD but not from the base (`merge-base..HEAD`, i.e. `HEAD --not origin/<base>`)
+// `tip` (the pushed work-branch tip; default HEAD) but not from the base (`merge-base..HEAD`, i.e. `HEAD --not origin/<base>`)
 // nor the clone's start commit, and never merge commits. A branch that merged the
 // base brings upstream commits into `startSha..HEAD`; their subjects/bodies must
 // never become the recovered PR's title or body. Falls back to `fallback` (minus
 // merge commits, when they can be identified) when the scan fails.
-export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', startSha = '', fallback = [], deadline = 0 } = {}) {
-  const left = deadline ? deadline - Date.now() : 10_000;
-  if (left <= 0) return fallback.slice();
-  const t = Math.min(10_000, left);
+export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', startSha = '', tip = '', fallback = [], deadline = 0 } = {}) {
+  // The budget is recomputed before EVERY synchronous git call (they block heartbeats), so
+  // their cumulative duration never exceeds finalization's shared deadline.
+  const budget = () => (deadline ? Math.min(10_000, deadline - Date.now()) : 10_000);
+  if (budget() <= 0) return fallback.slice();
   const excludes = [];
   if (base) {
     for (const ref of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
+      const t = budget();
+      if (t <= 0) return fallback.slice();
       const v = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
       if (v.status === 0 && (v.stdout || '').trim()) { excludes.push((v.stdout || '').trim()); break; }
     }
   }
   if (startSha) excludes.push(startSha);
   if (!excludes.length) return fallback.slice();
-  const r = runGit(['rev-list', '--no-merges', '--reverse', 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
+  const t = budget();
+  if (t <= 0) return fallback.slice();
+  // Walk the pushed work-branch tip when known: the harness may leave HEAD on the base.
+  const r = runGit(['rev-list', '--no-merges', '--reverse', tip || 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
   if (r.status !== 0) return fallback.slice();
   return (r.stdout || '').trim().split('\n').filter(Boolean);
 }

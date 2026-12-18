@@ -43,3 +43,25 @@ test('a branch that merged main: only its own commits feed the recovered PR', (t
 test('falls back to the given list when nothing can be excluded', () => {
   assert.deepEqual(ownBranchCommitsOf('/nonexistent', process.env, { fallback: ['a'] }), ['a']);
 });
+
+test('walks the pushed tip, not HEAD, when HEAD was left on the base', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'main');
+  commit('a', 'chore: initial');
+  const startSha = git('rev-parse', 'HEAD');
+  git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+  git('checkout', '-q', '-b', 'feat/x');
+  commit('b', 'feat: own work');
+  const tip = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'main');
+  assert.deepEqual(ownBranchCommitsOf(dir, env, { base: 'main', startSha }), []);
+  const own = ownBranchCommitsOf(dir, env, { base: 'main', startSha, tip });
+  assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work']);
+});
+
+test('an expired deadline returns the fallback without running git', () => {
+  assert.deepEqual(ownBranchCommitsOf(process.cwd(), process.env, { base: 'main', startSha: 'x', fallback: ['f'], deadline: Date.now() - 1 }), ['f']);
+});

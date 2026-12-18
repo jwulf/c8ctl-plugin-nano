@@ -31,8 +31,15 @@ export function runtimeFailOptions(opts, runtime, { maxMessage = 2000, masker } 
   const o = { ...(opts || {}) };
   const tag = ` ${formatRuntimeTag(r)}`;
   if (typeof o.errorMessage === 'string') o.errorMessage = o.errorMessage.slice(0, Math.max(0, maxMessage - tag.length)) + tag;
-  o.variables = { ...(o.variables && typeof o.variables === 'object' ? o.variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(r) };
+  o.variables = withCounts({ ...(o.variables && typeof o.variables === 'object' ? o.variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(r) }, masker);
   return o;
+}
+
+// Review on PR 671: the outer maskSettleJob snapshots secretRedactions before the
+// runtime fields are masked here, so refresh the counts after runtime masking.
+function withCounts(vars, masker) {
+  if (!masker || typeof masker.total !== 'function' || !(masker.total() > 0)) return vars;
+  return { ...vars, secretRedactions: masker.counts() };
 }
 
 function maskRuntime(runtime, masker) {
@@ -51,7 +58,7 @@ export function withWorkerRuntime(settleJob, getRuntime, { maxMessage = 2000, ma
   const rt = () => { try { return getRuntime() || {}; } catch { return {}; } };
   return {
     ...settleJob,
-    complete: (variables) => settleJob.complete({ ...(variables && typeof variables === 'object' ? variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(maskRuntime(rt(), masker)) }),
+    complete: (variables) => { const r = maskRuntime(rt(), masker); return settleJob.complete(withCounts({ ...(variables && typeof variables === 'object' ? variables : {}), [WORKER_RUNTIME_KEY]: workerRuntimeVariable(r) }, masker)); },
     fail: (opts) => settleJob.fail(runtimeFailOptions(opts, rt(), { maxMessage, masker })),
   };
 }

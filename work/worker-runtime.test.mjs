@@ -57,6 +57,8 @@ test('composed mask+runtime wrappers mask the runtime snapshot on complete and f
     const out = JSON.stringify(s.calls[0][1]);
     assert.ok(!out.includes(LEAK), `${kind} leaked`);
     if (kind === 'fail') assert.ok(s.calls[0][1].errorMessage.length <= 2000);
+    const vars = kind === 'complete' ? s.calls[0][1] : s.calls[0][1].variables;
+    assert.ok(vars.secretRedactions && Object.values(vars.secretRedactions).reduce((a, b) => a + b, 0) >= 1, `${kind} counts missing`);
   }
 });
 

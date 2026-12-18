@@ -1610,7 +1610,7 @@ export async function workAgent(req, flags, ctx) {
           const err = promptFetchError;
           const retries = Math.max(0, (Number(job.retries) || 1) - 1);
           const msg = err instanceof ProvisionError ? err.message : `prompt resource fetch failed: ${err.message}`;
-          logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
+          logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
           return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
         }
 
@@ -1639,7 +1639,7 @@ export async function workAgent(req, flags, ctx) {
         if (missing.length > 0) {
           const retries = Math.max(0, (Number(job.retries) || 1) - 1);
           const msg = formatMissingSecretsMessage(missing, secretResolver);
-          logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
+          logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
           // #467: stop leasing until the secret resolves again (preflight).
           if (typeof onMissingSecrets === 'function') { try { onMissingSecrets(missing, missing.filter((n) => !ghFallback.includes(n))); } catch { /* best effort */ } }
           return failProvisioningJob(settleJob, { errorMessage: msg, retries }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
@@ -1691,6 +1691,7 @@ export async function workAgent(req, flags, ctx) {
           const decideMemReleases = [];
           try {
           settlement = await runDecideJob(profile, job, {
+            runtimeTag: runtimeTag(), // #299: tag decision-failure logs
             envelope,
             cwd: decideDir || undefined, // #560 review: sweep corroboration needs a workspace cwd
             secretMasker: jobMasker, args: effectiveArgs, // #509: shared job masker
@@ -1943,7 +1944,7 @@ export async function workAgent(req, flags, ctx) {
               ? `repository.url ${JSON.stringify(repoIntent.url)} is not a usable clone target`
               : 'repository.url is missing';
             const msg = `incomplete repository envelope — ${why}; refusing to run in the launch/temp cwd (likely an orchestrator bug emitting a half-specified repository block)`;
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
+            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
             return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
@@ -2073,7 +2074,7 @@ export async function workAgent(req, flags, ctx) {
             if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); runDir = null; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries}`);
+            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
             return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
@@ -3336,7 +3337,7 @@ export async function workAgent(req, flags, ctx) {
           }
           if (emptyJob) {
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
-            logger.error(`[${jobType}] job ${job.jobKey}: FAILING empty agent job — ${emptyJob.reason} (retries left ${retries})`);
+            logger.error(`[${jobType}] job ${job.jobKey}: FAILING empty agent job — ${emptyJob.reason} (retries left ${retries}) ${runtimeTag()}`);
             return await settleJob.fail({
               errorMessage: `agent "${profile.name}" produced an empty result: ${emptyJob.reason}`.slice(0, 2000),
               retries,

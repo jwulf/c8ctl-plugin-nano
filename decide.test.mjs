@@ -255,3 +255,20 @@ test('interpretDecideRun masks edge fragments of truncated captures (#509 review
   const r2 = interpretDecideRun({ exitCode: 0, stdout: `${known.slice(-12)} no answers`, truncated: true }, 'd', { secretValues: [known] });
   assert.ok(!r2.message.includes(known.slice(-12)), r2.message);
 });
+
+// #299 (review on PR 671): every decision-failure log line carries the runtime tag.
+test('runDecideJob: failure log lines carry the runtime tag', () => withStub(async ({ stub }) => {
+  const prev = process.env.STUB_EXIT;
+  const lines = [];
+  const logger = { info() {}, warn: (m) => lines.push(m), error: (m) => lines.push(m) };
+  const TAG = '[c8ctl-plugin-nano@9.9.9]';
+  try {
+    process.env.STUB_EXIT = '1';
+    await runDecideJob(profile(stub), job(), { envelope, logger, runtimeTag: TAG });
+  } finally {
+    if (prev === undefined) delete process.env.STUB_EXIT; else process.env.STUB_EXIT = prev;
+  }
+  await runDecideJob(profile(stub), job(), { envelope: { task: { prompt: 'not json' } }, logger, runtimeTag: TAG });
+  assert.equal(lines.length, 2);
+  for (const l of lines) assert.ok(l.endsWith(TAG), l);
+}));

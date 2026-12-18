@@ -2,15 +2,16 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { platform } from 'node:os';
 import {
-  OWNER_PID_ENV, armOwnerWatchdog, parseOwnerPid, probeProcess, runOwnerWatch, ownerWatchdogSupported,
+  isZombie, OWNER_PID_ENV, armOwnerWatchdog, parseOwnerPid, probeProcess, runOwnerWatch, ownerWatchdogSupported,
 } from './lib/owner-watchdog.mjs';
 
 const supported = ownerWatchdogSupported();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+// A zombie (exited, not yet reaped by a non-reaping PID 1) counts as exited, as in probeProcess.
+const alive = (pid) => { try { process.kill(pid, 0); } catch (e) { if (e.code !== 'EPERM') return false; } return !isZombie(pid); };
 
 test('parseOwnerPid accepts pids only', () => {
   assert.equal(parseOwnerPid('1234'), 1234);
@@ -32,7 +33,7 @@ test('arm is a no-op without the variable or on unsupported platforms', () => {
 test('arm spawns a detached watcher in its own process group', () => {
   let opts = null;
   const spawnFn = (_e, _a, o) => { opts = o; return { pid: 42, unref() {}, on() {} }; };
-  const pid = armOwnerWatchdog({ env: { [OWNER_PID_ENV]: '999' }, targetPid: 1000, platform: 'linux', spawnFn, readToken: (p) => `lx:${p}` });
+  const pid = armOwnerWatchdog({ env: { [OWNER_PID_ENV]: '999' }, targetPid: 1000, platform: 'linux', spawnFn, kill: () => true, pause: () => {}, readToken: (p) => `lx:${p}` });
   assert.equal(pid, 42);
   assert.equal(opts.detached, true);
 });
@@ -52,10 +53,10 @@ test('watch: unreadable self re-check retries instead of failing open', async ()
   const kills = [];
   const r = await runOwnerWatch({
     ownerPid: 1, targetPid: 2, probe: (pid) => (pid === 1 ? seq.owner : seq.target).shift() ?? 'alive',
-    kill: (pid, sig) => kills.push([pid, sig]), sleep: async () => {}, maxIterations: 50,
+    kill: (pid, sig) => kills.push([pid, sig]), sleep: async () => {}, maxIterations: 50, graceMs: 0,
   });
   assert.equal(r, 'reaped');
-  assert.deepEqual(kills, [[2, 'SIGKILL']]);
+  assert.deepEqual(kills, [[2, 'SIGTERM'], [2, 'SIGKILL']]);
 });
 
 test('watch: unreadable owner keeps monitoring; recycled target is never signalled', async () => {
@@ -72,9 +73,9 @@ test('watch: unreadable owner keeps monitoring; recycled target is never signall
 
 test('watch: owner recycled → target reaped; target gone first → no signal', async () => {
   const kills = [];
-  assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'changed' : 'alive'), kill: (p) => kills.push(p), sleep: async () => {} }), 'reaped');
+  assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'changed' : 'alive'), kill: (p) => kills.push(p), sleep: async () => {}, graceMs: 0 }), 'reaped');
   assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'gone' : 'gone'), kill: (p) => kills.push(p), sleep: async () => {} }), 'target-exited');
-  assert.deepEqual(kills, [2]);
+  assert.deepEqual(kills, [2, 2]);
 });
 
 test('daemon and worker entrypoints arm the owner watchdog', () => {
@@ -99,7 +100,7 @@ test('SIGKILLed owner → target reaped within the same run', { skip: !supported
   owner.kill('SIGKILL');
   const sig = await Promise.race([exited, sleep(15_000).then(() => 'timeout')]);
   if (sig === 'timeout') target.kill('SIGKILL');
-  assert.equal(sig, 'SIGKILL');
+  assert.equal(sig, 'SIGTERM', 'graceful SIGTERM first');
 });
 
 test('target exits normally → watcher exits too', { skip: !supported || platform() === 'win32', timeout: 30_000 }, async () => {
@@ -135,4 +136,51 @@ test('arm: transient owner identity failure retries instead of disabling protect
   assert.equal(r, 4242);
   assert.equal(reads, 3);
   assert.equal(spawned.length, 1);
+});
+
+test('watch: owner gone → SIGTERM first; a target that exits within the grace is never SIGKILLed', async () => {
+  const kills = [];
+  let termed = false;
+  const r = await runOwnerWatch({
+    ownerPid: 1, targetPid: 2, graceMs: 60_000,
+    probe: (p) => (p === 1 ? 'gone' : (termed ? 'gone' : 'alive')),
+    kill: (p, sig) => { kills.push(sig); if (sig === 'SIGTERM') termed = true; }, sleep: async () => {},
+  });
+  assert.equal(r, 'reaped');
+  assert.deepEqual(kills, ['SIGTERM']);
+});
+
+test('watch: after the grace a recycled target pid is never SIGKILLed', async () => {
+  const kills = [];
+  let n = 0;
+  const r = await runOwnerWatch({
+    ownerPid: 1, targetPid: 2, graceMs: 0,
+    probe: (p) => (p === 1 ? 'gone' : (n++ < 2 ? 'alive' : 'changed')),
+    kill: (_p, sig) => kills.push(sig), sleep: async () => {},
+  });
+  assert.equal(r, 'reaped');
+  assert.deepEqual(kills, ['SIGTERM']);
+});
+
+test('sweep: a socket replaced while its staleness probe ran is not unlinked', async () => {
+  const { mkdtempSync, rmSync: rm } = await import('node:fs');
+  const { createServer } = await import('node:net');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { sweepTestArtefacts } = await import('./test-support/hermetic-service.mjs');
+  if (platform() === 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'sw-'));
+  const p = join(dir, 'c8ctl-nano-sup-abc.sock');
+  try {
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(p, ''); // stand-in for a dead socket left at the path
+    // replace with a live listener right before the probe resolves
+    let live = null;
+    const removed = await sweepTestArtefacts(new Set(), { dir, isStale: async () => {
+      rm(p, { force: true }); live = createServer(); await new Promise((r) => live.listen(p, r)); return true;
+    } });
+    assert.deepEqual(removed, []);
+    assert.equal(existsSync(p), true);
+    await new Promise((r) => live.close(r));
+  } finally { rm(dir, { recursive: true, force: true }); }
 });

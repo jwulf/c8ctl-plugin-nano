@@ -13,7 +13,7 @@
 // the run left a new supervisor plist / systemd unit in the real user dirs, or
 // a live `supervisor __daemon` whose temp state home is gone.
 import { after } from 'node:test';
-import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync, lstatSync } from 'node:fs';
 import { homedir, tmpdir, platform } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -225,11 +225,25 @@ export function socketIsStale(path, { timeoutMs = 1000 } = {}) {
  * since the baseline), and test temp dirs older than `maxAgeMs` that an earlier
  * killed run never removed. Returns what was removed.
  */
-export async function sweepTestArtefacts(baselineSockets, { dir = tmpdir(), maxAgeMs = 24 * 3600_000, now = Date.now() } = {}) {
+// File identity of a socket path; a re-created socket cannot share it (dev/ino
+// can be reused, so also the nanosecond change/birth times), as
+// reclaimDeadSocketPath in supervisor/js/state.mjs.
+function socketFileIdentity(p) {
+  try {
+    const st = lstatSync(p, { bigint: true });
+    return `${st.dev}:${st.ino}:${st.ctimeNs}:${st.birthtimeNs}:${st.isSocket()}`;
+  } catch { return null; }
+}
+
+export async function sweepTestArtefacts(baselineSockets, { dir = tmpdir(), maxAgeMs = 24 * 3600_000, now = Date.now(), isStale = socketIsStale } = {}) {
   const removed = [];
   if (platform() !== 'win32') {
     for (const p of listSupervisorSockets(dir)) {
-      if (baselineSockets.has(p) || !(await socketIsStale(p))) continue;
+      if (baselineSockets.has(p)) continue;
+      const before = socketFileIdentity(p);
+      if (!before || !(await isStale(p))) continue;
+      // Recheck: a live listener may have replaced the path while the probe ran.
+      if (socketFileIdentity(p) !== before) continue;
       try { rmSync(p, { force: true }); removed.push(p); } catch {}
     }
   }

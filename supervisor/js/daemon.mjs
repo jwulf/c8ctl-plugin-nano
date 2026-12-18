@@ -18,6 +18,7 @@ import { SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, de
 import { NANO_EXIT_CONFIG, autoWorkerName, isValidWorkerName } from '../../lib/worker-names.mjs';
 import { ghPathNotice, withGhOnPath } from './service.mjs';
 import { handoverExitCode } from './service-anchor.mjs';
+import { armOwnerWatchdog } from '../../lib/owner-watchdog.mjs';
 import { SUPERVISOR_HEALTHY_UPTIME_MS, SUPERVISOR_MAX_FRAME_BYTES, SUPERVISOR_MONITOR_INTERVAL_MS, redactWorkArgs, summarizeSupervisorWorker, supervisorBackoffMs, supervisorStatusSignature } from './status.mjs';
 import { abortHandoverWithStop, applyHandoffStopRecord, c8ctlInvocation, clearFleetState, clearSupervisorPendingStop, clearSupervisorState, deliverHandoffFallbackOnce, guardHandoffStop, noteHandoffStopPersisted, readFleetState, readSupervisorPendingStop, reclaimDeadSocketPath, recordSupervisorPendingStop, sameSocketPathIdentity, setLegacyPendingStopMirrorContendedHook, setLegacyPendingStopMirrorErrorHook, setLegacyPendingStopMirrorRecoveredHook, socketPathIdentity, supervisorDaemonDescriptor, supervisorDaemonLogFile, supervisorWorkerLogFile, waitForChildExit, writeFleetState } from './state.mjs';
 
@@ -42,6 +43,9 @@ import { abortHandoverWithStop, applyHandoffStopRecord, c8ctlInvocation, clearFl
  */
 export async function runSupervisorDaemon() {
   const startedAt = new Date().toISOString();
+  // #292: a test harness that owns this daemon (C8CTL_NANO_TEST_OWNER_PID) gets
+  // it reaped even if the harness is SIGKILLed. No-op without the variable.
+  armOwnerWatchdog();
   // The plugin version of THIS daemon process (read from its own pluginDir), so
   // `supervisor status` reports the version actually running — which may lag the
   // querying CLI after an upgrade-without-restart. Surfaced for version-based

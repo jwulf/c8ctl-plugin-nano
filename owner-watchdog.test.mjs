@@ -1,0 +1,116 @@
+// Owner watchdog (issue https://github.com/jwulf/c8ctl-plugin-nano/issues/292).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { platform } from 'node:os';
+import {
+  OWNER_PID_ENV, armOwnerWatchdog, parseOwnerPid, probeProcess, runOwnerWatch, ownerWatchdogSupported,
+} from './lib/owner-watchdog.mjs';
+
+const supported = ownerWatchdogSupported();
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+
+test('parseOwnerPid accepts pids only', () => {
+  assert.equal(parseOwnerPid('1234'), 1234);
+  assert.equal(parseOwnerPid(undefined), null);
+  assert.equal(parseOwnerPid(''), null);
+  assert.equal(parseOwnerPid('abc'), null);
+  assert.equal(parseOwnerPid('-5'), null);
+  assert.equal(parseOwnerPid('1'), null);
+});
+
+test('arm is a no-op without the variable or on unsupported platforms', () => {
+  let spawned = 0;
+  const spawnFn = () => { spawned++; return { pid: 1, unref() {}, on() {} }; };
+  assert.equal(armOwnerWatchdog({ env: {}, spawnFn, readToken: () => 'lx:1' }), null);
+  assert.equal(armOwnerWatchdog({ env: { [OWNER_PID_ENV]: '999' }, platform: 'win32', spawnFn, readToken: () => 'lx:1' }), null);
+  assert.equal(spawned, 0);
+});
+
+test('arm spawns a detached watcher in its own process group', () => {
+  let opts = null;
+  const spawnFn = (_e, _a, o) => { opts = o; return { pid: 42, unref() {}, on() {} }; };
+  const pid = armOwnerWatchdog({ env: { [OWNER_PID_ENV]: '999' }, targetPid: 1000, platform: 'linux', spawnFn, readToken: (p) => `lx:${p}` });
+  assert.equal(pid, 42);
+  assert.equal(opts.detached, true);
+});
+
+test('probe is three-way: gone, changed, unreadable', () => {
+  const esrch = () => { const e = new Error('x'); e.code = 'ESRCH'; throw e; };
+  assert.equal(probeProcess(5, 'lx:1', { kill: esrch }), 'gone');
+  assert.equal(probeProcess(5, 'lx:1', { kill: () => {}, zombie: () => false, readToken: () => 'lx:2' }), 'changed');
+  assert.equal(probeProcess(5, 'lx:1', { kill: () => {}, zombie: () => false, readToken: () => null }), 'unreadable');
+  assert.equal(probeProcess(5, 'lx:1', { kill: () => {}, zombie: () => false, readToken: () => { throw new Error('io'); } }), 'unreadable');
+  assert.equal(probeProcess(5, 'lx:1', { kill: () => {}, zombie: () => true }), 'gone');
+  assert.equal(probeProcess(5, 'lx:1', { kill: () => {}, zombie: () => false, readToken: () => 'lx:1' }), 'alive');
+});
+
+test('watch: unreadable self re-check retries instead of failing open', async () => {
+  const seq = { owner: ['alive', 'gone'], target: ['alive', 'alive', 'unreadable', 'unreadable', 'alive'] };
+  const kills = [];
+  const r = await runOwnerWatch({
+    ownerPid: 1, targetPid: 2, probe: (pid) => (pid === 1 ? seq.owner : seq.target).shift() ?? 'alive',
+    kill: (pid, sig) => kills.push([pid, sig]), sleep: async () => {}, maxIterations: 50,
+  });
+  assert.equal(r, 'reaped');
+  assert.deepEqual(kills, [[2, 'SIGKILL']]);
+});
+
+test('watch: unreadable owner keeps monitoring; recycled target is never signalled', async () => {
+  const kills = [];
+  let n = 0;
+  const r = await runOwnerWatch({
+    ownerPid: 1, targetPid: 2,
+    probe: (pid) => (pid === 1 ? 'unreadable' : (++n > 5 ? 'changed' : 'alive')),
+    kill: (pid) => kills.push(pid), sleep: async () => {}, maxIterations: 50,
+  });
+  assert.equal(r, 'target-exited');
+  assert.deepEqual(kills, []);
+});
+
+test('watch: owner recycled → target reaped; target gone first → no signal', async () => {
+  const kills = [];
+  assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'changed' : 'alive'), kill: (p) => kills.push(p), sleep: async () => {} }), 'reaped');
+  assert.equal(await runOwnerWatch({ ownerPid: 1, targetPid: 2, probe: (p) => (p === 1 ? 'gone' : 'gone'), kill: (p) => kills.push(p), sleep: async () => {} }), 'target-exited');
+  assert.deepEqual(kills, [2]);
+});
+
+test('daemon and worker entrypoints arm the owner watchdog', () => {
+  assert.match(readFileSync(new URL('./supervisor/js/daemon.mjs', import.meta.url), 'utf8'), /armOwnerWatchdog\(\)/);
+  assert.match(readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8'), /armOwnerWatchdog\(\)/);
+});
+
+// Real processes: an owner, and a target (stand-in for the daemon) that arms the
+// SAME watchdog with the owner's pid in its env. SIGKILL the owner (no unwind);
+// the target must die. Gated to the platforms where the watcher is real.
+test('SIGKILLed owner → target reaped within the same run', { skip: !supported, timeout: 30_000 }, async () => {
+  const owner = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1e6)'], { stdio: 'ignore' });
+  await sleep(200);
+  const mod = new URL('./lib/owner-watchdog.mjs', import.meta.url).href;
+  const target = spawn(process.execPath, ['--input-type=module', '-e',
+    `import { armOwnerWatchdog } from ${JSON.stringify(mod)}; armOwnerWatchdog({ intervalMs: 100 }); setInterval(() => {}, 1e6);`],
+  { stdio: 'ignore', env: { ...process.env, [OWNER_PID_ENV]: String(owner.pid) } });
+  const exited = new Promise((r) => target.once('exit', (code, sig) => r(sig)));
+  await sleep(1500);
+  assert.ok(alive(target.pid), 'target stays up while its owner lives');
+  owner.kill('SIGKILL');
+  const sig = await Promise.race([exited, sleep(15_000).then(() => 'timeout')]);
+  if (sig === 'timeout') target.kill('SIGKILL');
+  assert.equal(sig, 'SIGKILL');
+});
+
+test('target exits normally → watcher exits too', { skip: !supported || platform() === 'win32', timeout: 30_000 }, async () => {
+  const mod = new URL('./lib/owner-watchdog.mjs', import.meta.url).href;
+  const target = spawn(process.execPath, ['--input-type=module', '-e',
+    `import { armOwnerWatchdog } from ${JSON.stringify(mod)}; console.log(armOwnerWatchdog({ intervalMs: 100 })); setTimeout(() => process.exit(0), 500);`],
+  { stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, [OWNER_PID_ENV]: String(process.pid) } });
+  let out = '';
+  target.stdout.on('data', (d) => { out += d; });
+  await new Promise((r) => target.once('exit', r));
+  const watcher = Number(out.trim());
+  assert.ok(watcher > 0);
+  for (let i = 0; i < 50 && alive(watcher); i++) await sleep(100);
+  assert.equal(alive(watcher), false);
+});

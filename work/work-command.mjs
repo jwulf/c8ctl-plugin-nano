@@ -28,6 +28,7 @@ import { createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-li
 import { derivePollTimeoutMs } from '../lib/args.mjs';
 import { CONTAINER_SANDBOXES, PERMISSION_MODES, PROTOCOLS, SANDBOXES, coerceBool, hasValuelessArg, normalizeArgList, normalizeEnvMap, normalizeStoredProfile, readHires, readHiresStrict } from '../lib/hires.mjs';
 import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identity.mjs';
+import { armOwnerWatchdog } from '../lib/owner-watchdog.mjs';
 import { SETTLEMENT_PENDING_GHOST_TTL_MS } from '../lib/supervisor-client.mjs';
 import { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning } from '../lib/provider-timeout.mjs';
 import { agentCliProbeEnv, agenticInstanceName, buildAgentCommandLine, jobTypeMatrix, parseEnvPairs, parseJobTypeFlags, probeAgentCliVersion, resolveAgenticSetting } from './agent-command.mjs';
@@ -875,6 +876,7 @@ export async function workAgent(req, flags, ctx) {
   // reader kill the worker (EPIPE safety net) and detach on the retarget.
   const daemonStdio = activityFile ? installDaemonStdioDetach() : null;
   let parentWatchdog = null;
+  armOwnerWatchdog(); // #292: reap this worker if the owning test harness dies (no-op without the env var)
   if (activityFile) {
     const daemonPid = Number.parseInt(process.env.NANO_SUPERVISOR_DAEMON_PID ?? '', 10);
     parentWatchdog = installParentDeathWatchdog({ parentPid: Number.isInteger(daemonPid) ? daemonPid : undefined });

@@ -54,7 +54,16 @@ export function resolveWorkerTransport({ flags, profile, env = process.env } = {
  * `rest` is the REST client used for `extendLock` and as the settle fallback for a job this
  * stream did not deliver.
  */
-export function createFalconEngineClient({ stream, rest, worker, withLease = true, maxPushed = 1024 } = {}) {
+export function createFalconEngineClient({
+  stream, rest, worker, withLease = true, maxPushed = 1024,
+  // Issue #634: drop a type's subscription + buffer once the scheduler has not asked for it this long.
+  typeIdleMs = 5 * 60_000,
+  // Issue #634: stream liveness. After an empty activation, a stream with no frame for
+  // `stallMs` is probed (`stream.ping()` when the SDK has it); a dead or unanswering stream
+  // is reported as an activation error (feeding engine-health) and reopened via `reopen()`.
+  stallMs = 60_000, pingTimeoutMs = 5_000, reopen = null,
+  logger = null, now = Date.now,
+} = {}) {
   if (!stream || typeof stream.subscribe !== 'function') throw new TypeError('createFalconEngineClient: `stream` must be a job stream');
   if (!rest) throw new TypeError('createFalconEngineClient: `rest` (the REST engine client) is required');
   /** type -> { sub, buffer: rawJob[], waiters: Set<() => void>, lockMs } */
@@ -76,13 +85,77 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
   };
   const forget = (jobKey, ent) => { if (pushed.get(String(jobKey)) === ent) pushed.delete(String(jobKey)); };
   let closed = false;
+  const log = (msg) => { try { (logger ?? console).warn?.(msg); } catch { /* best effort */ } };
+  let lastFrame = now();
+  const frameAge = () => {
+    const raw = stream.lastFrameAt;
+    const t = raw instanceof Date ? raw.getTime() : Number(raw);
+    return now() - (Number.isFinite(t) && t > lastFrame ? t : lastFrame);
+  };
+
+  /** Unsubscribe a type and drop its buffered jobs (their locks lapse; the engine re-delivers). */
+  const dropType = (type, why) => {
+    const e = types.get(type);
+    if (!e) return [];
+    types.delete(type);
+    for (const w of [...e.waiters]) w();
+    const keys = e.buffer.splice(0).map(({ job }) => String(job?.jobKey ?? '?'));
+    try { e.sub.unsubscribe?.(); } catch { /* closed */ }
+    if (keys.length > 0) log(`[falcon] dropped ${keys.length} buffered job(s) of type ${type} (${why}): ${keys.join(', ')}`);
+    return keys;
+  };
+  const sweepIdle = (keep) => {
+    if (!(typeIdleMs > 0)) return;
+    const t = now();
+    for (const [type, e] of types) {
+      if (type === keep || e.waiters.size > 0) continue;
+      if (t - (e.lastAsked ?? 0) > typeIdleMs) dropType(type, 'type no longer activated');
+    }
+  };
+
+  /** Probe after an empty round; throws when the stream is stalled (after trying to reopen). */
+  const checkLiveness = async () => {
+    const dead = stream.closed === true || stream.isOpen === false;
+    if (!dead && !(stallMs > 0 && frameAge() > stallMs)) return;
+    if (!dead && typeof stream.ping === 'function') {
+      let timer;
+      try {
+        await Promise.race([
+          Promise.resolve().then(() => stream.ping()),
+          new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('ping timeout')), pingTimeoutMs); }),
+        ]);
+        lastFrame = now();
+        return;
+      } catch { /* stalled */ } finally { clearTimeout(timer); }
+    } else if (!dead) {
+      return; // no way to tell an idle stream from a stalled one without a ping
+    }
+    const age = Math.round(frameAge() / 1000);
+    let reopened = false;
+    if (typeof reopen === 'function' && !closed) {
+      try {
+        const next = await reopen();
+        if (next && typeof next.subscribe === 'function') {
+          for (const type of [...types.keys()]) dropType(type, 'stream reopened');
+          try { stream.close(); } catch { /* ignore */ }
+          stream = next;
+          lastFrame = now();
+          reopened = true;
+        }
+      } catch { /* report below */ }
+    }
+    const err = new Error(`activate: Falcon stream stalled (no frame for ${age}s${dead ? ', socket closed' : ', ping unanswered'})${reopened ? '; reopened' : ''}`);
+    err.falconStalled = true;
+    log(`[falcon] ${err.message}`);
+    throw err;
+  };
 
   const entryFor = (type, lockMs) => {
     let e = types.get(type);
     if (e && !e.sub.closed) return e;
     const buffer = e ? e.buffer : [];
     const waiters = e ? e.waiters : new Set();
-    const opts = { type, credits: 0, withLease, onJob: (job) => { buffer.push({ job, at: Date.now() }); for (const w of [...waiters]) w(); } };
+    const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); buffer.push({ job, at: Date.now() }); for (const w of [...waiters]) w(); } };
     if (worker) opts.worker = worker;
     if (Number.isFinite(lockMs) && lockMs > 0) opts.timeout = lockMs;
     e = { sub: stream.subscribe(opts), buffer, waiters, lockMs: Number(lockMs) };
@@ -109,7 +182,9 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
     async activate(req, signal) {
       if (closed) throw new Error('activate: Falcon stream closed');
       const max = Math.max(1, Math.trunc(Number(req.maxJobsToActivate) || 1));
+      sweepIdle(req.type);
       const e = entryFor(req.type, req.lockMs);
+      e.lastAsked = now();
       // Yield one macrotask before taking anything, so a race that another type has already
       // won interrupts this call first: its jobs then stay buffered for the next round
       // instead of being handed to a race that drops them.
@@ -148,7 +223,10 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
       });
       // An interrupted (losing) call returns nothing; what it received stays buffered.
       if (!signal?.aborted) await settleTick();
-      return signal?.aborted ? [] : take(e, max);
+      if (signal?.aborted) return [];
+      const jobs = take(e, max);
+      if (jobs.length === 0 && !closed) await checkLiveness();
+      return jobs;
     },
     /** Drain: drop every outstanding credit (jobs already pushed run to completion). */
     revokeAll() {
@@ -175,6 +253,13 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
       } catch (err) {
         throw settleError('fail', jobKey, err);
       }
+    },
+    /** Keep only these types' subscriptions; the rest are unsubscribed and their buffers dropped. */
+    retainTypes(keep) {
+      const set = new Set([...(keep ?? [])].map(String));
+      const dropped = [];
+      for (const type of [...types.keys()]) if (!set.has(type)) dropped.push(...dropType(type, 'type removed'));
+      return dropped;
     },
     /** Drop the cached SDK job of an activation that will not be settled here. */
     releaseJob(jobKey, leaseToken) { const ent = entryOf(jobKey, leaseToken); if (ent) forget(jobKey, ent); },
@@ -248,7 +333,7 @@ export const MIN_C8CTL_FOR_FALCON = '4.8.0-alpha.118';
  * host SDK has no `openJobStream`, the engine offers no Falcon endpoint, the WebSocket cannot
  * connect, or the server does not support leased activation; `falcon` throws instead.
  */
-export async function selectEngineTransport({ mode = 'auto', camunda, rest, worker, connectTimeoutMs, hostC8ctlVersion } = {}) {
+export async function selectEngineTransport({ mode = 'auto', camunda, rest, worker, connectTimeoutMs, hostC8ctlVersion, logger } = {}) {
   if (mode === 'rest') return { client: rest, transport: 'rest', reason: 'transport rest requested' };
   const fallback = (reason) => {
     if (mode === 'falcon') throw new Error(`worker transport falcon unavailable: ${reason}`);
@@ -271,5 +356,13 @@ export async function selectEngineTransport({ mode = 'auto', camunda, rest, work
     try { stream.close(); } catch { /* ignore */ }
     return fallback(leaseUnsupportedReason(hostC8ctlVersion === undefined ? probeHostSdkInfo().cliVersion : hostC8ctlVersion));
   }
-  return { client: createFalconEngineClient({ stream, rest, worker }), transport: 'falcon' };
+  const reopen = async () => {
+    const next = await camunda.openJobStream(Number(connectTimeoutMs) > 0 ? { connectTimeoutMs: Number(connectTimeoutMs) } : undefined);
+    if (!next || next.transport !== 'falcon' || !next.leaseSupported) {
+      try { next?.close?.(); } catch { /* ignore */ }
+      throw new Error('reopened stream is not a leased Falcon stream');
+    }
+    return next;
+  };
+  return { client: createFalconEngineClient({ stream, rest, worker, reopen, logger }), transport: 'falcon' };
 }

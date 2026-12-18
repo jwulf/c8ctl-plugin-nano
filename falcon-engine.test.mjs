@@ -381,3 +381,47 @@ test('compareVersions orders prereleases numerically', () => {
   assert.equal(compareVersions('4.8.0-alpha.118', '4.8.0-alpha.118'), 0);
   assert.equal(compareVersions('junk', '4.8.0'), null);
 });
+
+// Issue #634: buffered jobs of a removed type are dropped; a stalled stream is reported and reopened.
+test('retainTypes drops a removed type\'s buffer and logs the job keys; idle types are swept', async () => {
+  const f = fakeStream();
+  const warns = [];
+  let t = 1_000_000;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn: (m) => warns.push(m) }, typeIdleMs: 1000, stallMs: 0, now: () => t });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  for (const k of ['1', '2', '3']) f.subs.get('a').onJob({ jobKey: k, type: 'a', retries: 3 });
+  assert.deepEqual(c.retainTypes(['b']).sort(), ['1', '2', '3']);
+  assert.match(warns.join('\n'), /dropped 3 buffered job\(s\) of type a \(type removed\): 1, 2, 3/);
+  assert.equal(f.subs.get('a').closed, true);
+  // idle sweep: type b asked once, then not for > typeIdleMs
+  await c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  f.subs.get('b').onJob({ jobKey: '4', type: 'b', retries: 3 });
+  t += 5000;
+  await c.activate({ type: 'c', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  assert.equal(f.subs.get('b').closed, true);
+  assert.match(warns.join('\n'), /type b \(type no longer activated\): 4/);
+});
+
+test('a stalled stream (no frame, ping unanswered) fails activate and is reopened', async () => {
+  const f = fakeStream();
+  f.stream.ping = () => new Promise(() => {});
+  const f2 = fakeStream();
+  let t = 0;
+  let reopened = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => { reopened++; return f2.stream; } });
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []); // fresh: no probe
+  t = 1000;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /stalled.*reopened/.test(e.message));
+  assert.equal(reopened, 1);
+  assert.equal(f.stream.closed, true);
+  f2.push('a', 1);
+  assert.equal((await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 })).length, 1);
+  // an answered ping keeps the stream
+  f2.stream.ping = async () => {};
+  t = 5000;
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  assert.equal(reopened, 1);
+  // a closed socket is stalled even without ping
+  f2.stream.isOpen = false;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /socket closed/);
+});

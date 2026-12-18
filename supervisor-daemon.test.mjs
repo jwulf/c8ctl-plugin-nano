@@ -1316,6 +1316,13 @@ test('supervisor upgrade: successor adopts the fleet and the old daemon hands ov
     } catch { /* mid-handoff */ }
     if (!adopted) await sleep(100);
   }
+  if (!adopted) {
+    const { readdirSync, readFileSync } = await import('node:fs');
+    const dir = mod.getSupervisorLogDir();
+    let logs = '';
+    try { for (const f of readdirSync(dir)) logs += `--- ${f}\n${readFileSync(join(dir, f), 'utf8')}\n`; } catch (e) { logs = String(e); }
+    process.stderr.write(`DIAG successor=${successorPid} alive=${isAlive(successorPid)}\n${logs}\n`);
+  }
   assert.ok(adopted, `the successor should serve status with the adopted worker (same pid ${workerPid})`);
   assert.equal(adopted.upgrade?.state, 'adopting', 'the successor reports the roll in flight');
 

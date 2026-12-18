@@ -802,6 +802,12 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 >   widen this per-task class via the envelope's `task.idleTimeoutMs` /
 >   `task.recoveryWindowMs` (see the task envelope below) instead of a global
 >   flag change.
+> - **First-token deadline** (ACP harnesses, `NANO_FIRST_TOKEN_TIMEOUT_MS`, default
+>   `600000`ms; `0`/`off` disables). An ACP agent that connects but sends no
+>   `session/update` within this window of its spawn (a provider request that
+>   never returns a first token) is killed and the job fails retryable, even if
+>   stderr chatter or a busy subtree keeps the idle monitor deferring. Once the
+>   first update arrives the deadline is off for the rest of the run.
 > - **`--job-timeout`** is now an *optional* absolute hard cap on total harness
 >   runtime (default `0` = unlimited), for when you want a ceiling regardless of
 >   output. `--lock-grace` is **deprecated and ignored** — the lock is auto-managed.

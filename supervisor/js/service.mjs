@@ -151,7 +151,7 @@ export function ghPathNotice({ ghPath, addedDir }, env = process.env) {
   return null;
 }
 
-export const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME'];
+export const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME', 'NANO_FIRST_TOKEN_TIMEOUT_MS']; // #155: first-token deadline override reaches service workers
 export const SUPERVISOR_SERVICE_PREFLIGHT_KEYS = ['NANO_SECRET_PREFLIGHT', 'NANO_SECRET_PREFLIGHT_REQUIRE'];
 export const keepServiceEnvEntry = ([k, v]) => v != null && (v !== '' || k === 'NANO_SECRET_PREFLIGHT_REQUIRE');
 

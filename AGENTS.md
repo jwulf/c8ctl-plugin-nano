@@ -359,6 +359,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
   `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
   no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
+- **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
+  deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
+  `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.
+  On expiry the tree is killed and the run fails `timedOut`+`idle`+`firstTokenTimeout` (retryable),
+  independent of idle-liveness deferrals. Pipe/PTY runners are exempt (one-shot CLIs print only at
+  the end). Tests: `first-token-deadline.test.mjs`.
 - **Graceful cancel + job process sweep (issue #560, `work/job-sweep.mjs`).** `killTree` sends
   SIGTERM to the harness group, then SIGKILL after `NANO_KILL_GRACE_MS` (default 10000). Host
   harnesses get `NANO_JOB_RUN`/`NANO_JOB_OWNER` (`jobRunEnv`, via `lockedEnv`); the job finally runs

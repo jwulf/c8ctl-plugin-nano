@@ -96,7 +96,9 @@ export function formatMissingSecretsMessage(missing, resolver, { ghAuthReason = 
   if (resolver.kind === 'host' && envEmpty) causes.push('GITHUB_TOKEN env unset');
   causes.push(fileExists ? `${secretsPath} has no GITHUB_TOKEN` : `${secretsPath} not found`);
   causes.push(ghAuthReason || ghAuthLastReadFailure || 'gh auth token returned no token');
-  return sanitizeJobErrorMessage(`${base} — ${causes.join('; ')}. Fix: run gh auth login as the worker's user (and make sure gh is on the supervisor's PATH: re-run c8ctl nano supervisor install from a login shell), or c8ctl nano supervisor secret set GITHUB_TOKEN, or put GITHUB_TOKEN=YOUR_PAT in ${secretsPath} (chmod 600).`);
+  // Issue #475: the fix comes before the causes (which may carry a PATH summary)
+  // so downstream truncation never hides the remediation.
+  return sanitizeJobErrorMessage(`${base}. Fix: run gh auth login as the worker's user (and make sure gh is on the supervisor's PATH: re-run c8ctl nano supervisor install from a login shell), or c8ctl nano supervisor secret set GITHUB_TOKEN, or put GITHUB_TOKEN=YOUR_PAT in ${secretsPath} (chmod 600). Causes: ${causes.join('; ')}.`);
 }
 
 // Issue #467: the synchronous pre-activation counterpart of checkWorkerSecrets —

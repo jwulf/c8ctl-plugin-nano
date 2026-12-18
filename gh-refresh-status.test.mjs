@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import { summarizeSupervisorWorker, supervisorGhAuthCell, supervisorStatusSignature } from './supervisor/js/status.mjs';
 import { ghPathNotice, withGhOnPath } from './supervisor/js/service.mjs';
 import { describeGhAuthReadOutcome } from './work/gh-auth.mjs';
+import { delimiter } from 'node:path';
 import { summarizePath } from './lib/path-summary.mjs';
 
 const worker = (now) => ({ id: 'w1', profile: 'p', pid: process.pid, state: 'running', restarts: 0, startedAt: new Date(now - 60_000).toISOString() });
@@ -36,7 +37,7 @@ test('a lost token (gh logged out) is reported as none', () => {
 });
 
 test('gh missing: remediation hints come before a capped PATH list', () => {
-  const longPath = Array.from({ length: 40 }, (_, i) => `/very/long/dir/number/${i}/bin`).join(':');
+  const longPath = Array.from({ length: 40 }, (_, i) => `/very/long/dir/number/${i}/bin`).join(delimiter);
   const n = ghPathNotice({ ghPath: null, addedDir: null }, { PATH: longPath });
   assert.equal(n.level, 'warn');
   assert.ok(n.text.indexOf('gh auth login') < n.text.indexOf('/very/long'));
@@ -44,6 +45,16 @@ test('gh missing: remediation hints come before a capped PATH list', () => {
   assert.match(n.text, /\+35 more/);
   assert.doesNotMatch(n.text, /number\/39/);
   assert.match(describeGhAuthReadOutcome({ error: Object.assign(new Error('x'), { code: 'ENOENT' }), path: longPath }), /\+35 more/);
+});
+
+test('gh missing: a few very long PATH entries stay bounded', () => {
+  const huge = Array.from({ length: 5 }, (_, i) => `/${'x'.repeat(300)}/${i}`).join(delimiter);
+  const n = ghPathNotice({ ghPath: null, addedDir: null }, { PATH: huge });
+  assert.ok(n.text.length < 500, `notice is ${n.text.length} chars`);
+  assert.ok(n.text.includes('supervisor secret set GITHUB_TOKEN'));
+  assert.ok(describeGhAuthReadOutcome({ error: Object.assign(new Error('x'), { code: 'ENOENT' }), path: huge }).length < 250);
+  assert.equal(summarizePath('/aaaa:/bbbb:/cccc', 5, ':', 11), '/aaaa:/bbbb:… (+1 more)');
+  assert.equal(summarizePath('/aaaaaaaaaaaa:/b', 5, ':', 5), '/aaa…:… (+1 more)');
 });
 
 test('summarizePath', () => {

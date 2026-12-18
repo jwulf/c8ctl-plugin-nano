@@ -418,3 +418,25 @@ test('tls issue-client runs the binary, stores the client cert 0600 and needs a 
   assert.ok(existsSync(key));
   if (process.platform !== 'win32') assert.equal(statSync(key).mode & 0o777, 0o600);
 });
+
+test('tls issue-client --out replaces only the issued files and refuses CA/node dirs', async () => {
+  const dir = join(tmp(), 'tls');
+  const run = (bin, args) => {
+    const out = args[args.indexOf('--out') + 1];
+    mkdirSync(out, { recursive: true });
+    if (args[1] === 'init') { writeFileSync(join(out, 'ca.pem'), 'ca'); writeFileSync(join(out, 'ca-key.pem'), 'k'); }
+    else { const n = args[args.indexOf('--name') + 1]; writeFileSync(join(out, `${n}.pem`), 'new'); writeFileSync(join(out, `${n}-key.pem`), 'k'); }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  await tlsCommand({ positional: ['init'] }, { dir }, { run, binary: '/bin/f', cfgWrite: () => {} });
+  const out = join(tmp(), 'shared');
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, 'unrelated.txt'), 'keep');
+  writeFileSync(join(out, 'w1.pem'), 'old');
+  await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1', out }, { run, binary: '/bin/f' });
+  assert.equal(readFileSync(join(out, 'unrelated.txt'), 'utf-8'), 'keep');
+  assert.equal(readFileSync(join(out, 'w1.pem'), 'utf-8'), 'new');
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca', out: join(dir, 'ca') }, { run, binary: '/bin/f' }), /CA directory/);
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out: join(dir, 'nodes', 'n') }, { run, binary: '/bin/f' }), /node certificate/);
+  assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+});

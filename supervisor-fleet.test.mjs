@@ -24,6 +24,8 @@ __w(${JSON.stringify(pidDir)} + '/' + process.pid, __tok(process.pid) ?? '');
 // Watchdog for EVERY shim (daemon and workers): exit when the test runner dies or
 // the fixture's pid dir is removed, so a worker that recorded itself after
 // teardown's last scan cannot outlive the fixture.
+// A shim that registers after teardown wrote the marker stops at once.
+if (__e(${JSON.stringify(pidDir + '.shutdown')})) process.exit(0);
 {
   const rp = Number.parseInt(process.env.NANO_TEST_RUNNER_PID ?? '', 10);
   const t = setInterval(() => {
@@ -90,19 +92,36 @@ function setup(t) {
     const identity = ({ pid, token }) => (pidAlive(pid) && !zombie(pid) ? compareStartTokens(token, pidStartToken(pid)) : 'gone');
     const live = (r) => { const id = identity(r); return id === 'same' || id === 'unknown'; };
     writeFileSync(`${pidDir}.shutdown`, '');
-    await waitFor(() => !tracked().some(live), 150);
+    // #626: a worker can register late (spawned by the daemon just before it saw
+    // the stop). Remove fixture dirs only once no tracked process is live AND the
+    // set of registered pids has been stable for a quiet window, so a late
+    // registrant is seen and waited for, never deleted out from under.
+    const QUIET_MS = 1000;
+    let lastSet = '';
+    let stableSince = Date.now();
+    const settled = () => {
+      const rs = tracked();
+      const set = rs.map((r) => r.pid).sort((a, b) => a - b).join(',');
+      if (set !== lastSet) { lastSet = set; stableSince = Date.now(); }
+      return !rs.some(live) && Date.now() - stableSince >= QUIET_MS;
+    };
+    const quietOk = Boolean(await waitFor(settled, 200));
     const survivors = tracked().filter(live).map((r) => r.pid);
+    // A timed-out wait (no full quiet window) keeps everything too: a late
+    // registrant may still be starting, so deleting now would race it.
+    const safe = quietOk && survivors.length === 0;
     // Restore the env either way, but keep socket/state/HOME while a fixture
     // process survives: deleting them under it recreates the deleted-home race
     // and destroys what is needed to diagnose or stop it.
-    if (survivors.length === 0) {
+    if (safe) {
       try { rmSync(mod.getSupervisorSocketPath(), { force: true }); } catch { /* ignore */ }
       mod.clearSupervisorState();
     }
     if (prev.home === undefined) delete process.env.C8CTL_NANO_HOME; else process.env.C8CTL_NANO_HOME = prev.home;
     if (prev.entry === undefined) delete process.env.C8CTL_NANO_ENTRY; else process.env.C8CTL_NANO_ENTRY = prev.entry;
-    if (survivors.length === 0) { try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ } }
+    if (safe) { try { rmSync(HOME, { recursive: true, force: true }); } catch { /* ignore */ } }
     assert.deepEqual(survivors, [], `no fixture daemon or shim worker survives teardown (HOME kept: ${HOME})`);
+    assert.ok(quietOk, `fixture registrations settle for a ${QUIET_MS}ms quiet window before teardown (HOME kept: ${HOME})`);
   });
   return HOME;
 }

@@ -1,8 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { countEngineRead } from '../lib/engine-read-stats.mjs';
+import { countEngineRead, markCachedRead } from '../lib/engine-read-stats.mjs';
 // `nano work --auto` engine-read enrolment: agent task leaves, engine REST auth and readers. Moved from c8ctl-plugin.js.
 
 import { DEFAULT_XML_FETCH_CONCURRENCY, mapSettledBounded } from '../xml-cache.mjs';
@@ -285,46 +285,108 @@ function writeDiskKeys(file, keys, at) {
   } catch { /* best effort: the in-process cache still applies */ }
 }
 
-export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definitionSearchTtlMs(), now = Date.now, diskRoot = null, countRequests = true } = {}) {
+// Cross-process refresh lock: of the workers that find the shared entry missing or
+// expired at once, one crawls; the rest wait for its file (rechecking the cache after
+// they get the lock), so the host still makes one search per TTL. A lock older than
+// `lockStaleMs` (a crashed holder) is broken; a waiter that times out searches itself.
+export const DEFINITION_LOCK_STALE_MS = 120_000;
+export const DEFINITION_LOCK_WAIT_MS = 60_000;
+
+function tryAcquireLock(lockFile, staleMs, nowMs) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      mkdirSync(join(lockFile, '..'), { recursive: true, mode: 0o700 });
+      closeSync(openSync(lockFile, 'wx', 0o600));
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null; // unusable directory: no coordination
+      try {
+        if (nowMs - statSync(lockFile).mtimeMs < staleMs) return false;
+        rmSync(lockFile, { force: true });
+      } catch { /* raced with the holder's release: retry */ }
+    }
+  }
+  return false;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() { clearTimeout(t); signal?.removeEventListener?.('abort', done); resolve(); }
+    signal?.addEventListener?.('abort', done, { once: true });
+  });
+}
+
+export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definitionSearchTtlMs(), now = Date.now, diskRoot = null, countRequests = true, lockStaleMs = DEFINITION_LOCK_STALE_MS, lockWaitMs = DEFINITION_LOCK_WAIT_MS, lockPollMs = 200 } = {}) {
   let state = definitionSearchCaches.get(cacheKey);
   if (!state) {
     state = { keys: null, at: 0, inflight: null, xml: new Map() };
     definitionSearchCaches.set(cacheKey, state);
   }
   const diskFile = diskKeysPath(diskRoot, cacheKey);
+  const lockFile = diskFile ? `${diskFile}.lock` : null;
   const search = (signal) => {
     // A reader that counts its own HTTP requests (pages, retries) sets countRequests=false.
     if (countRequests) countEngineRead('POST /v2/process-definitions/search');
     return reader.searchProcessDefinitionKeys(signal);
   };
+  // Resolves `{ keys, fromDisk }`: another process's fresh entry, or our own search.
+  const refresh = async (signal) => {
+    let held = lockFile ? tryAcquireLock(lockFile, lockStaleMs, now()) : null;
+    const deadline = now() + lockWaitMs;
+    while (held === false) {
+      if (signal?.aborted || now() >= deadline) { held = null; break; }
+      await sleepAbortable(lockPollMs, signal);
+      const shared = readDiskKeys(diskFile, ttlMs, now());
+      if (shared) return { keys: shared.keys, at: shared.at, fromDisk: true };
+      held = tryAcquireLock(lockFile, lockStaleMs, now());
+    }
+    try {
+      if (held) {
+        // Another process may have refreshed between our miss and the lock.
+        const shared = readDiskKeys(diskFile, ttlMs, now());
+        if (shared) return { keys: shared.keys, at: shared.at, fromDisk: true };
+      }
+      const keys = await search(signal);
+      if (Array.isArray(keys)) writeDiskKeys(diskFile, keys.slice(), now());
+      return { keys, at: now(), fromDisk: false };
+    } finally {
+      if (held) { try { rmSync(lockFile, { force: true }); } catch { /* ignore */ } }
+    }
+  };
   return {
     ...reader,
-    searchProcessDefinitionKeys(signal) {
+    async searchProcessDefinitionKeys(signal) {
       if (!(ttlMs > 0)) return search(signal);
       if (state.keys && now() - state.at < ttlMs) {
         countEngineRead('process-definitions/search:cached');
-        return Promise.resolve(state.keys.slice());
+        markCachedRead();
+        return state.keys.slice();
       }
       if (!state.inflight) {
         const shared = readDiskKeys(diskFile, ttlMs, now());
         if (shared) {
           state.keys = shared.keys; state.at = shared.at;
           countEngineRead('process-definitions/search:cached');
-          return Promise.resolve(shared.keys.slice());
+          markCachedRead();
+          return shared.keys.slice();
         }
-        const p = Promise.resolve().then(() => search(signal));
+        const p = refresh(signal);
         state.inflight = p;
-        p.then((keys) => {
-          if (Array.isArray(keys)) { state.keys = keys.slice(); state.at = now(); writeDiskKeys(diskFile, state.keys, state.at); }
+        p.then((r) => {
+          if (Array.isArray(r.keys)) { state.keys = r.keys.slice(); state.at = r.at; }
         }, () => {}).finally(() => { if (state.inflight === p) state.inflight = null; });
       } else {
         countEngineRead('process-definitions/search:cached');
       }
-      return state.inflight.then((keys) => (Array.isArray(keys) ? keys.slice() : keys));
+      const r = await state.inflight;
+      if (r.fromDisk) { countEngineRead('process-definitions/search:cached'); markCachedRead(); }
+      return Array.isArray(r.keys) ? r.keys.slice() : r.keys;
     },
     async getProcessDefinitionXml(key, signal) {
       const k = String(key);
-      if (state.xml.has(k)) return state.xml.get(k);
+      if (state.xml.has(k)) { markCachedRead(); return state.xml.get(k); }
       const xml = await reader.getProcessDefinitionXml(key, signal);
       if (typeof xml === 'string') {
         state.xml.set(k, xml);

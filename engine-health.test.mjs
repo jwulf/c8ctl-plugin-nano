@@ -382,3 +382,37 @@ test('#543 answer: old and new hub/marker engineHealth payloads both parse', () 
   assert.equal(coerceEngineHealth({ state: 'weird' }), null);
   assert.equal(coerceEngineHealth([]), null);
 });
+
+test('cached discovery reads are not engine health successes (PR #644 review)', async () => {
+  const { clearDefinitionSearchCache, withDefinitionSearchCache } = await import('./work/auto-job-types.mjs');
+  clearDefinitionSearchCache({ disk: false });
+  let up = true;
+  const raw = {
+    searchProcessDefinitionKeys: async () => { if (!up) throw new Error('ECONNREFUSED'); return ['1']; },
+    getProcessDefinitionXml: async () => { if (!up) throw new Error('ECONNREFUSED'); return '<x/>'; },
+  };
+  const h = createEngineHealth({ failures: 1, afterMs: 1e9 });
+  const r = wrapReaderForHealth(withDefinitionSearchCache(raw, 'http://cached-health/v2', { ttlMs: 1e9 }), h);
+  await r.searchProcessDefinitionKeys();
+  await r.getProcessDefinitionXml('1');
+  up = false;
+  const eng = wrapRawEngineForHealth({ activate: async () => { throw new Error('ECONNREFUSED'); } }, h);
+  await assert.rejects(eng.activate({}));
+  assert.equal(h.state().state, 'unreachable');
+  await r.searchProcessDefinitionKeys(); // memory hit
+  await r.getProcessDefinitionXml('1'); // memory hit
+  assert.equal(h.state().state, 'unreachable', 'a cache hit does not clear unreachable');
+  clearDefinitionSearchCache({ disk: false });
+});
+
+test('disk XML cache hits are not engine health successes (PR #644 review)', async () => {
+  const { withDiskXmlCache } = await import('./xml-cache.mjs');
+  const h = createEngineHealth({ failures: 1, afterMs: 1e9 });
+  const raw = { searchProcessDefinitionKeys: async () => [], getProcessDefinitionXml: async () => { throw new Error('ECONNREFUSED'); } };
+  const r = wrapReaderForHealth(withDiskXmlCache(raw, { get: async () => '<x/>', put: async () => {} }), h);
+  const eng = wrapRawEngineForHealth({ activate: async () => { throw new Error('ECONNREFUSED'); } }, h);
+  await assert.rejects(eng.activate({}));
+  assert.equal(h.state().state, 'unreachable');
+  await r.getProcessDefinitionXml('1');
+  assert.equal(h.state().state, 'unreachable');
+});

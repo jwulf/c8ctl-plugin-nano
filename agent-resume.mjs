@@ -591,6 +591,14 @@ function producedAtOf(turn) {
   return Number.isFinite(t) ? t : null;
 }
 
+// A turn's `historyItemKey` as a BigInt (engine keys are decimal int64 strings), or null.
+function historyKeyOf(turn) {
+  const v = turn?.historyItemKey;
+  if (typeof v === 'bigint') return v;
+  if ((typeof v === 'number' && Number.isSafeInteger(v)) || (typeof v === 'string' && /^\d{1,20}$/.test(v))) return BigInt(v);
+  return null;
+}
+
 function renderedLength(turn) {
   let n = 0;
   for (const line of renderTurnLines(turn)) n += line.length + 1;
@@ -607,6 +615,7 @@ export async function readHistoryNewest(fn, baseReq, signal, { capChars = RESUME
   let bytes = 0;
   let sawPlan = false;
   let lastStamp = null;
+  let lastKey = null;
   let stamped = 0; // the order is proven only once two stamps compared
   let after;
   for (let page = 0; page < RESUME_MAX_HISTORY_PAGES; page++) {
@@ -630,7 +639,14 @@ export async function readHistoryNewest(fn, baseReq, signal, { capChars = RESUME
           // The server ignored the DESC sort: drain oldest-first as before.
           return readHistoryAllPages(fn, baseReq, signal, onPage);
         }
+        const key = historyKeyOf(turn);
+        if (lastStamp !== null && t === lastStamp && !(key !== null && lastKey !== null && key < lastKey)) {
+          // A timestamp tie must be newest-first by key too; an ascending, equal or
+          // missing key cannot be verified, so drain oldest-first as before.
+          return readHistoryAllPages(fn, baseReq, signal, onPage);
+        }
         lastStamp = t;
+        lastKey = key;
         stamped += 1;
       }
       newestFirst.push(turn);

@@ -114,3 +114,62 @@ test('countRequests=false leaves request counting to the fetch layer', async () 
   await r.searchProcessDefinitionKeys();
   assert.equal(engineReadStats()['POST /v2/process-definitions/search'], undefined);
 });
+
+test('overlapping worker processes share one definition search per TTL (PR #644 review)', async () => {
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { spawn } = await import('node:child_process');
+  const { pathToFileURL } = await import('node:url');
+  const dir = mkdtempSync(join(tmpdir(), 'defkeys-'));
+  try {
+    const counter = join(dir, 'searches.log');
+    const mod = pathToFileURL(join(process.cwd(), 'work/auto-job-types.mjs')).href;
+    const script = `
+      import { appendFileSync } from 'node:fs';
+      const { withDefinitionSearchCache } = await import(${JSON.stringify(mod)});
+      const raw = {
+        searchProcessDefinitionKeys: async () => { appendFileSync(${JSON.stringify(counter)}, 'x'); await new Promise((r) => setTimeout(r, 300)); return ['1', '2']; },
+        getProcessDefinitionXml: async () => '<x/>',
+      };
+      const r = withDefinitionSearchCache(raw, 'http://overlap/v2', { ttlMs: 300000, diskRoot: ${JSON.stringify(dir)}, lockPollMs: 20 });
+      const keys = await r.searchProcessDefinitionKeys();
+      process.stdout.write(JSON.stringify(keys));
+    `;
+    const outs = await Promise.all([0, 1, 2, 3].map(() => new Promise((resolve, reject) => {
+      const c = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: ['ignore', 'pipe', 'inherit'] });
+      let out = '';
+      c.stdout.on('data', (d) => { out += d; });
+      c.on('exit', (code) => (code === 0 ? resolve(out) : reject(new Error(`exit ${code}`))));
+    })));
+    for (const o of outs) assert.deepEqual(JSON.parse(o), ['1', '2']);
+    assert.equal(readFileSync(counter, 'utf8').length, 1, 'one search across the processes');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('a stale lock from a crashed holder is broken', async () => {
+  const { mkdtempSync, writeFileSync, utimesSync, readdirSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const dir = mkdtempSync(join(tmpdir(), 'defkeys-'));
+  try {
+    const raw = fakeReader(['1']);
+    const r0 = withDefinitionSearchCache(raw, 'http://stale/v2', { ttlMs: 300_000, diskRoot: dir });
+    await r0.searchProcessDefinitionKeys();
+    const keyFile = readdirSync(dir).find((f) => f.startsWith('definition-keys-'));
+    rmSync(join(dir, keyFile));
+    clearDefinitionSearchCache({ disk: false });
+    const lock = join(dir, `${keyFile}.lock`);
+    writeFileSync(lock, '');
+    const old = (Date.now() - 600_000) / 1000;
+    utimesSync(lock, old, old);
+    const r = withDefinitionSearchCache(raw, 'http://stale/v2', { ttlMs: 300_000, diskRoot: dir, lockWaitMs: 5_000 });
+    assert.deepEqual(await r.searchProcessDefinitionKeys(), ['1']);
+    assert.equal(raw.calls.search, 2);
+    assert.ok(!readdirSync(dir).some((f) => f.endsWith('.lock')), 'lock released');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

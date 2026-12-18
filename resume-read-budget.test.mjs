@@ -101,3 +101,41 @@ test('newest-first history read breaks producedAt ties by historyItemKey DESC (P
   await readHistoryNewest(async (req) => { seen = req; return { items: [] }; }, { filter: {} }, undefined, {});
   assert.deepEqual(seen.sort, [{ field: 'producedAt', order: 'DESC' }, { field: 'historyItemKey', order: 'DESC' }]);
 });
+
+// PR #644 review: a timestamp tie must be newest-first by key too, else drain.
+function tiedPages(keys, perPage = 5) {
+  const stamp = '2026-01-01T00:00:00.000Z';
+  const turns = keys.map((k, i) => ({ role: 'ASSISTANT', producedAt: stamp, ...(k === undefined ? {} : { historyItemKey: k }), content: [{ contentType: 'TEXT', text: `t${i} ${TURN_TEXT}` }] }));
+  const sorts = [];
+  const fn = async (req) => {
+    sorts.push(req.sort?.[0]?.order);
+    const page = Number(req.page?.after ?? 0);
+    const items = turns.slice(page * perPage, (page + 1) * perPage);
+    return { items, page: { endCursor: (page + 1) * perPage < turns.length ? String(page + 1) : null } };
+  };
+  return { fn, sorts };
+}
+
+for (const [name, keys] of [
+  ['ascending keys (server ignored the sort)', Array.from({ length: 30 }, (_, i) => String(i + 1))],
+  ['missing keys', Array.from({ length: 30 }, () => undefined)],
+  ['equal keys', ['30', '30', ...Array.from({ length: 28 }, (_, i) => String(28 - i))]],
+  ['non-numeric keys', Array.from({ length: 30 }, (_, i) => `k${30 - i}`)],
+]) {
+  test(`a producedAt tie with ${name} falls back to the full oldest-first drain`, async () => {
+    const { readHistoryNewest } = await import('./agent-resume.mjs');
+    const { fn, sorts } = tiedPages(keys);
+    const got = await readHistoryNewest(fn, { filter: {} }, undefined, {});
+    assert.equal(got.length, keys.length, 'the whole history is read');
+    assert.ok(sorts.some((s) => s !== 'DESC'), 'fell back to the unsorted/ascending drain');
+  });
+}
+
+test('a producedAt tie with descending keys is verified and stops early', async () => {
+  const { readHistoryNewest } = await import('./agent-resume.mjs');
+  const { fn, sorts } = tiedPages(Array.from({ length: 30 }, (_, i) => String(30 - i)));
+  const got = await readHistoryNewest(fn, { filter: {} }, undefined, {});
+  assert.ok(sorts.every((s) => s === 'DESC'));
+  assert.ok(got.length < 30, `stopped early (${got.length})`);
+  assert.equal(got.at(-1).historyItemKey, '30', 'newest turn last (chronological)');
+});

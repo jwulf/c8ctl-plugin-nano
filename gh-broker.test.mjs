@@ -1080,3 +1080,15 @@ test('#455 review: inferred -R goes after the full nested command path', () => {
   assert.equal(pol(r.argv).allow, true);
   assert.deepEqual(shimPrepare(['issue', 'view', '1'], io).argv, ['issue', 'view', '-R', 'acme/app', '1']);
 });
+
+test('#455 round 6: discussion list/view and repo read-file/read-dir value flags cannot hide operands', () => {
+  for (const f of ['-A', '--author', '-c', '--category', '-l', '--label', '-s', '--state', '-L', '--limit', '--sort', '--order', '-S', '--search', '--after']) {
+    assert.equal(pol(['discussion', 'list', f, '--json', '--web', '-R', 'acme/app']).allow, false, `list ${f} --web`);
+    assert.equal(pol(['discussion', 'list', f, '--json', '-R', 'example.com/o/r']).allow, false, `list ${f} -R`);
+  }
+  for (const f of ['-L', '--limit', '--after', '--order']) assert.equal(pol(['discussion', 'view', '1', f, '--json', '--web', '-R', 'acme/app']).allow, false, `view ${f}`);
+  assert.equal(pol(['repo', 'read-file', 'README.md', '-R', 'acme/app', '--ref', '--json', '-o/tmp/payload', '--ref=main', '--clobber']).allow, false);
+  assert.equal(pol(['repo', 'read-dir', 'src', '--ref', '--json', '-R', 'example.com/o/r']).allow, false);
+  assert.equal(pol(['repo', 'read-file', 'README.md', '--ref', 'main', '-R', 'acme/app']).allow, true);
+  assert.equal(pol(['discussion', 'list', '-S', 'bug', '-L', '5', '-R', 'acme/app']).allow, true);
+});

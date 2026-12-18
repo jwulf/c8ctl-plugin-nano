@@ -932,6 +932,38 @@ test('issue #639: the scope wrapper arms memory.oom.group in-scope before the co
   } finally { rmSync(bin, { recursive: true, force: true }); }
 });
 
+test('issue #639: the in-scope arming uses builtins only, runs before the harness, and warns on a rejected write', async () => {
+  const { oomGroupArm } = await import('./lib/memory-limits.mjs');
+  const d = mkdtempSync(join(tmpdir(), 'memarm-'));
+  try {
+    const proc = join(d, 'cgroup');
+    const root = join(d, 'cg');
+    const scope = '/user.slice/nano-agents.slice/nano-run-x.scope';
+    mkdirSync(join(root, scope), { recursive: true });
+    writeFileSync(proc, `0::${scope}`); // no trailing newline: still parsed
+    const harness = `if [ "$(cat '${join(root, scope, 'memory.oom.group')}')" = 1 ]; then echo armed-first; fi`;
+    // PATH without sed/cat for the prologue: it must still arm (the harness check uses an absolute cat).
+    const sh = spawnSync('sh', ['-c', 'command -v sh'], { encoding: 'utf8' }).stdout.trim();
+    const cat = spawnSync('sh', ['-c', 'command -v cat'], { encoding: 'utf8' }).stdout.trim();
+    const line = wrapCommandLineInScope(harness.replace('$(cat', `$(${cat}`), { ceilingBytes: 1, unit: 'nano-run-x', oomArm: oomGroupArm(proc, root), bins: { sh } });
+    const bin = join(d, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'systemd-run'), '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done; shift\nexec "$@"\n', { mode: 0o755 });
+        const ok = spawnSync(sh, ['-c', line], { env: { PATH: bin }, encoding: 'utf8' });
+    assert.equal(ok.stdout, 'armed-first\n', ok.stderr);
+    assert.equal(ok.stderr, '');
+    // Rejected write: the scope dir is missing, so the redirection fails and a warning is emitted.
+    rmSync(join(root, scope), { recursive: true, force: true });
+    const bad = spawnSync(sh, ['-c', wrapCommandLineInScope('echo ran', { ceilingBytes: 1, unit: 'nano-run-x', oomArm: oomGroupArm(proc, root), bins: { sh } })], { env: { PATH: bin }, encoding: 'utf8' });
+    assert.equal(bad.stdout, 'ran\n');
+    assert.match(bad.stderr, /could not arm memory\.oom\.group on .*nano-run-x\.scope/);
+    // A non-nano scope is never touched.
+    writeFileSync(proc, '0::/user.slice/other.scope\n');
+    const other = spawnSync(sh, ['-c', wrapCommandLineInScope('echo ran', { ceilingBytes: 1, unit: 'nano-run-x', oomArm: oomGroupArm(proc, root), bins: { sh } })], { env: { PATH: bin }, encoding: 'utf8' });
+    assert.equal(other.stderr, '');
+  } finally { rmSync(d, { recursive: true, force: true }); }
+});
+
 test('issue #639 (real Linux ps): a grandchild in its own group whose parent exited is still in the run session', { skip: process.platform !== 'linux' || spawnSync('python3', ['-c', '1']).status !== 0 }, async () => {
   const { spawn: sp, execFileSync: ef } = await import('node:child_process');
   // Root (session leader via detached) starts a middle shell that starts a sleep in a NEW

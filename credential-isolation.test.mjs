@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runAgentJob, normalizeTaskEnvelope, formatSupervisorStatus, credentialValuesFor, readSecretsFileMaps, activationSecretCredValues } from './c8ctl-plugin.js';
-import { brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, findSecretLeaks, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation } from './gh-broker.mjs';
+import { brokerTokenStripNames, scrubCredentialEnv, credentialSentinel, findSecretLeaks, credentialIsolationStatus, collectCredentialValues, fleetCredentialIsolation, staleAdoptedWorkerIds } from './gh-broker.mjs';
 
 const FAKE = 'gho_FAKEtoken470abcdefghijklmnop';
 const DUMP = `node -e "require('fs').writeFileSync(process.env.AGENT_RESULT_FILE, JSON.stringify({ env: process.env }))"`;
@@ -158,4 +158,30 @@ test('activationSecretCredValues snapshots only GitHub credential secrets, not m
   scrubCredentialEnv(env, { stripNames, secretValues: credentialValuesFor(stripNames, { env: {}, extraValues: activationSecretCredValues(resolved, {}) }) });
   assert.equal(env.OPENAI_API_KEY, 'sk-model');
   assert.equal(env.GITHUB_TOKEN, undefined);
+});
+
+test('staleAdoptedWorkerIds: worker-state transitions on restart, recovery and replacement (#476)', () => {
+  const liveH = () => ({ exitCode: null, signalCode: null });
+  const deadH = () => ({ exitCode: 1, signalCode: null });
+  // Adopted across upgrade and still running: stale.
+  const w = { id: 'w1', adopted: true, pid: 10, child: liveH() };
+  assert.deepEqual(staleAdoptedWorkerIds([w]), ['w1']);
+  // Adopted process died (restart backoff): handle exited, pid cleared → not stale,
+  // even if a stale adopted flag survived.
+  assert.deepEqual(staleAdoptedWorkerIds([{ ...w, pid: null, child: deadH() }]), []);
+  assert.deepEqual(staleAdoptedWorkerIds([{ ...w, child: deadH() }]), []);
+  // Restarted / recovered by this daemon (startWorker clears adopted).
+  assert.deepEqual(staleAdoptedWorkerIds([{ id: 'w1', adopted: false, pid: 11, child: liveH() }]), []);
+  // Rescheduled at handoff with a fresh child: no pid until spawned and adopted cleared after.
+  assert.deepEqual(staleAdoptedWorkerIds([{ id: 'w2', adopted: true, pid: null, child: null }]), []);
+  // Replacement (surge) running beside a retiring adopted process: stale until it exits.
+  const old = { adopted: true, pid: 10, exited: false, child: liveH() };
+  const s = { id: 'w1', adopted: false, pid: 12, child: liveH(), retiring: [old] };
+  assert.deepEqual(staleAdoptedWorkerIds([s]), ['w1']);
+  old.exited = true;
+  assert.deepEqual(staleAdoptedWorkerIds([s]), []);
+  // Fleet status follows: effective once every replacement runs this daemon's code.
+  const ok = credentialIsolationStatus({}, 'linux');
+  assert.equal(fleetCredentialIsolation(ok, staleAdoptedWorkerIds([s])), ok);
+  assert.equal(fleetCredentialIsolation(ok, staleAdoptedWorkerIds([w])).unknown, true);
 });

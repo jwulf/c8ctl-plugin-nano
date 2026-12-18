@@ -1347,6 +1347,25 @@ export function fleetCredentialIsolation(daemonStatus, staleWorkerIds = []) {
 }
 
 /**
+ * Ids of workers still running a process adopted from a previous daemon
+ * (issue #476). A worker counts only while the adopted process is live — not
+ * exited (`exitCode`/`signalCode` on its handle) and with a pid — either as the
+ * current child or as a retiring one. A worker this daemon (re)spawned after a
+ * restart, recovery or replacement is not stale.
+ */
+export function staleAdoptedWorkerIds(workers) {
+  const live = (h) => !!h && h.exitCode == null && h.signalCode == null;
+  const ids = [];
+  for (const w of workers || []) {
+    if (!w) continue;
+    const cur = w.adopted === true && !!w.pid && live(w.child);
+    const ret = Array.isArray(w.retiring) && w.retiring.some((r) => r?.adopted && !r.exited && !!r.pid && (r.child ? live(r.child) : true));
+    if (cur || ret) ids.push(w.id);
+  }
+  return ids;
+}
+
+/**
  * Whether credential isolation is effective on this host (issue #470): the gh
  * broker is on (credential env stripped from every host harness) and no
  * NANO_GH_BROKER_KEEP_TOKEN opt-out. Pure; for `nano doctor`/`supervisor status`.

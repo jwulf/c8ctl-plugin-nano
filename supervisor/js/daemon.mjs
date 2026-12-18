@@ -8,7 +8,7 @@ import { dirname, join } from 'node:path';
 import { createLogRing, resolveLogMaxBytes } from '../../supervisor-log-ring.mjs';
 import { WORKER_LOG_FILE_ENV } from '../../worker-stdio.mjs';
 import { createCpuAffinityBalancer, pinnedSpawnCommand } from '../../lib/cpu-affinity.mjs';
-import { credentialIsolationStatus, fleetCredentialIsolation } from '../../gh-broker.mjs';
+import { credentialIsolationStatus, fleetCredentialIsolation, staleAdoptedWorkerIds } from '../../gh-broker.mjs';
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
 import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
 import { pluginPackage } from '../../lib/config.mjs';
@@ -496,6 +496,10 @@ export async function runSupervisorDaemon() {
     }
     w.child = child;
     w.pid = child.pid || null;
+    // #476: a child this daemon spawned runs THIS daemon's code and env, so a
+    // replacement for an adopted worker (restart, recovery, rescheduled at
+    // handoff) is no longer stale.
+    w.adopted = false;
     w.startedAt = new Date().toISOString();
     w.spawnedAt = Date.now(); try { cpuBalancer.rebalance(); } catch { /* #511 best effort */ }
     dlog(`worker '${w.id}' (profile ${w.profile}) started pid ${w.pid}: work ${[w.profile, ...redactWorkArgs(w.args)].join(' ')}`);
@@ -653,6 +657,7 @@ export async function runSupervisorDaemon() {
       // below is the only death detector for an adopted worker.
       if (typeof child.markExited === 'function') child.markExited(1, null);
       w.pid = null;
+      w.adopted = false; // #476: the predecessor's process is gone; nothing stale is left running
       w.lastExit = reason;
       try { rmSync(w.activityFile || supervisorWorkerActivityFile(w.id), { force: true }); } catch { /* best effort */ }
       const ranMs = Date.now() - (w.spawnedAt || Date.now());
@@ -1183,7 +1188,7 @@ export async function runSupervisorDaemon() {
     // Workers adopted across `supervisor upgrade` keep the predecessor's code/env,
     // so the fleet status is unknown until they are reloaded (incl. retiring ones).
     credentialIsolation: fleetCredentialIsolation(credentialIsolationStatus(),
-      [...workers.values()].filter((w) => (w.adopted && (w.pid || w.child)) || (Array.isArray(w.retiring) && w.retiring.some((r) => r?.adopted))).map((w) => w.id)),
+      staleAdoptedWorkerIds(workers.values())),
     // Live rolling-reload progress so `supervisor status` (and the attach
     // view) show a roll that was detached or started by someone else.
     // `inProgress` is the latch; `current` is the worker being drained

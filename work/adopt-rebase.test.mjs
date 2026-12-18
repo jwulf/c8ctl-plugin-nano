@@ -112,6 +112,40 @@ test('a stray tip that drops a work-branch commit is not adopted', { skip: !gitO
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('a work branch with a merge commit the stray tip lacks is not adopted', { skip: !gitOk }, () => {
+  const { root, envelope, prov } = setup();
+  try {
+    const ws = prov.workspaceDir;
+    g(['fetch', '-q', 'origin', 'main:refs/remotes/origin/main'], ws);
+    g(['checkout', '-q', '-b', 'side', 'feat/work~1'], ws); commit(ws, 'side.txt', 's\n', 'side');
+    g(['checkout', '-q', 'feat/work'], ws); g([...ID, 'merge', '-q', '--no-ff', '--no-commit', 'side'], ws);
+    // A merge-only change (like a conflict resolution): git cherry cannot see it.
+    writeFileSync(join(ws, 'resolution.txt'), 'r\n'); g(['add', '-A'], ws); g([...ID, 'commit', '-q', '-m', 'merge side'], ws);
+    g(['checkout', '-q', '-b', 'tmp', 'origin/main'], ws); g([...ID, 'cherry-pick', 'feat/work^1', 'side'], ws);
+    g(['branch', '-q', '-D', 'side'], ws);
+    g(['checkout', '-q', 'feat/work'], ws);
+    const out = finalizeGit({ ...prov, envelope, token: null });
+    assert.equal(out.adoptedStray, undefined);
+    assert.equal(out.pushFailed, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a remote work branch with commits absent locally is never overwritten', { skip: !gitOk }, () => {
+  const { root, origin, envelope, prov } = setup({ pushFirst: true });
+  try {
+    const ws = prov.workspaceDir;
+    // Another contributor advances the remote work branch.
+    const other = join(root, 'other'); g(['clone', '-q', '-b', 'feat/work', origin, other]);
+    const theirs = commit(other, 'theirs.txt', 't\n', 'theirs'); g(['push', '-q', 'origin', 'feat/work'], other);
+    g(['fetch', '-q', 'origin', 'main:refs/remotes/origin/main', 'feat/work:refs/remotes/origin/feat/work'], ws);
+    g(['checkout', '-q', '-b', 'tmp-rebase'], ws); g([...ID, 'rebase', '-q', 'origin/main'], ws);
+    g(['checkout', '-q', 'feat/work'], ws);
+    const out = finalizeGit({ ...prov, envelope, token: null });
+    assert.equal(out.adoptedStray, undefined);
+    assert.equal(g(['rev-parse', 'refs/heads/feat/work'], origin), theirs);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('withWorkBranchNote appends once and never mutates', async () => {
   const { withWorkBranchNote } = await import('./adopt-rebase.mjs');
   const env = { task: { prompt: 'do it' } };

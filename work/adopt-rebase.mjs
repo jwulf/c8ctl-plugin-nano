@@ -62,6 +62,16 @@ export function adoptRebasedStray({ workspaceDir, workingBranch, baseBranch = ''
   const cherry = lines(git(['cherry', to, from]));
   if (!cherry) return no('patch-id comparison failed');
   if (cherry.some((l) => l.startsWith('+'))) return no('the stray tip is missing work-branch commits');
+  // `git cherry` ignores merge commits, so a rebase that dropped merge-only changes
+  // (e.g. conflict resolutions) would pass the patch-id check. Refuse when the work
+  // branch has any merge commit the stray tip does not contain.
+  const merges = lines(git(['rev-list', '--merges', from, '--not', to]));
+  if (!merges) return no('merge-commit scan failed');
+  if (merges.length) return no('the work branch has merge commits the stray tip does not contain');
+  // The lease below may overwrite the remote work branch: only when everything on it
+  // is already in the local work branch or the stray tip (never someone else's newer commits).
+  const remoteTip = one(git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${workingBranch}^{commit}`]));
+  if (remoteTip && !isAncestor(remoteTip, from) && !isAncestor(remoteTip, to)) return no('the remote work branch has commits absent from the work branch and the stray tip');
   const kind = isAncestor(from, to) ? 'fast-forward' : 'rebase';
   // Move the branch. Keep the worktree consistent with where HEAD points.
   const head = one(git(['symbolic-ref', '-q', 'HEAD']));
@@ -72,7 +82,6 @@ export function adoptRebasedStray({ workspaceDir, workingBranch, baseBranch = ''
     const headSha = one(git(['rev-parse', 'HEAD']));
     if (headSha === to && !head) git(['checkout', '-q', workingBranch]); // detached at the tip: re-attach (same tree)
   }
-  const remoteTip = one(git(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${workingBranch}^{commit}`]));
   const leaseSha = remoteTip && !isAncestor(remoteTip, to) ? remoteTip : null;
   return { adopted: true, from, to, kind, leaseSha };
 }

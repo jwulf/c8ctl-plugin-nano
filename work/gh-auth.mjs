@@ -3,6 +3,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { formatDuration } from '../lib/format.mjs';
+import { summarizePath } from '../lib/path-summary.mjs';
 import { coerceInt } from './task-envelope.mjs';
 
 // Fall back to the `gh` CLI's stored credential when GITHUB_TOKEN is not exported
@@ -158,7 +159,7 @@ export let ghAuthLastReadFailure = null;
 export function describeGhAuthReadOutcome({ error = null, status = null, stdout = '', stderr = '', path = process.env.PATH } = {}) {
   const errText = (t) => String(t ?? '').replace(/\s+/g, ' ').trim().slice(0, 200);
   if (error) {
-    if (error.code === 'ENOENT') return `gh not found on PATH (PATH=${path || ''})`;
+    if (error.code === 'ENOENT') return `gh not found on PATH (PATH=${summarizePath(path)})`;
     if (error.code === 'ETIMEDOUT') return 'gh auth token timed out';
     return `gh auth token failed: ${errText(error.message || error.code || error)}`;
   }

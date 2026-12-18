@@ -367,6 +367,8 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
     ghAuth,
     blocked,
     engineHealth,
+    // #502: engine credential health, derived from engineHealth (JSON consumers).
+    engineAuth: engineAuthOf(engineHealth),
     transport,
     // #340: code version + drain visibility. `drainingMs` is how long this
     // worker has been draining; `stoppingIdleMs` how long it has sat in
@@ -525,6 +527,32 @@ export function supervisorAgenticCell(w) {
   if (!w.activity) return '?'; // alive but not reporting
   if (!w.agentic || !w.agentic.status) return '?'; // marker predates the agentic field
   return String(w.agentic.status);
+}
+
+/**
+ * #502: engine credential health derived from a coerced `engineHealth`:
+ * `{ state: 'ok'|'rejected'|'unknown', status, sinceMs }`, or null when the worker
+ * does not report engine health. `unknown` while the engine is unreachable (no
+ * answer, so no verdict on the credential). Never carries a credential.
+ */
+export function engineAuthOf(h) {
+  if (!h || typeof h !== 'object') return null;
+  if (h.state === 'auth-rejected') return { state: 'rejected', status: h.authStatus ?? null, sinceMs: Number.isFinite(h.sinceMs) ? h.sinceMs : null };
+  if (h.state === 'unreachable') return { state: 'unknown', status: null, sinceMs: null };
+  return { state: 'ok', status: null, sinceMs: null };
+}
+
+/**
+ * ENGINE AUTH cell (#502): `ok`, `REJECTED 401 since 03:33Z`, `?` (unreachable
+ * or not reported by an older worker), `-` for a worker that is not running.
+ */
+export function supervisorEngineAuthCell(w) {
+  if (w.state !== 'running') return '-';
+  const a = engineAuthOf(w.engineHealth);
+  if (!a || a.state === 'unknown') return '?';
+  if (a.state === 'ok') return 'ok';
+  const since = Number.isFinite(a.sinceMs) ? ` since ${new Date(a.sinceMs).toISOString().slice(11, 16)}Z` : '';
+  return `REJECTED ${a.status ?? '401/403'}${since}`;
 }
 
 /**
@@ -834,8 +862,9 @@ export function formatSupervisorStatus(status) {
     // visibly distinguishable from an ordinary down/crashed worker the daemon is
     // still restart-backing-off — thread 4118745101. The latch is cleared on any
     // fresh (re)start, so this only shows while the worker is genuinely down.
-    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state) === 'running' && w.blocked && w.blocked.reason ? 'blocked' : String(w.state) === 'running' && w.engineHealth?.state === 'unreachable' ? 'engine-unreachable' : String(w.state),
+    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state) === 'running' && w.blocked && w.blocked.reason ? 'blocked' : String(w.state) === 'running' && w.engineHealth?.state === 'unreachable' ? 'engine-unreachable' : String(w.state) === 'running' && w.engineHealth?.state === 'auth-rejected' ? 'auth-rejected' : String(w.state),
     engine: supervisorEngineCell(w),
+    engineAuth: supervisorEngineAuthCell(w),
     agentic: supervisorAgenticCell(w),
     ghAuth: supervisorGhAuthCell(w),
     job: supervisorJobCell(w),
@@ -847,8 +876,8 @@ export function formatSupervisorStatus(status) {
   // ENGINE + AGENTIC sit early (just after STATE) so the pinned live view's
   // width clamp (which trims from the right) drops the least-critical columns
   // (LAST EXIT, UPTIME) first and keeps the visibility diagnostics visible.
-  const head = { id: 'ID', profile: 'PROFILE', state: 'STATE', engine: 'ENGINE', agentic: 'AGENTIC', ghAuth: 'GH AUTH', job: 'JOB', pid: 'PID', cpus: 'CPUS', restarts: 'RESTARTS', uptime: 'UPTIME', last: 'LAST EXIT' };
-  const cols = ['id', 'profile', 'state', 'engine', 'agentic', 'ghAuth', 'job', 'pid', 'cpus', 'restarts', 'uptime', 'last'];
+  const head = { id: 'ID', profile: 'PROFILE', state: 'STATE', engine: 'ENGINE', engineAuth: 'ENGINE AUTH', agentic: 'AGENTIC', ghAuth: 'GH AUTH', job: 'JOB', pid: 'PID', cpus: 'CPUS', restarts: 'RESTARTS', uptime: 'UPTIME', last: 'LAST EXIT' };
+  const cols = ['id', 'profile', 'state', 'engine', 'engineAuth', 'agentic', 'ghAuth', 'job', 'pid', 'cpus', 'restarts', 'uptime', 'last'];
   const width = {};
   for (const c of cols) width[c] = Math.max(head[c].length, ...rows.map((r) => r[c].length));
   const fmt = (r) => '  ' + cols.map((c) => r[c].padEnd(width[c])).join('  ');

@@ -343,7 +343,10 @@ export function createRawEngineClient(opts = {}) {
             const jobs = Array.isArray(result?.jobs) ? result.jobs : Array.isArray(result) ? result : [];
             return jobs.map(mapJob);
           } catch (err) {
-            throw new Error(`activate ${req.type}: SDK activateJobs failed: ${err?.message ?? err}`, { cause: err });
+            const e = new Error(`activate ${req.type}: SDK activateJobs failed: ${err?.message ?? err}`, { cause: err });
+            const st = Number(err?.status ?? err?.statusCode ?? err?.response?.status);
+            if (Number.isInteger(st)) e.status = st; // #502: structured status for auth-rejected detection
+            throw e;
           } finally {
             if (timer) clearTimeout(timer);
             if (signal) signal.removeEventListener("abort", onExtAbort);
@@ -353,7 +356,9 @@ export function createRawEngineClient(opts = {}) {
         const json = await call(`${base}/jobs/activation`, { method: "POST", body }, abortAfterMs, signal, async (res) => {
           if (!res || !res.ok) {
             const status = res ? res.status : "?";
-            throw new Error(`activate ${req.type}: HTTP ${status} from ${base}/jobs/activation${res ? await readErrorBody(res) : ""}`);
+            const e = new Error(`activate ${req.type}: HTTP ${status} from ${base}/jobs/activation${res ? await readErrorBody(res) : ""}`);
+            if (res) e.status = res.status; // #502: structured status for auth-rejected detection
+            throw e;
           }
           return res.json();
         });

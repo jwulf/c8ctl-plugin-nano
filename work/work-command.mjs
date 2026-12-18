@@ -38,7 +38,7 @@ import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sw
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
 import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
-import { createEngineHealth, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
+import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
@@ -1034,22 +1034,39 @@ export async function workAgent(req, flags, ctx) {
   const engineHealth = createEngineHealth({
     failures: engineHealthCfg.failures,
     afterMs: engineHealthCfg.afterMs,
+    authFailures: engineHealthCfg.authFailures,
+    authAfterMs: engineHealthCfg.authAfterMs,
     requestTimeoutMs: pollTimeoutMs,
-    onTransition: (cur, _prev, info) => {
+    onTransition: (cur, prev, info) => {
       // Streak reached N while already unreachable: no new transition, only the hook.
       if (info?.thresholdCrossed) {
         if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
         return;
       }
-      const line = engineHealthTransitionLine(cur, { engine: workerEngine });
-      if (cur.state === 'unreachable') logger.warn(line); else logger.info(line);
+      const line = engineHealthTransitionLine(cur, { engine: workerEngine, previous: prev, profile: resolveConnectionProfile(ctx) });
+      if (cur.state === 'unreachable' || cur.state === 'auth-rejected') logger.warn(line); else logger.info(line);
       try { writeActivityRef?.(); } catch { /* best effort */ }
       // Never run recovery on a stopping worker (a late probe result after shutdown).
       if (engineUnreachableHook && cur.state === 'reachable') engineUnreachableHook.cancel();
       if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
     },
   });
-  const engineHealthTimer = setInterval(() => engineHealth.check(), Math.max(1000, Math.min(30_000, Math.floor(engineHealthCfg.afterMs / 6))));
+  // #502: while the engine rejects our credential, watch the c8ctl profile files;
+  // once they change, drain and exit so the supervisor restarts this worker with
+  // the new credential (the SDK client reads the profile only at creation).
+  // `requestAuthRestart` is late-bound to the graceful drain once it exists.
+  const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, hostC8ctlDataDir()) });
+  let requestAuthRestart = null;
+  let authRestartRequested = false;
+  const engineHealthTick = () => {
+    engineHealth.check();
+    if (authRestartRequested || engineHealthStopped || !engineHealth.isAuthRejected() || !profileWatch.changed()) return;
+    if (typeof requestAuthRestart !== 'function') return;
+    authRestartRequested = true;
+    logger.info(`c8ctl profile changed while the engine rejected its credential — draining this worker so the supervisor restarts it with the updated profile`);
+    try { requestAuthRestart(); } catch (err) { authRestartRequested = false; logger.warn(`auth-rejected restart failed: ${err?.message || err}`); }
+  };
+  const engineHealthTimer = setInterval(engineHealthTick, Math.max(1000, Math.min(30_000, Math.floor(engineHealthCfg.afterMs / 6))));
   engineHealthTimer.unref?.();
   // Shutdown (drain or teardown): stop the timer, drop late outcomes, kill a running hook.
   const stopEngineHealth = () => {
@@ -3793,6 +3810,7 @@ export async function workAgent(req, flags, ctx) {
     const onSigint = () => { lifecycle.forceAbort('SIGINT'); };
     const onSigterm = () => { lifecycle.forceAbort('SIGTERM'); };
     const gracefulDrain = (signal) => lifecycle.gracefulDrain(signal);
+    requestAuthRestart = () => gracefulDrain('engine-auth-profile-changed');
     const inFlightCount = () => lifecycle.inFlightCount();
 
     // #309: the SIGUSR2 handler is a named, re-armable function. The legacy path

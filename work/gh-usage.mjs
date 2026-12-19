@@ -164,7 +164,8 @@ export function createGhUsageReporter({
       if (stopCtl.signal.aborted) return done(undefined);
       stopCtl.signal.addEventListener('abort', onAbort, { once: true });
       t = setTimeout(() => { logger.debug?.(`[gh-usage] auth header lookup exceeded ${authTimeoutMs}ms; posting without engine auth`); done(undefined); }, authTimeoutMs);
-      t.unref?.();
+      // Kept ref'd: a hung lookup holds no handle, so an unref'd timeout could let the loop exit
+      // before it fires. Bounded and cleared on settle.
       Promise.resolve().then(() => authHeaders(dest, { signal: stopCtl.signal })).then(done, () => done(undefined));
     });
   };
@@ -316,7 +317,9 @@ export function createGhUsageReporter({
       let timedOut = false; let t = null;
       const deadline = new Promise((r) => {
         t = setTimeout(() => { timedOut = true; stopCtl.abort(); r(); }, Math.max(0, deadlineMs));
-        t.unref?.();
+        // Kept ref'd on purpose: the deadline must fire even when the only pending work is a
+        // hung promise holding no handle (an unref'd timer would let the event loop exit first).
+        // It is bounded and always cleared below.
       });
       const drain = (async () => {
         // Never wait for a cost sample (it may outlive the whole shutdown budget): finalize each

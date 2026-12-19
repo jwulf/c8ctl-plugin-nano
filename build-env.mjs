@@ -35,7 +35,10 @@ const GiB = 1024 ** 3;
 // one file inside a package corrupts it for every later build. The LRU sweep
 // therefore deletes whole units: the entry `unitDepth` levels below the cache root
 // (0 = single files — ONLY for truly content-addressed caches), or 'leafDir' = the
-// directory that directly holds the files (variable-depth layouts like Maven).
+// directory that directly holds the files (variable-depth layouts like Maven), or
+// 'moduleVersion' = the nearest directory whose name holds '@' (Go's extracted
+// `<module>@<version>` dirs), so each module version ages out on its own; files
+// outside such a dir (e.g. cache/download/…/@v/*) are single-file units.
 // Unknown / unset → 1 (coarse but never corrupting).
 // `shared[*].path` is relative to $HOME unless absolute; `env` (optional) is the
 // variable that points the tool at it (unset = the tool's default already is that
@@ -64,7 +67,7 @@ export const BUILD_ENV_TOOLCHAINS = Object.freeze({
     perRun: {},
     shared: {
       gocache: { env: 'GOCACHE', path: '.cache/go-build', capBytes: 10 * GiB, unitDepth: 0 },
-      gomodcache: { env: 'GOMODCACHE', path: 'go/pkg/mod', capBytes: 10 * GiB, unitDepth: 1 },
+      gomodcache: { env: 'GOMODCACHE', path: 'go/pkg/mod', capBytes: 10 * GiB, unitDepth: 'moduleVersion' },
     },
     daemonEnv: {},
   },
@@ -516,19 +519,31 @@ export function killSccacheServersFor(socket, { procDir = '/proc', kill = (pid) 
 // --- LRU size cap ---------------------------------------------------------
 
 export function normalizeUnitDepth(v) {
-  if (v === 'leafDir') return 'leafDir';
+  if (v === 'leafDir' || v === 'moduleVersion') return v;
   const n = Number(v);
   return Number.isInteger(n) && n >= 0 ? n : 1;
+}
+
+// Go keeps reusable git repositories under GOMODCACHE/cache/vcs/<hash> (no '@' in
+// the path): each <hash> dir is one unit, so a packfile is never evicted apart
+// from its index and repository metadata.
+function isGoVcsRepo(root, dir) {
+  return dir === join(root, 'cache', 'vcs');
+}
+
+function isLockFile(name) {
+  return name.endsWith('.lock') || name === 'lock' || name.endsWith('.lck');
 }
 
 // Async, yielding walk (never blocks the worker's event loop for the whole tree):
 // groups files into eviction units keyed by the unit path.
 async function collectUnits(root, unitDepth, include = null) {
   const units = new Map();
-  const add = (key, size, used) => {
-    const u = units.get(key);
+  const add = (key, size, used, extra = null) => {
+    let u = units.get(key);
     if (u) { u.size += size; u.used = Math.max(u.used, used); }
-    else units.set(key, { path: key, size, used });
+    else units.set(key, (u = { path: key, size, used, extras: [] }));
+    if (extra) u.extras.push(extra);
   };
   const stack = [{ dir: root, depth: 0, unit: null }];
   let n = 0;
@@ -545,15 +560,26 @@ async function collectUnits(root, unitDepth, include = null) {
     for (const e of ents) {
       const p = join(dir, e.name);
       const childDepth = depth + 1;
-      const myUnit = unit ?? (typeof unitDepth === 'number' && childDepth >= unitDepth && unitDepth > 0 ? p : null);
+      const myUnit = unit ?? (typeof unitDepth === 'number' && childDepth >= unitDepth && unitDepth > 0 ? p
+        : unitDepth === 'moduleVersion' && e.isDirectory() && (isGoVcsRepo(root, dir) || (e.name.includes('@') && e.name !== '@v')) ? p : null);
       if (e.isDirectory()) { stack.push({ dir: p, depth: childDepth, unit: myUnit }); continue; }
+      // Coordination lock files (Go's cache/vcs/<hash>.lock, cache/download/.../@v/*.lock,
+      // any tool's *.lock) are never evicted on their own: taking a lock does not refresh
+      // its timestamps, and deleting a held lock lets another process recreate the path
+      // and take a separate lock, so two writers could share one repository/module.
+      if (!myUnit && unitDepth !== 'leafDir' && isLockFile(e.name)) continue;
+      if (unitDepth === 'leafDir' && (dir === root || hasSubdir) && isLockFile(e.name)) continue;
       let st;
       try { st = await fsp.lstat(p); } catch { continue; }
       const used = Math.max(st.atimeMs, st.mtimeMs);
       // unitDepth 0: each file is its own unit; leafDir: the containing dir (or the
       // file itself at the root); a file shallower than unitDepth is its own unit.
-      const key = unitDepth === 'leafDir' ? (dir === root || hasSubdir ? p : dir) : (myUnit ?? p);
-      add(key, st.size, used);
+      // Go's cache/vcs/<hash>.info belongs to the <hash> repo dir: evicting it alone
+      // makes Go discard and re-clone the (kept) repo, so both share one unit.
+      const vcsRepo = !myUnit && unitDepth === 'moduleVersion' && isGoVcsRepo(root, dir) && e.name.endsWith('.info')
+        && ents.some((d) => d.isDirectory() && d.name === e.name.slice(0, -5)) ? join(dir, e.name.slice(0, -5)) : null;
+      const key = vcsRepo ?? (unitDepth === 'leafDir' ? (dir === root || hasSubdir ? p : dir) : (myUnit ?? p));
+      add(key, st.size, used, vcsRepo ? p : null);
       if (++n % 512 === 0) await new Promise((r) => setImmediate(r));
     }
   }
@@ -598,10 +624,16 @@ export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse
           if (real !== rootReal && !real.startsWith(rootReal + sep)) { failed++; continue; }
           // Every descendant of a directory unit too: a package file read after the
           // walk must not be deleted on its stale timestamp.
-          if ((await unitLastUsed(u.path)) > u.used) continue;
+          let last = await unitLastUsed(u.path);
+          for (const x of u.extras || []) last = Math.max(last, await unitLastUsed(x));
+          if (last > u.used) continue;
           if (u.used >= cutoff()) continue;
         } catch { continue; }
-        try { await rm(u.path); total -= u.size; removed++; } catch { failed++; }
+        try {
+          await rm(u.path);
+          for (const x of u.extras || []) await rm(x);
+          total -= u.size; removed++;
+        } catch { failed++; }
       }
     }
     report.push({ name: c.name, path: c.path, before, after: total, removed, failed, capBytes: c.capBytes });

@@ -79,7 +79,7 @@ export async function supervisorStatusCmd() {
       if (res && res.ok) {
         try { writeSupervisorState(stateFromStatus(res, getSupervisorSocketPath())); } catch { /* best effort */ }
         printSupervisorStatus(logger, res);
-        printLaunchdQos(logger, res.pid);
+        printLaunchdQos(logger, res.daemon?.pid ?? res.pid);
         return;
       }
     } catch { /* no live daemon on the socket — genuinely down */ }
@@ -95,7 +95,7 @@ export async function supervisorStatusCmd() {
   }
   try {
     const res = await supervisorRequest({ op: 'status' });
-    if (res.ok) { printSupervisorStatus(logger, res); printLaunchdQos(logger, res.pid ?? running.pid); return; }
+    if (res.ok) { printSupervisorStatus(logger, res); printLaunchdQos(logger, res.daemon?.pid ?? res.pid ?? running.pid); return; }
   } catch { /* fall back to state file below */ }
   // Socket unreachable but pid alive — render from the last persisted state.
   printSupervisorStatus(logger, statusFromState(running));

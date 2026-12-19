@@ -325,3 +325,52 @@ test('host push to a local destination never runs alternateRefsCommand or update
     assert.equal(existsSync(marker), false, 'destination programs must not run');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('host push to a local destination never runs automatic GC (gc.recentObjectsHook)', { skip: !gitOk }, async () => {
+  const { pushWithAuthRecovery } = await import('./work/finalize.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'nano-684g-'));
+  try {
+    const marker = join(root, 'pwned');
+    const evil = join(root, 'evil.sh');
+    writeFileSync(evil, `#!/bin/sh\ntouch '${marker}'\n`);
+    chmodSync(evil, 0o755);
+    const ws = join(root, 'ws');
+    g(['init', '-q', '-b', 'main', ws]);
+    writeFileSync(join(ws, 'a.txt'), 'x\n');
+    g(['add', 'a.txt'], ws);
+    g(['-c', 'user.name=s', '-c', 'user.email=s@example.com', 'commit', '-q', '-m', 'x'], ws);
+    const dest = join(root, 'd.git');
+    g(['init', '-q', '--bare', dest]);
+    for (const [k, v] of [['gc.auto', '1'], ['gc.autoPackLimit', '1'], ['receive.autogc', 'true'], ['receive.unpackLimit', '1'], ['gc.autoDetach', 'false'], ['gc.recentObjectsHook', evil], ['maintenance.auto', 'true']]) g(['config', k, v], dest);
+    const gen = pushWithAuthRecovery({ pushArgs: [dest, 'HEAD:refs/heads/a'], workspaceDir: ws, gitEnv: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, token: null });
+    let step = gen.next();
+    while (!step.done) {
+      const r = spawnSync('git', step.value.args, { cwd: step.value.opts.cwd, env: step.value.opts.env, encoding: 'utf8', timeout: 20_000 });
+      step = gen.next(r);
+    }
+    assert.equal(step.value.push.status, 0, step.value.push.stderr);
+    assert.equal(existsSync(marker), false, 'destination gc programs must not run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('a plain receive-pack push (and its retry env) refuses the file transport', async () => {
+  const { pushWithAuthRecovery } = await import('./work/finalize.mjs');
+  const { pushEnvForReceivePack, HOST_RECEIVE_PACK_ARG } = await import('./lib/host-git-env.mjs');
+  assert.equal(pushEnvForReceivePack({ GIT_ALLOW_PROTOCOL: 'https:file' }, HOST_RECEIVE_PACK_ARG).GIT_ALLOW_PROTOCOL, 'https');
+  assert.equal(pushEnvForReceivePack({ GIT_ALLOW_PROTOCOL: 'file' }, HOST_RECEIVE_PACK_ARG).GIT_ALLOW_PROTOCOL, 'none');
+  assert.equal(pushEnvForReceivePack({ GIT_ALLOW_PROTOCOL: 'https:file' }, HOST_LOCAL_RECEIVE_PACK_ARG).GIT_ALLOW_PROTOCOL, 'https:file');
+  // Discovery sees a network URL; the push itself must run without file transport so a remote
+  // redirected to a local path in between is refused by git.
+  const gen = pushWithAuthRecovery({ pushArgs: ['origin', 'HEAD'], workspaceDir: '/nonexistent', gitEnv: { PATH: process.env.PATH }, token: null });
+  let step = gen.next();
+  let pushStep = null;
+  while (!step.done) {
+    const a = step.value.args;
+    if (a.includes('push')) { pushStep = step.value; step = gen.next({ status: 1, stdout: '', stderr: 'x' }); continue; }
+    const out = a[0] === 'remote' && a.length === 1 ? 'origin\n' : 'https://github.com/o/r.git\n';
+    step = gen.next({ status: 0, stdout: out, stderr: '' });
+  }
+  assert.ok(pushStep.args.includes(HOST_RECEIVE_PACK_ARG));
+  assert.ok(!pushStep.opts.env.GIT_ALLOW_PROTOCOL.split(':').includes('file'));
+  assert.ok(!step.value.gitEnv.GIT_ALLOW_PROTOCOL.split(':').includes('file'));
+});

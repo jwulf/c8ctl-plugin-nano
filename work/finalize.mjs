@@ -16,7 +16,7 @@ import { commitMessagesOf, ownBranchCommitsOf, openRecoveredPr, postAgentAttribu
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
-import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps } from '../lib/host-git-env.mjs';
+import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
 
 /**
  * #439: add the coverage guard's config pins (counted GIT_CONFIG_* pairs, appended after any
@@ -82,6 +82,7 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
   // Receive-pack discovery runs through this generator's driver (abortable, async on the broker
   // path) and within the caller's remaining budget.
   const packArgs = verb === 'push' ? [yield* hostReceivePackArgSteps({ cwd: workspaceDir, env: gitEnv, pushArgs, stepTimeoutMs: timeoutMs })] : verb === 'fetch' ? [...HOST_FETCH_ARGS] : [];
+  if (verb === 'push') gitEnv = pushEnvForReceivePack(gitEnv, packArgs[0]);
   const pushTimeout = timeoutMs();
   let push = yield { args: [...credArgs(gitEnv), verb, ...packArgs, ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
   let pushFailureToken = token;

@@ -27,6 +27,7 @@ import { withCheckpointNote } from '../agent-checkpoint.mjs';
 import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.mjs';
 import { FORCE_STOP_RECOVERY_MS, PRE_ABORT_CHECKPOINT_MS, SUPERVISOR_DRAIN_SIGNAL, agentRunsRoot, agentRunsWhitespaceWarning, enableWorkerLogTimestamps, getLogger, getStateHome, syncWorkerLogTimestamps, workerLogTimestamps } from '../lib/paths.mjs';
 import { getConfigFile, pluginPackage, readConfig } from '../lib/config.mjs';
+import { testConcurrencyEnv } from '../lib/test-concurrency.mjs';
 import { createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
 import { derivePollTimeoutMs } from '../lib/args.mjs';
 import { CONTAINER_SANDBOXES, PERMISSION_MODES, PROTOCOLS, SANDBOXES, coerceBool, hasValuelessArg, normalizeArgList, normalizeEnvMap, normalizeStoredProfile, readHires, readHiresStrict } from '../lib/hires.mjs';
@@ -1753,6 +1754,7 @@ export async function workAgent(req, flags, ctx) {
             activationCredValues,
             env: {
               ...providerTimeoutEnv(effectiveIdleTimeoutMs),
+              ...testConcurrencyEnv(readConfig().testConcurrency), // #681: decide runs are host-only
               ...normalizeEnvMap(profileEnv),
               ...normalizeEnvMap(envelope?.setup?.env),
               ...resolved,
@@ -2556,7 +2558,7 @@ export async function workAgent(req, flags, ctx) {
             cwd,
             extraEnv,
             fenceEnv,
-            tmpEnv: { ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
+            tmpEnv: { ...(isContainer ? {} : testConcurrencyEnv(readConfig().testConcurrency)), ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
             lockedEnv: { ...(isContainer ? {} : jobRunEnv(runId)), ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is

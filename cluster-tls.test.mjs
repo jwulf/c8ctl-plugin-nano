@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync, rmSync, symlinkSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   readConfigClusterTlsMode, clusterTlsConfigConflict, effectiveClusterTlsPaths,
@@ -164,8 +164,10 @@ test('tls init/issue run the binary and store material 0600 under --dir; re-issu
   // Renewal: the server refuses to overwrite, so the wrapper stages and swaps.
   await tlsCommand({ positional: ['issue'] }, { dir, node: 'node-0' }, { run: fakeRun(calls), binary: '/bin/fake' });
   assert.equal(readFileSync(p.cert, 'utf-8'), 'cert-3');
-  assert.equal(calls[2].at(-1), `${p.nodeDir}.staging-${process.pid}`);
-  assert.ok(!existsSync(`${p.nodeDir}.staging-${process.pid}`));
+  const staged = calls[2].at(-1);
+  assert.notEqual(staged, `${p.nodeDir}.staging-${process.pid}`, 'staging must not be a predictable path');
+  assert.ok(!existsSync(staged));
+  assert.ok(!existsSync(dirname(staged)), 'private staging dir is removed');
 });
 
 test('tls issue without a CA fails with a hint; a failing binary keeps the old cert', async () => {
@@ -548,4 +550,13 @@ test('issue-client --out key/cert collision check is case-insensitive', async ()
   assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'worker-Key', out }), /private key of client "worker"/);
   writeFileSync(join(out, 'A-KEY-KEY.pem'), 'c');
   assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'a', out }), /certificate of client "a-key"/);
+});
+
+test('acquireTlsOutLock removes its new lock when writing the token fails', async () => {
+  const { acquireTlsOutLock } = await import('./lib/process.mjs');
+  const out = join(tmp(), 'out');
+  const enospc = () => { const e = new Error('ENOSPC'); e.code = 'ENOSPC'; throw e; };
+  assert.throws(() => acquireTlsOutLock(out, { write: enospc }), /ENOSPC/);
+  // A retry after the failure acquires at once instead of timing out.
+  acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 })();
 });

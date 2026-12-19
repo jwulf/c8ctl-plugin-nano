@@ -53,3 +53,26 @@ test('a failed directory swap restores the old directory', () => {
   assert.equal(readFileSync(join(out, 'old.pem'), 'utf-8'), 'OLD');
   rmSync(root, { recursive: true, force: true });
 });
+
+test('file backups never touch predictable sibling paths owned by others', () => {
+  const { root, staging, out } = setup();
+  writeFileSync(join(out, 'worker.pem'), 'OLDCERT');
+  const foreign = join(out, `worker.pem.bak-${process.pid}`);
+  writeFileSync(foreign, 'FOREIGN');
+  installStagedTlsFiles(staging, out);
+  assert.equal(readFileSync(foreign, 'utf-8'), 'FOREIGN');
+  assert.equal(readFileSync(join(out, 'worker.pem'), 'utf-8'), 'NEWCERT');
+  assert.deepEqual(readdirSync(out).sort(), [`worker.pem.bak-${process.pid}`, 'worker-key.pem', 'worker.pem'].sort());
+  rmSync(root, { recursive: true, force: true });
+});
+
+test('directory backup never deletes a predictable sibling owned by others', () => {
+  const { root, staging, out } = setup();
+  const foreign = `${out}.bak-${process.pid}`;
+  mkdirSync(foreign); writeFileSync(join(foreign, 'x.pem'), 'FOREIGN');
+  installStagedTlsDir(staging, out);
+  assert.equal(readFileSync(join(foreign, 'x.pem'), 'utf-8'), 'FOREIGN');
+  assert.equal(readFileSync(join(out, 'worker.pem'), 'utf-8'), 'NEWCERT');
+  assert.deepEqual(readdirSync(root).sort(), ['out', `out.bak-${process.pid}`].sort());
+  rmSync(root, { recursive: true, force: true });
+});

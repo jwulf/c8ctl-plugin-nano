@@ -221,6 +221,10 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   repo-less run dir; the `res-*` dir only without a cwd). It is copied into the `res-*` dir
   (`collectAgentResultFile`) before finalization reaps the workspace. The ACP path logs the
   `nano-coder: sandbox <mode>` line from the harness stderr as `[acp] harness sandbox: …`.
+- **Test concurrency (issue #681, `lib/test-concurrency.mjs`).** Every HOST job's harness gets
+  `TEST_CONCURRENCY` (default 2; config.json `testConcurrency` or `NANO_TEST_CONCURRENCY`, env wins,
+  `off`/`0` disables), layered under profile/setup env so an operator override wins. Tests:
+  `lib/test-concurrency.test.mjs`.
 - **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the
   data table `BUILD_ENV_TOOLCHAINS` (`resolveBuildEnvConfig` merges config.json `buildEnv` +
   `NANO_BUILD_*`): class-1 per-run output under `jobBuildDirFor` (beside the TMPDIR), class-2

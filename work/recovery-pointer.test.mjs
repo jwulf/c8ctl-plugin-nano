@@ -56,3 +56,22 @@ test('the recovery signal cancels the in-flight write', async () => {
   await assert.rejects(run, /aborted/);
   assert.equal(cancelled, true);
 });
+
+test('a deadline that fires during the slot lookup never starts the write', async () => {
+  let wrote = false;
+  const ac = new AbortController();
+  const camunda = {
+    searchVariables: () => { ac.abort(); return Promise.resolve({ items: [] }); },
+    createElementInstanceVariables: () => { wrote = true; return Promise.resolve(); },
+  };
+  await assert.rejects(writeResumePointer({ camunda, job, jobType: 't', refInfo, logger, signal: ac.signal }), /aborted/);
+  assert.equal(wrote, false);
+});
+
+test('an already-aborted signal never starts the write (no lookup surface)', async () => {
+  let wrote = false;
+  const ac = new AbortController(); ac.abort();
+  const camunda = { createElementInstanceVariables: () => { wrote = true; return Promise.resolve(); } };
+  await assert.rejects(writeResumePointer({ camunda, job, jobType: 't', refInfo, logger, signal: ac.signal }), /aborted/);
+  assert.equal(wrote, false);
+});

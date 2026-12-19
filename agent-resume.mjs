@@ -1,5 +1,12 @@
 // @ts-check
 /** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
+/** The mandatory trailing options of every eventually consistent SDK read. @typedef {{ consistency: { waitUpToMs: number, abortSignal?: AbortSignal }, signal?: AbortSignal }} ReadConsistencyArg */
+/**
+ * A probed SDK read (real method or legacy alias). The consistency argument is
+ * REQUIRED, so a call site that drops it fails `typecheck:worker` (issue #686).
+ * @typedef {(req: object, consistency: ReadConsistencyArg) => Promise<unknown> | unknown} ConsistentRead
+ */
+/** The probed read surface: every candidate name is typed as a ConsistentRead adapter. @typedef {Partial<Record<string, ConsistentRead>>} ReadSurface */
 import { countEngineRead } from './lib/engine-read-stats.mjs';
 import { isResourceBlock } from './tool-resources.mjs';
 // Engine-transcript resume (issue #239).
@@ -94,6 +101,7 @@ const READ_CONSISTENCY = { consistency: { waitUpToMs: RESUME_READ_CONSISTENCY_MS
 // object (honored iff the generated client forwards it to the transport, as the fetch-based
 // `@camunda8/orchestration-cluster-api` does); a client or in-memory fake that ignores the
 // field simply degrades to the await-only timeout — no worse than before.
+/** @param {AbortSignal | undefined} signal @returns {ReadConsistencyArg} */
 function readConsistency(signal) {
   return signal ? { ...READ_CONSISTENCY, signal } : READ_CONSISTENCY;
 }
@@ -543,6 +551,7 @@ function historyEndCursor(res) {
 //  - Any page rejection PROPAGATES to the caller's try/catch, which discards the
 //    partial (possibly truncated-newest) transcript and cold-runs — seeding from a
 //    partial read is exactly what this loop avoids.
+/** @param {ConsistentRead} fn @param {object} baseReq @param {AbortSignal | undefined} signal @param {() => void} [onPage] */
 async function readHistoryAllPages(fn, baseReq, signal, onPage) {
   const all = [];
   let bytes = 0;
@@ -617,7 +626,7 @@ function renderedLength(turn) {
   return n;
 }
 
-/** @param {Function} fn @param {object} baseReq @param {AbortSignal | undefined} signal @param {{ capChars?: number, onPage?: Function }} [opts] */
+/** @param {ConsistentRead} fn @param {object} baseReq @param {AbortSignal | undefined} signal @param {{ capChars?: number, onPage?: () => void }} [opts] */
 export async function readHistoryNewest(fn, baseReq, signal, { capChars = RESUME_CONTEXT_CAP_CHARS, onPage } = {}) {
   // The engine breaks `producedAt` ties by ascending key, so an explicit `historyItemKey`
   // DESC tie-breaker keeps same-millisecond turns newest-first (reversing the response
@@ -780,9 +789,14 @@ function scopeEmbeddedHistoryToElement(match, eik) {
 // consistent search backend's methods are positional and may not accept a signal, so
 // we cannot cancel a single in-flight call, but we can guarantee no ADDITIONAL request
 // is launched after the deadline.
+/** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, capChars?: number, fullHistory?: boolean }} args */
 async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
   if (!isPlainObject(camunda) || !isNonBlank(elementInstanceKey)) return [];
   if (signal?.aborted) return [];
+  // Name-probed methods (incl. legacy aliases absent from the SDK types) are viewed
+  // through the ConsistentRead adapter type, so every call below must pass the
+  // consistency argument.
+  const surface = /** @type {ReadSurface} */ (camunda);
   const eik = String(elementInstanceKey);
 
   // 1. Search by element instance → instance record(s). The real
@@ -792,10 +806,10 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
   let instances = [];
   for (const m of SEARCH_METHODS) {
     if (signal?.aborted) return [];
-    if (typeof camunda[m] !== 'function') continue;
+    if (typeof surface[m] !== 'function') continue;
     try {
       countEngineRead('POST /v2/agent-instances/search');
-      instances = normalizeInstances(await camunda[m]({ filter: { elementInstanceKeys: [eik] } }, readConsistency(signal)));
+      instances = normalizeInstances(await surface[m]({ filter: { elementInstanceKeys: [eik] } }, readConsistency(signal)));
     } catch { instances = []; }
     if (instances.length) break;
   }
@@ -803,9 +817,9 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
   if (!instances.length) {
     for (const m of GET_METHODS) {
       if (signal?.aborted) return [];
-      if (typeof camunda[m] !== 'function') continue;
+      if (typeof surface[m] !== 'function') continue;
       try {
-        instances = normalizeInstances(await camunda[m]({ elementInstanceKey: eik }, readConsistency(signal)));
+        instances = normalizeInstances(await surface[m]({ elementInstanceKey: eik }, readConsistency(signal)));
       } catch { instances = []; }
       if (instances.length) break;
     }
@@ -842,7 +856,7 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
     if (isNonBlank(aik)) {
       for (const m of HISTORY_METHODS) {
         if (signal?.aborted) return turns;
-        if (typeof camunda[m] !== 'function') continue;
+        if (typeof surface[m] !== 'function') continue;
         // Request the history OLDEST-first (`producedAt` ascending) explicitly:
         // `renderHistoryTurns` assembles a bounded TAIL from the END of the array, so
         // it requires chronological order. Cursor pagination preserves whatever order
@@ -876,8 +890,8 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
         if (cached) { countEngineRead('agent-instance-history:cached'); return cached; }
         const onPage = () => countEngineRead('POST /v2/agent-instances/{key}/history/search');
         const fetched = fullHistory
-          ? await readHistoryAllPages(camunda[m].bind(camunda), baseReq, signal, onPage)
-          : await readHistoryNewest(camunda[m].bind(camunda), baseReq, signal, { capChars, onPage });
+          ? await readHistoryAllPages(surface[m].bind(surface), baseReq, signal, onPage)
+          : await readHistoryNewest(surface[m].bind(surface), baseReq, signal, { capChars, onPage });
         if (fetched.length && !signal?.aborted) cachePut(cacheKey, fetched);
         // Only ADOPT a non-empty authoritative read. If the by-key fetch yields nothing
         // (method absent/empty), retain the embedded turns so a plan-only embedded

@@ -41,6 +41,9 @@ export async function writeResumePointer({ camunda, job, jobType, refInfo, logge
       }
     } catch { /* best effort — a read failure fails OPEN (write proceeds) */ }
   }
+  // The deadline may fire during the lookup above; the abort listener below would
+  // never see that event, so refuse to START the mutation on an aborted signal.
+  if (signal?.aborted) throw new Error('resumeFromCheckpoint recovery write aborted');
   const w = camunda.createElementInstanceVariables({
     elementInstanceKey: String(job.processInstanceKey),
     variables: { resumeFromCheckpoint: { ref: refInfo.ref, sha: refInfo.sha, elementInstanceKey: String(job.elementInstanceKey ?? ''), elementId: job.elementId ?? null, recovered: true, at: Date.now() } },

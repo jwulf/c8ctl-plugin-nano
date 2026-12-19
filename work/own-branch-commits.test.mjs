@@ -223,3 +223,12 @@ test('no origin/main, local main moved to the feature tip: a valid baseSha still
   const own = ownBranchCommitsOf(dir, env, { base: 'main', baseSha, workBranch: 'feat/x' });
   assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work', 'fix: own follow-up']);
 });
+
+test('recovery base fetch: only origin/<base> suppresses it, never a local base branch', async () => {
+  const { hasRemoteBaseRef } = await import('./finalize.mjs');
+  const seen = [];
+  const fake = (refs) => (args) => { seen.push(args.at(-1)); return { status: refs.some((r) => args.at(-1) === `${r}^{commit}`) ? 0 : 1 }; };
+  assert.equal(hasRemoteBaseRef(fake(['refs/heads/main']), 'main', {}), false);
+  assert.equal(hasRemoteBaseRef(fake(['refs/remotes/origin/main']), 'main', {}), true);
+  assert.ok(seen.every((r) => !r.startsWith('refs/heads/')));
+});

@@ -966,7 +966,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         // skipped: fetch the base tip (FETCH_HEAD only) so upstream merged through
         // FETCH_HEAD is excluded too. Best-effort, bounded by the shared deadline.
         if (!attempt && !fetchedBaseSha && ownBase && remaining() > 1000) {
-          const hasRef = [`refs/remotes/origin/${ownBase}`, `refs/heads/${ownBase}`].some((ref) => runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() }).status === 0);
+          const hasRef = hasRemoteBaseRef(runGit, ownBase, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
           if (!hasRef && remaining() > 1000) {
             const bf = isolatedHostFetch(runGit, [...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${ownBase}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
             if (bf.status === 0 && bf.sha) fetchedBaseSha = bf.sha;
@@ -1044,4 +1044,11 @@ export function scrubPushChildEnv(env, token, { privateDir = null } = {}) {
   kept.forEach(([k, v], i) => { env[`GIT_CONFIG_KEY_${i}`] = k; env[`GIT_CONFIG_VALUE_${i}`] = v; });
   if (kept.length) env.GIT_CONFIG_COUNT = String(kept.length);
   return scrubCredentialEnv(env, { stripNames: PUSH_CHILD_CREDENTIAL_NAMES, secretValues: tok ? [tok] : [] });
+}
+
+// #481: whether the recovery can skip fetching the base tip. Only the remote-tracking
+// ref counts: a local base branch is agent-movable (it may sit at the feature tip), so
+// it never suppresses fetching the real base.
+export function hasRemoteBaseRef(runGitFn, base, opts) {
+  return runGitFn(['rev-parse', '--verify', '--quiet', `refs/remotes/origin/${base}^{commit}`], opts).status === 0;
 }

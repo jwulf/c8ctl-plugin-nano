@@ -1,5 +1,6 @@
 // Issue #438: brokered `git push` — policy table, shim round trip, end-to-end push to a
 // local bare remote with no credentials in the job env, and the single shared push path.
+import { HOST_LOCAL_RECEIVE_PACK_ARG } from './lib/host-git-env.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { workSource } from './test-support/work-source.mjs';
@@ -316,13 +317,13 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   runPushSync(pushWithAuthRecovery(input()), (args) => { seenSync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   await runPushAsync(pushWithAuthRecovery(input()), async (args) => { seenAsync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   assert.deepEqual(seenSync, seenAsync);
-  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', '-c', 'credential.interactive=always', 'push', 'origin', 'HEAD:refs/heads/feat/x']);
+  assert.deepEqual(seenSync.at(-1), ['-c', 'credential.helper=', '-c', 'credential.interactive=always', 'push', HOST_LOCAL_RECEIVE_PACK_ARG, 'origin', 'HEAD:refs/heads/feat/x']);
   const viaBroker = [];
-  await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
+  await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { if (!opts?.scan) viaBroker.push({ args, opts }); return { status: 1 }; } });
   // The SAME invocation as the agent's own push (git resolves everything); only the connection is
   // pinned: the remote's raw URL is rewritten to the validated URL at command-line precedence.
   // Issue #472: the helper reset + repo-scoped helper ride GIT_CONFIG_* instead of `-c`.
-  assert.deepEqual(viaBroker[0].args, ['push', 'origin', 'HEAD:refs/heads/feat/x']);
+  assert.deepEqual(viaBroker[0].args, ['push', HOST_LOCAL_RECEIVE_PACK_ARG, 'origin', 'HEAD:refs/heads/feat/x']);
   assert.ok(envPins(viaBroker[0].opts.env).some(([k, v]) => k === 'credential.helper' && v === ''));
   const pins = envPins(viaBroker[0].opts.env);
   assert.ok(pins.some(([k, v]) => k === 'url.https://u@github.com/acme/app.git.pushInsteadOf' && v === 'https://github.com/acme/app.git'));

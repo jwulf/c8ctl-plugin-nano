@@ -16,6 +16,7 @@ import { commitMessagesOf, ownBranchCommitsOf, openRecoveredPr, postAgentAttribu
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
+import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
 
 /**
  * #439: add the coverage guard's config pins (counted GIT_CONFIG_* pairs, appended after any
@@ -58,6 +59,9 @@ export function withoutCoverageGuard(after, base, guarded) {
 // and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
 // Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
 export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push', rebindToken = null, prePushCheck = null }) {
+  // Issue #684: host git in an agent workspace never runs repo-configured programs.
+  // Pinned UNDER the caller's entries: the broker's sshCommand gate / pre-push hooksPath must win.
+  gitEnv = hostGitEnv(gitEnv || process.env, { underExisting: true });
   // The full rationale for the retry lives in the #293 notes: only a gh-cache
   // credential may be swapped; only a DIFFERENT fresh token retries; the
   // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
@@ -75,8 +79,12 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
       return { push: { status: 1, stdout: '', stderr: `git (nano): push refused — ${why}\n`, refused: why }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 };
     }
   }
+  // Receive-pack discovery runs through this generator's driver (abortable, async on the broker
+  // path) and within the caller's remaining budget.
+  const packArgs = verb === 'push' ? [yield* hostReceivePackArgSteps({ cwd: workspaceDir, env: gitEnv, pushArgs, stepTimeoutMs: timeoutMs })] : verb === 'fetch' ? [...HOST_FETCH_ARGS] : [];
+  if (verb === 'push') gitEnv = pushEnvForReceivePack(gitEnv, packArgs[0]);
   const pushTimeout = timeoutMs();
-  let push = yield { args: [...credArgs(gitEnv), verb, ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
+  let push = yield { args: [...credArgs(gitEnv), verb, ...packArgs, ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
   let pushFailureToken = token;
   let pushFailureTimeout = pushTimeout;
   if (push.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git push', push, { token, timeoutMs: pushTimeout }))) {
@@ -95,7 +103,7 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
         }
       }
       const retryTimeout = timeoutMs();
-      const retry = yield { args: [...credArgs(retryEnv), verb, ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
+      const retry = yield { args: [...credArgs(retryEnv), verb, ...packArgs, ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
       gitEnv = retryEnv;
       token = fresh;
       push = retry;
@@ -321,6 +329,13 @@ export function isolatedHostFetch(git, args, { cwd, env, timeoutMs }) {
 }
 
 export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [] }) {
+  // Issue #684: pin repo-controlled program config for every host git call below.
+  gitEnv = hostGitEnv(gitEnv || process.env);
+  // Issue #684: a remote helper on origin runs a program no pack override stops — never contact it.
+  const opTimeoutMs = 120_000; // matches runGit's default; surfaced in a timeout reason
+  const netDeadline = budgetMs > 0 ? Date.now() + Math.floor(budgetMs * 0.8) : 0;
+  const netTimeoutMs = () => (netDeadline ? Math.min(opTimeoutMs, Math.max(1, netDeadline - Date.now())) : opTimeoutMs);
+  const remoteRefusal = hostRemoteRefusal((a) => runGit(a, { cwd: workspaceDir, env: gitEnv, timeoutMs: Math.min(10_000, netTimeoutMs()) }));
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   let fetchedBaseSha = null; // #481: the base tip the pre-push fetch resolved (FETCH_HEAD), excluded from recovered-PR commits
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
@@ -368,9 +383,8 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // near/over-exhausted budget makes the op fail-fast (spawnSync treats 0/absent as "no
   // timeout") rather than block past the window. Without a budget (direct callers /
   // unit tests) keep the full per-op timeout — behaviour-neutral (thread 4754).
-  const opTimeoutMs = 120_000; // matches runGit's default; surfaced in a timeout reason
-  const netDeadline = budgetMs > 0 ? Date.now() + Math.floor(budgetMs * 0.8) : 0;
-  const netTimeoutMs = () => (netDeadline ? Math.min(opTimeoutMs, Math.max(1, netDeadline - Date.now())) : opTimeoutMs);
+  // opTimeoutMs / netDeadline / netTimeoutMs are established at the top of finalizeGit (issue #684:
+  // before the remote-helper audit, so its time counts against the same lease budget).
 
   // Track whether any CRITICAL commit-enumeration scan did NOT complete. A rev-list
   // that fails (nonzero exit — a timeout on a huge/stuck graph, a corrupt object DB)
@@ -718,7 +732,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       // 'r', and `--end-of-options` terminates option parsing so the ref can never
       // be reinterpreted as a flag even for future/edge values.
       const bfTimeoutMs = netTimeoutMs();
-      const bf = isolatedHostFetch(runGit, [...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${baseBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: bfTimeoutMs });
+      const bf = remoteRefusal ? { status: 1, stdout: '', stderr: `git (nano): ${remoteRefusal}\n`, sha: null } : isolatedHostFetch(runGit, [...credArgs(), 'fetch', ...HOST_FETCH_ARGS, '--no-tags', '--end-of-options', 'origin', `refs/heads/${baseBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: bfTimeoutMs });
       if (bf.status === 0) {
         const fetchedSha = bf.sha;
         fetchedBaseSha = fetchedSha;
@@ -789,7 +803,9 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     }
     let pushOutcome;
     try {
-      pushOutcome = finPushEnv === null
+      pushOutcome = remoteRefusal
+        ? { push: { status: 1, stdout: '', stderr: `git (nano): push refused — ${remoteRefusal}\n`, refused: remoteRefusal }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 }
+        : finPushEnv === null
         ? { push: { status: 1, stdout: '', stderr: 'git (nano): push refused — could not install the secret-scan coverage guard\n', refused: 'could not install the secret-scan coverage guard' }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 }
         : runPushSync(pushWithAuthRecovery({
           pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
@@ -839,7 +855,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         // fully-qualified `refs/heads/` pattern is always 'r'-prefixed, so no
         // `--end-of-options` is needed (and `ls-remote` doesn't reliably accept it on
         // git <2.24).
-        const ls = lateScanGit([...credArgs(), 'ls-remote', '--heads', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+        const ls = remoteRefusal ? { status: 2, stdout: '', stderr: `git (nano): ${remoteRefusal}\n` } : lateScanGit([...credArgs(), 'ls-remote', HOST_UPLOAD_PACK_ARG, '--heads', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
         if (ls.status === 0) {
           const remoteSha = ((ls.stdout || '').trim().split(/\s+/)[0] || '');
           if (remoteSha && remoteSha === out.headSha) {
@@ -852,7 +868,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
             // objects are local, then test `headSha` is an ancestor of the remote
             // tip. Best-effort: a failed fetch/ancestry check just falls through to
             // the strand path (issue #231, suppressed advisory 4689).
-            const ff = isolatedHostFetch(lateScanGit, [...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+            const ff = isolatedHostFetch(lateScanGit, [...credArgs(), 'fetch', ...HOST_FETCH_ARGS, '--no-tags', '--end-of-options', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
             if (ff.status === 0) {
               // The fetch made `remoteSha`'s object local (via FETCH_HEAD). Record it
               // as the verified remote tip so the strand walk can exclude commits
@@ -1002,7 +1018,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         if (!attempt && !fetchedBaseSha && ownBase && remaining() > 1000) {
           const hasRef = hasRemoteBaseRef(runGit, ownBase, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
           if (!hasRef && remaining() > 1000) {
-            const bf = isolatedHostFetch(runGit, [...credArgs(), 'fetch', '--no-tags', '--end-of-options', 'origin', `refs/heads/${ownBase}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+            const bf = isolatedHostFetch(runGit, [...credArgs(), 'fetch', ...HOST_FETCH_ARGS, '--no-tags', '--end-of-options', 'origin', `refs/heads/${ownBase}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
             if (bf.status === 0 && bf.sha) fetchedBaseSha = bf.sha;
           }
         }

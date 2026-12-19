@@ -374,3 +374,24 @@ test('a plain receive-pack push (and its retry env) refuses the file transport',
   assert.ok(!pushStep.opts.env.GIT_ALLOW_PROTOCOL.split(':').includes('file'));
   assert.ok(!step.value.gitEnv.GIT_ALLOW_PROTOCOL.split(':').includes('file'));
 });
+
+test('pushDestinationOf resolves abbreviated value-taking options like git (issue #684)', async () => {
+  const { pushDestinationOf } = await import('./lib/host-git-env.mjs');
+  assert.equal(pushDestinationOf(['--push-opt', 'ci.skip', 'origin', 'HEAD']), 'origin');
+  assert.equal(pushDestinationOf(['--push-o', 'ci.skip', 'origin']), 'origin');
+  assert.equal(pushDestinationOf(['--rep', 'up', 'HEAD']), 'HEAD');
+  assert.equal(pushDestinationOf(['--rep=up']), 'up');
+  assert.equal(pushDestinationOf(['--receive', 'git-receive-pack', 'origin']), 'origin');
+  assert.equal(pushDestinationOf(['--ex', 'x', 'origin']), 'origin');
+  assert.equal(pushDestinationOf(['--force-with', 'origin']), 'origin');
+  // unknown / ambiguous long option: fail closed (inspect every remote)
+  assert.equal(pushDestinationOf(['--re', 'x', 'origin']), undefined);
+});
+
+test('hostGitEnv pins push.negotiate=false (nested fetch bypasses the upload-pack override)', () => {
+  assert.ok(HOST_GIT_SAFE_CONFIG.some(([k, v]) => k === 'push.negotiate' && v === 'false'));
+  const env = hostGitEnv({});
+  const n = Number(env.GIT_CONFIG_COUNT);
+  const keys = Array.from({ length: n }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]);
+  assert.ok(keys.some(([k, v]) => k === 'push.negotiate' && v === 'false'));
+});

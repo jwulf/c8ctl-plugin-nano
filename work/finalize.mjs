@@ -332,7 +332,10 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // Issue #684: pin repo-controlled program config for every host git call below.
   gitEnv = hostGitEnv(gitEnv || process.env);
   // Issue #684: a remote helper on origin runs a program no pack override stops — never contact it.
-  const remoteRefusal = hostRemoteRefusal((a) => runGit(a, { cwd: workspaceDir, env: gitEnv, timeoutMs: 10_000 }));
+  const opTimeoutMs = 120_000; // matches runGit's default; surfaced in a timeout reason
+  const netDeadline = budgetMs > 0 ? Date.now() + Math.floor(budgetMs * 0.8) : 0;
+  const netTimeoutMs = () => (netDeadline ? Math.min(opTimeoutMs, Math.max(1, netDeadline - Date.now())) : opTimeoutMs);
+  const remoteRefusal = hostRemoteRefusal((a) => runGit(a, { cwd: workspaceDir, env: gitEnv, timeoutMs: Math.min(10_000, netTimeoutMs()) }));
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   let fetchedBaseSha = null; // #481: the base tip the pre-push fetch resolved (FETCH_HEAD), excluded from recovered-PR commits
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /
@@ -380,9 +383,8 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // near/over-exhausted budget makes the op fail-fast (spawnSync treats 0/absent as "no
   // timeout") rather than block past the window. Without a budget (direct callers /
   // unit tests) keep the full per-op timeout — behaviour-neutral (thread 4754).
-  const opTimeoutMs = 120_000; // matches runGit's default; surfaced in a timeout reason
-  const netDeadline = budgetMs > 0 ? Date.now() + Math.floor(budgetMs * 0.8) : 0;
-  const netTimeoutMs = () => (netDeadline ? Math.min(opTimeoutMs, Math.max(1, netDeadline - Date.now())) : opTimeoutMs);
+  // opTimeoutMs / netDeadline / netTimeoutMs are established at the top of finalizeGit (issue #684:
+  // before the remote-helper audit, so its time counts against the same lease budget).
 
   // Track whether any CRITICAL commit-enumeration scan did NOT complete. A rev-list
   // that fails (nonzero exit — a timeout on a huge/stuck graph, a corrupt object DB)

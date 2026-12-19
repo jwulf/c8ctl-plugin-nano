@@ -1,7 +1,8 @@
-// Issue #79: typed getResourceContentBinary preferred, raw fetch fallback.
+// Issues #79 / #679: typed getResourceContentBinary only when a client is passed; raw fetch only without one.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fetchLinkedResourceContent, resolveLinkedPrompt, hasTypedResourceContent } from './linked-prompt.mjs';
+import { ProvisionError } from './git-exec.mjs';
 
 const headers = { linkedResources: JSON.stringify([{ resourceKey: '42', resourceType: 'GenericScript', linkName: 'prompt' }]) };
 
@@ -37,13 +38,22 @@ test('typed path failure surfaces a ProvisionError', async () => {
   await assert.rejects(fetchLinkedResourceContent('7', { client }), (e) => e.name === 'ProvisionError' || /prompt resource 7 fetch failed/.test(e.message));
 });
 
-test('falls back to the raw /content/binary fetch without the typed method', async () => {
+test('issue #679: a client without the typed method fails with an upgrade hint (no raw fallback)', async () => {
   assert.equal(hasTypedResourceContent({ getResourceContent: () => {} }), false);
   const urls = [];
   const fetchImpl = async (url) => { urls.push(url); return new Response('raw prompt', { status: 200 }); };
-  const r = await resolveLinkedPrompt(headers, { client: { getResourceContent: () => {} }, fetchImpl, baseUrl: 'http://localhost:8080/v2' });
+  await assert.rejects(
+    resolveLinkedPrompt(headers, { client: { getResourceContent: () => {} }, fetchImpl, baseUrl: 'http://localhost:8080/v2' }),
+    (e) => e instanceof ProvisionError && /getResourceContentBinary/.test(e.message) && /NANO_REST_URL/.test(e.message),
+  );
+  assert.equal(urls.length, 0);
+});
+
+test('issue #679: without a client (NANO_REST_URL override) the raw /content/binary fetch is used', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => { urls.push(url); return new Response('raw prompt', { status: 200 }); };
+  const r = await resolveLinkedPrompt(headers, { fetchImpl, baseUrl: 'http://localhost:8080/v2' });
   assert.equal(r.basePrompt, 'raw prompt');
-  assert.equal(urls.length, 1);
   assert.match(String(urls[0]), /\/resources\/42\/content\/binary$/);
 });
 

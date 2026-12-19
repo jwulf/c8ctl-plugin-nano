@@ -1594,7 +1594,7 @@ export async function workAgent(req, flags, ctx) {
             baseUrl: promptSource.baseUrl || restConfig.baseUrl,
             authHeaders: promptSource.authHeaders,
             token: restConfig.token,
-            // Issue #79: prefer the typed SDK method when the host client has it,
+            // Issues #79/#679: read through the typed SDK method only (no raw fallback),
             // unless a REST override is set: NANO_REST_URL steers the fetch to a
             // different base and NANO_REST_TOKEN supplies resource credentials the
             // typed call (client's own engine + profile auth) would ignore.

@@ -8,12 +8,13 @@ import { ProvisionError } from './git-exec.mjs';
 // is surfaced as a ProvisionError so the caller fails the job with a clear
 // provisioning message (never runs an agent with a silently-empty prompt).
 //
-// Issue #79: when the host SDK client exposes the typed
-// `getResourceContentBinary({ resourceKey })` (SDK v10+), it is preferred
-// (feature-detected via `opts.client`); otherwise — the pinned ^9.1.0 SDK only
-// has the deprecated getResourceContent, which 406s for generic resources — the
-// raw `/content/binary` fetch below is the fallback. Once c8ctl ships SDK v10
-// everywhere, the fallback can be retired.
+// Issues #79 / #679: when a host SDK client is passed (`opts.client`) the prompt
+// is read ONLY through its typed `getResourceContentBinary({ resourceKey })`
+// (SDK v10+; c8ctl ships v11). A client without it (an outdated c8ctl) fails the
+// job with an upgrade hint — the raw fallback for that case is retired. The raw
+// `/content/binary` fetch below now serves only calls WITHOUT a client: the
+// NANO_REST_URL / NANO_REST_TOKEN override, which steers the fetch to another
+// base or supplies credentials the typed call would ignore.
 export function hasTypedResourceContent(client) {
   return !!client && typeof client.getResourceContentBinary === 'function';
 }
@@ -69,7 +70,10 @@ export async function fetchLinkedResourceContentTyped(client, resourceKey, { tim
 }
 
 export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
-  if (hasTypedResourceContent(opts.client)) return fetchLinkedResourceContentTyped(opts.client, resourceKey, { timeoutMs: opts.timeoutMs ?? 15_000 });
+  if (opts.client) {
+    if (hasTypedResourceContent(opts.client)) return fetchLinkedResourceContentTyped(opts.client, resourceKey, { timeoutMs: opts.timeoutMs ?? 15_000 });
+    throw new ProvisionError(`prompt resource ${resourceKey} fetch failed: the c8ctl SDK client has no getResourceContentBinary (needs @camunda8/orchestration-cluster-api v10+); upgrade c8ctl, or set NANO_REST_URL to fetch the prompt over REST`);
+  }
   const { baseUrl, token, authHeaders, fetchImpl = fetch, timeoutMs = 15_000, retry, lookup } = opts;
   const retryingFetch = withTransientFetchRetry(fetchImpl, retry || {});
   const url = resourceContentUrl(baseUrl, resourceKey);

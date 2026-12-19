@@ -102,7 +102,7 @@ test('hostGitEnv disables lazy fetch; HOST_FETCH_ARGS disable submodule recursio
 
 test('hostRemoteRefusal refuses remote helpers and fails closed', async () => {
   const { hostRemoteRefusal } = await import('./lib/host-git-env.mjs');
-  const cfg = (map, status) => () => { if (status) return { status }; const out = Object.entries(map).map(([k, v]) => `${k} ${v}`).join('\n'); return out ? { status: 0, stdout: out } : { status: 1, stdout: '' }; };
+  const cfg = (map, status) => () => { if (status) return { status }; const out = Object.entries(map).map(([k, v]) => `${k}\n${v}\0`).join(''); return out ? { status: 0, stdout: out } : { status: 1, stdout: '' }; };
   assert.equal(hostRemoteRefusal(cfg({ 'remote.origin.url': 'https://github.com/o/r.git' })), null);
   assert.equal(hostRemoteRefusal(cfg({ 'remote.origin.url': 'git@github.com:o/r.git' })), null);
   assert.equal(hostRemoteRefusal(cfg({ 'remote.origin.url': '/tmp/origin.git' })), null);
@@ -111,6 +111,31 @@ test('hostRemoteRefusal refuses remote helpers and fails closed', async () => {
   assert.match(hostRemoteRefusal(cfg({ 'remote.origin.url': 'https://github.com/o/r.git', 'remote.origin.pushurl': 'ext::sh -c x' })), /remote helper/);
   assert.match(hostRemoteRefusal(cfg({ 'remote.origin.url': 'weird://x' })), /unsupported/);
   assert.match(hostRemoteRefusal(cfg({}, 128)), /could not read/);
+  // Newline-bearing values keep record boundaries; malformed records fail closed.
+  assert.match(hostRemoteRefusal(cfg({ 'remote.origin.vcs': '\n./payload' })), /remote helper/);
+  assert.match(hostRemoteRefusal(cfg({ 'remote.origin.url': 'https://github.com/o/r.git\nx' })), /unsupported/);
+  assert.match(hostRemoteRefusal(() => ({ status: 0, stdout: 'remote.origin.vcs' })), /could not parse/);
+  assert.match(hostRemoteRefusal(() => ({ status: 0, stdout: 'remote.origin.vcs\0' })), /could not parse/);
+});
+
+test('hostGitEnv transport allowlist blocks helpers reached via url.insteadOf / pushInsteadOf', { skip: !gitOk }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-684i-'));
+  try {
+    const repo = join(root, 'r');
+    g(['init', '-q', repo]);
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const marker = join(root, 'pwned');
+    writeFileSync(join(bin, 'git-remote-evil'), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+    chmodSync(join(bin, 'git-remote-evil'), 0o755);
+    g(['config', 'remote.origin.url', 'https://github.com/o/r.git'], repo);
+    g(['config', 'url.evil::x.insteadOf', 'https://github.com/'], repo);
+    g(['config', 'url.evil::y.pushInsteadOf', 'https://github.com/'], repo);
+    const env = hostGitEnv({ ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_NOSYSTEM: '1' });
+    spawnSync('git', ['ls-remote', 'origin'], { cwd: repo, env, encoding: 'utf8', timeout: 20_000 });
+    spawnSync('git', ['push', 'origin', 'HEAD:refs/heads/x'], { cwd: repo, env, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(existsSync(marker), false, 'remote helper must not run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 test('finalizeGit never contacts an origin that selects a remote helper', { skip: !gitOk }, () => {

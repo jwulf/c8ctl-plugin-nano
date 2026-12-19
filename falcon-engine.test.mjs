@@ -514,3 +514,26 @@ test('idle types are swept without any further activate (last type removed)', as
   assert.match(warns.join('\n'), /type a \(type no longer activated\): 9/);
   c.close();
 });
+
+test('a stream without ping() (SDK JobStream: isOpen only) is refreshed once frames go stale', async () => {
+  const f = fakeStream();
+  delete f.stream.ping;
+  const f2 = fakeStream();
+  delete f2.stream.ping;
+  let t = 0;
+  let reopened = 0;
+  let fail = false;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, now: () => t, reopen: async () => { reopened++; if (fail) throw new Error('down'); return f2.stream; } });
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  t = 1000;
+  // open but silent: refreshed (not a failure), old stream closed
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  assert.equal(reopened, 1);
+  assert.equal(f.stream.closed, true);
+  f2.push('a', 1);
+  assert.equal((await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 })).length, 1);
+  // a refresh that cannot reopen is reported as a stall
+  t = 5000;
+  fail = true;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /no ping; refresh failed/.test(e.message));
+});

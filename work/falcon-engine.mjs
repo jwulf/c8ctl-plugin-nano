@@ -149,7 +149,28 @@ export function createFalconEngineClient({
       const stillDead = stream.closed === true || stream.isOpen === false;
       if (stream !== probed || (!stillDead && frameAge() <= now() - probeStart)) return;
     } else if (!dead) {
-      return; // no way to tell an idle stream from a stalled one without a ping
+      // No ping in this SDK (its JobStream exposes only `isOpen`): an idle stream and an
+      // open-but-stalled one look the same, so refresh it once frames are older than
+      // `stallMs`. A refresh is not a failure: report only when the reopen itself fails.
+      // Never refresh while jobs are buffered (that would drop activations in hand).
+      if ([...types.values()].some((e) => e.buffer.length > 0)) return;
+      if (typeof reopen !== 'function' || closed) return;
+      let next = null;
+      try { next = await reopen(); } catch { next = null; }
+      if (next && typeof next.subscribe === 'function' && !closed && stream === probed) {
+        for (const type of [...types.keys()]) dropType(type, 'stream refreshed');
+        try { stream.close(); } catch { /* ignore */ }
+        stream = next;
+        lastFrame = now();
+        log(`[falcon] stream idle for ${Math.round(stallMs / 1000)}s without ping support; refreshed`);
+        return;
+      }
+      if (next && typeof next.close === 'function' && next !== stream) { try { next.close(); } catch { /* ignore */ } }
+      if (closed || stream !== probed) return;
+      const err = new Error(`activate: Falcon stream stalled (no frame for ${Math.round(frameAge() / 1000)}s, no ping; refresh failed)`);
+      err.falconStalled = true;
+      log(`[falcon] ${err.message}`);
+      throw err;
     }
     const age = Math.round(frameAge() / 1000);
     let reopened = false;

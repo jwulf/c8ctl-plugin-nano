@@ -1,7 +1,7 @@
 // Session-independent supervisor service (issue #196): launchd/systemd units, service paths, gh PATH, launchctl/systemctl helpers, `supervisor secret`. Moved from c8ctl-plugin.js.
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir, platform as osPlatform } from 'node:os';
 import { delimiter, isAbsolute, join, resolve as resolvePath } from 'node:path';
@@ -162,6 +162,72 @@ export const keepServiceEnvEntry = ([k, v]) => v != null && (v !== '' || k === '
  * restarts it only on a crash — an intentional `supervisor stop` exits 0 and
  * stays down, so the invariant "stop stops the fleet" is preserved.
  */
+/**
+ * launchd ProcessType for the supervisor job (issue #688). `Background` clamps the
+ * daemon, every worker, every agent harness and every build/test they run to
+ * background QoS (priority 4, efficiency cores, throttled I/O) — a CLI test file
+ * that takes 33 s from a shell took 20+ minutes under a worker. The workers do
+ * work the user waits on, so the job runs at `Standard`.
+ */
+export const LAUNCHD_PROCESS_TYPE = 'Standard';
+
+/** The ProcessType string of a LaunchAgent plist's text, or null when absent. */
+export function plistProcessType(text) {
+  const m = /<key>ProcessType<\/key>\s*<string>([^<]*)<\/string>/.exec(String(text ?? ''));
+  return m ? m[1].trim() : null;
+}
+
+/** Rewrite a plist text's ProcessType to LAUNCHD_PROCESS_TYPE (only when it is `Background`). */
+export function rewritePlistProcessType(text) {
+  return String(text).replace(/(<key>ProcessType<\/key>\s*<string>)Background(<\/string>)/, `$1${LAUNCHD_PROCESS_TYPE}$2`);
+}
+
+/**
+ * Migrate an installed LaunchAgent plist written with ProcessType `Background`
+ * (issue #688) to `Standard`. Returns { migrated, from }. A running daemon keeps
+ * its QoS until launchd re-bootstraps the job (`supervisor install` does that).
+ */
+export function migrateLaunchAgentProcessType({ plistPath = launchAgentPlistPath(), read = (f) => readFileSync(f, 'utf8'), write = (f, t) => writeFileSync(f, t) } = {}) {
+  let text;
+  try { text = read(plistPath); } catch { return { migrated: false, from: null }; }
+  const from = plistProcessType(text);
+  if (from !== 'Background') return { migrated: false, from };
+  write(plistPath, rewritePlistProcessType(text));
+  return { migrated: true, from };
+}
+
+/** Scheduling priority of a pid from `ps -o pri=` (macOS normal is 31, background QoS 4), or null. */
+export function processPriority(pid, { run = (args) => spawnSync('ps', args, { encoding: 'utf8', timeout: 5_000 }) } = {}) {
+  if (!pid) return null;
+  try {
+    const r = run(['-o', 'pri=', '-p', String(pid)]);
+    const n = Number.parseInt(String(r?.stdout ?? '').trim(), 10);
+    return Number.isFinite(n) ? n : null;
+  } catch { return null; }
+}
+
+/** The hint shown when the running launchd job still has background QoS. */
+export const LAUNCHD_QOS_RESTART_HINT = 'run `c8ctl nano supervisor install` at an idle moment to re-bootstrap the launchd job (the fleet is kept)';
+
+/**
+ * `supervisor status` lines for the launchd QoS on macOS (issue #688): the daemon's
+ * effective priority and, when the plist or the running job is still at background
+ * QoS, how to apply Standard. Empty off macOS or without an installed LaunchAgent.
+ */
+export function launchdQosStatusLines({ platform = osPlatform(), pid, plistPath = launchAgentPlistPath(), read = (f) => readFileSync(f, 'utf8'), priority = (p) => processPriority(p) } = {}) {
+  if (platform !== 'darwin') return [];
+  let text;
+  try { text = read(plistPath); } catch { return []; }
+  const type = plistProcessType(text) ?? 'unset';
+  const pri = pid ? priority(pid) : null;
+  const lines = [];
+  const qos = pri == null ? 'unknown' : pri <= 4 ? 'background QoS' : 'normal';
+  lines.push(`launchd ProcessType: ${type}; daemon priority: ${pri ?? '?'} (${qos})`);
+  if (type === 'Background') lines.push(`  The LaunchAgent plist uses ProcessType Background, which throttles every worker and agent: ${LAUNCHD_QOS_RESTART_HINT}.`);
+  else if (pri != null && pri <= 4) lines.push(`  The launchd job runs at Background QoS: ${LAUNCHD_QOS_RESTART_HINT}.`);
+  return lines;
+}
+
 export function buildLaunchAgentPlist({ label, exec, entry, env = {}, stdoutPath, stderrPath }) {
   const args = [exec, entry, 'nano', 'supervisor', SUPERVISOR_SERVICE_VERB];
   const argXml = args.map((a) => `    <string>${xmlEscape(a)}</string>`).join('\n');
@@ -193,7 +259,7 @@ ${envXml}
   <key>ExitTimeOut</key>
   <integer>${SUPERVISOR_SERVICE_STOP_TIMEOUT_SECS}</integer>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>${LAUNCHD_PROCESS_TYPE}</string>
   <key>StandardOutPath</key>
   <string>${xmlEscape(stdoutPath)}</string>
   <key>StandardErrorPath</key>

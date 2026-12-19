@@ -1845,6 +1845,16 @@ an orphaned temp-home daemon).
 > - **Run the daemon as root** — root retains LAN access, but running agent
 >   harnesses as root is a poor trade; prefer the options above.
 
+> **Scheduling priority (macOS).** The LaunchAgent runs with `ProcessType`
+> `Standard`. Older installs wrote `Background`, which launchd applies to the
+> daemon, every worker, every agent and every build/test they spawn (priority 4,
+> efficiency cores, throttled disk I/O), making CLI-heavy test suites many times
+> slower. `supervisor install` and `supervisor upgrade` rewrite a `Background`
+> plist; a running job keeps its QoS until launchd re-bootstraps it, so run
+> `c8ctl nano supervisor install` at an idle moment (the fleet is kept).
+> `supervisor status` shows the ProcessType and the daemon's priority
+> (`ps -o pri`: 31 normal, 4 background).
+
 ### Engine-unreachable workers
 
 A worker that cannot reach its engine (for example a stalled ssh tunnel) is shown as

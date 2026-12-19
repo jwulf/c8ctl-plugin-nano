@@ -492,6 +492,9 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
 // with a clear error, so a stalled engine read settles the awaited promise
 // (KEEP the running set) instead of wedging the reconcile — and, via shutdown's
 // `await inFlightReconcile`, wedging `Ctrl-C`/SIGTERM.
+/**
+ * @param {Record<string, any>} [opts]
+ */
 export async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS, xmlCacheRoot, onPartial } = {}) {
   // Abort the read itself on timeout (not just stop awaiting it), so the
   // retrying fetch never keeps attempting in the background past the deadline

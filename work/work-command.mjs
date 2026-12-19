@@ -1,3 +1,4 @@
+// @ts-check
 // `nano work`: run a hire profile as live job workers (spawning, ACP relay, hub discovery, liveness). Moved from c8ctl-plugin.js.
 
 import { writeResumePointer } from './recovery-pointer.mjs';
@@ -631,6 +632,10 @@ export async function workAgent(req, flags, ctx) {
   // #502: baseline the profile files BEFORE the client reads them, so a change
   // during startup (client creation, initial --auto discovery) still triggers a restart.
   const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, hostC8ctlDataDir()) });
+  // The host injects the bundled SDK client; type it as the pinned SDK's client so
+  // every call through it (and every checked module it is passed to) is
+  // type-checked by `npm run typecheck:worker` (issue #707).
+  /** @type {import('@camunda8/orchestration-cluster-api').CamundaClient} */
   const camunda = globalThis.c8ctl.createClient(resolveConnectionProfile(ctx));
   // Issue #553: per-call GitHub usage of brokered agent `gh` calls → nwf (batched, never blocking).
   let ghUsageAuthAlias = null; // the discovered target's { url, authUrl } for the credential gate
@@ -1129,6 +1134,7 @@ export async function workAgent(req, flags, ctx) {
   let registryInFlight = () => 0;
   // #340: size of the registry's poll set (union of this worker's job types);
   // late-bound once the registry exists. Throws → field omitted.
+  /** @type {() => number} */
   let pollTypeCount = () => { throw new Error('registry not ready'); };
   // #340: this process's plugin code version (status shows old vs new code).
   const workerCodeVersion = (() => { try { return pluginPackage().version; } catch { return null; } })();
@@ -1138,6 +1144,7 @@ export async function workAgent(req, flags, ctx) {
     let claimed;
     try { claimed = registryInFlight(); } catch { claimed = 1; }
     const drainIdleAt = drainQuiesced && activeJobs.size === 0 && claimed === 0 ? Date.now() : null;
+    /** @type {Array<Record<string, any>>} */
     const jobs = [...activeJobs.entries()].map(([key, v]) => ({ key, type: v.type, since: v.since }));
     // #254: append settlement-pending ghosts as flagged, observational entries. A
     // ghost whose key was re-activated (now live in `activeJobs`) is superseded —
@@ -1183,7 +1190,7 @@ export async function workAgent(req, flags, ctx) {
   // supervisor's presence/steer/transcript seams once `makeSupervisor` returns, so
   // the per-job runner streams a job's terminal + accepts steer over that one
   // connection instead of a per-process channel.
-  /** @type {import('../supervisor.dist.js').AgenticEndpoint | null} */
+  /** @type {import('../supervisor/src/agentic.ts').AgenticEndpoint | null} */
   let agenticEndpoint = null;
   /** @type {{ register: () => void, deregister: (reason?: string) => void, relaySessionFor: (jobKey: string|number, extra?: { elementInstanceKey?: string|number, processInstanceKey?: string|number, agentInstanceKey?: string|number|(() => string|number|undefined) }) => (object|null) } | null} */
   let agenticPlane = null;
@@ -2141,6 +2148,7 @@ export async function workAgent(req, flags, ctx) {
         }
 
         let result;
+        /** @type {any} */
         let gitResult = null;
         // #229: a finalizeGit throw is an ERROR outcome even though `result.ok` was
         // true — track it so the relay close reason below is 'error', not 'normal'.
@@ -3528,7 +3536,7 @@ export async function workAgent(req, flags, ctx) {
   // worker needs GITHUB_TOKEN (env, secrets file, or `gh auth token`); while it
   // (or a secret a job reported missing) is unresolvable the registry is
   // quiesced — no activateJobs — and the activity marker carries the reason.
-  let preflightDraining = false;
+  let preflightDraining = /** @type {boolean} */ (false);
   if (secretPreflightEnabled() && roleProtocol !== 'decide' && !isContainer) {
     secretPreflight = createSecretPreflight({
       names: requiredPreflightSecrets(),

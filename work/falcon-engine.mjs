@@ -32,6 +32,7 @@ export const WORKER_TRANSPORTS = Object.freeze(['auto', 'rest', 'falcon']);
 /**
  * Pick the worker transport mode: `--transport` > profile `transport` (or `engine.transport`)
  * > `NANO_WORKER_TRANSPORT` > `CAMUNDA_WORKER_TRANSPORT` > `auto`. An unknown value throws.
+ * @param {Record<string, any>} [opts]
  */
 export function resolveWorkerTransport({ flags, profile, env = process.env } = {}) {
   const candidates = [

@@ -450,7 +450,7 @@ export async function discoverAgenticHubs(engineBaseUrl, {
  * to `advisory` — so a brief blip doesn't strip visibility from an
  * already-connected worker (#133).
  *
- * @param {{ camunda?: object, fetchImpl?: Function, wsProbe?: Function, lookupImpl?: Function, cache?: Map, timeoutMs?: number }} [opts]
+ * @param {{ camunda?: object, fetchImpl?: Function, wsProbe?: Function, lookupImpl?: Function, cache?: Map<any, any>, timeoutMs?: number, logger?: any, [k: string]: any }} [opts]
  * @returns {Promise<{ status: string, config?: object, message?: string, candidates?: Array }>}
  */
 export async function resolveAgenticTarget({ camunda, cache, ...opts } = {}) {

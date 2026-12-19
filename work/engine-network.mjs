@@ -97,6 +97,9 @@ export function errorChainField(error, field, maxDepth = 6) {
   return undefined;
 }
 
+/**
+ * @param {Record<string, any>} [opts]
+ */
 export function isLikelyLocalNetworkTccBlock({ error, platform = osPlatform(), env = process.env } = {}) {
   if (platform !== 'darwin') return false;
   if (!isUnderLaunchdSupervisorService(env)) return false;

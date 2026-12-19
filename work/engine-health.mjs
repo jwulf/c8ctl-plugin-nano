@@ -36,7 +36,7 @@ const posInt = (v) => {
 /**
  * Resolve the thresholds + hook from (in precedence order) the `nano work` flag,
  * the env, then the profile's `engine` block.
- * @returns {{ failures: number, afterMs: number, hook: string|null, hookMinIntervalMs: number }}
+ * @returns {{ failures: number, afterMs: number, hook: string|null, hookMinIntervalMs: number, authFailures: number, authAfterMs: number }}
  */
 export function resolveEngineHealthConfig({ profile = {}, flags = {}, env = process.env } = {}) {
   const pe = profile && typeof profile.engine === 'object' && profile.engine ? profile.engine : {};
@@ -374,6 +374,7 @@ export function c8ctlProfileFingerprint(fingerprint, dir) {
  * The optional recovery hook: runs `command` through the shell on each transition
  * INTO `engine-unreachable`, at most once per `minIntervalMs`. Never on every poll.
  * The command gets NANO_ENGINE_STATE / NANO_ENGINE_URL / NANO_WORKER in its env.
+ * @param {Record<string, any>} [opts]
  */
 export function createUnreachableHook({ command, minIntervalMs = ENGINE_HOOK_DEFAULT_MIN_INTERVAL_MS, timeoutMs = ENGINE_HOOK_TIMEOUT_MS, spawnImpl = nodeSpawn, now = Date.now, logger = null, env = process.env } = {}) {
   let lastRunAt = null;

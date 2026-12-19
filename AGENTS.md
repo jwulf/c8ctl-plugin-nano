@@ -1314,6 +1314,9 @@ supported c8ctl bundles (types only; at runtime the client still comes from
 `globalThis.c8ctl.createClient()`). `tsconfig.worker.json` type-checks the `// @ts-check`
 modules that call the SDK (`work/linked-prompt.mjs`, `work/recovery-pointer.mjs`,
 `work/workspace-checkpoints.mjs`, `work/engine-fetch.mjs`, `supervisor-engine.mjs`,
-`agent-resume.mjs`), so a missing or wrong argument fails CI. Type the injected client
-with `Pick<CamundaClient, '<method>'>`. Put new SDK calls in a checked module.
-`work/work-command.mjs` is not checked yet, so `work/sdk-consistency.test.mjs` stays.
+`agent-resume.mjs`, `work/work-command.mjs`), so a missing or wrong argument fails CI. Type the
+injected client with `Pick<CamundaClient, '<method>'>`; `work/work-command.mjs` types the
+client it gets from `createClient()` as `CamundaClient` (issue #707). Put new SDK calls in a
+checked module. Unchecked modules that a checked one imports may need a JSDoc `@param` on
+options objects (TypeScript otherwise infers them from the destructuring defaults only).
+The source-scan guard `work/sdk-consistency.test.mjs` is retired: the type check replaces it.

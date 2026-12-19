@@ -415,6 +415,8 @@ export const TOOLCHAIN_PROVIDERS = Object.freeze([
 /**
  * Detect and provision every pinned toolchain in `dir`. Never throws.
  * Returns [{ provider, file, label, status: 'present'|'installed'|'failed'|'invalid', error? }].
+ * @param {any} dir
+ * @param {Record<string, any>} [opts1]
  */
 export async function provisionPinnedToolchains(dir, { signal, providers = TOOLCHAIN_PROVIDERS, run = runCommand, lockDir, lock = withHostLock, logger = console } = {}) {
   const results = [];
@@ -506,6 +508,8 @@ export async function resolveRustupHome({ run = runCommand, signal, env = toolch
  * NANO_TOOLCHAIN_UNAVAILABLE); an unreadable store is reported as 'store-unreadable'.
  * Returns { lockedEnv, results } — `results` are extra entries to merge for the note/env.
  * No pin, a failed pin, or provisioning off → { lockedEnv: {}, results: [] }.
+ * @param {any} results
+ * @param {Record<string, any>} [opts1]
  */
 export async function toolchainStoreLock(results, { profileEnv = {}, setupEnv = {}, run = runCommand, signal, env = process.env, logger = console, canRead = defaultCanRead } = {}) {
   // A repo pin (provider 'rust') wins; an extra toolchain from .nano/provision.toml

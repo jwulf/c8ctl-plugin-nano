@@ -19,6 +19,7 @@
     "supervisor-engine.mjs",
     "agent-resume.mjs",
     "work/engine-fetch.mjs",
-    "work/recovery-pointer.mjs"
+    "work/recovery-pointer.mjs",
+    "work/work-command.mjs"
   ]
 }

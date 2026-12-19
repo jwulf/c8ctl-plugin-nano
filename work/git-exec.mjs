@@ -252,6 +252,10 @@ export async function runPushAsync(gen, runner = runGitAsyncForPush) {
 // process-group leader (POSIX) so a timeout/abort terminates git AND its transport/askpass
 // descendants (SIGTERM, then SIGKILL after a grace window), and the promise settles only on
 // `close` — after all child I/O has closed — never on an abort `error` while git still runs.
+/**
+ * @param {any} args
+ * @param {Record<string, any>} [opts1]
+ */
 export function runGitAsyncForPush(args, { cwd, env, timeoutMs = 120_000, signal, killGraceMs = 5000, maxBuffer = Infinity } = {}) {
   return new Promise((resolveRun) => {
     if (signal?.aborted) return resolveRun({ status: null, stdout: '', stderr: 'git push aborted', signal: null, timedOut: false, timeoutMs });

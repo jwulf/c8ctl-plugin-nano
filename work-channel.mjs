@@ -45,7 +45,7 @@ export { DEFAULT_BUFFER_CAPACITY };
  * `https`→`wss`; the channel is served same-port at `/agentic`.
  *
  * @param {string} baseUrl the app's own HTTP(S) base URL, e.g. `http://localhost:8080`
- * @param {{ token: string, credential: string, path?: string }} auth
+ * @param {{ token?: string, credential?: string, path?: string }} [auth]
  * @returns {string} the `ws(s)://…/agentic?token=…&capability=…` URL
  */
 export function buildAgenticUrl(baseUrl, { token, credential, path = '/agentic' } = {}) {

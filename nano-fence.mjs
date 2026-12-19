@@ -148,6 +148,7 @@ function defaultSocketPath() {
  * Per-worker fence registry + local check server. `check(job)` must resolve to
  * `{ state: 'held'|'lost'|'unknown', reason?, error? }` using the worker's own
  * authenticated, lease-fenced engine connection.
+ * @param {Record<string, any>} [opts]
  */
 export function createFenceRegistry({ check, socketPath = defaultSocketPath(), logger = null, idleSocketMs, maxInFlight } = {}) {
   const byToken = new Map(); // token -> { job, fencePath, lostReason }

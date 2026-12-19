@@ -419,6 +419,7 @@ export const FINAL_SCAN_RESERVE_MAX_MS = 2_000;
  * (a dying parent may fork), bounded to a few rounds, then does one final scan
  * (reserved inside the deadline) that SIGKILLs anything new at once. While it
  * runs, `abortSignal` firing shortens the deadline to `abortDeadline()`. Never throws.
+ * @param {Record<string, any>} [opts]
  */
 export async function sweepJobProcesses({ runId, workspaceDirs = [], selfPid = process.pid, ...rest } = {}) {
   return sweepRounds({ ...rest, select: (procs) => selectJobProcesses(procs, { runId, workspaceDirs, selfPid }) });
@@ -465,6 +466,7 @@ async function sweepRounds({ select, graceMs = resolveKillGraceMs(), abortSignal
  * Startup sweep: kill leftovers of earlier runs (see selectStaleProcesses), with
  * the same re-scan + reserved final round as the end-of-job sweep, so a stale
  * process forking during the grace does not leave its child behind. Never throws.
+ * @param {Record<string, any>} [opts]
  */
 export async function sweepStaleJobProcesses({ runsRoot, activeRunIds = new Set(), selfPid = process.pid, kill, ...rest } = {}) {
   return sweepRounds({

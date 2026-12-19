@@ -20,15 +20,15 @@ export function digestFromRef(ref) {
 
 /**
  * The container image digest for a container job (`docker|podman image inspect`), or null
- * for host jobs / on any failure. A digest-pinned reference is returned without inspecting.
+ * for host jobs / on any failure. `env` must be the launch env so the same daemon is queried. A digest-pinned reference is returned without inspecting.
  */
-export async function imageDigestVar(image, sandbox, { exec = execFile, timeoutMs = 10_000 } = {}) {
+export async function imageDigestVar(image, sandbox, { exec = execFile, timeoutMs = 10_000, env } = {}) {
   if (!image || (sandbox !== 'docker' && sandbox !== 'podman')) return null;
   const pinned = digestFromRef(image);
   if (pinned) return pinned;
   return new Promise((resolve) => {
     try {
-      exec(sandbox, ['image', 'inspect', '--format', '{{json .RepoDigests}}', String(image)], { timeout: timeoutMs }, (err, stdout) => {
+      exec(sandbox, ['image', 'inspect', '--format', '{{json .RepoDigests}}', String(image)], { timeout: timeoutMs, ...(env ? { env } : {}) }, (err, stdout) => {
         if (err) return resolve(null);
         try { const list = JSON.parse(String(stdout).trim()); resolve(Array.isArray(list) ? (list.map(digestFromRef).find(Boolean) || null) : null); } catch { resolve(null); }
       });

@@ -20,6 +20,7 @@ import { applyMemoryVerdict, containerMemoryArgs, containerOomVerdict } from '..
 import { credentialValuesFor } from './job-secrets.mjs';
 import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
 import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
+import { imageDigestVar } from './provenance-vars.mjs';
 import { createSecretMasker, maskChunk, maskTranscriptChunk, secretValuesFromEnv } from '../lib/secret-mask.mjs';
 
 // Issue #172 retired `createSingleFlight` (the process-wide capacity-1 mutex the
@@ -405,6 +406,10 @@ export function runAgentJob(profile, job, opts = {}) {
     envArgs.push('-e', 'NODE_OPTIONS');
   }
 
+  // #691: resolve the image digest BEFORE launch, against the same daemon the launch uses
+  // (containerEnv: DOCKER_HOST/DOCKER_CONTEXT/CONTAINER_HOST from profile/setup env), and run
+  // that exact digest so the recorded `image` is the image that ran even if the tag moves.
+  return imageDigestVar(image, engine, { env: containerEnv }).then((imageDigest) => {
   const args = [
     'run', '--rm', '-i',
     '--name', containerName,
@@ -417,7 +422,7 @@ export function runAgentJob(profile, job, opts = {}) {
     ...containerMemoryArgs(memoryLimiter), // #565: run ceiling
     ...mountArgs,
     ...envArgs,
-    image,
+    imageDigest || image,
     'sh', '-c', commandLine,
   ];
 
@@ -454,6 +459,8 @@ export function runAgentJob(profile, job, opts = {}) {
     abortSignal,
   }).then((r) => {
     const oom = memContainer?.verdict() || containerOomVerdict(r, memoryLimiter);
-    return oom ? { ...r, ok: false, error: oom } : r;
+    const out = oom ? { ...r, ok: false, error: oom } : r;
+    return { ...out, imageDigest: imageDigest || null };
   }).finally(() => { memContainer?.release(); });
+  });
 }

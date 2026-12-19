@@ -25,3 +25,10 @@ test('imageDigestVar: null for host jobs, pinned ref without inspect, inspect ot
   assert.equal(await imageDigestVar('img:1', 'docker', { exec: (c, a, o, cb) => cb(new Error('no')) }), null);
   assert.equal(await imageDigestVar('img:1', 'docker', { exec: (c, a, o, cb) => cb(null, '[]') }), null);
 });
+
+test('imageDigestVar: inspects against the given launch env (same daemon as the run)', async () => {
+  let seen;
+  const exec = (c, a, o, cb) => { seen = o.env; cb(null, '[]'); };
+  await imageDigestVar('img:1', 'docker', { exec, env: { DOCKER_HOST: 'unix:///x.sock' } });
+  assert.equal(seen.DOCKER_HOST, 'unix:///x.sock');
+});

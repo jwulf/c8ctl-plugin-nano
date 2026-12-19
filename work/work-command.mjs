@@ -19,7 +19,7 @@ import { withWorkBranchNote } from './adopt-rebase.mjs';
 import { ensureJsDeps, resolveJsDepsConfig, withJsDepsNote } from '../js-deps.mjs';
 import { buildJobEnv, checkSharedDirs, effectiveCacheDirs, jobBuildDirFor, killSccacheServersFor, liveJobsSince, readRecordedCaches, recordEffectiveCaches, recordLiveHarnessPid, resolveBuildEnvConfig, unrecordLiveHarnessPid, sccacheBinary, sccacheCleanupSupported, sccacheLifecycleEnv, sccacheStopTimeoutMs, stopJobSccache, sweepSharedCaches, sweepTargets, waitSccacheServersExit } from '../build-env.mjs';
 import { alireEnv, alireProvisionEnabled, provisionAlire, withAlireNote } from '../alire-provision.mjs';
-import { imageDigestVar, resolvedToolchainVar } from './provenance-vars.mjs';
+import { resolvedToolchainVar } from './provenance-vars.mjs';
 import { provisionPinnedToolchains, toolchainEnv, toolchainProvisionEnabled, toolchainStoreLock, withToolchainNote } from '../toolchain-provision.mjs';
 import { provisionManifestTools } from '../provision-manifest.mjs';
 import { withCheckpointNote } from '../agent-checkpoint.mjs';
@@ -3369,6 +3369,12 @@ export async function workAgent(req, flags, ctx) {
             });
           }
 
+          // #691: the digest was captured at launch (run-agent-job), so no await sits between the
+          // last abort check and settling; recheck anyway right before completing.
+          if (abortSignal?.aborted) {
+            logger.warn(`[${jobType}] job ${job.jobKey}: aborted before completion — not settling`);
+            return;
+          }
           const settled = await settleJob.complete({
             ...resultVars,
             [AGENT_RESULT_KEY]: resultEnvelope,
@@ -3381,7 +3387,7 @@ export async function workAgent(req, flags, ctx) {
               : {}),
             // #691: flat provenance vars (FEEL cannot read the dotted result envelope).
             toolchain: resolvedToolchainVar(jobToolchainResults),
-            image: await imageDigestVar(image, sandbox),
+            image: CONTAINER_SANDBOXES.has(sandbox) ? (result.imageDigest || null) : null,
             ...(buildWorldMarker(gitResult) ? { worldMarker: buildWorldMarker(gitResult) } : {}),
           });
           // The engine acknowledged completion: the WIP checkpoint is no longer needed.

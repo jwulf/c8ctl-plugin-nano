@@ -70,3 +70,25 @@ test('provisionRepo + finalizeGit run no planted hooks, fsmonitor or filters', {
     assert.equal(g(['rev-parse', 'refs/heads/feat/x'], origin), g(['rev-parse', 'HEAD'], ws));
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+// Review (PR #687): production push path pins UNDER the caller's own config entries.
+import { hostGitEnv as _hge } from './lib/host-git-env.mjs';
+import { pushWithAuthRecovery as _pwar } from './work/finalize.mjs';
+import _assert from 'node:assert/strict';
+import { test as _test } from 'node:test';
+_test('hostGitEnv underExisting keeps caller pins winning (broker sshCommand gate)', () => {
+  const env = _hge({ GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.sshCommand', GIT_CONFIG_VALUE_0: 'gate' }, { underExisting: true });
+  const n = Number(env.GIT_CONFIG_COUNT);
+  const last = {};
+  for (let i = 0; i < n; i += 1) last[env[`GIT_CONFIG_KEY_${i}`]] = env[`GIT_CONFIG_VALUE_${i}`];
+  _assert.equal(last['core.sshCommand'], 'gate');
+  _assert.equal(last['core.fsmonitor'], 'false');
+});
+_test('pushWithAuthRecovery pins env and passes pack overrides', () => {
+  for (const [verb, arg] of [['push', '--receive-pack=git-receive-pack'], ['fetch', '--upload-pack=git-upload-pack']]) {
+    const g = _pwar({ pushArgs: ['origin', 'x'], workspaceDir: '/tmp', gitEnv: {}, token: null, verb });
+    const step = g.next().value;
+    _assert.ok(step.args.includes(arg), verb);
+    _assert.equal(step.opts.env.NANO_HOST_GIT_SAFE, '1');
+  }
+});

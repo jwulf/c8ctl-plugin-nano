@@ -84,12 +84,13 @@ test('single-branch clone without a base ref: the fetched base sha excludes upst
   git('checkout', '-q', 'feat/x');
   git('merge', '-q', '--no-edit', baseSha);
   git('branch', '-q', '-D', 'main'); // no refs/heads/main nor refs/remotes/origin/main
-  const leaky = ownBranchCommitsOf(dir, env, { base: 'main', startSha });
-  assert.equal(leaky.length, 3, 'without baseSha the upstream commits leak (the bug)');
+  // #698: without baseSha nothing resolves, so only the first-parent chain is walked.
+  const noBase = ownBranchCommitsOf(dir, env, { base: 'main', startSha });
+  assert.deepEqual(commitMessagesOf(dir, env, noBase).map((m) => m.subject), ['feat: own work']);
   const own = ownBranchCommitsOf(dir, env, { base: 'main', baseSha, startSha });
   assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work']);
   // A malformed baseSha is ignored, never passed to git as an option.
-  assert.equal(ownBranchCommitsOf(dir, env, { base: 'main', baseSha: '--all', startSha }).length, 3);
+  assert.equal(ownBranchCommitsOf(dir, env, { base: 'main', baseSha: '--all', startSha }).length, 1);
 });
 
 test('base equal to the pushed work branch still yields the branch own commits', (t) => {
@@ -232,3 +233,31 @@ test('recovery base fetch: only origin/<base> suppresses it, never a local base 
   assert.equal(hasRemoteBaseRef(fake(['refs/remotes/origin/main']), 'main', {}), true);
   assert.ok(seen.every((r) => !r.startsWith('refs/heads/')));
 });
+
+// #698: a tag checkout with no resolvable base that merged main.
+for (const originHead of ['absent', 'present', 'stale']) {
+  const withOriginHead = originHead !== 'absent';
+  test(`tag checkout that merged main, no base (origin/HEAD ${originHead}): upstream excluded`, (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'own-commits-tag-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+    const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+    git('init', '-q', '-b', 'main');
+    commit('a', 'chore: initial');
+    git('tag', 'v1');
+    commit('c', 'feat: upstream change\n\nCloses #1');
+    if (withOriginHead) {
+      git('update-ref', 'refs/remotes/origin/main', 'HEAD');
+      git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
+    }
+    // Stale: upstream moved on after the clone-time origin/HEAD and is merged via FETCH_HEAD.
+    if (originHead === 'stale') commit('e', 'feat: newer upstream\n\nCloses #2');
+    git('checkout', '-q', '-b', 'feat/x', 'v1');
+    const startSha = git('rev-parse', 'HEAD');
+    commit('b', 'feat: own work\n\nCloses #9');
+    git('merge', '-q', '--no-edit', 'main');
+    commit('d', 'fix: own follow-up');
+    const own = ownBranchCommitsOf(dir, env, { startSha });
+    assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work', 'fix: own follow-up']);
+  });
+}

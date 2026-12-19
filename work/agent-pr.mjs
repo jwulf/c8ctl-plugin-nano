@@ -70,12 +70,24 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = 
   // The base commit finalization fetched (a single-branch clone has no base ref; the
   // fetch lands only in FETCH_HEAD), so upstream merged via FETCH_HEAD is excluded too.
   if (validBaseSha) excludes.push(String(baseSha));
+  // #698: no base resolved (e.g. a tag checkout without branch.base/repository.baseRef). Fall back
+  // to the remote default branch (origin/HEAD) when the clone has it, AND always walk only the
+  // first-parent chain: origin/HEAD may be stale (clone-time tip) while a newer upstream was merged
+  // via FETCH_HEAD, so the merge's second parent must be skipped either way.
+  let firstParent = false;
+  if (!excludes.length) {
+    firstParent = true;
+    const t0 = budget();
+    if (t0 <= 0) return fallback.slice();
+    const v = runGit(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD^{commit}'], { cwd: workspaceDir, env: gitEnv, timeoutMs: t0 });
+    if (v.status === 0 && (v.stdout || '').trim()) excludes.push((v.stdout || '').trim());
+  }
   if (startSha) excludes.push(startSha);
   if (!excludes.length) return fallback.slice();
   const t = budget();
   if (t <= 0) return fallback.slice();
   // Walk the pushed work-branch tip when known: the harness may leave HEAD on the base.
-  const r = runGit(['rev-list', '--no-merges', '--reverse', tip || 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
+  const r = runGit(['rev-list', '--no-merges', ...(firstParent ? ['--first-parent'] : []), '--reverse', tip || 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
   if (r.status !== 0) return fallback.slice();
   const own = (r.stdout || '').trim().split('\n').filter(Boolean);
   // An empty scan is trusted (e.g. a run that only merged the base, or fast-forwarded to an

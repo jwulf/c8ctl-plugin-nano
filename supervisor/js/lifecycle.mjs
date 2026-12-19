@@ -1,7 +1,7 @@
 // Supervisor service install/uninstall, the service anchor and process stop. Moved from c8ctl-plugin.js.
 
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { platform as osPlatform } from 'node:os';
 import { dirname } from 'node:path';
 import { FORCE_STOP_DAEMON_GRACE_MS, getLogger } from '../../lib/paths.mjs';
@@ -10,7 +10,7 @@ import { CPU_CONTROL_ENV_KEYS } from '../../lib/cpu-affinity.mjs';
 import { MEMORY_CONTROL_ENV_KEYS } from '../../lib/memory-limits.mjs';
 import { isPidAlive } from '../../lib/process.mjs';
 import { liveSupervisor, readSupervisorState, supervisorRequest } from '../../lib/supervisor-client.mjs';
-import { SUPERVISOR_SERVICE_ENV_KEYS, SUPERVISOR_SERVICE_PREFLIGHT_KEYS, buildLaunchAgentPlist, buildSystemdUserUnit, ensureLaunchAgentStarted, ghPathNotice, isSshSession, launchAgentPlistPath, launchdDomainTarget, launchdServiceTarget, runLaunchctl, runSystemctlUser, serviceDirOverride, sshAutoInstallPolicy, supervisorServiceInstalled, supervisorServiceLabel, systemdUnitName, systemdUserAvailable, systemdUserUnitPath, warnSshTeardown, withGhOnPath } from './service.mjs';
+import { plistProcessType, SUPERVISOR_SERVICE_ENV_KEYS, SUPERVISOR_SERVICE_PREFLIGHT_KEYS, buildLaunchAgentPlist, buildSystemdUserUnit, ensureLaunchAgentStarted, ghPathNotice, isSshSession, launchAgentPlistPath, launchdDomainTarget, launchdServiceTarget, runLaunchctl, runSystemctlUser, serviceDirOverride, sshAutoInstallPolicy, supervisorServiceInstalled, supervisorServiceLabel, systemdUnitName, systemdUserAvailable, systemdUserUnitPath, warnSshTeardown, withGhOnPath } from './service.mjs';
 import { SUPERVISOR_ANCHOR_PID_ENV, SUPERVISOR_HANDOVER_EXIT_CODE, getSupervisorServiceAnchorFile } from './service-anchor.mjs';
 import { c8ctlInvocation, clearFleetAfterDaemonExit, clearFleetState, clearSupervisorState, seedFleetFromLegacyDaemon, supervisorDaemonLogFile } from './state.mjs';
 
@@ -171,6 +171,9 @@ export async function installSupervisorServiceDarwin(logger) {
     await stopSupervisorProcess(running, { keepFleet: true });
   }
 
+  // #688: install always rewrites the plist with ProcessType Standard (migrating a
+  // Background one) and re-bootstraps below, so the new QoS applies at once.
+  try { if (plistProcessType(readFileSync(plistPath, 'utf8')) === 'Background') logger.info('Migrating the LaunchAgent ProcessType Background → Standard (issue #688).'); } catch { /* no prior plist */ }
   mkdirSync(dirname(plistPath), { recursive: true });
   mkdirSync(getSupervisorLogDir(), { recursive: true });
   const daemonLog = supervisorDaemonLogFile();

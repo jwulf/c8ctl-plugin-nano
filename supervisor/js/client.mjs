@@ -11,7 +11,7 @@ import { isPidAlive } from '../../lib/process.mjs';
 import { formatDuration } from '../../lib/format.mjs';
 import { coerceBool, normalizeArgList } from '../../lib/hires.mjs';
 import { SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorConnect, supervisorRequest, writeSupervisorState } from '../../lib/supervisor-client.mjs';
-import { supervisorServiceInstalled } from './service.mjs';
+import { LAUNCHD_QOS_RESTART_HINT, launchdQosStatusLines, migrateLaunchAgentProcessType, supervisorServiceInstalled } from './service.mjs';
 import { SUPERVISOR_ANCHOR_SPAWN_TIMEOUT_MS, chooseUpgradeHandover, installedServiceUsesAnchor, readSupervisorServiceAnchor, upgradeRefusalMessage } from './service-anchor.mjs';
 import { SUPERVISOR_LIVE_TICK_MS, createSupervisorLiveView, extractInstancesFlag, extractNameFlag, parseInstancesCount, printSupervisorStatus, reconstructWorkArgs, withConnectionProfileArg } from './status.mjs';
 import { c8ctlInvocation, clearFleetAfterDaemonExit, clearFleetState, clearSupervisorState, statusFromState, supervisorDaemonLogFile, supervisorWorkerLogFile } from './state.mjs';
@@ -79,6 +79,7 @@ export async function supervisorStatusCmd() {
       if (res && res.ok) {
         try { writeSupervisorState(stateFromStatus(res, getSupervisorSocketPath())); } catch { /* best effort */ }
         printSupervisorStatus(logger, res);
+        printLaunchdQos(logger, res.daemon?.pid ?? res.pid);
         return;
       }
     } catch { /* no live daemon on the socket — genuinely down */ }
@@ -94,10 +95,19 @@ export async function supervisorStatusCmd() {
   }
   try {
     const res = await supervisorRequest({ op: 'status' });
-    if (res.ok) { printSupervisorStatus(logger, res); return; }
+    if (res.ok) { printSupervisorStatus(logger, res); printLaunchdQos(logger, res.daemon?.pid ?? res.pid ?? running.pid); return; }
   } catch { /* fall back to state file below */ }
   // Socket unreachable but pid alive — render from the last persisted state.
   printSupervisorStatus(logger, statusFromState(running));
+  printLaunchdQos(logger, running.pid);
+}
+
+/** #688: show the launchd QoS of a launchd-owned daemon on macOS (and how to fix Background). */
+function printLaunchdQos(logger, pid) {
+  if (osPlatform() !== 'darwin') return;
+  let lines = [];
+  try { if (supervisorServiceInstalled('darwin')) lines = launchdQosStatusLines({ platform: 'darwin', pid }); } catch { /* best effort */ }
+  for (const l of lines) logger.info(l);
 }
 
 export async function supervisorAddCmd(req, flags, ctx) {
@@ -385,6 +395,12 @@ export async function runSupervisorUpgrade({ logger, detached: isDetached = null
   // supervision. Decide before spawning anything.
   const plat = osPlatform();
   const installed = (() => { try { return supervisorServiceInstalled(plat); } catch { return false; } })();
+  // #688: migrate a ProcessType=Background plist to Standard (applies on the next re-bootstrap).
+  if (installed && plat === 'darwin') {
+    try {
+      if (migrateLaunchAgentProcessType().migrated) logger.info(`Rewrote the LaunchAgent plist ProcessType Background → Standard; the running job keeps background QoS until re-bootstrapped: ${LAUNCHD_QOS_RESTART_HINT}.`);
+    } catch (err) { logger.warn(`Could not migrate the LaunchAgent ProcessType: ${err?.message || err}`); }
+  }
   const usesAnchor = installed && installedServiceUsesAnchor(plat);
   const anchor = installed ? readSupervisorServiceAnchor() : null;
   const handover = chooseUpgradeHandover({ installed, usesAnchor, anchor, runningPid: oldPid });

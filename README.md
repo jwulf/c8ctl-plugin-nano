@@ -894,6 +894,15 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 > prior one existed), the read is skipped entirely. `NANO_AGENT_RESUME_HISTORY=full`
 > restores the full drain; `NANO_AGENT_RESUME=off` still disables resume.
 >
+> **Bash accounting.** When ACP reports `_meta.resources` v1, the corresponding
+> `TOOL_RESULT` history item ends with an `OBJECT` whose `object.kind` is
+> `nano.toolResources.v1`. For each instance, page through committed history,
+> count each `historyItemKey` once, sum `(userUs + systemUs) / 1e6` for CPU seconds,
+> and compare `wallUs / 1e6` with CPU time. `maxRssBytes` is a per-command OS
+> high-water mark, not concurrent memory; take maxima, not sums. Missing blocks
+> mean unmeasured, not zero. These reported counters are diagnostic, not billing
+> data. Resume omits the block and preserves the original result.
+>
 > **Agent plans.** When the harness publishes an ACP `plan` (e.g. rusty-harness's
 > `plan_*` tools), each distinct plan is recorded in the AgentInstance history as an
 > assistant checklist turn. A resumed run gets the latest plan restated in the resume

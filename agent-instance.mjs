@@ -20,6 +20,7 @@
 // behaviour — the AgentInstance lifecycle is orthogonal to job completion.
 
 import { hostname } from 'node:os';
+import { resourceBlock } from './tool-resources.mjs';
 
 import { sessionAcp as defaultSessionAcp } from './agentic.mjs';
 
@@ -1087,7 +1088,7 @@ export function createAgentInstanceProducer(opts = {}) {
   };
   const isPlanUpdate = (rawUpdate) => recordPlans && isPlainObject(rawUpdate) && rawUpdate.sessionUpdate === 'plan';
 
-  const onToolResult = (c) => {
+  const onToolResult = (c, rawUpdate) => {
     flushMessage();
     const turn = {
       historyItemId: nsHistoryId(`toolresult:${c.callId}`),
@@ -1104,6 +1105,10 @@ export function createAgentInstanceProducer(opts = {}) {
       ],
       producedAt: iso(),
     };
+    if (turn.toolCalls[0].toolName === 'bash') {
+      const block = resourceBlock(rawUpdate?._meta?.resources);
+      if (block) turn.content.push(block);
+    }
     appendTurn(turn);
   };
 
@@ -1534,7 +1539,7 @@ export function createAgentInstanceProducer(opts = {}) {
           onToolCall(classified);
           break;
         case 'tool-result':
-          onToolResult(classified);
+          onToolResult(classified, rawUpdate);
           break;
         default:
           break;

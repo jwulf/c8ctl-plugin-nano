@@ -25,6 +25,7 @@
     "supervisor/js",
     "work",
     "agent-instance.mjs",
+    "tool-resources.mjs",
     "c8ctl-isolation.mjs",
     "secret-preflight.mjs",
     "gh-broker.mjs",

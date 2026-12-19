@@ -37,6 +37,9 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Type-check SDK call sites (issue #686)
+        run: npm run typecheck:worker
+
       - name: Test
         run: npm test
         env:

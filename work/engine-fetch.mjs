@@ -1,3 +1,5 @@
+// @ts-check
+/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
 // Engine auth resolution, transient fetch retry, auth-failure detection and engine base URLs. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { isHttpAuthError } from '../lib/http-auth-status.mjs';
@@ -112,6 +114,10 @@ export function resolveAutoRestConfig(camunda, env = process.env) {
 // host therefore never receives the profile's Basic password / OAuth token;
 // explicit destination credentials (steps 1-2) still apply cross-origin. Fails
 // closed: an unreadable/absent restAddress forwards nothing.
+/**
+ * @param {Partial<CamundaClient> | null | undefined} camunda
+ * @param {string | URL | null | undefined} targetUrl
+ */
 export function sdkCredentialsAllowedFor(camunda, targetUrl) {
   if (targetUrl === undefined || targetUrl === null) return true;
   if (!camunda || typeof camunda.getConfig !== 'function') return false;
@@ -127,6 +133,10 @@ export function sdkCredentialsAllowedFor(camunda, targetUrl) {
 // restAddress is known, only send it same-origin (an override to another host
 // must not receive it). With no known profile address (standalone discovery)
 // there is nothing to compare, so it is allowed.
+/**
+ * @param {Partial<CamundaClient> | null | undefined} camunda
+ * @param {string | URL | null | undefined} targetUrl
+ */
 export function profileTokenAllowedFor(camunda, targetUrl) {
   if (targetUrl === undefined || targetUrl === null) return true;
   let restAddress;
@@ -139,6 +149,9 @@ export function profileTokenAllowedFor(camunda, targetUrl) {
   return sameOrigin(String(targetUrl), restAddress);
 }
 
+/**
+ * @param {{ camunda?: Partial<CamundaClient> | null, token?: string, authHeaders?: Record<string, string> | (() => Record<string, string> | Promise<Record<string, string>>), targetUrl?: string | URL }} [opts]
+ */
 export function createEngineAuthResolver({ camunda, token, authHeaders, targetUrl } = {}) {
   if (typeof authHeaders === 'function') {
     return async () => {
@@ -347,6 +360,11 @@ export function isTlsFetchError(err) {
 // when the error is not TLS-related. `lookup` is injectable for tests.
 // `signal` bounds the diagnostic lookup: when it aborts (the caller's fetch
 // budget expired) the lookup is abandoned and reported as timed out.
+/**
+ * @param {any} err
+ * @param {string} url
+ * @param {{ lookup?: Function, signal?: AbortSignal }} [opts]
+ */
 export async function describeTlsFetchFailure(err, url, { lookup = dnsLookup, signal } = {}) {
   if (!isTlsFetchError(err)) return null;
   let host = '';

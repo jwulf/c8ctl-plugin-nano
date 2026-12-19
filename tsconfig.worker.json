@@ -1,0 +1,24 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023"],
+    "types": ["node"],
+    "allowJs": true,
+    "checkJs": false,
+    "strict": false,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "maxNodeModuleJsDepth": 0
+  },
+  "files": [
+    "work/linked-prompt.mjs",
+    "work/workspace-checkpoints.mjs",
+    "supervisor-engine.mjs",
+    "agent-resume.mjs",
+    "work/engine-fetch.mjs",
+    "work/recovery-pointer.mjs"
+  ]
+}

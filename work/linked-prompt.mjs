@@ -1,3 +1,5 @@
+// @ts-check
+/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
 // Linked resources → live agent prompt (issue #63). Moved from c8ctl-plugin.js.
 
 import { DEFAULT_PROMPT_LINK_NAME, parseLinkedResources, pickLinkedResource } from './task-envelope.mjs';
@@ -15,6 +17,7 @@ import { ProvisionError } from './git-exec.mjs';
 // `/content/binary` fetch below now serves only calls WITHOUT a client: the
 // NANO_REST_URL / NANO_REST_TOKEN override, which steers the fetch to another
 // base or supplies credentials the typed call would ignore.
+/** @param {Partial<CamundaClient> | null | undefined} client */
 export function hasTypedResourceContent(client) {
   return !!client && typeof client.getResourceContentBinary === 'function';
 }
@@ -40,6 +43,11 @@ async function decodeTypedContent(value) {
 // The typed call honours the same deadline as the raw fetch: on expiry the
 // request is cancelled where the SDK supports it (a cancelable promise) and the
 // job fails as a provisioning error instead of stalling the worker.
+/**
+ * @param {Pick<CamundaClient, 'getResourceContentBinary'>} client
+ * @param {string | number} resourceKey
+ * @param {{ timeoutMs?: number }} [opts]
+ */
 export async function fetchLinkedResourceContentTyped(client, resourceKey, { timeoutMs = 15_000 } = {}) {
   let value;
   let timer = null;
@@ -69,9 +77,13 @@ export async function fetchLinkedResourceContentTyped(client, resourceKey, { tim
   }
 }
 
+/**
+ * @param {string | number} resourceKey
+ * @param {{ client?: Partial<CamundaClient>, baseUrl?: string, token?: string, authHeaders?: Record<string, string>, fetchImpl?: typeof fetch, timeoutMs?: number, retry?: object, lookup?: Function }} [opts]
+ */
 export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
   if (opts.client) {
-    if (hasTypedResourceContent(opts.client)) return fetchLinkedResourceContentTyped(opts.client, resourceKey, { timeoutMs: opts.timeoutMs ?? 15_000 });
+    if (hasTypedResourceContent(opts.client)) return fetchLinkedResourceContentTyped(/** @type {Pick<CamundaClient, 'getResourceContentBinary'>} */ (opts.client), resourceKey, { timeoutMs: opts.timeoutMs ?? 15_000 });
     throw new ProvisionError(`prompt resource ${resourceKey} fetch failed: the c8ctl SDK client has no getResourceContentBinary (needs @camunda8/orchestration-cluster-api v10+); upgrade c8ctl, or set NANO_REST_URL to fetch the prompt over REST`);
   }
   const { baseUrl, token, authHeaders, fetchImpl = fetch, timeoutMs = 15_000, retry, lookup } = opts;
@@ -111,6 +123,10 @@ export async function fetchLinkedResourceContent(resourceKey, opts = {}) {
 // header-baked task.prompt chain). Throws a ProvisionError when a declared
 // prompt resource cannot be fetched — a provisioning failure, not a silent
 // empty-prompt run.
+/**
+ * @param {unknown} customHeaders
+ * @param {{ linkName?: string, baseUrl?: string, token?: string, authHeaders?: Record<string, string>, fetchImpl?: typeof fetch, timeoutMs?: number, client?: Partial<CamundaClient> }} [opts]
+ */
 export async function resolveLinkedPrompt(customHeaders, opts = {}) {
   const { linkName = DEFAULT_PROMPT_LINK_NAME, baseUrl, token, authHeaders, fetchImpl, timeoutMs, client } = opts;
   const entry = pickLinkedResource(parseLinkedResources(customHeaders), linkName);
@@ -166,6 +182,11 @@ export function resolveLinkedPromptBase(camunda, env = process.env) {
 //
 // The typed SDK path (issue #79) is chosen by the caller via `client`; this
 // resolver only feeds the raw /content/binary fallback.
+/**
+ * @param {Partial<CamundaClient> | null | undefined} camunda
+ * @param {NodeJS.ProcessEnv} [env]
+ * @param {{ baseUrl?: string }} [opts]
+ */
 export async function resolveLinkedPromptSource(camunda, env = process.env, { baseUrl: preResolvedBase } = {}) {
   // The fetch base follows resolveLinkedPromptBase (explicit NANO_REST_URL escape
   // hatch → polling engine base → localhost) so it tracks the broker the job was

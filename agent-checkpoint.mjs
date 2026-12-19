@@ -443,6 +443,9 @@ export async function observeRemoteRefSha({ git, ref, remote = 'origin' }) {
 // injected (key → instance object with a `state`), so this is deterministically
 // unit-testable without the SDK. Returns null when element lookups are unavailable
 // (the sweep then reclaims purely by TTL).
+/**
+ * @param {{ getElementInstance?: (key: string) => Promise<any>, getProcessInstance?: ((pik: string) => Promise<any>) | null }} [readers]
+ */
 export function makeOrphanProbe({ getElementInstance, getProcessInstance = null } = {}) {
   if (typeof getElementInstance !== 'function') return null;
   const terminal = (s) => s === 'COMPLETED' || s === 'TERMINATED' || s === 'CANCELED';
@@ -1131,6 +1134,9 @@ export function isCheckpointTrigger(update) {
 //                     one checkpoint runs per `minIntervalMs` (trailing edge).
 //   flush(reason)   — run one now (bounded by timeoutMs), after pending work.
 //   stop()          — clear timers; later notify/flush calls are no-ops.
+/**
+ * @param {{ checkpoint: Function, minIntervalMs?: number, intervalMs?: number, onCheckpoint?: Function | null, logger?: any, now?: () => number, setTimer?: Function, clearTimer?: Function }} opts
+ */
 export function createCheckpointer({ checkpoint, minIntervalMs = DEFAULTS.minIntervalMs, intervalMs = DEFAULTS.intervalMs, onCheckpoint = null, logger = null, now = () => Date.now(), setTimer = setTimeout, clearTimer = clearTimeout }) {
   let lastRunAt = -Infinity;
   let trailing = null;

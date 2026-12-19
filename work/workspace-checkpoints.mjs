@@ -1,3 +1,5 @@
+// @ts-check
+/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
 // WIP workspace checkpoint wiring. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
@@ -7,9 +9,16 @@ import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpoin
 import { ghHasOpenPr } from './agent-pr.mjs';
 import { oneLineLog, redactToken, writeAskpass } from './git-exec.mjs';
 
+/** @param {AbortSignal | null | undefined} signal */
+const isAborted = (signal) => signal?.aborted === true;
+
 // #264: WIP checkpoint wiring for one host-provisioned job (see agent-checkpoint.mjs).
 // Returns null when disabled/ineligible/unavailable, else `{ checkpointer,
 // restored, flushTimeoutMs, discard(), close() }`. Never throws — best-effort.
+/**
+ * @param {{ liveEnv?: any, provisioned: any, envelope?: any, token?: string | null, secretValues?: string[], job: any, jobType: string, runId?: string,
+ *   camunda?: Partial<CamundaClient> | null, logger: any, corr?: string, env?: NodeJS.ProcessEnv, deps?: Record<string, any>, abortSignal?: AbortSignal | null }} opts
+ */
 export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, envelope = null, token = null, secretValues = [], job, jobType, runId, camunda, logger, corr = '', env = process.env, deps = {}, abortSignal = null }) {
   const cfg = checkpointConfig(env);
   const prefix = `[${jobType}] job ${job?.jobKey}`;
@@ -253,7 +262,8 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     // background GC or the checkpointer if the runner was interrupted — a released
     // slot must not leave a GC sweep or a live checkpointer overlapping the next
     // activation on a workspace that is about to be reaped.
-    if (abortSignal?.aborted === true) {
+    // (Re-read through a cast: the signal may abort during the awaits above.)
+    if (isAborted(abortSignal)) {
       log.debug('setup interrupted after restore — not starting GC/checkpointer for this (yielded) job.');
       return null;
     }
@@ -672,6 +682,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
       // checkpointer.stop()/gc — so recover() returned and the run dir was reaped
       // under a live git. Binding the runner to the per-call signal lets the caller
       // abort+await the verify on timeout so it is SETTLED before cleanup proceeds.
+      /** @param {string} expectedSha @param {{ signal?: AbortSignal }} [opts] */
       async verifyRecoveryOwnership(expectedSha, { signal } = {}) {
         try {
           const recRef = recoveredCheckpointRef(job?.elementInstanceKey);

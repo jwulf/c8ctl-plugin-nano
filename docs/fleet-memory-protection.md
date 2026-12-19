@@ -25,8 +25,12 @@ Size the numbers for the host. The examples assume a 31 GB Linux host with no sw
 ## 1. Per-run limits
 
 Put this in the plugin's `config.json`
-(`~/.local/share/c8ctl-nano/config.json`), or set the `NANO_MEMORY_*` environment variables
-(see "Agent memory limits" in the README):
+(`~/.local/share/c8ctl-nano/config.json`). Use `config.json` when you roll the change in with
+`supervisor reload` (below): reload only picks up the `config.json` `memoryLimits` change. The
+`NANO_MEMORY_*` environment variables (see "Agent memory limits" in the README) are inherited
+from the supervisor daemon, so exporting them in a shell does nothing for a running fleet;
+setting them means changing the supervisor unit/service environment and restarting the
+supervisor, not just reloading it:
 
 ```json
 "memoryLimits": { "mode": "cgroup", "reserve": "6G", "runCeiling": "12G" }
@@ -145,7 +149,7 @@ would hold the slot forever.
 ```bash
 systemctl --user show c8ctl-nano-supervisor-<id>.service -p MemoryHigh,MemoryMax,OOMPolicy
 systemctl --user show nano-agents.slice -p MemoryMax,MemoryHigh
-grep -h 'memory limits:' ~/.local/share/c8ctl-nano/logs/supervisor/worker-*.log | tail -3
+grep -h 'memory limits:' ~/.local/share/c8ctl-nano/logs/supervisor/worker-*.log | tail -3   # shows the expected mode
 cat /sys/fs/cgroup/user.slice/user-$(id -u).slice/user@$(id -u).service/app.slice/c8ctl-nano-supervisor-<id>.service/memory.events
 journalctl -k --since today | grep -i 'killed process'
 ```

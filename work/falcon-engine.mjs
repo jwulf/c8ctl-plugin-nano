@@ -159,6 +159,8 @@ export function createFalconEngineClient({
       try { next = await reopen(); } catch { next = null; }
       if (next && typeof next.subscribe === 'function' && !closed && stream === probed) {
         for (const type of [...types.keys()]) dropType(type, 'stream refreshed');
+        // Jobs still running settle over REST (lease-fenced), never via the closed stream.
+        pushed.clear();
         try { stream.close(); } catch { /* ignore */ }
         stream = next;
         lastFrame = now();
@@ -182,6 +184,7 @@ export function createFalconEngineClient({
           try { next.close(); } catch { /* ignore */ }
         } else if (next && typeof next.subscribe === 'function') {
           for (const type of [...types.keys()]) dropType(type, 'stream reopened');
+          pushed.clear();
           try { stream.close(); } catch { /* ignore */ }
           stream = next;
           lastFrame = now();

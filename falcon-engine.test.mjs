@@ -537,3 +537,22 @@ test('a stream without ping() (SDK JobStream: isOpen only) is refreshed once fra
   fail = true;
   await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /no ping; refresh failed/.test(e.message));
 });
+
+test('replacing the stream drops cached settlers: in-flight jobs settle over REST', async () => {
+  for (const withPing of [true, false]) {
+    const f = fakeStream();
+    if (withPing) f.stream.ping = () => new Promise(() => {});
+    let t = 0;
+    const restLog = [];
+    const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(restLog), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => fakeStream().stream });
+    f.push('a', 1);
+    const [job] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 });
+    t = 1000;
+    if (withPing) await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /reopened/);
+    else assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+    assert.equal(f.stream.closed, true);
+    await c.complete(job.jobKey, { ok: 1 }, job.leaseToken);
+    assert.equal(f.settled.length, 0, `withPing=${withPing}`);
+    assert.equal(restLog.filter((e) => e[0] === 'complete').length, 1, `withPing=${withPing}`);
+  }
+});

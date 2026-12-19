@@ -561,6 +561,10 @@ async function copyTree(from, to, signal) {
 
 // Install the dependencies of every configured dir of `workspaceDir` that needs it.
 // Returns one row per dir acted on: { dir, manager, source: 'cache'|'install', ok, ms, error? }.
+/**
+ * @param {any} workspaceDir
+ * @param {Record<string, any>} [opts1]
+ */
 export async function ensureJsDeps(workspaceDir, { conf, cacheRoot, env = process.env, signal = null, logger = null, prefix = '[nano work]', spawnFn, onSpawn = null, onExit = null, now = Date.now, stripNames = [], secretValues = [], harnessEnv = null, platform = process.platform } = {}) {
   const out = [];
   // A worker killed mid-publish leaves `.tmp-*` staging behind: reclaim before any restore (#529).

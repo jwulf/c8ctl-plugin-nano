@@ -25,6 +25,9 @@ function safeHost() { try { return hostname(); } catch { return null; } }
  * within the cap by trimming the message, never the tag) and `workerRuntime`.
  * With a `masker`, the runtime snapshot is masked BEFORE it is attached, so a
  * credential in a probed version string never reaches a durable sink.
+ * @param {any} opts
+ * @param {any} runtime
+ * @param {Record<string, any>} [opts2]
  */
 export function runtimeFailOptions(opts, runtime, { maxMessage = 2000, masker } = {}) {
   const r = maskRuntime(runtime, masker);
@@ -53,6 +56,9 @@ function maskRuntime(runtime, masker) {
  * every failure a runtime tag in its errorMessage. `getRuntime` is called at
  * settle time (the agent CLI version is probed lazily). Pass the job `masker`:
  * an outer maskSettleJob runs BEFORE these fields are added, so they are masked here.
+ * @param {any} settleJob
+ * @param {any} getRuntime
+ * @param {Record<string, any>} [opts2]
  */
 export function withWorkerRuntime(settleJob, getRuntime, { maxMessage = 2000, masker } = {}) {
   const rt = () => { try { return getRuntime() || {}; } catch { return {}; } };

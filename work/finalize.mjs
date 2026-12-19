@@ -328,6 +328,9 @@ export function isolatedHostFetch(git, args, { cwd, env, timeoutMs }) {
   } finally { cleanupIsolatedFetch(iso); }
 }
 
+/**
+ * @param {Record<string, any>} [opts]
+ */
 export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [] }) {
   // Issue #684: pin repo-controlled program config for every host git call below.
   gitEnv = hostGitEnv(gitEnv || process.env);

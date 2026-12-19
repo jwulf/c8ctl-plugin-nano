@@ -339,9 +339,9 @@ export function createRelaySession({
  * @param {(text: string) => void} opts.publish stream one transcript chunk over the host connection
  * @param {(onChunk: (chunk: string|Uint8Array) => void) => (() => void)} [opts.subscribeSteer]
  *   register a steer-in sink for this instance; returns an unsubscribe fn
- * @param {string} [opts.elementInstanceKey] correlation join key stamped on open/close logs (#229)
- * @param {string} [opts.processInstanceKey] correlation join key stamped on open/close logs (#229)
- * @param {string|(() => string)} [opts.agentInstanceKey] the AgentInstance key (or a lazy getter, since it is minted after the session opens) — joins the relay and engine channels (#229)
+ * @param {string|number} [opts.elementInstanceKey] correlation join key stamped on open/close logs (#229)
+ * @param {string|number} [opts.processInstanceKey] correlation join key stamped on open/close logs (#229)
+ * @param {string|number|(() => string|number)} [opts.agentInstanceKey] the AgentInstance key (or a lazy getter, since it is minted after the session opens) — joins the relay and engine channels (#229)
  * @param {{ warn?: Function, debug?: Function }} [opts.logger]
  * @returns {RelaySession}
  */

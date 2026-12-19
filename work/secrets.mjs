@@ -127,6 +127,11 @@ export function sanitizeJobErrorMessage(msg, max = JOB_ERROR_MESSAGE_MAX) {
 // sanitized/bounded message; if the engine REJECTS that failJob, logs an error
 // and retries once with a minimal fallback message (same retries — a yield), and
 // if that is rejected too, logs an error naming the job as stuck until timeout.
+/**
+ * @param {any} settleJob
+ * @param {Record<string, any>} [opts1]
+ * @param {Record<string, any>} [opts2]
+ */
 export async function failProvisioningJob(settleJob, { errorMessage, retries, retryBackOff } = {}, { logger = getLogger(), label = 'job', signal } = {}) {
   const opts = { errorMessage: sanitizeJobErrorMessage(errorMessage), retries };
   if (retryBackOff != null) opts.retryBackOff = retryBackOff;

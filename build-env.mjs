@@ -351,6 +351,10 @@ export function mergeDaemonEnvValue(key, value, inherited) {
   const prev = typeof inherited === 'string' ? inherited.trim() : '';
   return prev ? `${prev} ${value}` : value;
 }
+/**
+ * @param {any} conf
+ * @param {Record<string, any>} [opts1]
+ */
 export function buildJobEnv(conf, { buildDir, sccacheSocket = null, sccacheBin = null, inheritedEnv = process.env } = {}) {
   if (!conf?.enabled || !buildDir) return {};
   const env = {};
@@ -412,6 +416,9 @@ export function sccacheStopTimeoutMs(deadline, { now = Date.now(), cap = 10_000,
 }
 
 // Stop this job's sccache server (talks only to its own UDS). Async, bounded.
+/**
+ * @param {Record<string, any>} [opts]
+ */
 export function stopJobSccache({ bin, socket, env = process.env, timeoutMs = 10_000, spawnFn = spawn } = {}) {
   if (!bin || !socket) return Promise.resolve({ stopped: false });
   return new Promise((resolve) => {
@@ -592,6 +599,10 @@ async function collectUnits(root, unitDepth, include = null) {
 // the oldest live job, across every worker — see liveJobsSince) is ever deleted,
 // and a unit overlapping a path in `inUse` is skipped entirely. Async: callers must
 // not run overlapping sweeps (the worker guards with an in-flight flag).
+/**
+ * @param {any} caches
+ * @param {Record<string, any>} [opts1]
+ */
 export async function sweepSharedCaches(caches, { protectSince = Infinity, inUse = [], rm = removeUnit } = {}) {
   const report = [];
   // protectSince may be a function: it is RE-SAMPLED before every deletion so a job

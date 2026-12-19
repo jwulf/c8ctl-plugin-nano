@@ -240,6 +240,8 @@ export function alireProvisionEnabled(env = process.env) {
  * Provision the Alire crates in `workspaceDir` (root and subdirectories, #618). Never throws.
  * With no crate but `alr` on PATH, only the private settings/runtime env is prepared.
  * Returns { status: 'none'|'provisioned'|'failed', env, error?, devShm, crates }.
+ * @param {any} workspaceDir
+ * @param {Record<string, any>} [opts1]
  */
 export async function provisionAlire(workspaceDir, { jobTmpDir, signal, run = runCommand, logger = console, env = process.env, hostSettingsDir = hostAlireSettingsDir(env), shm = devShmAvailable, userns = usernsRestricted, onPath = alrOnPath, maxDepth = 3 } = {}) {
   const crates = findAlireCrates(workspaceDir, { maxDepth });

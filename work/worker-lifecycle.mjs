@@ -107,6 +107,9 @@ export async function flushCheckpointersBeforeAbort(checkpointers, { timeoutMs =
 // stop signal arriving while ANY teardown (graceful OR a force abort) is stuck
 // on a non-settling runtime interrupt exits immediately and arms the process
 // exit backstop, instead of being ignored until the teardown timeout.
+/**
+ * @param {Record<string, any>} [opts]
+ */
 export function createWorkerStopLifecycle({
   logger = console, teardownMs = DEFAULT_WORKER_TEARDOWN_TIMEOUT_MS, interrupt,
   inFlightCount = () => 0, onDrainStart = () => {}, onDrainIdle = () => {}, onTeardownStart = () => {},

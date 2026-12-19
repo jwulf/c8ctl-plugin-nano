@@ -215,6 +215,8 @@ const tail = (s) => String(s || '').trim().split('\n').slice(-3).join(' ').slice
  * Provision `.nano/provision.toml` in `dir`. Never throws. Returns results in the
  * provisionPinnedToolchains shape (provider 'rust-extra' | 'cargo-tool'), so they feed
  * withToolchainNote / toolchainEnv unchanged. Toolchains share the `rust.lock` of #504.
+ * @param {any} dir
+ * @param {Record<string, any>} [opts1]
  */
 export async function provisionManifestTools(dir, { signal, run = runCommand, lockDir, lock = withHostLock, logger = console, env = process.env, onPath = toolOnPath, installTool = installCargoTool } = {}) {
   const results = [];

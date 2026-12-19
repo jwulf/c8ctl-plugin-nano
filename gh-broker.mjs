@@ -1327,7 +1327,10 @@ export function brokerExecEnv(env) {
 
 export const SHIM_CLIENT_SOURCE = join(dirname(fileURLToPath(import.meta.url)), 'gh-broker-shim.mjs');
 
-/** Write `<binDir>/gh` (POSIX sh wrapper → node client). Returns the PATH env patch. */
+/** Write `<binDir>/gh` (POSIX sh wrapper → node client). Returns the PATH env patch.
+ * @param {any} binDir
+ * @param {Record<string, any>} [opts1]
+ */
 export function installGhShim(binDir, { socketPath, nodePath = process.execPath, basePath = process.env.PATH || '' } = {}) {
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const client = join(binDir, 'gh-broker-shim.mjs');
@@ -1462,6 +1465,7 @@ export function credentialIsolationStatus(env = process.env, platform = process.
  * needs the token. Exempting them leaked the worker's real GitHub token into
  * every PR-opening agent's environment, and from there into transcripts
  * (issue #468).
+ * @param {Record<string, any>} [opts]
  */
 export function brokerTokenStripNames({ brokerActive, authRefName = null, env = process.env } = {}) {
   if (!brokerActive) return [];
@@ -1511,6 +1515,7 @@ export function ghBrokerRequest(socketPath, req, { onOut = () => {}, onErr = () 
  * The worker-only env the broker runs the real gh with: the job's resolved clone token
  * becomes GH_TOKEN ONLY when the primary clone is on github.com (`scope.primary`) — a
  * GitLab/other clone token must never be sent to api.github.com.
+ * @param {Record<string, any>} [opts]
  */
 export function brokerGhEnv({ repoToken, scope, baseEnv = process.env } = {}) {
   return repoToken && scope?.primary ? { ...baseEnv, GH_TOKEN: repoToken } : baseEnv;
@@ -1835,6 +1840,8 @@ export const GIT_SHIM_CLIENT_SOURCE = join(dirname(fileURLToPath(import.meta.url
  * Write `<binDir>/git`: a POSIX sh wrapper that execs the REAL git (resolved now) for every
  * subcommand except `push`, which goes to the node client → broker socket. Returns the real
  * git path, or null (no shim written) when no real git could be resolved.
+ * @param {any} binDir
+ * @param {Record<string, any>} [opts1]
  */
 export function installGitShim(binDir, { socketPath, nodePath = process.execPath, basePath = process.env.PATH || '', realGit = undefined } = {}) {
   const real = realGit === undefined ? resolveRealGit(basePath, binDir) : realGit;

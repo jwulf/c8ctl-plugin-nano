@@ -47,6 +47,7 @@ export function formatBlockedReason(missing, detail) {
   return (d ? `${base} (${d})` : base).slice(0, 300);
 }
 
+/** @param {Record<string, any>} [opts] */
 export function createSecretPreflight({
   names = [],
   check,

@@ -162,6 +162,9 @@ export function commandLineHasAcpSelector(commandLine, depth = 0) {
   return script != null && commandLineHasAcpSelector(script, depth + 1);
 }
 
+/**
+ * @param {Record<string, any>} [opts]
+ */
 export function detectProtocolMismatch({ command, args = [], protocol } = {}) {
   const line = buildAgentCommandLine(String(command || ''), Array.isArray(args) ? args : []);
   if (!line.trim()) return null;

@@ -646,6 +646,8 @@ function contentForResult(result) {
  * @param {object} [opts.envelope] The normalized task envelope (task.prompt → systemPrompt).
  * @param {object} [opts.logger]  Output-mode-aware logger (warn/info/debug).
  * @param {() => number} [opts.now] Injected clock (ms epoch); defaults to Date.now.
+ * @param {string|null} [opts.runtimeVersion] The plugin version recorded on the instance.
+ * @param {string|null} [opts.agentCliVersion] The agent CLI version recorded on the instance.
  * @param {object} [opts.sessionAcp] The ACP classifier surface (defaults to the package bridge).
  */
 export function createAgentInstanceProducer(opts = {}) {

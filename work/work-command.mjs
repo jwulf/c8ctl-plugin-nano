@@ -1,6 +1,7 @@
 // `nano work`: run a hire profile as live job workers (spawning, ACP relay, hub discovery, liveness). Moved from c8ctl-plugin.js.
 
 import { rm as rmAsync } from 'node:fs/promises';
+import { createAuthRestartHandoff } from './auth-restart.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unwatchFile, utimesSync, watchFile, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -1034,15 +1035,10 @@ export async function workAgent(req, flags, ctx) {
     ? createUnreachableHook({ command: engineHealthCfg.hook, minIntervalMs: engineHealthCfg.hookMinIntervalMs, logger })
     : null;
   let engineHealthStopped = false;
-  // #502: a profile-change drain leaves a marker beside the activity file so the
-  // respawned worker logs the auth recovery once its first activation succeeds.
-  const authRestartMarker = activityFile ? `${activityFile}.auth-restart` : null;
+  const authRestart = createAuthRestartHandoff({ activityFile, logger, workerEngine, profileChanged: () => profileWatch.changed(), isStopped: () => engineHealthStopped });
   const engineHealth = createEngineHealth({
-    pendingAuthRecovery: Boolean(authRestartMarker && existsSync(authRestartMarker)),
-    onAuthRecovered: (info) => {
-      if (!info?.reportedByTransition) logger.info(`engine auth ok again${workerEngine ? ` (${workerEngine})` : ''} — activations succeeding with the updated profile`);
-      try { if (authRestartMarker) rmSync(authRestartMarker, { force: true }); } catch { /* best effort */ }
-    },
+    pendingAuthRecovery: authRestart.pendingAuthRecovery,
+    onAuthRecovered: authRestart.onAuthRecovered,
     failures: engineHealthCfg.failures,
     afterMs: engineHealthCfg.afterMs,
     authFailures: engineHealthCfg.authFailures,
@@ -1064,26 +1060,11 @@ export async function workAgent(req, flags, ctx) {
       if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
     },
   });
-  // #502: while the engine rejects our credential, watch the c8ctl profile files;
-  // once they change, drain and exit so the supervisor restarts this worker with
-  // the new credential (the SDK client reads the profile only at creation).
-  // `requestAuthRestart` is late-bound to the graceful drain once it exists.
-  let requestAuthRestart = null;
-  let authRestartRequested = false;
+  // #502: while auth-rejected, a c8ctl profile change drains this worker so the
+  // supervisor restarts it with the new credential (work/auth-restart.mjs).
   const engineHealthTick = () => {
     engineHealth.check();
-    if (authRestartRequested || engineHealthStopped || !engineHealth.isAuthRejected() || !profileWatch.changed()) return;
-    authRestartRequested = true;
-    // Standalone `nano work` (no supervisor activity file): nothing would respawn
-    // us, so draining would stop the worker for good. Ask the operator to restart.
-    if (!activityFile) {
-      logger.warn(`c8ctl profile changed while the engine rejected its credential — restart this \`nano work\` process to use the updated profile`);
-      return;
-    }
-    if (typeof requestAuthRestart !== 'function') { authRestartRequested = false; return; }
-    try { writeFileSync(authRestartMarker, String(Date.now()), { mode: 0o600 }); } catch { /* best effort */ }
-    logger.info(`c8ctl profile changed while the engine rejected its credential — draining this worker so the supervisor restarts it with the updated profile`);
-    try { requestAuthRestart(); } catch (err) { authRestartRequested = false; logger.warn(`auth-rejected restart failed: ${err?.message || err}`); }
+    authRestart.tick(engineHealth);
   };
   const engineHealthTimer = setInterval(engineHealthTick, Math.max(1000, Math.min(30_000, Math.floor(engineHealthCfg.afterMs / 6))));
   engineHealthTimer.unref?.();
@@ -3829,7 +3810,7 @@ export async function workAgent(req, flags, ctx) {
     const onSigint = () => { lifecycle.forceAbort('SIGINT'); };
     const onSigterm = () => { lifecycle.forceAbort('SIGTERM'); };
     const gracefulDrain = (signal) => lifecycle.gracefulDrain(signal);
-    requestAuthRestart = () => gracefulDrain('engine-auth-profile-changed');
+    authRestart.setRequestRestart(() => gracefulDrain('engine-auth-profile-changed'));
     const inFlightCount = () => lifecycle.inFlightCount();
 
     // #309: the SIGUSR2 handler is a named, re-armable function. The legacy path

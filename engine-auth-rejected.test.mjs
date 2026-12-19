@@ -211,12 +211,69 @@ test('a discovery success does not clear an activation auth rejection; an activa
 });
 
 test('standalone nano work never drains itself on a profile change (no supervisor to respawn it)', async () => {
+  const { createAuthRestartHandoff } = await import('./work/auth-restart.mjs');
+  const warns = [];
+  let drains = 0;
+  const h = createAuthRestartHandoff({ activityFile: null, logger: { info() {}, warn: (l) => warns.push(l) }, profileChanged: () => true });
+  h.setRequestRestart(() => { drains += 1; });
+  h.tick({ isAuthRejected: () => true });
+  h.tick({ isAuthRejected: () => true });
+  assert.equal(drains, 0);
+  assert.equal(warns.length, 1);
+  assert.match(warns[0], /restart this `nano work` process/);
+});
+
+test('#502 supervised recovery: profile edit drains the rejected worker, respawn activates and logs recovery once', async () => {
+  const { createAuthRestartHandoff } = await import('./work/auth-restart.mjs');
+  const { existsSync } = await import('node:fs');
+  const eng = await stubEngine();
+  const dir = mkdtempSync(join(tmpdir(), 'nano-auth-int-'));
+  const dataDir = join(dir, 'c8ctl');
+  mkdirSync(dataDir);
+  const activityFile = join(dir, 'worker.activity');
+  const writeProfile = (pw) => writeFileSync(join(dataDir, 'profiles.json'), JSON.stringify({ prod: { password: pw } }));
+  const readPassword = () => JSON.parse(readFileSync(join(dataDir, 'profiles.json'), 'utf8')).prod.password;
   const { readFileSync } = await import('node:fs');
-  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
-  const tick = src.slice(src.indexOf('const engineHealthTick'), src.indexOf('const engineHealthTimer'));
-  const guard = tick.indexOf('if (!activityFile)');
-  assert.ok(guard > 0, 'tick must guard on the supervisor activity file');
-  assert.ok(guard < tick.indexOf('requestAuthRestart()'), 'guard must precede the drain');
+  // One "worker process" as built by work-command: client from the profile at
+  // creation, health + handoff wired the same way, a drain the supervisor answers.
+  const spawnWorker = (log, onDrain) => {
+    const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, dataDir) });
+    const logger = { info: (l) => log.push(l), warn: (l) => log.push(l) };
+    const handoff = createAuthRestartHandoff({ activityFile, logger, workerEngine: eng.url, profileChanged: () => profileWatch.changed() });
+    const health = createEngineHealth({
+      authFailures: 2, authAfterMs: 600_000,
+      pendingAuthRecovery: handoff.pendingAuthRecovery, onAuthRecovered: handoff.onAuthRecovered,
+      onTransition: (cur, prev) => log.push(engineHealthTransitionLine(cur, { engine: eng.url, previous: prev, profile: 'prod' })),
+    });
+    handoff.setRequestRestart(onDrain);
+    const engine = wrapRawEngineForHealth(clientFor(eng.url, readPassword()), health);
+    return { engine, health, tick: () => { health.check(); handoff.tick(health); } };
+  };
+  try {
+    writeProfile(OLD);
+    const logA = [];
+    let drains = 0;
+    const a = spawnWorker(logA, () => { drains += 1; });
+    for (let i = 0; i < 2; i++) await assert.rejects(a.engine.activate(req));
+    a.tick();
+    assert.equal(a.health.state().state, 'auth-rejected');
+    assert.equal(drains, 0, 'no drain before the profile changes');
+    writeProfile(NEW); // operator fixes the credential
+    a.tick();
+    a.tick();
+    assert.equal(drains, 1, 'exactly one drain');
+    assert.ok(existsSync(activityFile + '.auth-restart'), 'handoff marker left for the respawn');
+    // The supervisor respawns the worker: it builds its client from the edited profile.
+    const logB = [];
+    const b = spawnWorker(logB, () => assert.fail('the recovered worker must not drain'));
+    await b.engine.activate(req);
+    await b.engine.activate(req);
+    b.tick();
+    assert.equal(b.health.state().state, 'reachable');
+    assert.equal(logB.filter((l) => /engine auth ok again/.test(l)).length, 1, 'exactly one recovery line');
+    assert.ok(!existsSync(activityFile + '.auth-restart'), 'marker consumed');
+    for (const l of [...logA, ...logB]) assert.ok(!l.includes(OLD) && !l.includes(NEW));
+  } finally { await eng.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('#502 review: shared status parser + respawn recovery', async (t) => {

@@ -481,4 +481,12 @@ test('ghCallTargetRepo attributes usage to the call target, not the workspace de
   assert.equal(t(['pr', 'list', '-R', 'bad'], d), null);
   assert.equal(t(['pr', 'list'], d), d);
   assert.equal(t(['pr', 'list'], null), null);
+  // Flag values are never selectors or repo options (value-aware parsing).
+  assert.equal(t(['issue', 'create', '--title', 'F', '--body', 'https://github.com/other/repo/issues/1'], d), d);
+  assert.equal(t(['issue', 'create', '-b', '--repo=other/repo', '-t', 'x'], d), d);
+  assert.equal(t(['pr', 'comment', '1', '--body', 'https://github.com/other/repo/pull/2'], d), d);
+  assert.equal(t(['issue', 'comment', 'https://github.com/other/repo/issues/9', '-b', 'see https://github.com/x/y/pull/1'], d), 'other/repo');
+  assert.equal(t(['repo', 'view', '--json', 'name', 'other/repo'], d), 'other/repo');
+  assert.equal(t(['api', '-X', 'GET', 'repos/other/repo', '-f', 'q=repos/x/y'], d), 'other/repo');
+  assert.equal(t(['api', 'user', '-f', 'u=repos/x/y'], d), null);
 });

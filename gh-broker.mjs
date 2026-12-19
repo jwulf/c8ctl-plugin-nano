@@ -250,7 +250,7 @@ const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'repo deploy-key 
 /** Host file/dir flags per command (read or write a host path regardless of value). */
 const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'], 'attestation trusted-root': ['--tuf-root'], 'attestation verify': ['-b', '--bundle', '--custom-trusted-root'], 'repo read-file': ['-o', '--output'] };
 /** Flags whose value names a repository (possibly HOST/OWNER/REPO) besides -R/--repo. */
-function valueFlagsFor(key) {
+export function valueFlagsFor(key) {
   const bool = Object.hasOwn(BOOLEAN_OVERRIDES, key) ? BOOLEAN_OVERRIDES[key] : [];
   const extra = Object.hasOwn(VALUE_FLAGS, key) && key !== 'common' ? VALUE_FLAGS[key] : [];
   return [...VALUE_FLAGS.common, ...extra].filter((f) => !bool.includes(f));

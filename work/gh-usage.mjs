@@ -15,6 +15,7 @@
 // gh-broker.mjs is copied beside the shim alone, so it imports nothing from here: the worker
 // passes a `usage` hook (`reporter.begin`) into `startGhBroker`.
 import { hostname } from 'node:os';
+import { parseArgs, valueFlagsFor } from '../gh-broker.mjs';
 
 /** The ingest route on the agentic surface (nwf operation `ingestGithubAgentCalls`). */
 export const GH_USAGE_PATH = '/app/api/agentic/github-usage';
@@ -111,41 +112,29 @@ function repoOfRef(ref) {
 export function ghCallTargetRepo(argv, defaultRepo = null) {
   const args = Array.isArray(argv) ? argv.filter((a) => typeof a === 'string') : [];
   const fallback = defaultRepo ? String(defaultRepo) : null;
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    let v = null;
-    if (a === '-R' || a === '--repo') v = args[i + 1];
-    else if (a.startsWith('--repo=')) v = a.slice(7);
-    else if (/^-R./.test(a)) v = a.slice(2);
-    else continue;
-    return repoOfRef(v) || null;
-  }
-  for (const a of args) {
-    if (/^https?:\/\//i.test(a)) {
-      const r = repoOfRef(a);
-      if (r) return r;
-    }
-  }
   const command = ghCommandClass(args);
+  // Value-aware, like the broker: a flag VALUE (`--body https://…`, `--title --repo=x`) is
+  // never read as a repository option or a selector positional.
+  const { flags, positionals } = parseArgs(args, valueFlagsFor(command.startsWith('api') ? 'api' : command));
+  const repoFlag = flags.find((f) => f.name === '-R' || f.name === '--repo');
+  if (repoFlag) return repoOfRef(typeof repoFlag.value === 'string' ? repoFlag.value : '') || null;
+  // Positionals after the command words (`pr view <sel>`, `api <endpoint>`).
+  const words = command.startsWith('api') ? 1 : command.split(' ').length;
+  const operands = positionals.slice(words);
   if (command.startsWith('api')) {
-    if (command === 'api graphql') return fallback && args.some((a) => /\{owner\}|\{repo\}/.test(a)) ? fallback : null;
-    for (const a of args) {
-      const m = /^\/?repos\/([^/?#\s]+)\/([^/?#\s]+)/.exec(a);
-      if (!m) continue;
-      if (isPlaceholder(m[1]) || isPlaceholder(m[2])) return fallback;
-      return repoOfRef(`${m[1]}/${m[2]}`);
+    if (command === 'api graphql') {
+      return fallback && flags.some((f) => typeof f.value === 'string' && /\{owner\}|\{repo\}/.test(f.value)) ? fallback : null;
     }
-    return null;
+    const m = /^\/?repos\/([^/?#\s]+)\/([^/?#\s]+)/.exec(operands[0] || '');
+    if (!m) return null;
+    if (isPlaceholder(m[1]) || isPlaceholder(m[2])) return fallback;
+    return repoOfRef(`${m[1]}/${m[2]}`);
   }
-  if (command.startsWith('repo ')) {
-    const verb = command.slice(5);
-    const vi = args.indexOf(verb);
-    for (let k = vi + 1; vi >= 0 && k < args.length; k++) {
-      if (args[k].startsWith('-')) continue;
-      const r = repoOfRef(args[k]);
-      if (r) return r;
-      break;
-    }
+  // Only a command's selector (its first operand) names the target: a URL or, for `repo <verb>`, `o/r`.
+  const sel = operands[0];
+  if (typeof sel === 'string') {
+    if (/^https?:\/\//i.test(sel)) { const r = repoOfRef(sel); if (r) return r; }
+    else if (command.startsWith('repo ')) { const r = repoOfRef(sel); if (r) return r; }
   }
   return fallback;
 }

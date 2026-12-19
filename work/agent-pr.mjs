@@ -55,8 +55,12 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = 
   const budget = () => (deadline ? Math.min(10_000, deadline - Date.now()) : 10_000);
   if (budget() <= 0) return fallback.slice();
   const excludes = [];
+  const validBaseSha = Boolean(baseSha && /^[0-9a-f]{40,64}$/i.test(String(baseSha)));
   if (base) {
-    for (const ref of [`refs/remotes/origin/${base}`, `refs/heads/${base}`]) {
+    // The local base branch is agent-movable (e.g. fast-forwarded to the feature tip), so it is
+    // only a last resort: used when there is neither origin/<base> nor a valid fetched baseSha.
+    const refs = validBaseSha ? [`refs/remotes/origin/${base}`] : [`refs/remotes/origin/${base}`, `refs/heads/${base}`];
+    for (const ref of refs) {
       const t = budget();
       if (t <= 0) return fallback.slice();
       const v = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
@@ -65,7 +69,7 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = 
   }
   // The base commit finalization fetched (a single-branch clone has no base ref; the
   // fetch lands only in FETCH_HEAD), so upstream merged via FETCH_HEAD is excluded too.
-  if (baseSha && /^[0-9a-f]{40,64}$/i.test(String(baseSha))) excludes.push(String(baseSha));
+  if (validBaseSha) excludes.push(String(baseSha));
   if (startSha) excludes.push(startSha);
   if (!excludes.length) return fallback.slice();
   const t = budget();

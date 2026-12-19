@@ -207,3 +207,19 @@ test('isolatedHostFetch shares one deadline across its probes and the fetch', as
     assert.equal(r.status, 1);
   } finally { Date.now = realNow; }
 });
+
+test('no origin/main, local main moved to the feature tip: a valid baseSha still yields own commits', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'own-commits-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
+  const commit = (f, msg) => { writeFileSync(join(dir, f), msg); git('add', f); git('commit', '-q', '-m', msg); };
+  git('init', '-q', '-b', 'main');
+  commit('a', 'chore: initial');
+  const baseSha = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-b', 'feat/x');
+  commit('b', 'feat: own work');
+  commit('c', 'fix: own follow-up');
+  git('update-ref', 'refs/heads/main', 'HEAD'); // agent fast-forwarded local main to the tip
+  const own = ownBranchCommitsOf(dir, env, { base: 'main', baseSha, workBranch: 'feat/x' });
+  assert.deepEqual(commitMessagesOf(dir, env, own).map((m) => m.subject), ['feat: own work', 'fix: own follow-up']);
+});

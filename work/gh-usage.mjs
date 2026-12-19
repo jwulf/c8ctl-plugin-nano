@@ -33,7 +33,7 @@ export const GH_USAGE_BASELINE_MAX_AGE_MS = 120_000;
 const WORD = /^[a-z][a-z-]*$/;
 // gh command groups that take a subcommand verb. Any other command is a leaf: no verb is read.
 const GH_GROUPS = new Set([
-  'agent-task', 'alias', 'attestation', 'auth', 'cache', 'codespace', 'config', 'extension', 'ext',
+  'agent-task', 'alias', 'attestation', 'auth', 'cache', 'codespace', 'config', 'discussion', 'event', 'extension', 'ext',
   'gist', 'gpg-key', 'issue', 'label', 'org', 'pr', 'preview', 'project', 'release', 'repo', 'ruleset',
   'run', 'search', 'secret', 'ssh-key', 'variable', 'workflow',
 ]);

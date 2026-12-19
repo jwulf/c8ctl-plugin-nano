@@ -37,6 +37,10 @@ test('command normalisation: classes only, no raw args leak', () => {
     [['status', 'confidential'], 'status'],
     [['browse', 'secret-path'], 'browse'],
     [['completion', 'bash'], 'completion'],
+    // discussion / event are groups: the verb is kept, its arguments are not.
+    [['discussion', 'list', 'secret-word'], 'discussion list'],
+    [['discussion', 'view', '12'], 'discussion view'],
+    [['event', 'list'], 'event list'],
     [['-R', 'o/r', 'status', 'confidential-word'], 'status'],
     // Absolute endpoint URLs are classified by their pathname.
     [['api', 'https://api.github.com/graphql', '-f', 'query=x'], 'api graphql'],
@@ -192,7 +196,8 @@ test('broker: a failing usage hook / ingest never changes the call output or exi
     };
     const base = await run(null);
     const recs = [];
-    const h = harness({ fail: true });
+    // One-record batches and no cost sampling, so the single call's POST happens (and fails) now.
+    const h = harness({ fail: true, reporter: { batchMax: 1, costSampleEvery: 0 } });
     const withReporter = await run((m) => { const e = h.r.begin({ ...m, jobType: 'j' }); return (r) => { recs.push(r); e(r); }; });
     const throwingBegin = await run(() => { throw new Error('boom'); });
     const throwingEnd = await run(() => () => { throw new Error('boom'); });
@@ -200,6 +205,8 @@ test('broker: a failing usage hook / ingest never changes the call output or exi
     assert.equal(recs.length, 1);
     assert.equal(recs[0].exitCode, 5);
     assert.ok(isRateLimitedText(recs[0].stderr));
+    for (let k = 0; k < 5 && h.posts.length === 0; k++) await tick();
+    assert.equal(h.posts.length, 1, 'the ingest POST was attempted (and failed)');
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 

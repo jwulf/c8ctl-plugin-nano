@@ -1754,6 +1754,7 @@ export async function workAgent(req, flags, ctx) {
             activationCredValues,
             env: {
               ...providerTimeoutEnv(effectiveIdleTimeoutMs),
+              ...testConcurrencyEnv(readConfig().testConcurrency), // #681: decide runs are host-only
               ...normalizeEnvMap(profileEnv),
               ...normalizeEnvMap(envelope?.setup?.env),
               ...resolved,

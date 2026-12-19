@@ -10,6 +10,7 @@
 import { mkdir, readFile, writeFile, rename, rm } from 'node:fs/promises';
 import { createHash, randomBytes } from 'node:crypto';
 import { join } from 'node:path';
+import { markCachedRead } from './lib/engine-read-stats.mjs';
 
 /** Default max concurrent XML fetches (issue #445). */
 export const DEFAULT_XML_FETCH_CONCURRENCY = 8;
@@ -76,6 +77,7 @@ export function withDiskXmlCache(reader, cache) {
       const cached = await cache.get(key);
       if (cached !== undefined) {
         stats.hits += 1;
+        markCachedRead();
         return cached;
       }
       stats.misses += 1;

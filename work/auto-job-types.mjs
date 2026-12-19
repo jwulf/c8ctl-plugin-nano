@@ -1,4 +1,8 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHash } from 'node:crypto';
+import { mkdirSync, openSync, closeSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { countEngineRead, markCachedRead } from '../lib/engine-read-stats.mjs';
 // `nano work --auto` engine-read enrolment: agent task leaves, engine REST auth and readers. Moved from c8ctl-plugin.js.
 
 import { DEFAULT_XML_FETCH_CONCURRENCY, mapSettledBounded } from '../xml-cache.mjs';
@@ -221,13 +225,223 @@ export function withEngineAuthFetch(fetchImpl, authOpts) {
 }
 
 
+// ---- Definition search cache (issue #642) -----------------------------------
+// The supervisor reconciles every 30 s on every host, and each reconcile paged the
+// whole `process-definitions/search` list. The deployed set changes only on a
+// deploy, so the key list is cached per engine for `NANO_DEFINITION_SEARCH_TTL_MS`
+// (default 5 min, 0 disables): every worker and reconcile in one process (the
+// supervisor daemon) shares one search per TTL, and a deployment is picked up within
+// one TTL. Concurrent callers share one in-flight search; a failed search is not
+// cached. Definition XML is immutable per key, so it is cached in memory too
+// (on top of the disk cache) and fetched only for keys not seen before.
+export const DEFINITION_SEARCH_TTL_MS = 300_000;
+const DEFINITION_XML_MEMORY_MAX = 2_000;
+const definitionSearchCaches = new Map();
+
+export function definitionSearchTtlMs(env = process.env) {
+  const raw = env?.NANO_DEFINITION_SEARCH_TTL_MS;
+  if (raw === undefined || String(raw).trim() === '') return DEFINITION_SEARCH_TTL_MS;
+  const n = Number(raw);
+  return Number.isFinite(n) && n >= 0 ? n : DEFINITION_SEARCH_TTL_MS;
+}
+
+export function clearDefinitionSearchCache({ disk = true } = {}) {
+  definitionSearchCaches.clear();
+  if (!disk) return;
+  // Also drop the shared key files this process wrote, so a clear means a cold search.
+  for (const f of diskKeyFilesWritten) { try { rmSync(f, { force: true }); } catch { /* ignore */ } }
+  diskKeyFilesWritten.clear();
+}
+
+// Cross-process sharing: the supervisor runs each worker in its own process, so the
+// key list is also persisted under the XML cache root (`definition-keys-<hash>.json`,
+// written atomically). Any process on the host reuses a fresh entry, so the host makes
+// one search per TTL, not one per worker process. Unreadable/stale files are ignored.
+const diskKeyFilesWritten = new Set();
+
+function diskKeysPath(diskRoot, cacheKey) {
+  if (!diskRoot) return null;
+  return join(String(diskRoot), `definition-keys-${createHash('sha256').update(String(cacheKey)).digest('hex').slice(0, 16)}.json`);
+}
+
+// Identity of the cache root directory: changes when it is removed (and recreated).
+function cacheRootSignature(diskRoot) {
+  if (!diskRoot) return 'none';
+  try { const st = statSync(String(diskRoot)); return `${st.dev}:${st.ino}:${st.birthtimeMs}`; } catch { return 'missing'; }
+}
+
+function readDiskKeys(file, ttlMs, nowMs) {
+  if (!file) return null;
+  try {
+    const rec = JSON.parse(readFileSync(file, 'utf8'));
+    if (!rec || !Array.isArray(rec.keys) || !Number.isFinite(rec.at)) return null;
+    if (rec.at > nowMs || nowMs - rec.at >= ttlMs) return null;
+    return { keys: rec.keys.map(String), at: rec.at };
+  } catch { return null; }
+}
+
+function writeDiskKeys(file, keys, at) {
+  if (!file) return;
+  try {
+    mkdirSync(join(file, '..'), { recursive: true, mode: 0o700 });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify({ at, keys }), { mode: 0o600 });
+    renameSync(tmp, file);
+    diskKeyFilesWritten.add(file);
+  } catch { /* best effort: the in-process cache still applies */ }
+}
+
+// Cross-process refresh lock: of the workers that find the shared entry missing or
+// expired at once, one crawls; the rest wait for its file (rechecking the cache after
+// they get the lock), so the host still makes one search per TTL. A lock older than
+// `lockStaleMs` (a crashed holder) is broken; a waiter that times out searches itself.
+export const DEFINITION_LOCK_STALE_MS = 120_000;
+export const DEFINITION_LOCK_WAIT_MS = 60_000;
+
+function tryAcquireLock(lockFile, staleMs, nowMs) {
+  for (let i = 0; i < 2; i++) {
+    try {
+      mkdirSync(join(lockFile, '..'), { recursive: true, mode: 0o700 });
+      closeSync(openSync(lockFile, 'wx', 0o600));
+      return true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') return null; // unusable directory: no coordination
+      try {
+        if (nowMs - statSync(lockFile).mtimeMs < staleMs) return false;
+        rmSync(lockFile, { force: true });
+      } catch { /* raced with the holder's release: retry */ }
+    }
+  }
+  return false;
+}
+
+function sleepAbortable(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const t = setTimeout(done, ms);
+    function done() { clearTimeout(t); signal?.removeEventListener?.('abort', done); resolve(); }
+    signal?.addEventListener?.('abort', done, { once: true });
+  });
+}
+
+export function withDefinitionSearchCache(reader, cacheKey, { ttlMs = definitionSearchTtlMs(), now = Date.now, diskRoot = null, countRequests = true, lockStaleMs = DEFINITION_LOCK_STALE_MS, lockWaitMs = DEFINITION_LOCK_WAIT_MS, lockPollMs = 200 } = {}) {
+  let state = definitionSearchCaches.get(cacheKey);
+  if (!state) {
+    state = { keys: null, at: 0, inflight: null, xml: new Map(), rootSig: undefined };
+    definitionSearchCaches.set(cacheKey, state);
+  }
+  const diskFile = diskKeysPath(diskRoot, cacheKey);
+  // Keep the memory XML cache consistent with a freshly adopted key list: a reset of the
+  // cache root (`nano clean` / `stop --purge`, possibly by another process) means the
+  // engine may re-mint the same keys for different definitions, so drop everything;
+  // otherwise evict XML for keys that are no longer deployed.
+  const adoptKeys = (keys) => {
+    const sig = cacheRootSignature(diskRoot);
+    if (state.rootSig !== undefined && sig !== state.rootSig) state.xml.clear();
+    state.rootSig = sig;
+    if (!Array.isArray(keys)) return;
+    const live = new Set(keys.map(String));
+    for (const k of [...state.xml.keys()]) if (!live.has(k)) state.xml.delete(k);
+  };
+  const lockFile = diskFile ? `${diskFile}.lock` : null;
+  const search = (signal) => {
+    // A reader that counts its own HTTP requests (pages, retries) sets countRequests=false.
+    if (countRequests) countEngineRead('POST /v2/process-definitions/search');
+    return reader.searchProcessDefinitionKeys(signal);
+  };
+  // Resolves `{ keys, fromDisk }`: another process's fresh entry, or our own search.
+  const refresh = async (signal) => {
+    let held = lockFile ? tryAcquireLock(lockFile, lockStaleMs, now()) : null;
+    const deadline = now() + lockWaitMs;
+    while (held === false) {
+      if (signal?.aborted || now() >= deadline) { held = null; break; }
+      await sleepAbortable(lockPollMs, signal);
+      const shared = readDiskKeys(diskFile, ttlMs, now());
+      if (shared) return { keys: shared.keys, at: shared.at, fromDisk: true };
+      held = tryAcquireLock(lockFile, lockStaleMs, now());
+    }
+    try {
+      if (held) {
+        // Another process may have refreshed between our miss and the lock.
+        const shared = readDiskKeys(diskFile, ttlMs, now());
+        if (shared) return { keys: shared.keys, at: shared.at, fromDisk: true };
+      }
+      const keys = await search(signal);
+      if (Array.isArray(keys)) writeDiskKeys(diskFile, keys.slice(), now());
+      return { keys, at: now(), fromDisk: false };
+    } finally {
+      if (held) { try { rmSync(lockFile, { force: true }); } catch { /* ignore */ } }
+    }
+  };
+  return {
+    ...reader,
+    async searchProcessDefinitionKeys(signal) {
+      if (!(ttlMs > 0)) return search(signal);
+      if (state.keys && now() - state.at < ttlMs) {
+        countEngineRead('process-definitions/search:cached');
+        markCachedRead();
+        return state.keys.slice();
+      }
+      if (!state.inflight) {
+        const shared = readDiskKeys(diskFile, ttlMs, now());
+        if (shared) {
+          state.keys = shared.keys; state.at = shared.at;
+          adoptKeys(shared.keys);
+          countEngineRead('process-definitions/search:cached');
+          markCachedRead();
+          return shared.keys.slice();
+        }
+        const p = refresh(signal);
+        state.inflight = p;
+        p.then((r) => {
+          if (Array.isArray(r.keys)) { state.keys = r.keys.slice(); state.at = r.at; adoptKeys(r.keys); }
+        }, () => {}).finally(() => { if (state.inflight === p) state.inflight = null; });
+      } else {
+        countEngineRead('process-definitions/search:cached');
+      }
+      const r = await state.inflight;
+      if (r.fromDisk) { countEngineRead('process-definitions/search:cached'); markCachedRead(); }
+      return Array.isArray(r.keys) ? r.keys.slice() : r.keys;
+    },
+    async getProcessDefinitionXml(key, signal) {
+      const k = String(key);
+      if (state.xml.has(k) && cacheRootSignature(diskRoot) !== state.rootSig) state.xml.clear();
+      if (state.xml.has(k)) { markCachedRead(); return state.xml.get(k); }
+      const xml = await reader.getProcessDefinitionXml(key, signal);
+      if (typeof xml === 'string') {
+        if (state.rootSig === undefined) state.rootSig = cacheRootSignature(diskRoot);
+        state.xml.set(k, xml);
+        while (state.xml.size > DEFINITION_XML_MEMORY_MAX) state.xml.delete(state.xml.keys().next().value);
+      }
+      return xml;
+    },
+  };
+}
+
+// Route label for one outgoing engine request (method + path, numeric keys folded).
+export function engineReadRouteOf(input, init) {
+  let path = '';
+  try {
+    const u = typeof input === 'string' ? input : (input && (input.url || input.href)) || String(input);
+    path = new URL(u, 'http://localhost').pathname;
+  } catch { path = '?'; }
+  path = path.replace(/^.*?(\/v2\/)/, '/v2/').replace(/\/\d+(?=\/|$)/g, '/{key}');
+  const method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+  return `${method} ${path}`;
+}
+
 // Per-call box recording the last HTTP status seen by the reader's fetch (issue #466).
 const readerStatusScope = new AsyncLocalStorage();
 
-export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot } = {}) {
+export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot, env = process.env } = {}) {
   const { demand } = await import('../agentic.mjs');
   const base = String(restConfig?.baseUrl || DEFAULT_NANO_URL).replace(/\/+$/, '');
-  const authedFetch = withEngineAuthFetch(fetchImpl, {
+  const rawFetch = fetchImpl || ((...a) => globalThis.fetch(...a));
+  const countedFetch = (input, init) => {
+    countEngineRead(engineReadRouteOf(input, init));
+    return rawFetch(input, init);
+  };
+  const authedFetch = withEngineAuthFetch(countedFetch, {
     camunda,
     token: restConfig?.token,
     authHeaders,
@@ -259,12 +473,16 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
     restAddress: `${base}/v2`,
     fetch: scopedFetch,
   });
-  return withXmlCacheRoot({
+  // HTTP-read stats count every outgoing request (each page of the upstream reader's
+  // paginated crawl and each transport retry), so they are counted at the fetch below
+  // the retry boundary, not once per reader call.
+  return withDefinitionSearchCache(withXmlCacheRoot({
     searchProcessDefinitionKeys: (callSignal) =>
       withStatus(callSignal, () => inner.searchProcessDefinitionKeys()),
-    getProcessDefinitionXml: (key, callSignal) =>
-      withStatus(callSignal, () => inner.getProcessDefinitionXml(key)),
-  }, xmlCacheRoot, `${base}/v2`);
+    getProcessDefinitionXml: (key, callSignal) => {
+      return withStatus(callSignal, () => inner.getProcessDefinitionXml(key));
+    },
+  }, xmlCacheRoot, `${base}/v2`), `${base}/v2`, { ttlMs: definitionSearchTtlMs(env), diskRoot: xmlCacheRoot || null, countRequests: false });
 }
 
 // Resolve the desired job-type set for `--auto`: all deployed agent job types

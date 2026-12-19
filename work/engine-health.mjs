@@ -15,6 +15,7 @@
 // Raw JS, no imports from the entry (lib/work layering).
 
 import { spawn as nodeSpawn } from 'node:child_process';
+import { trackCachedRead } from '../lib/engine-read-stats.mjs';
 
 export const ENGINE_UNREACHABLE_DEFAULT_FAILURES = 5;
 export const ENGINE_UNREACHABLE_DEFAULT_MS = 180_000;
@@ -216,8 +217,9 @@ export function wrapReaderForHealth(reader, health) {
       // The caller's AbortSignal is the last argument (xml-cache / auto-job-types).
       const signal = args.length ? args[args.length - 1] : undefined;
       try {
-        const out = await reader[name](...args);
-        health.recordSuccess(DISCOVERY);
+        const { value: out, cached } = await trackCachedRead(() => reader[name](...args));
+        // A cache hit never reached the engine: it proves nothing about its health.
+        if (!cached) health.recordSuccess(DISCOVERY);
         return out;
       } catch (err) {
         // A read cancelled by our own teardown/reload is not an engine failure.

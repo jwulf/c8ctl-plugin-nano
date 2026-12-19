@@ -1,6 +1,10 @@
 // Issue #466: the agentic channel secret is never used as engine REST auth, even
 // when agenticUrl is same-origin with the engine; the profile's auth is sent.
-import { test } from 'node:test';
+import { beforeEach, test } from 'node:test';
+import { clearDefinitionSearchCache } from './work/auto-job-types.mjs';
+
+// Issue #642: the definition search is cached per engine URL; isolate each test.
+beforeEach(() => clearDefinitionSearchCache());
 import assert from 'node:assert/strict';
 import { resolveAutoRestConfig } from './work/engine-fetch.mjs';
 import { defaultC8RestReader } from './work/auto-job-types.mjs';

@@ -883,6 +883,17 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 > surface, no prior work to continue, or the `NANO_AGENT_RESUME=off` kill switch
 > all fall through to the legacy cold rerun with no behaviour change.
 >
+> **Resume read budget (issue #642).** Resume reads only what the envelope uses:
+> the history is requested newest-first (`producedAt` DESC) and the read stops once
+> the rendered tail is full (usually 1–2 pages), instead of draining every page.
+> When the turns' timestamps can't prove the newest-first order (a server that
+> ignores the sort), it falls back to the full oldest-first drain. The resolved
+> transcript is cached in memory per agent instance + element + the instance's
+> `lastUpdatedDate`, so a re-activation of an unchanged instance issues no history
+> request. When the AgentInstance producer mints a new instance for the job (no
+> prior one existed), the read is skipped entirely. `NANO_AGENT_RESUME_HISTORY=full`
+> restores the full drain; `NANO_AGENT_RESUME=off` still disables resume.
+>
 > **Agent plans.** When the harness publishes an ACP `plan` (e.g. rusty-harness's
 > `plan_*` tools), each distinct plan is recorded in the AgentInstance history as an
 > assistant checklist turn. A resumed run gets the latest plan restated in the resume
@@ -2770,3 +2781,13 @@ Trusted Publishing is per-package and requires the package to already exist, so:
 > the unscoped-name squatting/`0.0.1-security` hold that previously blocked
 > `c8ctl-plugin-nano-win32-x64`. If you ever add a new platform, its scoped name is
 > yours to publish immediately.
+
+## Engine read load (issue #642)
+
+Two caches keep the worker fleet from hammering the engine's unindexed reads:
+
+| Setting | Default | Effect |
+|---|---|---|
+| `NANO_DEFINITION_SEARCH_TTL_MS` | `300000` (5 min) | `--auto` job-type discovery and the supervisor reconcile cache the `process-definitions/search` key list per engine for this long; every worker and reconcile in one process shares one search per TTL, and a deployment is picked up within one TTL. Definition XML is fetched only for keys not seen before. `0` disables the cache. The reconcile interval still drives local fleet reconciliation. |
+| `NANO_AGENT_RESUME_HISTORY` | (unset) | `full` restores the full oldest-first resume history drain (see "Resume read budget"). |
+| `NANO_ENGINE_READ_STATS_MS` | `300000` (5 min) | How often a worker logs its engine reads per route, e.g. `[engine-reads] POST /v2/process-definitions/search=1 (0.2/min), process-definitions/search:cached=9 (1.8/min)`. Routes ending in `:cached` count reads a cache answered. `0` disables the log. |

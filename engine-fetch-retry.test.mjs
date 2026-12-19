@@ -3,7 +3,11 @@
  * worker log timestamps (issue #323).
  */
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { beforeEach, test } from "node:test";
+import { clearDefinitionSearchCache } from "./work/auto-job-types.mjs";
+
+// Issue #642: the definition search is cached per engine URL; isolate each test.
+beforeEach(() => clearDefinitionSearchCache());
 import {
   createSupervisorDeps,
   defaultC8RestReader,

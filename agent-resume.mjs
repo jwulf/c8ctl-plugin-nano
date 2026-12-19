@@ -1,3 +1,4 @@
+import { countEngineRead } from './lib/engine-read-stats.mjs';
 // Engine-transcript resume (issue #239).
 //
 // Today a re-activated agent job cold-reruns from scratch, which is what makes the
@@ -530,7 +531,7 @@ function historyEndCursor(res) {
 //  - Any page rejection PROPAGATES to the caller's try/catch, which discards the
 //    partial (possibly truncated-newest) transcript and cold-runs — seeding from a
 //    partial read is exactly what this loop avoids.
-async function readHistoryAllPages(fn, baseReq, signal) {
+async function readHistoryAllPages(fn, baseReq, signal, onPage) {
   const all = [];
   let bytes = 0;
   let after;
@@ -539,6 +540,7 @@ async function readHistoryAllPages(fn, baseReq, signal) {
     const req = after === undefined
       ? baseReq
       : { ...baseReq, page: { ...(isPlainObject(baseReq.page) ? baseReq.page : {}), after } };
+    onPage?.();
     const res = await fn(req, readConsistency(signal));
     const next = historyEndCursor(res);
     // No-progress guard, checked BEFORE appending: a server echoing the previous
@@ -565,6 +567,144 @@ async function readHistoryAllPages(fn, baseReq, signal) {
   // so the caller discards the partial transcript and takes the cold-run fallback,
   // rather than seeding an incomplete history that re-drives completed steps.
   throw new Error(`resume: AgentHistory exceeded ${RESUME_MAX_HISTORY_PAGES} pages without terminating; treating as incomplete`);
+}
+
+// Issue #642: read only the NEWEST history the resume envelope needs. The rendered
+// transcript keeps only the tail within `capChars` (renderHistoryTurns), so draining
+// every page oldest-first (readHistoryAllPages) re-read the whole history on every
+// re-activation. This reads `producedAt` DESCENDING and stops as soon as the rendered
+// tail is full (and a recorded plan was seen, or RESUME_NEWEST_MIN_PAGES pages were
+// read), so a long history costs 1–2 pages instead of all of them. Truncation here
+// drops only the OLDEST turns, which the render cap would drop anyway, so hitting the
+// page or byte cap returns what was read rather than rejecting.
+//
+// Order check: a server that ignores the DESC sort returns oldest-first, and keeping
+// those pages would seed a truncated-NEWEST transcript (the #245 hazard). The early
+// stop is used only while the turns' `producedAt` stamps PROVE newest-first order
+// (non-increasing within and across pages); a first page without stamps, or any
+// ascending step, falls back to the full oldest-first drain (readHistoryAllPages).
+export const RESUME_NEWEST_MIN_PAGES = 2;
+
+function producedAtOf(turn) {
+  if (!isPlainObject(turn) || turn.producedAt == null) return null;
+  const t = Date.parse(String(turn.producedAt));
+  return Number.isFinite(t) ? t : null;
+}
+
+// A turn's `historyItemKey` as a BigInt (engine keys are decimal int64 strings), or null.
+function historyKeyOf(turn) {
+  const v = turn?.historyItemKey;
+  if (typeof v === 'bigint') return v;
+  if ((typeof v === 'number' && Number.isSafeInteger(v)) || (typeof v === 'string' && /^\d{1,20}$/.test(v))) return BigInt(v);
+  return null;
+}
+
+function renderedLength(turn) {
+  let n = 0;
+  for (const line of renderTurnLines(turn)) n += line.length + 1;
+  return n;
+}
+
+export async function readHistoryNewest(fn, baseReq, signal, { capChars = RESUME_CONTEXT_CAP_CHARS, onPage } = {}) {
+  // The engine breaks `producedAt` ties by ascending key, so an explicit `historyItemKey`
+  // DESC tie-breaker keeps same-millisecond turns newest-first (reversing the response
+  // must not reorder them) and the cursor stable across a tied group spanning pages.
+  const descReq = { ...baseReq, sort: [{ field: 'producedAt', order: 'DESC' }, { field: 'historyItemKey', order: 'DESC' }] };
+  const newestFirst = [];
+  let rendered = 0;
+  let bytes = 0;
+  let sawPlan = false;
+  let lastStamp = null;
+  let lastKey = null;
+  let stamped = 0; // the order is proven only once two stamps compared
+  let after;
+  for (let page = 0; page < RESUME_MAX_HISTORY_PAGES; page++) {
+    if (signal?.aborted) break;
+    const req = after === undefined
+      ? descReq
+      : { ...descReq, page: { ...(isPlainObject(descReq.page) ? descReq.page : {}), after } };
+    onPage?.();
+    const res = await fn(req, readConsistency(signal));
+    const next = historyEndCursor(res);
+    if (after !== undefined && next === after) break;
+    const turns = normalizeHistory(res);
+    if (page === 0 && turns.length && !turns.some((t) => producedAtOf(t) !== null)) {
+      // No timestamps to verify the order with: drain oldest-first as before.
+      return readHistoryAllPages(fn, baseReq, signal, onPage);
+    }
+    for (const turn of turns) {
+      const t = producedAtOf(turn);
+      if (t !== null) {
+        if (lastStamp !== null && t > lastStamp) {
+          // The server ignored the DESC sort: drain oldest-first as before.
+          return readHistoryAllPages(fn, baseReq, signal, onPage);
+        }
+        const key = historyKeyOf(turn);
+        if (lastStamp !== null && t === lastStamp && !(key !== null && lastKey !== null && key < lastKey)) {
+          // A timestamp tie must be newest-first by key too; an ascending, equal or
+          // missing key cannot be verified, so drain oldest-first as before.
+          return readHistoryAllPages(fn, baseReq, signal, onPage);
+        }
+        lastStamp = t;
+        lastKey = key;
+        stamped += 1;
+      }
+      newestFirst.push(turn);
+      rendered += renderedLength(turn);
+      bytes += approxTurnBytes(turn);
+      if (planBlobOf(turn)) sawPlan = true;
+    }
+    if (next === null) break;
+    if (bytes > RESUME_MAX_HISTORY_BYTES) {
+      // An incomplete read is only accepted once newest-first order is proven.
+      if (stamped < 2) return readHistoryAllPages(fn, baseReq, signal, onPage);
+      break;
+    }
+    if (stamped >= 2 && rendered >= capChars && (sawPlan || page + 1 >= RESUME_NEWEST_MIN_PAGES)) break;
+    after = next;
+  }
+  // Chronological order for renderHistoryTurns / latestPlan.
+  return newestFirst.reverse();
+}
+
+// Issue #642: resolved transcripts per agentInstanceKey + element + the instance's
+// `lastUpdatedDate` (its change marker). A re-activation whose instance has not
+// changed since the last read reuses the turns without any history request. Any new
+// turn moves `lastUpdatedDate`, so a stale entry is never served; an instance record
+// without a change marker is never cached.
+export const RESUME_CACHE_MAX_ENTRIES = 256;
+const resumeHistoryCache = new Map();
+
+export function clearResumeHistoryCache() {
+  resumeHistoryCache.clear();
+}
+
+function instanceChangeMarker(inst) {
+  const v = inst?.lastUpdatedDate ?? inst?.lastUpdated ?? inst?.updatedAt ?? null;
+  return isNonBlank(v) ? String(v) : null;
+}
+
+function cacheGet(key) {
+  if (!key || !resumeHistoryCache.has(key)) return null;
+  const turns = resumeHistoryCache.get(key);
+  resumeHistoryCache.delete(key);
+  resumeHistoryCache.set(key, turns); // LRU touch
+  return turns.slice();
+}
+
+function cachePut(key, turns) {
+  if (!key) return;
+  // Never retain an oversized transcript: the render cap trims only the prompt, so a
+  // raw history above the read budget would otherwise stay resident per entry.
+  let bytes = 0;
+  for (const t of turns) {
+    bytes += approxTurnBytes(t);
+    if (bytes > RESUME_MAX_HISTORY_BYTES) return;
+  }
+  resumeHistoryCache.set(key, turns.slice());
+  while (resumeHistoryCache.size > RESUME_CACHE_MAX_ENTRIES) {
+    resumeHistoryCache.delete(resumeHistoryCache.keys().next().value);
+  }
 }
 
 // Extract the element-instance keys an instance record is associated with, tolerating
@@ -627,7 +767,7 @@ function scopeEmbeddedHistoryToElement(match, eik) {
 // consistent search backend's methods are positional and may not accept a signal, so
 // we cannot cancel a single in-flight call, but we can guarantee no ADDITIONAL request
 // is launched after the deadline.
-async function defaultRead({ camunda, elementInstanceKey, signal }) {
+async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
   if (!isPlainObject(camunda) || !isNonBlank(elementInstanceKey)) return [];
   if (signal?.aborted) return [];
   const eik = String(elementInstanceKey);
@@ -641,6 +781,7 @@ async function defaultRead({ camunda, elementInstanceKey, signal }) {
     if (signal?.aborted) return [];
     if (typeof camunda[m] !== 'function') continue;
     try {
+      countEngineRead('POST /v2/agent-instances/search');
       instances = normalizeInstances(await camunda[m]({ filter: { elementInstanceKeys: [eik] } }, readConsistency(signal)));
     } catch { instances = []; }
     if (instances.length) break;
@@ -711,7 +852,20 @@ async function defaultRead({ camunda, elementInstanceKey, signal }) {
         // whole read incomplete so the caller cold-runs instead of seeding partial history.
         // (A method that is simply absent is skipped by the typeof guard above; one that
         // returns EMPTY — no history via that name — still advances to the next alias.)
-        const fetched = await readHistoryAllPages(camunda[m].bind(camunda), baseReq, signal);
+        const cacheKey = (() => {
+          const marker = instanceChangeMarker(match);
+          // The read MODE and BUDGET are part of the key: a budgeted read caches only the
+          // newest pages, so it must never satisfy a full read or a larger capChars.
+          const mode = fullHistory ? 'full' : `newest:${Number.isFinite(capChars) ? capChars : 'default'}`;
+          return marker ? `${aik}|${eik}|${marker}|${mode}` : null;
+        })();
+        const cached = cacheGet(cacheKey);
+        if (cached) { countEngineRead('agent-instance-history:cached'); return cached; }
+        const onPage = () => countEngineRead('POST /v2/agent-instances/{key}/history/search');
+        const fetched = fullHistory
+          ? await readHistoryAllPages(camunda[m].bind(camunda), baseReq, signal, onPage)
+          : await readHistoryNewest(camunda[m].bind(camunda), baseReq, signal, { capChars, onPage });
+        if (fetched.length && !signal?.aborted) cachePut(cacheKey, fetched);
         // Only ADOPT a non-empty authoritative read. If the by-key fetch yields nothing
         // (method absent/empty), retain the embedded turns so a plan-only embedded
         // history keeps its plan (still resumable) instead of being clobbered to empty.
@@ -771,7 +925,7 @@ export async function readPriorTranscript(opts = {}) {
   // search/history requests in flight after we have already degraded to a cold run.
   const controller = new AbortController();
   try {
-    turns = await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal }), readTimeoutMs, setTimer, () => controller.abort());
+    turns = await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort());
   } catch (err) {
     logger?.debug?.(`agent resume: prior-transcript read failed (eik ${elementInstanceKey}) — ${String(err?.message || err)}`);
     return null;
@@ -979,6 +1133,14 @@ function envelopeHasPushedBranch(envelope) {
   return true;
 }
 
+/**
+ * `NANO_AGENT_RESUME_HISTORY=full` restores the pre-#642 read: drain the whole history
+ * oldest-first instead of reading only the newest pages the envelope needs.
+ */
+export function isFullHistoryRead(env = process.env) {
+  return String(env?.NANO_AGENT_RESUME_HISTORY || '').trim().toLowerCase() === 'full';
+}
+
 /** Is engine-transcript resume disabled by the kill switch (`NANO_AGENT_RESUME=off`)? */
 export function isResumeDisabled(env = process.env) {
   return String(env?.NANO_AGENT_RESUME || '').trim().toLowerCase() === 'off';
@@ -1039,12 +1201,15 @@ export async function resolveEffectiveEnvelope(opts = {}) {
     agentInstanceOff = false,
     producerUnavailable = false,
     containerMode = false,
+    // Issue #642: the AgentInstance producer minted a NEW instance for this element
+    // (no prior one existed), so there is no transcript to read: skip the read.
+    noPriorInstance = false,
     env = process.env,
     logger,
     readPrior = readPriorTranscript,
     planDisabled = String(env?.NANO_AGENT_PLAN || '').trim().toLowerCase() === 'off',
   } = opts;
-  if (agentInstanceOff || producerUnavailable || isResumeDisabled(env) || !isExternalAgentJob(job)) {
+  if (agentInstanceOff || producerUnavailable || noPriorInstance || isResumeDisabled(env) || !isExternalAgentJob(job)) {
     return { envelope, resumed: false, historyCount: 0 };
   }
   try {

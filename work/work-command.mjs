@@ -60,6 +60,7 @@ import { resolveAutoJobTypes } from './auto-job-types.mjs';
 import { composeFencedSettleJob, createSupervisorDeps } from './supervisor-deps.mjs';
 import { resolveLinkedPrompt, resolveLinkedPromptBase, resolveLinkedPromptSource } from './linked-prompt.mjs';
 import { checkWorkerSecrets, credentialValuesFor, resolveJobSecrets } from './job-secrets.mjs';
+import { startEngineReadStatsLog } from '../lib/engine-read-stats.mjs';
 import { githubCloneTokenWithSource, primeGhAuthToken, refreshGhAuthTokenAsync, startGhAuthTokenRefresh } from './gh-token.mjs';
 import { provisionRepo } from './provision.mjs';
 import { brokeredAgentPush, finalizeGit } from './finalize.mjs';
@@ -708,6 +709,9 @@ export async function workAgent(req, flags, ctx) {
   // from it, instead of a localhost default that crash-loops when nothing is
   // listening on :8080 (jwulf/c8ctl-plugin-nano#93). Resolved once at startup.
   const restConfig = resolveAutoRestConfig(camunda);
+  // Issue #642: per-route engine read counts in the log (unref'd timer). Started
+  // before the initial `--auto` discovery so its cold-start reads are counted.
+  startEngineReadStatsLog({ logger });
 
   // The desired job-type set. In `--auto` it is engine-read (∪ any --job-type
   // extras); otherwise it is the rank×capability matrix (∪ extras). The initial
@@ -1914,7 +1918,8 @@ export async function workAgent(req, flags, ctx) {
           // reactivation to replay — repeating side effects. Gate resume off it exactly
           // like NANO_AGENT_INSTANCE=off (review round 4).
           const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
-          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, containerMode: isContainer, logger });
+          const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
+          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, containerMode: isContainer, logger });
           effectiveEnvelope = resumed.envelope;
           resumePlan = resumed.plan ?? null;
           if (resumed.resumed) {

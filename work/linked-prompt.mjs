@@ -18,6 +18,14 @@ export function hasTypedResourceContent(client) {
   return !!client && typeof client.getResourceContentBinary === 'function';
 }
 
+// Resource content is an eventually consistent read in the typed SDK: from
+// @camunda8/orchestration-cluster-api 11.0.0-alpha.54 (bundled by c8ctl
+// 4.8.0-alpha.104+), a call without a consistency option throws "Missing
+// consistencyManagement parameter for eventually consistent endpoint". The
+// resource was deployed before the job that links it was created, so no wait
+// is needed — the same `waitUpToMs: 0` the plugin's other typed reads use.
+export const RESOURCE_READ_CONSISTENCY = Object.freeze({ consistency: Object.freeze({ waitUpToMs: 0 }) });
+
 async function decodeTypedContent(value) {
   if (value == null) return '';
   if (typeof value === 'string') return value;
@@ -35,7 +43,7 @@ export async function fetchLinkedResourceContentTyped(client, resourceKey, { tim
   let value;
   let timer = null;
   try {
-    const pending = client.getResourceContentBinary({ resourceKey: String(resourceKey) });
+    const pending = client.getResourceContentBinary({ resourceKey: String(resourceKey) }, RESOURCE_READ_CONSISTENCY);
     if (timeoutMs > 0) {
       const deadline = new Promise((_, reject) => {
         timer = setTimeout(() => {

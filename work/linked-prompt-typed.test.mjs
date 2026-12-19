@@ -7,11 +7,24 @@ const headers = { linkedResources: JSON.stringify([{ resourceKey: '42', resource
 
 test('typed getResourceContentBinary is preferred when the client has it', async () => {
   const calls = [];
-  const client = { getResourceContentBinary: async (input) => { calls.push(input); return new Blob(['# héllo']); } };
+  const client = { getResourceContentBinary: async (input, opts) => { calls.push([input, opts]); return new Blob(['# héllo']); } };
   const fetchImpl = async () => { throw new Error('raw fetch must not run'); };
   const r = await resolveLinkedPrompt(headers, { client, fetchImpl, baseUrl: 'http://localhost:8080/v2' });
   assert.equal(r.basePrompt, '# héllo');
-  assert.deepEqual(calls, [{ resourceKey: '42' }]);
+  assert.deepEqual(calls, [[{ resourceKey: '42' }, { consistency: { waitUpToMs: 0 } }]]);
+});
+
+// The SDK (11.0.0-alpha.54+) rejects an eventually consistent read without a
+// consistency option. This fake does the same, so the prompt fetch can't
+// regress to the call that failed every prompt-linked job on the fleet.
+test('typed path passes the consistency option a strict SDK client requires', async () => {
+  const client = {
+    getResourceContentBinary: async (input, opts) => {
+      if (!opts || !opts.consistency) throw new Error('Missing consistencyManagement parameter for eventually consistent endpoint');
+      return `prompt ${input.resourceKey}`;
+    },
+  };
+  assert.equal(await fetchLinkedResourceContent('3770433', { client }), 'prompt 3770433');
 });
 
 test('typed path decodes strings and byte arrays', async () => {

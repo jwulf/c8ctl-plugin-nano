@@ -2850,6 +2850,9 @@ export async function workAgent(req, flags, ctx) {
               logPrefix: `[${jobType}] job ${job.jobKey}:`,
               rerun: async (nudgeText) => maskAgentResult(await runAgentJob(profile, job, {
                 ...runOpts,
+                // #691: rerun the exact image the first run used (its captured digest), so a
+                // tag moved between runs can't make the recorded `image` differ from what ran.
+                image: result.imageDigest || runOpts.image,
                 // The nudge re-emits a result; it continues no plan.
                 resumePlan: null,
                 nudgePayload: nudgeText,

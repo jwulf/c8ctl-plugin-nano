@@ -75,3 +75,29 @@ test('an already-aborted signal never starts the write (no lookup surface)', asy
   await assert.rejects(writeResumePointer({ camunda, job, jobType: 't', refInfo, logger, signal: ac.signal }), /aborted/);
   assert.equal(wrote, false);
 });
+
+test('a lookup that never settles is cancelled by the recovery signal and never starts the write', async () => {
+  let wrote = false; let cancelled = false;
+  const p = new Promise(() => {});
+  p.cancel = () => { cancelled = true; };
+  const ac = new AbortController();
+  const camunda = {
+    searchVariables: () => p,
+    createElementInstanceVariables: () => { wrote = true; return Promise.resolve(); },
+  };
+  const run = writeResumePointer({ camunda, job, jobType: 't', refInfo, logger, signal: ac.signal });
+  setTimeout(() => ac.abort(), 10);
+  await assert.rejects(run, /aborted/);
+  assert.equal(cancelled, true);
+  assert.equal(wrote, false);
+});
+
+test('a failed lookup (not aborted) still fails open to the write', async () => {
+  let wrote = false;
+  const camunda = {
+    searchVariables: () => Promise.reject(new Error('boom')),
+    createElementInstanceVariables: () => { wrote = true; return Promise.resolve(); },
+  };
+  await writeResumePointer({ camunda, job, jobType: 't', refInfo, logger, signal: new AbortController().signal });
+  assert.equal(wrote, true);
+});

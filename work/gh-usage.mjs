@@ -101,6 +101,8 @@ function repoOfRef(ref) {
   return REPO_NAME.test(o) && REPO_NAME.test(r) ? `${o}/${r}` : null;
 }
 
+const URL_SELECTOR_GROUPS = new Set(['pr', 'issue', 'repo', 'release', 'run', 'workflow']);
+
 /**
  * The repository a brokered gh call actually targets, for usage attribution: an explicit
  * `-R/--repo`, a github.com URL argument, a `gh api repos/<o>/<r>/…` endpoint, or the
@@ -138,9 +140,12 @@ export function ghCallTargetRepo(argv, defaultRepo = null) {
   }
   // Only a command's selector (its first operand) names the target: a URL or, for `repo <verb>`, `o/r`.
   // A URL selector names the repo the call acts on and wins over a (possibly shim-inserted) -R.
+  // Only for commands whose first operand IS a selector (pr/issue/repo/…): a `search` query that
+  // looks like a URL is search text, so there the -R/--repo restriction still wins.
   const sel = operands[0];
+  const urlWins = URL_SELECTOR_GROUPS.has(command.split(' ')[0]);
   if (typeof sel === 'string') {
-    if (/^https?:\/\//i.test(sel)) { const r = repoOfRef(sel); if (r) return r; }
+    if (/^https?:\/\//i.test(sel) && (urlWins || flagRepo === undefined)) { const r = repoOfRef(sel); if (r) return r; }
     else if (flagRepo === undefined && command.startsWith('repo ')) { const r = repoOfRef(sel); if (r) return r; }
   }
   if (flagRepo !== undefined) return flagRepo;

@@ -117,25 +117,33 @@ export function ghCallTargetRepo(argv, defaultRepo = null) {
   // never read as a repository option or a selector positional.
   const { flags, positionals } = parseArgs(args, valueFlagsFor(command.startsWith('api') ? 'api' : command));
   const repoFlag = flags.find((f) => f.name === '-R' || f.name === '--repo');
-  if (repoFlag) return repoOfRef(typeof repoFlag.value === 'string' ? repoFlag.value : '') || null;
+  const flagRepo = repoFlag ? (repoOfRef(typeof repoFlag.value === 'string' ? repoFlag.value : '') || null) : undefined;
   // Positionals after the command words (`pr view <sel>`, `api <endpoint>`).
   const words = command.startsWith('api') ? 1 : command.split(' ').length;
   const operands = positionals.slice(words);
   if (command.startsWith('api')) {
+    if (flagRepo !== undefined) return flagRepo;
     if (command === 'api graphql') {
       return fallback && flags.some((f) => typeof f.value === 'string' && /\{owner\}|\{repo\}/.test(f.value)) ? fallback : null;
     }
     const m = /^\/?repos\/([^/?#\s]+)\/([^/?#\s]+)/.exec(operands[0] || '');
     if (!m) return null;
-    if (isPlaceholder(m[1]) || isPlaceholder(m[2])) return fallback;
-    return repoOfRef(`${m[1]}/${m[2]}`);
+    // Resolve each placeholder against the default repo (as gh does); a placeholder without a
+    // default repo is unattributable.
+    const [dOwner, dName] = fallback ? fallback.split('/') : [];
+    const owner = isPlaceholder(m[1]) ? (/owner/.test(m[1]) ? dOwner : dName) : m[1];
+    const name = isPlaceholder(m[2]) ? (/repo/.test(m[2]) ? dName : dOwner) : m[2];
+    if (!owner || !name) return null;
+    return repoOfRef(`${owner}/${name}`);
   }
   // Only a command's selector (its first operand) names the target: a URL or, for `repo <verb>`, `o/r`.
+  // A URL selector names the repo the call acts on and wins over a (possibly shim-inserted) -R.
   const sel = operands[0];
   if (typeof sel === 'string') {
     if (/^https?:\/\//i.test(sel)) { const r = repoOfRef(sel); if (r) return r; }
-    else if (command.startsWith('repo ')) { const r = repoOfRef(sel); if (r) return r; }
+    else if (flagRepo === undefined && command.startsWith('repo ')) { const r = repoOfRef(sel); if (r) return r; }
   }
+  if (flagRepo !== undefined) return flagRepo;
   return fallback;
 }
 

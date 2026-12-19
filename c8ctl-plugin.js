@@ -615,7 +615,7 @@ export const metadata = {
         { command: 'c8ctl nano start --in-memory --history-max 50000', description: 'Stress mode: no disk journal, cap retained instances in RAM' },
         { command: 'c8ctl nano status', description: 'Show cluster status and per-node health' },
         { command: 'c8ctl nano tls init', description: 'Create a private cluster CA (P-384) for files-mode cluster TLS' },
-        { command: 'c8ctl nano tls issue --node node-0', description: 'Issue node 0\'s cluster certificate (default SANs 127.0.0.1,localhost); start uses files mode once every node has one' },
+        { command: 'c8ctl nano tls issue-client --name worker-1', description: 'Issue a worker client certificate signed by the cluster CA' }, { command: 'c8ctl nano tls issue --node node-0', description: 'Issue node 0\'s cluster certificate (default SANs 127.0.0.1,localhost); start uses files mode once every node has one' },
         { command: 'c8ctl nano start 3 --cluster-tls off', description: 'Start 3 nodes with plaintext cluster traffic (trusted network / mixed-version roll only)' },
         { command: 'c8ctl nano pause 1', description: 'Freeze node 1 (SIGSTOP) to simulate a node failure' },
         { command: 'c8ctl nano resume 1', description: 'Resume node 1 (SIGCONT) to bring it back online' },
@@ -710,9 +710,9 @@ export const commands = {
       binary: { type: 'string', description: 'Path to the nanobpmn server binary' },
       'cluster-tls': { type: 'string', description: 'start/restart (multi-node): cluster transport TLS auto|files|off (default: files when `nano tls issue` made a certificate for every node, else auto). Use off only on a trusted network or during a mixed-version roll' },
       dir: { type: 'string', description: 'tls: directory for the cluster CA and node certificates (default <stateHome>/cluster-tls; tls init --dir is remembered)' },
-      node: { type: 'string', description: 'tls issue: node name to issue a certificate for (local node i = node-<i>)' },
-      san: { type: 'string', description: `tls issue: comma-separated DNS names / IPs for the certificate (default ${CLUSTER_TLS_DEFAULT_SANS})` },
-      days: { type: 'string', description: 'tls issue: certificate validity in days (1-3650, server default 365)' },
+      node: { type: 'string', description: 'tls issue: node name to issue a certificate for (local node i = node-<i>)' }, san: { type: 'string', description: `tls issue: comma-separated DNS names / IPs for the certificate (default ${CLUSTER_TLS_DEFAULT_SANS})` },
+      days: { type: 'string', description: 'tls issue/issue-client: certificate validity in days (1-3650, server default 365)' },
+      alg: { type: 'string', description: 'tls issue-client: key algorithm passed to the server (e.g. ecdsa-p384)' }, out: { type: 'string', description: 'tls issue-client: output directory (default <tls dir>/clients/<name>)' },
       name: { type: 'string', description: 'work/supervisor add: worker name (auto ‹host›-‹profile›-‹random› if omitted); hire/assign: agent profile name' },
       rank: { type: 'string', description: 'hire: agent rank (principal|senior|junior|decider)' },
       command: { type: 'string', description: 'hire: CLI command that runs the agent harness (e.g. copilot, claude, pi)' },
@@ -904,7 +904,7 @@ function printUsage() {
   console.log('Usage:');
   console.log('  c8ctl nano start [<nodes>] [--port <basePort>] [--partitions <n>] [--rf <n>] [--raft] [--capture] [--in-memory] [--history-max <n>] [--console <profile>] [--binary <path>]');
   console.log('  c8ctl nano status [--port <port>]');
-  console.log('  c8ctl nano tls init [--dir <dir>] | tls issue --node <name> [--san <a,b>] [--days <n>] | tls status');
+  console.log('  c8ctl nano tls init [--dir <dir>] | tls issue --node <name> [--san <a,b>] [--days <n>] | tls issue-client --name <client> | tls status');
   console.log('  c8ctl nano stop [--purge]');
   console.log('  c8ctl nano logs [<nodeId>] [--follow]');
   console.log('  c8ctl nano pause <nodeId>');
@@ -929,7 +929,7 @@ function printUsage() {
   console.log('  pause    Freeze a node (SIGSTOP) to simulate it failing');
   console.log('  resume   Resume a frozen node (SIGCONT) to bring it back online');
   console.log('  restart  Stop then start');
-  console.log('  tls      Cluster transport TLS material: init a CA, issue node certificates (used by start in files mode)');
+  console.log('  tls      Cluster transport TLS material: init a CA, issue node/worker client certificates (used by start in files mode)');
   console.log('  clean    Wipe journal/data + logs on disk (keeps models/workers)');
   console.log('  set      Persist a setting: "bin <path>" or "model-dir <path>"');
   console.log('  unset    Clear a setting ("bin" or "model-dir") back to its default');

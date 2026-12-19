@@ -2,9 +2,9 @@
 // the `nano status` cluster TLS line.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, statSync, existsSync, readFileSync, rmSync, symlinkSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve, dirname } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   readConfigClusterTlsMode, clusterTlsConfigConflict, effectiveClusterTlsPaths,
@@ -164,8 +164,10 @@ test('tls init/issue run the binary and store material 0600 under --dir; re-issu
   // Renewal: the server refuses to overwrite, so the wrapper stages and swaps.
   await tlsCommand({ positional: ['issue'] }, { dir, node: 'node-0' }, { run: fakeRun(calls), binary: '/bin/fake' });
   assert.equal(readFileSync(p.cert, 'utf-8'), 'cert-3');
-  assert.equal(calls[2].at(-1), `${p.nodeDir}.staging-${process.pid}`);
-  assert.ok(!existsSync(`${p.nodeDir}.staging-${process.pid}`));
+  const staged = calls[2].at(-1);
+  assert.notEqual(staged, `${p.nodeDir}.staging-${process.pid}`, 'staging must not be a predictable path');
+  assert.ok(!existsSync(staged));
+  assert.ok(!existsSync(dirname(staged)), 'private staging dir is removed');
 });
 
 test('tls issue without a CA fails with a hint; a failing binary keeps the old cert', async () => {
@@ -383,4 +385,178 @@ test('surrounding whitespace never rejects a valid value', () => {
   assert.equal(cfg('[cluster.mtls]\nmode = " Off\\t"\n').mode, 'off');
   assert.equal(buildClusterTlsArgs('issue', { dir: '/d', node: ' node-1\n' }).outDir, join('/d', 'nodes', 'node-1'));
   assert.equal(resolveClusterTls({ nodeCount: 2, env: { NANOBPMN_CLUSTER_TLS: ' off\n' }, dir: '/x', exists: () => false }).mode, 'off');
+});
+
+// #552: `nano tls issue-client` wraps the server's `cluster-tls issue-client`.
+test('buildClusterTlsClientArgs maps issue-client onto the server CLI', async () => {
+  const { buildClusterTlsClientArgs } = await import('./lib/process.mjs');
+  const dir = '/d';
+  assert.deepEqual(buildClusterTlsClientArgs({ dir, name: 'worker-1' }).args,
+    ['cluster-tls', 'issue-client', '--ca', join(dir, 'ca'), '--name', 'worker-1', '--out', join(dir, 'clients', 'worker-1')]);
+  assert.deepEqual(buildClusterTlsClientArgs({ dir, name: 'w', san: 'a, b', days: '7', alg: 'ecdsa-p384', out: '/o' }).args,
+    ['cluster-tls', 'issue-client', '--ca', join(dir, 'ca'), '--name', 'w', '--san', 'a,b', '--days', '7', '--alg', 'ecdsa-p384', '--out', resolve('/o')]);
+  assert.throws(() => buildClusterTlsClientArgs({ dir }), /--name/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: '../x' }), /invalid --name/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'w', days: '9999' }), /--days/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'w', alg: 'a b' }), /--alg/);
+});
+
+test('tls issue-client runs the binary, stores the client cert 0600 and needs a CA', async () => {
+  const dir = join(tmp(), 'tls');
+  const run = (calls) => (bin, args) => {
+    calls.push([...args]);
+    const out = args[args.indexOf('--out') + 1];
+    mkdirSync(out, { recursive: true });
+    if (args[1] === 'init') { writeFileSync(join(out, 'ca.pem'), 'ca'); writeFileSync(join(out, 'ca-key.pem'), 'k'); }
+    else { const n = args[args.indexOf('--name') + 1]; writeFileSync(join(out, `${n}.pem`), 'c', { mode: 0o644 }); writeFileSync(join(out, `${n}-key.pem`), 'k', { mode: 0o644 }); }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1' }, { run: run([]), binary: '/bin/f' }), /tls init/);
+  const calls = [];
+  await tlsCommand({ positional: ['init'] }, { dir }, { run: run(calls), binary: '/bin/f', cfgWrite: () => {} });
+  await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1' }, { run: run(calls), binary: '/bin/f' });
+  assert.equal(calls[1][1], 'issue-client');
+  const key = join(dir, 'clients', 'w1', 'w1-key.pem');
+  assert.ok(existsSync(key));
+  if (process.platform !== 'win32') assert.equal(statSync(key).mode & 0o777, 0o600);
+});
+
+test('tls issue-client --out replaces only the issued files and refuses CA/node dirs', async () => {
+  const dir = join(tmp(), 'tls');
+  const run = (bin, args) => {
+    const out = args[args.indexOf('--out') + 1];
+    mkdirSync(out, { recursive: true });
+    if (args[1] === 'init') { writeFileSync(join(out, 'ca.pem'), 'ca'); writeFileSync(join(out, 'ca-key.pem'), 'k'); }
+    else { const n = args[args.indexOf('--name') + 1]; writeFileSync(join(out, `${n}.pem`), 'new'); writeFileSync(join(out, `${n}-key.pem`), 'k'); }
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  await tlsCommand({ positional: ['init'] }, { dir }, { run, binary: '/bin/f', cfgWrite: () => {} });
+  const out = join(tmp(), 'shared');
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, 'unrelated.txt'), 'keep');
+  writeFileSync(join(out, 'w1.pem'), 'old');
+  await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1', out }, { run, binary: '/bin/f' });
+  assert.equal(readFileSync(join(out, 'unrelated.txt'), 'utf-8'), 'keep');
+  assert.equal(readFileSync(join(out, 'w1.pem'), 'utf-8'), 'new');
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca', out: join(dir, 'ca') }, { run, binary: '/bin/f' }), /CA directory/);
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out: join(dir, 'nodes', 'n') }, { run, binary: '/bin/f' }), /node certificate/);
+  assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+  // Symlinked --out (direct and via an ancestor) aliasing the CA/node dirs is refused.
+  const links = tmp();
+  symlinkSync(join(dir, 'ca'), join(links, 'ca-link'));
+  symlinkSync(dir, join(links, 'tls-link'));
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca', out: join(links, 'ca-link') }, { run, binary: '/bin/f' }), /CA directory/);
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out: join(links, 'tls-link', 'nodes', 'x') }, { run, binary: '/bin/f' }), /node certificate/);
+  assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+  // Default destination: <tls dir>/clients symlinked to <tls dir> must not alias ca/ or nodes/.
+  if (process.platform !== 'win32') {
+    rmSync(join(dir, 'clients'), { recursive: true, force: true });
+    symlinkSync(dir, join(dir, 'clients'));
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'ca' }, { run, binary: '/bin/f' }), /CA directory/);
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'nodes' }, { run, binary: '/bin/f' }), /node certificate/);
+    assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+    rmSync(join(dir, 'clients'));
+    // clients/ symlinked to the TLS root's PARENT: --name <tls dir name> would swap the whole root.
+    symlinkSync(join(dir, '..'), join(dir, 'clients'));
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'tls' }, { run, binary: '/bin/f' }), /must not contain/);
+    assert.equal(readFileSync(join(dir, 'ca', 'ca.pem'), 'utf-8'), 'ca');
+    rmSync(join(dir, 'clients'));
+  }
+  // Cross-client filename collisions in a shared --out are refused (worker-key.pem is w's key).
+  {
+    const shared = join(tmp(), 'shared2');
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'worker', out: shared }, { run, binary: '/bin/f' });
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'worker-key', out: shared }, { run, binary: '/bin/f' }), /private key of client "worker"/);
+    const shared3 = join(tmp(), 'shared3');
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'a-key', out: shared3 }, { run, binary: '/bin/f' });
+    await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'a', out: shared3 }, { run, binary: '/bin/f' }), /certificate of client "a-key"/);
+    // Renewal of the same client still works.
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'worker', out: shared }, { run, binary: '/bin/f' });
+  }
+  // Unrelated descendants keep their modes; issued files are 0600.
+  if (process.platform !== 'win32') {
+    mkdirSync(join(out, 'sub'));
+    writeFileSync(join(out, 'sub', 'run.sh'), '#!/bin/sh'); chmodSync(join(out, 'sub', 'run.sh'), 0o755);
+    chmodSync(join(out, 'unrelated.txt'), 0o644);
+    await tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w1', out }, { run, binary: '/bin/f' });
+    assert.equal(statSync(join(out, 'sub', 'run.sh')).mode & 0o777, 0o755);
+    assert.equal(statSync(join(out, 'unrelated.txt')).mode & 0o777, 0o644);
+    assert.equal(statSync(join(out, 'w1-key.pem')).mode & 0o777, 0o600);
+  }
+});
+
+// #552 review: concurrent issuances into one --out are serialized by a cross-process lock
+// held from validation through installation.
+test('acquireTlsOutLock serializes issuance, breaks dead-pid locks and is released', async () => {
+  const { acquireTlsOutLock } = await import('./lib/process.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'tlslock-'));
+  const out = join(base, 'shared');
+  const lockFile = join(base, '.shared.nano-issue.lock');
+  const release = acquireTlsOutLock(out);
+  assert.ok(existsSync(lockFile));
+  // A live holder blocks a second acquirer until timeout.
+  assert.throws(() => acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 }), /another certificate issuance/);
+  release();
+  assert.ok(!existsSync(lockFile));
+  // A lock left by a dead process is broken.
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf-8' });
+  writeFileSync(lockFile, dead.stdout);
+  acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 })();
+  // tlsCommand holds the lock while the server runs and releases it after (also on failure).
+  const dir = join(base, 'tls');
+  mkdirSync(join(dir, 'ca'), { recursive: true });
+  writeFileSync(join(dir, 'ca', 'ca.pem'), 'ca');
+  const { tlsCommand } = await import('./lib/process.mjs');
+  let heldDuringRun = false;
+  const run = (_b, args) => { heldDuringRun = existsSync(lockFile); return { status: 1, stderr: 'boom' }; };
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out }, { run, binary: '/bin/f' }), /boom/);
+  assert.ok(heldDuringRun);
+  assert.ok(!existsSync(lockFile));
+});
+
+// #552 review: a second waiter that saw the same dead owner must not unlink the
+// live replacement lock; a release must not unlink a successor's lock.
+test('stale-lock takeover and release are ownership-checked', async () => {
+  const { acquireTlsOutLock, breakStaleTlsLock } = await import('./lib/process.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'tlslock2-'));
+  const out = join(base, 'shared');
+  const lockFile = join(base, '.shared.nano-issue.lock');
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf-8' }).stdout;
+  writeFileSync(lockFile, dead);
+  // Waiter A breaks the stale lock and acquires; waiter B still holds the stale view.
+  const releaseA = acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 });
+  const live = readFileSync(lockFile, 'utf-8');
+  assert.equal(breakStaleTlsLock(lockFile, dead), true);
+  assert.equal(readFileSync(lockFile, 'utf-8'), live, 'live replacement lock survives');
+  // A busy breaker makes the other waiter back off.
+  writeFileSync(`${lockFile}.break`, '');
+  assert.equal(breakStaleTlsLock(lockFile, live), false);
+  assert.equal(readFileSync(lockFile, 'utf-8'), live);
+  rmSync(`${lockFile}.break`);
+  // A release after the lock was taken over does not unlink the successor's lock.
+  writeFileSync(lockFile, 'other');
+  releaseA();
+  assert.equal(readFileSync(lockFile, 'utf-8'), 'other');
+});
+
+test('issue-client --out key/cert collision check is case-insensitive', async () => {
+  const { buildClusterTlsClientArgs } = await import('./lib/process.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'tlscase-'));
+  const dir = join(base, 'tls');
+  const out = join(base, 'shared');
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, 'WORKER.pem'), 'c');
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'WORKER-KEY', out }), /private key of client "WORKER"/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'worker-Key', out }), /private key of client "worker"/);
+  writeFileSync(join(out, 'A-KEY-KEY.pem'), 'c');
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'a', out }), /certificate of client "a-key"/);
+});
+
+test('acquireTlsOutLock removes its new lock when writing the token fails', async () => {
+  const { acquireTlsOutLock } = await import('./lib/process.mjs');
+  const out = join(tmp(), 'out');
+  const enospc = () => { const e = new Error('ENOSPC'); e.code = 'ENOSPC'; throw e; };
+  assert.throws(() => acquireTlsOutLock(out, { write: enospc }), /ENOSPC/);
+  // A retry after the failure acquires at once instead of timing out.
+  acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 })();
 });

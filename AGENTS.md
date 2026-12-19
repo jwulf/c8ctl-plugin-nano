@@ -1269,3 +1269,14 @@ TMPDIR (`removeRunTree(..., { killOrphans: true })`) first SIGKILLs every proces
 whose cwd is inside it (`/proc/*/cwd` on Linux, `lsof -d cwd` elsewhere) and logs
 each one as `[cleanup] killed orphan pid …`. `NANO_ORPHAN_REAP=off` disables it.
 Tests: `lib/orphan-reaper.test.mjs`.
+
+## Owner watchdog for test-spawned daemons (issue #292, `lib/owner-watchdog.mjs`)
+
+When `C8CTL_NANO_TEST_OWNER_PID` is set (the hermetic test harness stamps its own pid in
+`test-support/hermetic-service.mjs`), the supervisor daemon and every worker call
+`armOwnerWatchdog()` at startup: a detached watcher (own process group, `owner-watchdog-watcher.mjs`)
+SIGKILLs that process by pid once the owner is gone or recycled, after re-verifying the target's
+start identity. Probes are three-way (`gone`/`changed`/`unreadable`); `unreadable` retries, never
+fails open. No-op without the variable and outside Linux/macOS. The hermetic `after` hook also
+removes listener-less control sockets the run left and test temp dirs older than a day.
+Tests: `owner-watchdog.test.mjs`.

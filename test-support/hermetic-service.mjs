@@ -13,10 +13,12 @@
 // the run left a new supervisor plist / systemd unit in the real user dirs, or
 // a live `supervisor __daemon` whose temp state home is gone.
 import { after } from 'node:test';
-import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, existsSync, rmSync, readFileSync, lstatSync } from 'node:fs';
 import { homedir, tmpdir, platform } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
+import { createConnection } from 'node:net';
+import { statSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 
 for (const k of ['SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY']) delete process.env[k];
@@ -33,6 +35,11 @@ export const HERMETIC_RUN_ENV = 'C8CTL_NANO_TEST_RUN_ID';
 const runId = randomBytes(6).toString('hex');
 process.env[HERMETIC_RUN_ENV] = runId;
 export const HERMETIC_RUN_ID = runId;
+
+// Issue #292: every daemon/worker this test process spawns arms an owner
+// watchdog on this pid, so a SIGKILLed test run (no `after` hooks) still
+// leaves no live supervisor behind.
+process.env.C8CTL_NANO_TEST_OWNER_PID = String(process.pid);
 
 /** Real per-user service dirs that a leaky test would pollute. */
 export function realServiceDirs() {
@@ -195,13 +202,74 @@ export function processState(pid) {
   return r.status === 0 ? r.stdout.trim() || null : null;
 }
 
+/** Supervisor control sockets currently in the temp dir. */
+export function listSupervisorSockets(dir = tmpdir()) {
+  let names = [];
+  try { names = readdirSync(dir); } catch { return []; }
+  return names.filter((n) => /^c8ctl-nano-sup-[0-9a-f]+\.sock$/.test(n)).map((n) => join(dir, n));
+}
+
+/** Whether nothing listens on a unix socket path (connection refused / missing). */
+export function socketIsStale(path, { timeoutMs = 1000 } = {}) {
+  return new Promise((resolve) => {
+    const s = createConnection(path);
+    const done = (v) => { clearTimeout(t); s.destroy(); resolve(v); };
+    const t = setTimeout(() => done(false), timeoutMs);
+    s.once('connect', () => done(false));
+    s.once('error', (e) => done(e?.code === 'ECONNREFUSED' || e?.code === 'ENOENT'));
+  });
+}
+
+/**
+ * Issue #292: remove control sockets this run left without a listener (new
+ * since the baseline), and test temp dirs older than `maxAgeMs` that an earlier
+ * killed run never removed. Returns what was removed.
+ */
+// File identity of a socket path; a re-created socket cannot share it (dev/ino
+// can be reused, so also the nanosecond change/birth times), as
+// reclaimDeadSocketPath in supervisor/js/state.mjs.
+function socketFileIdentity(p) {
+  try {
+    const st = lstatSync(p, { bigint: true });
+    return `${st.dev}:${st.ino}:${st.ctimeNs}:${st.birthtimeNs}:${st.isSocket()}`;
+  } catch { return null; }
+}
+
+export async function sweepTestArtefacts(baselineSockets, { dir = tmpdir(), maxAgeMs = 24 * 3600_000, now = Date.now(), isStale = socketIsStale } = {}) {
+  const removed = [];
+  if (platform() !== 'win32') {
+    for (const p of listSupervisorSockets(dir)) {
+      if (baselineSockets.has(p)) continue;
+      const before = socketFileIdentity(p);
+      if (!before || !(await isStale(p))) continue;
+      // Recheck: a live listener may have replaced the path while the probe ran.
+      if (socketFileIdentity(p) !== before) continue;
+      try { rmSync(p, { force: true }); removed.push(p); } catch {}
+    }
+  }
+  let names = [];
+  try { names = readdirSync(dir); } catch {}
+  for (const n of names) {
+    if (!/^(c8ctl-sup-|c8ctl-wf-it-|c8ctl-nano-svc-)/.test(n)) continue;
+    const p = join(dir, n);
+    try {
+      if (now - statSync(p).mtimeMs < maxAgeMs) continue;
+      rmSync(p, { recursive: true, force: true });
+      removed.push(p);
+    } catch {}
+  }
+  return removed;
+}
+
 const baselineFiles = new Set(listRealServiceFiles());
+const baselineSockets = new Set(listSupervisorSockets());
 const baselineDaemons = new Set(listOrphanTempDaemons().map((d) => d.pid));
 
 after(async () => {
   try { rmSync(serviceDir, { recursive: true, force: true }); } catch {}
   const leakedFiles = listRealServiceFiles().filter((f) => !baselineFiles.has(f));
   const leakedDaemons = await awaitLeakedDaemons(baselineDaemons);
+  try { await sweepTestArtefacts(baselineSockets); } catch {}
   if (leakedFiles.length || leakedDaemons.length) {
     throw new Error(
       `Test run leaked supervisor services (issue #325):\n` +

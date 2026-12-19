@@ -410,6 +410,12 @@ export function runAgentJob(profile, job, opts = {}) {
   // (containerEnv: DOCKER_HOST/DOCKER_CONTEXT/CONTAINER_HOST from profile/setup env), and run
   // that exact digest so the recorded `image` is the image that ran even if the tag moves.
   return imageDigestVar(image, engine, { env: containerEnv }).then((imageDigest) => {
+  // #691: a force-stop / lease loss during the (async) inspection must not launch the
+  // container: spawnCaptureOneShot spawns before it checks the signal, so cleanup would race
+  // container creation. Bail out with an aborted result before tracking or spawning anything.
+  if (abortSignal?.aborted) {
+    return { ok: false, aborted: true, error: 'aborted', code: null, stdout: '', stderr: '', imageDigest: imageDigest || null };
+  }
   const args = [
     'run', '--rm', '-i',
     '--name', containerName,

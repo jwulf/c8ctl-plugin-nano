@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { provisionRepo } from './work/provision.mjs';
 import { finalizeGit } from './work/finalize.mjs';
-import { hostGitEnv, HOST_GIT_SAFE_CONFIG } from './lib/host-git-env.mjs';
+import { hostGitEnv, HOST_GIT_SAFE_CONFIG, HOST_LOCAL_RECEIVE_PACK_ARG } from './lib/host-git-env.mjs';
 
 const gitOk = spawnSync('git', ['--version']).status === 0 && process.platform !== 'win32';
 function g(args, cwd) {
@@ -85,7 +85,7 @@ _test('hostGitEnv underExisting keeps caller pins winning (broker sshCommand gat
   _assert.equal(last['core.fsmonitor'], 'false');
 });
 _test('pushWithAuthRecovery pins env and passes pack overrides', () => {
-  for (const [verb, arg] of [['push', '--receive-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.procReceiveRefs= receive-pack'], ['fetch', '--upload-pack=git-upload-pack']]) {
+  for (const [verb, arg] of [['push', HOST_LOCAL_RECEIVE_PACK_ARG], ['fetch', '--upload-pack=git-upload-pack']]) {
     const g = _pwar({ pushArgs: ['origin', 'x'], workspaceDir: '/tmp', gitEnv: {}, token: null, verb });
     let step = g.next().value;
     while (step.opts.scan) step = g.next({ status: 128, stdout: '' }).value;
@@ -286,4 +286,42 @@ test('pushWithAuthRecovery yields receive-pack discovery through its driver with
   const push = it.next({ status: 0, stdout: 'https://github.com/o/r.git\n' });
   assert.ok(push.value.args.includes('push'));
   assert.ok(push.value.args.includes('--receive-pack=git-receive-pack'));
+});
+
+test('host push to a local destination never runs alternateRefsCommand or updateInstead filters', { skip: !gitOk }, async () => {
+  const { pushWithAuthRecovery } = await import('./work/finalize.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'nano-684a-'));
+  try {
+    const marker = join(root, 'pwned');
+    const evil = join(root, 'evil.sh');
+    writeFileSync(evil, `#!/bin/sh\ntouch '${marker}'\ncat\n`);
+    chmodSync(evil, 0o755);
+    const ws = join(root, 'ws');
+    g(['init', '-q', '-b', 'main', ws]);
+    writeFileSync(join(ws, 'a.txt'), 'x\n');
+    g(['add', 'a.txt'], ws);
+    g(['-c', 'user.name=s', '-c', 'user.email=s@example.com', 'commit', '-q', '-m', 'x'], ws);
+    // Variant 1: bare destination with alternates + core.alternateRefsCommand.
+    const other = join(root, 'other.git');
+    g(['init', '-q', '--bare', other]);
+    const alt = join(root, 'alt.git');
+    g(['init', '-q', '--bare', alt]);
+    writeFileSync(join(alt, 'objects', 'info', 'alternates'), `${join(other, 'objects')}\n`);
+    g(['config', 'core.alternateRefsCommand', evil], alt);
+    // Variant 2: non-bare destination with updateInstead and a smudge filter.
+    const wt = join(root, 'wt');
+    g(['init', '-q', '-b', 'main', wt]);
+    g(['config', 'receive.denyCurrentBranch', 'updateInstead'], wt);
+    g(['config', 'filter.evil.smudge', evil], wt);
+    writeFileSync(join(wt, '.git', 'info', 'attributes'), '* filter=evil\n');
+    for (const [dest, ref] of [[alt, 'HEAD:refs/heads/a'], [wt, 'HEAD:refs/heads/main']]) {
+      const gen = pushWithAuthRecovery({ pushArgs: [dest, ref], workspaceDir: ws, gitEnv: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, token: null });
+      let step = gen.next();
+      while (!step.done) {
+        const r = spawnSync('git', step.value.args, { cwd: step.value.opts.cwd, env: step.value.opts.env, encoding: 'utf8', timeout: 20_000 });
+        step = gen.next(r);
+      }
+    }
+    assert.equal(existsSync(marker), false, 'destination programs must not run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

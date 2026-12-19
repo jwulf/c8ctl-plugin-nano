@@ -239,3 +239,16 @@ test('#502 review: shared status parser + respawn recovery', async (t) => {
     h.dispose();
   });
 });
+
+test('#502 respawned worker that is auth-rejected reports recovery only via the transition', async () => {
+  const { createEngineHealth } = await import('./work/engine-health.mjs');
+  const calls = [];
+  const h = createEngineHealth({ authFailures: 1, pendingAuthRecovery: true, onAuthRecovered: (i) => calls.push(i) });
+  h.recordFailure({ status: 401 });
+  h.recordSuccess();
+  assert.deepEqual(calls, [{ reportedByTransition: true }]);
+  const calls2 = [];
+  const h2 = createEngineHealth({ pendingAuthRecovery: true, onAuthRecovered: (i) => calls2.push(i) });
+  h2.recordSuccess();
+  assert.deepEqual(calls2, [{ reportedByTransition: false }]);
+});

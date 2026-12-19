@@ -151,7 +151,9 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       // process's auth-rejected state; its first successful ACTIVATION is the recovery.
       if (!discovery && pendingAuthRecovery) {
         pendingAuthRecovery = false;
-        try { onAuthRecovered?.(); } catch { /* best effort */ }
+        // When this worker itself is auth-rejected, set('reachable') below reports the
+        // recovery through onTransition; tell the hook so it does not log it twice.
+        try { onAuthRecovered?.({ reportedByTransition: status === 'auth-rejected' }); } catch { /* best effort */ }
       }
       consecutiveFailures = 0;
       streakStartAt = null;

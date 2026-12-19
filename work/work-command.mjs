@@ -1039,8 +1039,8 @@ export async function workAgent(req, flags, ctx) {
   const authRestartMarker = activityFile ? `${activityFile}.auth-restart` : null;
   const engineHealth = createEngineHealth({
     pendingAuthRecovery: Boolean(authRestartMarker && existsSync(authRestartMarker)),
-    onAuthRecovered: () => {
-      logger.info(`engine auth ok again${workerEngine ? ` (${workerEngine})` : ''} — activations succeeding with the updated profile`);
+    onAuthRecovered: (info) => {
+      if (!info?.reportedByTransition) logger.info(`engine auth ok again${workerEngine ? ` (${workerEngine})` : ''} — activations succeeding with the updated profile`);
       try { if (authRestartMarker) rmSync(authRestartMarker, { force: true }); } catch { /* best effort */ }
     },
     failures: engineHealthCfg.failures,

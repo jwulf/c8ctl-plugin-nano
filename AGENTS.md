@@ -1306,3 +1306,14 @@ start identity. Probes are three-way (`gone`/`changed`/`unreadable`); `unreadabl
 fails open. No-op without the variable and outside Linux/macOS. The hermetic `after` hook also
 removes listener-less control sockets the run left and test temp dirs older than a day.
 Tests: `owner-watchdog.test.mjs`.
+
+## SDK type checking (`npm run typecheck:worker`, issue #686)
+
+`@camunda8/orchestration-cluster-api` is a **dev** dependency pinned to the version the
+supported c8ctl bundles (types only; at runtime the client still comes from
+`globalThis.c8ctl.createClient()`). `tsconfig.worker.json` type-checks the `// @ts-check`
+modules that call the SDK (`work/linked-prompt.mjs`, `work/recovery-pointer.mjs`,
+`work/workspace-checkpoints.mjs`, `work/engine-fetch.mjs`, `supervisor-engine.mjs`,
+`agent-resume.mjs`), so a missing or wrong argument fails CI. Type the injected client
+with `Pick<CamundaClient, '<method>'>`. Put new SDK calls in a checked module.
+`work/work-command.mjs` is not checked yet, so `work/sdk-consistency.test.mjs` stays.

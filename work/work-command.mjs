@@ -1,5 +1,6 @@
 // `nano work`: run a hire profile as live job workers (spawning, ACP relay, hub discovery, liveness). Moved from c8ctl-plugin.js.
 
+import { writeResumePointer } from './recovery-pointer.mjs';
 import { rm as rmAsync } from 'node:fs/promises';
 import { createAuthRestartHandoff } from './auth-restart.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unwatchFile, utimesSync, watchFile, writeFileSync } from 'node:fs';
@@ -2793,38 +2794,7 @@ export async function workAgent(req, flags, ctx) {
                     // consistency options" otherwise — mirrors the 6994/6999 reads and
                     // agent-resume's READ_CONSISTENCY) or the catch below would swallow the
                     // throw and this read-back would silently fail OPEN on every call.
-                    if (typeof camunda?.searchVariables === 'function') {
-                      try {
-                        const found = await Promise.resolve(camunda.searchVariables(
-                          { filter: { name: 'resumeFromCheckpoint', scopeKey: String(job.processInstanceKey) }, truncateValues: false },
-                          { consistency: { waitUpToMs: 0 }, signal: recoverySdkAbort.signal },
-                        ));
-                        const items = Array.isArray(found?.items) ? found.items : (Array.isArray(found?.data?.items) ? found.data.items : []);
-                        let slotRef = null;
-                        for (const it of items) {
-                          try { const v = JSON.parse(it?.value ?? 'null'); slotRef = (v && typeof v === 'object' ? v.ref : (typeof v === 'string' ? v : null)) ?? slotRef; } catch { /* unparseable entry — ignore */ }
-                        }
-                        if (slotRef && slotRef !== recoveryRefInfo.ref) {
-                          logger.warn?.(`[${jobType}] job ${job.jobKey}: the process-scoped resumeFromCheckpoint slot already names a newer activation's ref ${slotRef} (not this run's ${recoveryRefInfo.ref}) — skipping the stale overwrite so the newer pointer stays authoritative.`);
-                          return;
-                        }
-                      } catch { /* best effort — a read failure fails OPEN (write proceeds) */ }
-                    }
-                    const w = camunda.createElementInstanceVariables({
-                      elementInstanceKey: String(job.processInstanceKey),
-                      variables: { resumeFromCheckpoint: { ref: recoveryRefInfo.ref, sha: recoveryRefInfo.sha, elementInstanceKey: String(job.elementInstanceKey ?? ''), elementId: job.elementId ?? null, recovered: true, at: Date.now() } },
-                      local: true,
-                      signal: recoverySdkAbort.signal,
-                    });
-                    let wt; let onAbort = null;
-                    // Cancel the in-flight write when the recovery deadline fires (the SDK
-                    // returns a CancelablePromise), AND reject the race so the chain
-                    // settles — the mutation never lands late over a newer pointer.
-                    await Promise.race([
-                      Promise.resolve(w).finally(() => { clearTimeout(wt); if (onAbort) recoverySdkAbort.signal.removeEventListener('abort', onAbort); }),
-                      new Promise((_r, rej) => { wt = setTimeout(() => { try { w?.cancel?.(); } catch { /* best effort */ } rej(new Error('resumeFromCheckpoint recovery write timed out')); }, 5000); wt?.unref?.(); }),
-                      new Promise((_r, rej) => { onAbort = () => { try { w?.cancel?.(); } catch { /* best effort */ } rej(new Error('resumeFromCheckpoint recovery write aborted')); }; recoverySdkAbort.signal.addEventListener('abort', onAbort, { once: true }); }),
-                    ]);
+                    await writeResumePointer({ camunda, job, jobType, refInfo: recoveryRefInfo, logger, signal: recoverySdkAbort.signal });
                   } catch { /* best effort — the pushed ref is the fallback */ }
                 }
               })();

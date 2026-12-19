@@ -1,3 +1,5 @@
+// @ts-check
+/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
 import { countEngineRead } from './lib/engine-read-stats.mjs';
 import { isResourceBlock } from './tool-resources.mjs';
 // Engine-transcript resume (issue #239).
@@ -148,7 +150,7 @@ function callWithin(promise, timeoutMs, setTimer = setTimeout, onTimeout = null)
       // the timeout rejection, so swallow it.
       try { onTimeout?.(); } catch { /* best effort: cancellation is advisory */ }
       const err = new Error(`agent resume: SDK read timed out after ${timeoutMs}ms`);
-      err.__nanoTimeout = true;
+      /** @type {any} */ (err).__nanoTimeout = true;
       reject(err);
     }, timeoutMs);
   });
@@ -615,6 +617,7 @@ function renderedLength(turn) {
   return n;
 }
 
+/** @param {Function} fn @param {object} baseReq @param {AbortSignal | undefined} signal @param {{ capChars?: number, onPage?: Function }} [opts] */
 export async function readHistoryNewest(fn, baseReq, signal, { capChars = RESUME_CONTEXT_CAP_CHARS, onPage } = {}) {
   // The engine breaks `producedAt` ties by ascending key, so an explicit `historyItemKey`
   // DESC tie-breaker keeps same-millisecond turns newest-first (reversing the response
@@ -896,7 +899,7 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
  * `debug`, degrading to the legacy cold rerun.
  *
  * @param {object} opts
- * @param {object} opts.camunda  Host SDK client (probed for a read surface).
+ * @param {Partial<CamundaClient> | null | undefined} opts.camunda  Host SDK client (probed for a read surface).
  * @param {object} opts.job      The activated job (needs `elementInstanceKey`).
  * @param {object} [opts.logger] Output-mode-aware logger.
  * @param {(args:{camunda:object,elementInstanceKey:string,job:object,signal:AbortSignal})=>Promise<object[]>} [opts.read]
@@ -912,7 +915,7 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
  *        plan is ignored so a plan-only history is NOT resumable (cold rerun).
  * @returns {Promise<{turns: object[], historyCount: number, text: string, plan: object|null} | null>}
  */
-export async function readPriorTranscript(opts = {}) {
+export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
   const {
     camunda,
     job,
@@ -1184,8 +1187,9 @@ function isExternalAgentJob(job) {
  * @param {object}  opts
  * @param {object}  opts.envelope           The original task envelope.
  * @param {object}  opts.job                The activated job (needs lease + `elementInstanceKey`).
- * @param {object}  [opts.camunda]          Host SDK client (probed for a read surface).
+ * @param {Partial<CamundaClient> | null} [opts.camunda]          Host SDK client (probed for a read surface).
  * @param {boolean} [opts.agentInstanceOff] The `NANO_AGENT_INSTANCE=off` gate (no durable transcript).
+ * @param {boolean} [opts.noPriorInstance] The producer minted a new instance (no prior transcript).
  * @param {boolean} [opts.producerUnavailable] True when the AgentInstance producer is
  *        NOT live (neither active nor retry-armed) — e.g. the host SDK lacks
  *        create/updateAgentInstance, the ACP classifier is unavailable, or `activate()`
@@ -1203,7 +1207,7 @@ function isExternalAgentJob(job) {
  *   ACP agent advertising `agentCapabilities._meta.planSeed` accepts as `session/new`
  *   `_meta.plan`: the agent's own full plan when it sent one, else `{ entries }`.
  */
-export async function resolveEffectiveEnvelope(opts = {}) {
+export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
   const {
     envelope,
     job,

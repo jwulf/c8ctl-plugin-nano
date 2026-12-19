@@ -61,11 +61,12 @@
   "scripts": {
     "lint": "node --check c8ctl-plugin.js",
     "typecheck:supervisor": "tsc -p supervisor/tsconfig.json",
+    "typecheck:worker": "tsc -p tsconfig.worker.json",
     "build:supervisor": "node supervisor/build.mjs",
     "check:bundle": "node scripts/check-bundle.mjs",
     "vendor:effect": "node scripts/vendor-effect.mjs",
     "test:supervisor": "node --experimental-strip-types --test supervisor/test/*.test.ts",
-    "test": "npm run check:bundle && node --check c8ctl-plugin.js && npm run typecheck:supervisor && npm run test:supervisor && node --test --test-timeout=120000 --test-force-exit",
+    "test": "npm run check:bundle && node --check c8ctl-plugin.js && npm run typecheck:supervisor && npm run typecheck:worker && npm run test:supervisor && node --test --test-timeout=120000 --test-force-exit",
     "prepublishOnly": "npm run typecheck:supervisor && npm run build:supervisor"
   },
   "license": "MIT",
@@ -80,6 +81,7 @@
     }
   },
   "devDependencies": {
+    "@camunda8/orchestration-cluster-api": "11.0.0-alpha.60",
     "@commitlint/cli": "^20.4.1",
     "@commitlint/config-conventional": "^20.4.1",
     "@nanobpm/engine-wasm": "^0.15.0",

@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Concrete C8 v2 REST engine client — the {@link RawEngineClient} the
  * single-owner supervisor runtime consumes as its {@link EngineClient} port
@@ -60,8 +61,9 @@
  * `SupervisorError`, which the activation race treats as that poll losing and the
  * dispatch treats as a likely reclaim — never a crash.
  *
- * @typedef {import('./supervisor.dist.js').ActivateRequest} ActivateRequest
- * @typedef {import('./supervisor.dist.js').ActivatedJob} ActivatedJob
+ * @typedef {import('./supervisor/src/ports.ts').ActivateRequest} ActivateRequest
+ * @typedef {import('./supervisor/src/ports.ts').ActivatedJob} ActivatedJob
+ * @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient
  */
 import { createActivationPool } from "./lib/activation-pool.mjs";
 
@@ -205,10 +207,11 @@ async function readErrorBody(res) {
  * @param {Record<string,string>|(() => (Record<string,string>|Promise<Record<string,string>>))} [opts.authHeaders] Ready-made auth header map, OR a resolver invoked per request (so rotating SDK auth — e.g. an OAuth bearer that refreshes — is re-derived each call rather than frozen). Wins over `token`.
  * @param {typeof fetch} [opts.fetchImpl] Injected `fetch` (defaults to the global; overridden in tests).
  * @param {number} [opts.requestTimeoutSlackMs] Extra ms added to a call's abort budget over its server long-poll (default 5000).
- * @param {{ activateJobs?: (input: { type: string, worker?: string, maxJobsToActivate: number, timeout: number, requestTimeout?: number }) => (Promise<{ jobs?: object[] }> & { cancel?: () => void }), updateJob?: (req: { jobKey: string, changeset: { timeout: number }, leaseToken?: string }) => (Promise<unknown> & { cancel?: () => void }), completeJob?: (req: { jobKey: string, variables?: object, leaseToken?: string }) => Promise<unknown>, failJob?: (req: { jobKey: string, retries?: number, errorMessage?: string, retryBackOff?: number, variables?: object, leaseToken?: string }) => Promise<unknown> }} [opts.camunda] Optional Camunda SDK client. When present, each engine method prefers its typed SDK method over the raw fetch fallback: `activate`→`activateJobs` (`POST /v2/jobs/activation`, cancelled via the returned `CancelablePromise.cancel()`), `extendLock`→`updateJob` (`PATCH /v2/jobs/{jobKey}` `{ changeset: { timeout }, leaseToken? }`, likewise cancelled via `cancel()` when the extend's `AbortSignal` fires), `complete`→`completeJob` (`POST /v2/jobs/{jobKey}/completion`), `fail`→`failJob` (`POST /v2/jobs/{jobKey}/failure`). Each post-activation request carries the activation's top-level `leaseToken` (camelCase wire field) so the engine's lease fence accepts it.
+ * @param {boolean} [opts.reuseActivations] Share in-flight activations across polls (default true).
+ * @param {Partial<Pick<CamundaClient, 'activateJobs' | 'updateJob' | 'completeJob' | 'failJob'>>} [opts.camunda] Optional Camunda SDK client. When present, each engine method prefers its typed SDK method over the raw fetch fallback: `activate`→`activateJobs` (`POST /v2/jobs/activation`, cancelled via the returned `CancelablePromise.cancel()`), `extendLock`→`updateJob` (`PATCH /v2/jobs/{jobKey}` `{ changeset: { timeout }, leaseToken? }`, likewise cancelled via `cancel()` when the extend's `AbortSignal` fires), `complete`→`completeJob` (`POST /v2/jobs/{jobKey}/completion`), `fail`→`failJob` (`POST /v2/jobs/{jobKey}/failure`). Each post-activation request carries the activation's top-level `leaseToken` (camelCase wire field) so the engine's lease fence accepts it.
  * @returns {{ activate(req: ActivateRequest, signal?: AbortSignal): Promise<ReadonlyArray<ActivatedJob>>, extendLock(jobKey: string, ms: number, leaseToken?: string, signal?: AbortSignal): Promise<void>, complete(jobKey: string, variables?: object, leaseToken?: string): Promise<void>, fail(jobKey: string, opts?: { retries?: number, errorMessage?: string, retryBackOff?: number, variables?: object, leaseToken?: string }): Promise<void> }} Every post-activation method takes the activation's `leaseToken` (Camunda-v10 lease fence): the engine validates it before mutating a leased job, so `extendLock`/`complete`/`fail` must each carry the token from the activation that owns the lock — omitting it is rejected once a job is leased. `extendLock` also accepts an optional `AbortSignal` so a hung extend can be cancelled (not merely abandoned) when the caller's deadline fires.
  */
-export function createRawEngineClient(opts = {}) {
+export function createRawEngineClient(opts = /** @type {any} */ ({})) {
   const {
     baseUrl,
     worker = "c8ctl-supervisor",
@@ -323,6 +326,7 @@ export function createRawEngineClient(opts = {}) {
           // An SDK promise without `.cancel()` cannot be stopped, so the budget and the
           // signal also REJECT our wait (`stop`): the caller and the pool entry then settle
           // instead of every later poll adopting a request that may never answer.
+          /** @type {(why: string) => void} */
           let stop = () => {};
           const stopped = new Promise((_r, reject) => {
             stop = (why) => reject(Object.assign(new Error(`activate ${req.type}: ${why}`), { name: "AbortError" }));

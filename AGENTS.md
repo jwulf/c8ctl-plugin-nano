@@ -373,6 +373,15 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   On expiry the tree is killed and the run fails `timedOut`+`idle`+`firstTokenTimeout` (retryable),
   independent of idle-liveness deferrals. Pipe/PTY runners are exempt (one-shot CLIs print only at
   the end). Tests: `first-token-deadline.test.mjs`.
+- **Engine auth rejected (issue #502, `work/engine-health.mjs`).** A structured 401/403 on activation
+  (`engineAuthStatus`: `status`/`statusCode`/`response.status` on the error or its `cause`, never a
+  message regex) moves `engineHealth` to `auth-rejected` after `authFailures` (3) consecutive rejections
+  or `authAfterMs` (60s) (`NANO_ENGINE_AUTH_REJECTED_FAILURES|_MS`, profile `engine.authRejected*`), with
+  one transition log line and one on recovery. `supervisor status` shows STATE `auth-rejected`, an
+  `ENGINE AUTH` column (`ok` / `REJECTED 401 since HH:MMZ`), `engineAuth` in JSON and the fix hint.
+  While rejected the worker fingerprints (hashes only) the c8ctl `profiles.json`/`session.json`; on a
+  change it drains so the supervisor restarts it with the new credential. Tests:
+  `engine-auth-rejected.test.mjs`.
 - **Graceful cancel + job process sweep (issue #560, `work/job-sweep.mjs`).** `killTree` sends
   SIGTERM to the harness group, then SIGKILL after `NANO_KILL_GRACE_MS` (default 10000). Host
   harnesses get `NANO_JOB_RUN`/`NANO_JOB_OWNER` (`jobRunEnv`, via `lockedEnv`); the job finally runs

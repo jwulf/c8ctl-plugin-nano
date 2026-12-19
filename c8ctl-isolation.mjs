@@ -112,9 +112,10 @@ export function fingerprintC8ctlState(dir, { files = C8CTL_STATE_FILES } = {}) {
   for (const f of files) {
     const p = join(dir, f);
     let content = null;
-    try { if (existsSync(p)) content = readFileSync(p); } catch { content = null; }
+    let readError = false;
+    try { if (existsSync(p)) content = readFileSync(p); } catch { content = null; readError = true; }
     out[f] = content === null
-      ? { exists: false, hash: null, content: null }
+      ? { exists: false, hash: null, content: null, ...(readError ? { readError: true } : {}) }
       : { exists: true, hash: createHash('sha256').update(content).digest('hex'), content };
   }
   return out;

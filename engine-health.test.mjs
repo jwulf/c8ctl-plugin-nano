@@ -152,7 +152,7 @@ test('presence registrations carry engineHealth and a transition re-registers', 
 });
 
 test('config precedence: flag > env > profile > defaults', () => {
-  assert.deepEqual(resolveEngineHealthConfig({ env: {} }), { failures: 5, afterMs: 180_000, hook: null, hookMinIntervalMs: 300_000 });
+  assert.deepEqual(resolveEngineHealthConfig({ env: {} }), { failures: 5, afterMs: 180_000, hook: null, hookMinIntervalMs: 300_000, authFailures: 3, authAfterMs: 60_000 });
   const profile = { engine: { unreachableHook: 'p', unreachableFailures: 7 } };
   assert.equal(resolveEngineHealthConfig({ profile, env: {} }).hook, 'p');
   assert.equal(resolveEngineHealthConfig({ profile, env: {} }).failures, 7);

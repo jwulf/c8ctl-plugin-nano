@@ -16,10 +16,16 @@
 
 import { spawn as nodeSpawn } from 'node:child_process';
 import { trackCachedRead } from '../lib/engine-read-stats.mjs';
+import { findHttpStatus } from '../lib/http-auth-status.mjs';
 
 export const ENGINE_UNREACHABLE_DEFAULT_FAILURES = 5;
 export const ENGINE_UNREACHABLE_DEFAULT_MS = 180_000;
 export const ENGINE_HOOK_DEFAULT_MIN_INTERVAL_MS = 300_000;
+// #502: a structured 401/403 is not "unreachable" — the engine answered and
+// rejected the credential. Flip to `auth-rejected` after this many consecutive
+// rejected polls, or once rejections have lasted this long.
+export const ENGINE_AUTH_REJECTED_DEFAULT_FAILURES = 3;
+export const ENGINE_AUTH_REJECTED_DEFAULT_MS = 60_000;
 export const ENGINE_HOOK_TIMEOUT_MS = 120_000;
 
 const posInt = (v) => {
@@ -40,7 +46,21 @@ export function resolveEngineHealthConfig({ profile = {}, flags = {}, env = proc
     afterMs: posInt(env.NANO_ENGINE_UNREACHABLE_MS) ?? posInt(pe.unreachableAfterMs) ?? ENGINE_UNREACHABLE_DEFAULT_MS,
     hook: str(flags?.['on-engine-unreachable']) ?? str(env.NANO_ENGINE_UNREACHABLE_HOOK) ?? str(pe.unreachableHook),
     hookMinIntervalMs: posInt(env.NANO_ENGINE_UNREACHABLE_HOOK_INTERVAL_MS) ?? posInt(pe.unreachableHookIntervalMs) ?? ENGINE_HOOK_DEFAULT_MIN_INTERVAL_MS,
+    authFailures: posInt(env.NANO_ENGINE_AUTH_REJECTED_FAILURES) ?? posInt(pe.authRejectedFailures) ?? ENGINE_AUTH_REJECTED_DEFAULT_FAILURES,
+    authAfterMs: posInt(env.NANO_ENGINE_AUTH_REJECTED_MS) ?? posInt(pe.authRejectedAfterMs) ?? ENGINE_AUTH_REJECTED_DEFAULT_MS,
   };
+}
+
+/**
+ * #502: the HTTP status of a structured engine auth rejection (401/403), else null.
+ * Delegates to the shared classifier (`findHttpStatus`): the FIRST structured
+ * status in the bounded cause chain decides, so an outer 503 wrapping a 401
+ * cause is an outage and `response.statusCode: 401` is an auth rejection.
+ * Never a message regex: a transport error mentioning "401" must not count.
+ */
+export function engineAuthStatus(err) {
+  const n = findHttpStatus(err);
+  return n === 401 || n === 403 ? n : null;
 }
 
 const errMessage = (err) => String(err?.message ?? err ?? 'unknown error').replace(/[<>]/g, '').slice(0, 300);
@@ -50,7 +70,7 @@ const errMessage = (err) => String(err?.message ?? err ?? 'unknown error').repla
  * (call it from a timer: a hung poll produces no outcome to react to).
  * `onTransition(state, previous)` fires once per change.
  */
-export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILURES, afterMs = ENGINE_UNREACHABLE_DEFAULT_MS, now = Date.now, onTransition = null, requestTimeoutMs = 0 } = {}) {
+export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILURES, afterMs = ENGINE_UNREACHABLE_DEFAULT_MS, now = Date.now, onTransition = null, pendingAuthRecovery = false, onAuthRecovered = null, requestTimeoutMs = 0, authFailures = ENGINE_AUTH_REJECTED_DEFAULT_FAILURES, authAfterMs = ENGINE_AUTH_REJECTED_DEFAULT_MS } = {}) {
   // A pending request is only "stalled" once it outlives BOTH afterMs and its own
   // long-poll request timeout (plus slack): a healthy idle long poll may legitimately
   // stay pending for the whole --poll-timeout.
@@ -64,6 +84,10 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   let lastError = null;
   let lastFailureAt = null;
   let streakStartAt = null;
+  // #502: consecutive structured 401/403 rejections (the engine answered).
+  let consecutiveAuthFailures = 0;
+  let authStreakStartAt = null;
+  let authStatus = null;
   // In-flight attempts (start times): a poll that hangs before it fails never
   // calls recordFailure, so check() also flags an attempt pending > afterMs.
   const pending = new Map();
@@ -82,7 +106,7 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   // two consecutive check() ticks, so one slow probe cannot trigger recovery.
   let stallStreak = 0;
 
-  const snapshot = () => ({ state: status, sinceMs, consecutiveFailures, lastSuccessAt, lastError, failures, afterMs });
+  const snapshot = () => ({ state: status, sinceMs, consecutiveFailures, lastSuccessAt, lastError, failures, afterMs, authStatus, consecutiveAuthFailures });
   const set = (next) => {
     if (disposed || next === status) return;
     const prev = snapshot();
@@ -95,6 +119,12 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
   };
   const check = () => {
     if (disposed || status === 'unreachable') return snapshot();
+    // #502: rejections are counted, not timed out by the stall/failure rules below
+    // (those count only non-auth failures); re-check the auth time threshold here.
+    if (consecutiveAuthFailures > 0 && status !== 'auth-rejected' && now() - authStreakStartAt >= authAfterMs) { set('auth-rejected'); return snapshot(); }
+    // Auth-rejected stays put unless non-auth failures (an outage) now apply:
+    // those still flow into the unreachable thresholds below.
+    if (status === 'auth-rejected' && consecutiveFailures === 0 && pending.size === 0) return snapshot();
     // Time threshold applies only while failures are actually observed: a worker
     // that is merely idle (successful empty long polls) is never flagged.
     // Measured from the first failure of the CURRENT streak (no success since),
@@ -115,17 +145,52 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       // ANY successful probe (activation or discovery) proves the engine answers:
       // it resets the failure streak and the stall debounce, so recovery can only
       // fire after N consecutive failures with no success in between.
-      if (!isDiscovery(opts)) activationSeen = true;
+      const discovery = isDiscovery(opts);
+      if (!discovery) activationSeen = true;
+      // #502: a worker respawned after a profile-change drain carries the previous
+      // process's auth-rejected state; its first successful ACTIVATION is the recovery.
+      if (!discovery && pendingAuthRecovery) {
+        pendingAuthRecovery = false;
+        // When this worker itself is auth-rejected, set('reachable') below reports the
+        // recovery through onTransition; tell the hook so it does not log it twice.
+        try { onAuthRecovered?.({ reportedByTransition: status === 'auth-rejected' }); } catch { /* best effort */ }
+      }
       consecutiveFailures = 0;
       streakStartAt = null;
       stallStreak = 0;
       lastSuccessAt = now();
+      // #502: once activations run, only a successful ACTIVATION proves the
+      // credential is accepted; a discovery read (maybe another endpoint or
+      // credential) must not clear an activation auth rejection.
+      if (discovery && activationSeen && (consecutiveAuthFailures > 0 || status === 'auth-rejected')) return;
+      consecutiveAuthFailures = 0;
+      authStreakStartAt = null;
+      authStatus = null;
       lastError = null;
       set('reachable');
     },
     recordFailure(err, opts) {
       if (disposed) return;
       if (isDiscovery(opts)) { if (activationSeen) return; } else activationSeen = true;
+      const auth = engineAuthStatus(err);
+      if (auth) {
+        // The engine answered: reachability is fine, the credential is not.
+        consecutiveFailures = 0;
+        streakStartAt = null;
+        stallStreak = 0;
+        consecutiveAuthFailures += 1;
+        authStatus = auth;
+        const t = now();
+        lastFailureAt = t;
+        if (authStreakStartAt == null) authStreakStartAt = t;
+        lastError = errMessage(err);
+        if (consecutiveAuthFailures >= authFailures || t - authStreakStartAt >= authAfterMs || status === 'unreachable') set('auth-rejected');
+        return;
+      }
+      // A non-auth failure ends a rejection streak (a different problem now).
+      consecutiveAuthFailures = 0;
+      authStreakStartAt = null;
+      if (status !== 'auth-rejected') authStatus = null;
       consecutiveFailures += 1;
       lastFailureAt = now();
       if (streakStartAt == null) streakStartAt = lastFailureAt;
@@ -153,6 +218,7 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
     check,
     state: snapshot,
     isUnreachable: () => status === 'unreachable',
+    isAuthRejected: () => status === 'auth-rejected',
     lastFailureAt: () => lastFailureAt,
     /** Subscribe (idempotent per function); returns an unsubscribe. */
     onTransition(fn) {
@@ -171,7 +237,7 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
 export function engineHealthPayload(health) {
   if (!health) return null;
   const s = health.state();
-  return { state: s.state, sinceMs: s.sinceMs, consecutiveFailures: s.consecutiveFailures, lastSuccessAt: s.lastSuccessAt, lastError: s.lastError };
+  return { state: s.state, sinceMs: s.sinceMs, consecutiveFailures: s.consecutiveFailures, lastSuccessAt: s.lastSuccessAt, lastError: s.lastError, authStatus: s.authStatus ?? null, consecutiveAuthFailures: s.consecutiveAuthFailures ?? 0 };
 }
 
 export { coerceEngineHealth } from '../lib/engine-health-state.mjs';
@@ -243,13 +309,16 @@ export function filterActivationNoise(logger, health, { cycleMs = 30_000, now = 
   let lastSummaryAt = 0;
   let suppressed = 0;
   const warn = (msg, ...rest) => {
-    if (health.isUnreachable() && typeof msg === 'string' && msg.startsWith('activation error')) {
+    const rejected = health.isAuthRejected?.() === true;
+    if ((health.isUnreachable() || rejected) && typeof msg === 'string' && msg.startsWith('activation error')) {
       suppressed += 1;
       const t = now();
       if (t - lastSummaryAt >= cycleMs) {
         lastSummaryAt = t;
         const s = health.state();
-        logger.warn(`engine unreachable — activation still failing (${s.consecutiveFailures} consecutive, ${suppressed} per-type error line(s) collapsed): ${s.lastError ?? 'unknown error'}`);
+        logger.warn(rejected
+          ? `engine auth rejected (HTTP ${s.authStatus}) — activation still rejected (${s.consecutiveAuthFailures} consecutive, ${suppressed} per-type error line(s) collapsed)`
+          : `engine unreachable — activation still failing (${s.consecutiveFailures} consecutive, ${suppressed} per-type error line(s) collapsed): ${s.lastError ?? 'unknown error'}`);
         suppressed = 0;
       }
       return;
@@ -260,12 +329,45 @@ export function filterActivationNoise(logger, health, { cycleMs = 30_000, now = 
 }
 
 /** The one WARN/INFO line written per transition. */
-export function engineHealthTransitionLine(cur, { engine } = {}) {
+export function engineHealthTransitionLine(cur, { engine, previous, profile } = {}) {
   const where = engine ? ` (${engine})` : '';
+  if (cur.state === 'auth-rejected') {
+    const p = profile ? ` for profile ${profile}` : '';
+    return `ENGINE AUTH REJECTED${where} — HTTP ${cur.authStatus ?? '401/403'} on ${cur.consecutiveAuthFailures} consecutive activation(s): the engine rejected the credential${p}; update it with \`c8ctl add profile ${profile || '<name>'} …\` — this worker restarts itself when the profile changes`;
+  }
+  if (previous?.state === 'auth-rejected' && cur.state === 'reachable') return `engine auth ok again${where} — activations succeeding`;
   if (cur.state === 'unreachable') {
     return `ENGINE UNREACHABLE${where} — ${cur.consecutiveFailures} consecutive failed activation(s), last success ${cur.lastSuccessAt ? new Date(cur.lastSuccessAt).toISOString() : 'never'}: ${cur.lastError ?? 'unknown error'}`;
   }
   return `engine reachable again${where} — activations succeeding`;
+}
+
+/**
+ * #502: watch the c8ctl profile files for a credential change. `read()` returns
+ * an opaque fingerprint (hashes only — never the credential); `changed()` is true
+ * once it differs from the baseline taken at creation. A read error yields null,
+ * which never counts as a change (fail closed: no restart on an unreadable dir).
+ */
+export function createProfileChangeWatch({ read } = {}) {
+  const safe = () => { try { const v = read(); return v == null ? null : String(v); } catch { return null; } };
+  let baseline = safe();
+  return {
+    changed() {
+      const cur = safe();
+      if (cur == null) return false;
+      if (baseline == null) { baseline = cur; return false; }
+      return cur !== baseline;
+    },
+    baseline: () => baseline,
+  };
+}
+
+/** Fingerprint of the credential-bearing c8ctl state files (`profiles.json`, `session.json`). */
+export function c8ctlProfileFingerprint(fingerprint, dir) {
+  const fp = fingerprint(dir, { files: ['profiles.json', 'session.json'] });
+  // An unreadable file (EACCES, …) is unknown, not "missing": null never counts as a change.
+  if (Object.values(fp).some((v) => v?.readError)) return null;
+  return Object.entries(fp).map(([f, v]) => `${f}:${v.exists ? v.hash : '-'}`).join('|');
 }
 
 /**

@@ -1,6 +1,7 @@
 // `nano work`: run a hire profile as live job workers (spawning, ACP relay, hub discovery, liveness). Moved from c8ctl-plugin.js.
 
 import { rm as rmAsync } from 'node:fs/promises';
+import { createAuthRestartHandoff } from './auth-restart.mjs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unwatchFile, utimesSync, watchFile, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -39,7 +40,7 @@ import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sw
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
 import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
-import { createEngineHealth, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
+import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
@@ -623,6 +624,9 @@ export async function workAgent(req, flags, ctx) {
   // silently-ignored-`--profile` gap (jwulf/c8ctl-plugin-nano#189). ctx-less
   // callers (undefined) fall back to createClient(undefined), which resolves the
   // active profile itself — identical to the old no-arg behaviour.
+  // #502: baseline the profile files BEFORE the client reads them, so a change
+  // during startup (client creation, initial --auto discovery) still triggers a restart.
+  const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, hostC8ctlDataDir()) });
   const camunda = globalThis.c8ctl.createClient(resolveConnectionProfile(ctx));
 
   // #243/#257: precompute the job-independent gates for the harness `--version`
@@ -1032,25 +1036,38 @@ export async function workAgent(req, flags, ctx) {
     ? createUnreachableHook({ command: engineHealthCfg.hook, minIntervalMs: engineHealthCfg.hookMinIntervalMs, logger })
     : null;
   let engineHealthStopped = false;
+  const authRestart = createAuthRestartHandoff({ activityFile, logger, workerEngine, profileChanged: () => profileWatch.changed(), isStopped: () => engineHealthStopped });
   const engineHealth = createEngineHealth({
+    pendingAuthRecovery: authRestart.pendingAuthRecovery,
+    onAuthRecovered: authRestart.onAuthRecovered,
     failures: engineHealthCfg.failures,
     afterMs: engineHealthCfg.afterMs,
+    authFailures: engineHealthCfg.authFailures,
+    authAfterMs: engineHealthCfg.authAfterMs,
     requestTimeoutMs: pollTimeoutMs,
-    onTransition: (cur, _prev, info) => {
+    onTransition: (cur, prev, info) => {
       // Streak reached N while already unreachable: no new transition, only the hook.
       if (info?.thresholdCrossed) {
         if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
         return;
       }
-      const line = engineHealthTransitionLine(cur, { engine: workerEngine });
-      if (cur.state === 'unreachable') logger.warn(line); else logger.info(line);
+      const line = engineHealthTransitionLine(cur, { engine: workerEngine, previous: prev, profile: resolveConnectionProfile(ctx) });
+      if (cur.state === 'unreachable' || cur.state === 'auth-rejected') logger.warn(line); else logger.info(line);
       try { writeActivityRef?.(); } catch { /* best effort */ }
+      // The engine is answering again (even if it rejects our credential): stop any
+      // running recovery so it cannot restart an engine that is already up.
+      if (engineUnreachableHook && (cur.state === 'reachable' || cur.state === 'auth-rejected')) engineUnreachableHook.cancel();
       // Never run recovery on a stopping worker (a late probe result after shutdown).
-      if (engineUnreachableHook && cur.state === 'reachable') engineUnreachableHook.cancel();
       if (engineUnreachableHook && !engineHealthStopped) engineUnreachableHook.fire(cur, { engine: workerEngine, worker: workerName });
     },
   });
-  const engineHealthTimer = setInterval(() => engineHealth.check(), Math.max(1000, Math.min(30_000, Math.floor(engineHealthCfg.afterMs / 6))));
+  // #502: while auth-rejected, a c8ctl profile change drains this worker so the
+  // supervisor restarts it with the new credential (work/auth-restart.mjs).
+  const engineHealthTick = () => {
+    engineHealth.check();
+    authRestart.tick(engineHealth);
+  };
+  const engineHealthTimer = setInterval(engineHealthTick, Math.max(1000, Math.min(30_000, Math.floor(engineHealthCfg.afterMs / 6))));
   engineHealthTimer.unref?.();
   // Shutdown (drain or teardown): stop the timer, drop late outcomes, kill a running hook.
   const stopEngineHealth = () => {
@@ -3806,6 +3823,7 @@ export async function workAgent(req, flags, ctx) {
     const onSigint = () => { lifecycle.forceAbort('SIGINT'); };
     const onSigterm = () => { lifecycle.forceAbort('SIGTERM'); };
     const gracefulDrain = (signal) => lifecycle.gracefulDrain(signal);
+    authRestart.setRequestRestart(() => gracefulDrain('engine-auth-profile-changed'));
     const inFlightCount = () => lifecycle.inFlightCount();
 
     // #309: the SIGUSR2 handler is a named, re-armable function. The legacy path

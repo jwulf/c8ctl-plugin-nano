@@ -316,9 +316,9 @@ test('finalizeGit and the broker share ONE push implementation (pushWithAuthReco
   runPushSync(pushWithAuthRecovery(input()), (args) => { seenSync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   await runPushAsync(pushWithAuthRecovery(input()), async (args) => { seenAsync.push(args); return { status: 0, stdout: '', stderr: '' }; });
   assert.deepEqual(seenSync, seenAsync);
-  assert.deepEqual(seenSync[0], ['-c', 'credential.helper=', '-c', 'credential.interactive=always', 'push', '--receive-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.procReceiveRefs= receive-pack', 'origin', 'HEAD:refs/heads/feat/x']);
+  assert.deepEqual(seenSync.at(-1), ['-c', 'credential.helper=', '-c', 'credential.interactive=always', 'push', '--receive-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.procReceiveRefs= receive-pack', 'origin', 'HEAD:refs/heads/feat/x']);
   const viaBroker = [];
-  await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { viaBroker.push({ args, opts }); return { status: 1 }; } });
+  await brokeredAgentPush({ ...input(), rawUrls: ['https://github.com/acme/app.git'], _remoteUrl: 'https://u@github.com/acme/app.git', _hostCa: {}, _runner: async (args, opts) => { if (!opts?.scan) viaBroker.push({ args, opts }); return { status: 1 }; } });
   // The SAME invocation as the agent's own push (git resolves everything); only the connection is
   // pinned: the remote's raw URL is rewritten to the validated URL at command-line precedence.
   // Issue #472: the helper reset + repo-scoped helper ride GIT_CONFIG_* instead of `-c`.

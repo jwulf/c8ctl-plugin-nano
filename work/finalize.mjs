@@ -16,8 +16,7 @@ import { commitMessagesOf, ownBranchCommitsOf, openRecoveredPr, postAgentAttribu
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
-import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArg } from '../lib/host-git-env.mjs';
-import { spawnSync as hostSpawnSync } from 'node:child_process';
+import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps } from '../lib/host-git-env.mjs';
 
 /**
  * #439: add the coverage guard's config pins (counted GIT_CONFIG_* pairs, appended after any
@@ -63,7 +62,6 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
   // Issue #684: host git in an agent workspace never runs repo-configured programs.
   // Pinned UNDER the caller's entries: the broker's sshCommand gate / pre-push hooksPath must win.
   gitEnv = hostGitEnv(gitEnv || process.env, { underExisting: true });
-  const packArgs = verb === 'push' ? [hostReceivePackArg({ cwd: workspaceDir, env: gitEnv, pushArgs, run: (a, o) => hostSpawnSync('git', a, { ...o, encoding: 'utf8', timeout: 10_000 }) })] : verb === 'fetch' ? [...HOST_FETCH_ARGS] : [];
   // The full rationale for the retry lives in the #293 notes: only a gh-cache
   // credential may be swapped; only a DIFFERENT fresh token retries; the
   // anonymous null→fresh recovery mints an askpass in the PARENT run dir (never
@@ -81,6 +79,9 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
       return { push: { status: 1, stdout: '', stderr: `git (nano): push refused — ${why}\n`, refused: why }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 };
     }
   }
+  // Receive-pack discovery runs through this generator's driver (abortable, async on the broker
+  // path) and within the caller's remaining budget.
+  const packArgs = verb === 'push' ? [yield* hostReceivePackArgSteps({ cwd: workspaceDir, env: gitEnv, pushArgs, stepTimeoutMs: timeoutMs })] : verb === 'fetch' ? [...HOST_FETCH_ARGS] : [];
   const pushTimeout = timeoutMs();
   let push = yield { args: [...credArgs(gitEnv), verb, ...packArgs, ...pushArgs], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: pushTimeout } };
   let pushFailureToken = token;

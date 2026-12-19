@@ -87,7 +87,8 @@ _test('hostGitEnv underExisting keeps caller pins winning (broker sshCommand gat
 _test('pushWithAuthRecovery pins env and passes pack overrides', () => {
   for (const [verb, arg] of [['push', '--receive-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.procReceiveRefs= receive-pack'], ['fetch', '--upload-pack=git-upload-pack']]) {
     const g = _pwar({ pushArgs: ['origin', 'x'], workspaceDir: '/tmp', gitEnv: {}, token: null, verb });
-    const step = g.next().value;
+    let step = g.next().value;
+    while (step.opts.scan) step = g.next({ status: 128, stdout: '' }).value;
     _assert.ok(step.args.includes(arg), verb);
     _assert.equal(step.opts.env.NANO_HOST_GIT_SAFE, '1');
   }
@@ -249,4 +250,40 @@ test('hostReceivePackArg keeps the plain program only for network destinations',
   assert.equal(hostReceivePackArg({ run: fake(['https://github.com/o/r.git'], true), pushArgs: ['ssh://github.com/o/r.git'] }), HOST_LOCAL_RECEIVE_PACK_ARG);
   assert.equal(hostReceivePackArg({ run: () => ({ status: 128 }) }), HOST_LOCAL_RECEIVE_PACK_ARG);
   assert.equal(hostReceivePackArg({ run: () => { throw new Error('x'); } }), HOST_LOCAL_RECEIVE_PACK_ARG);
+});
+
+test('hostGitEnv carries a caller protocol pin into GIT_ALLOW_PROTOCOL (never widened)', async () => {
+  const { hostGitEnv: h, callerProtocolPins } = await import('./lib/host-git-env.mjs');
+  const pinned = { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'protocol.allow', GIT_CONFIG_VALUE_0: 'never', GIT_CONFIG_KEY_1: 'protocol.https.allow', GIT_CONFIG_VALUE_1: 'always' };
+  assert.equal(h(pinned, { underExisting: true }).GIT_ALLOW_PROTOCOL, 'https');
+  assert.equal(h({ ...pinned, GIT_CONFIG_VALUE_1: 'never' }, { underExisting: true }).GIT_ALLOW_PROTOCOL, 'none');
+  assert.equal(h({ ...pinned, GIT_CONFIG_KEY_1: 'protocol.ssh.allow' }).GIT_ALLOW_PROTOCOL, 'ssh');
+  assert.equal(callerProtocolPins({}), null);
+  assert.equal(h({}).GIT_ALLOW_PROTOCOL, 'https:http:ssh:git:file');
+});
+
+test('hostReceivePackArg inspects only the selected destination', async () => {
+  const { hostReceivePackArg, pushDestinationOf, HOST_RECEIVE_PACK_ARG, HOST_LOCAL_RECEIVE_PACK_ARG } = await import('./lib/host-git-env.mjs');
+  const urls = { origin: 'git@github.com:o/r.git', backup: '/tmp/backup.git' };
+  const run = (a) => a[0] === 'remote' && a.length === 1 ? { status: 0, stdout: 'origin\nbackup\n' }
+    : a[0] === 'remote' ? { status: 0, stdout: `${urls[a.at(-1)]}\n` } : { status: 0, stdout: 'url.x.insteadof y\n' };
+  assert.equal(hostReceivePackArg({ run, pushArgs: ['origin', 'HEAD'] }), HOST_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run, pushArgs: ['-o', 'ci.skip', 'origin', 'HEAD'] }), HOST_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run, pushArgs: ['--push-option', 'ci.skip', '--repo', 'origin'] }), HOST_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run, pushArgs: ['backup'] }), HOST_LOCAL_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run, pushArgs: [] }), HOST_LOCAL_RECEIVE_PACK_ARG);
+  assert.equal(pushDestinationOf(['--repo=origin', '-u']), 'origin');
+});
+
+test('pushWithAuthRecovery yields receive-pack discovery through its driver within the budget', async () => {
+  const { pushWithAuthRecovery } = await import('./work/finalize.mjs');
+  const it = pushWithAuthRecovery({ pushArgs: ['origin', 'HEAD'], workspaceDir: '/nonexistent', gitEnv: {}, token: null, timeoutMs: () => 3000 });
+  const first = it.next();
+  assert.deepEqual(first.value.args, ['remote']);
+  assert.equal(first.value.opts.timeoutMs, 3000);
+  const second = it.next({ status: 0, stdout: 'origin\n' });
+  assert.deepEqual(second.value.args, ['remote', 'get-url', '--push', '--all', 'origin']);
+  const push = it.next({ status: 0, stdout: 'https://github.com/o/r.git\n' });
+  assert.ok(push.value.args.includes('push'));
+  assert.ok(push.value.args.includes('--receive-pack=git-receive-pack'));
 });

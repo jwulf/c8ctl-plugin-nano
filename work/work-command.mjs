@@ -19,6 +19,7 @@ import { withWorkBranchNote } from './adopt-rebase.mjs';
 import { ensureJsDeps, resolveJsDepsConfig, withJsDepsNote } from '../js-deps.mjs';
 import { buildJobEnv, checkSharedDirs, effectiveCacheDirs, jobBuildDirFor, killSccacheServersFor, liveJobsSince, readRecordedCaches, recordEffectiveCaches, recordLiveHarnessPid, resolveBuildEnvConfig, unrecordLiveHarnessPid, sccacheBinary, sccacheCleanupSupported, sccacheLifecycleEnv, sccacheStopTimeoutMs, stopJobSccache, sweepSharedCaches, sweepTargets, waitSccacheServersExit } from '../build-env.mjs';
 import { alireEnv, alireProvisionEnabled, provisionAlire, withAlireNote } from '../alire-provision.mjs';
+import { resolvedToolchainVar } from './provenance-vars.mjs';
 import { provisionPinnedToolchains, toolchainEnv, toolchainProvisionEnabled, toolchainStoreLock, withToolchainNote } from '../toolchain-provision.mjs';
 import { provisionManifestTools } from '../provision-manifest.mjs';
 import { withCheckpointNote } from '../agent-checkpoint.mjs';
@@ -2231,7 +2232,7 @@ export async function workAgent(req, flags, ctx) {
         let jobTmpPath = null;
         let jobTmpAlias = null;
         let jobBuildDir = null; // #413: class-1 per-run build output
-        let jobBuildEnv = {}, jobToolchainEnv = {}, jobToolchainLockedEnv = {};
+        let jobBuildEnv = {}, jobToolchainEnv = {}, jobToolchainLockedEnv = {}, jobToolchainResults = [];
         let jobSccacheSocket = null;
         let jobLiveMarker = null;
         // #515: a killed JS deps installer whose exit was not confirmed may still be writing
@@ -2432,7 +2433,7 @@ export async function workAgent(req, flags, ctx) {
               try { mkdirSync(buildEnvLiveDir, { recursive: true }); const m = join(buildEnvLiveDir, `${process.pid}-${String(job.jobKey).replace(/[^\w.-]/g, '_')}-${runId}`); writeFileSync(m, ''); jobLiveMarker = m; } catch { jobLiveMarker = null; }
             }
             // #504: install the repo's pinned toolchain on the host (outside the sandbox); a failure becomes a prompt note + env.
-            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); tc.push(...await provisionManifestTools(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger })); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); }
+            if (provisioned?.workspaceDir && toolchainProvisionEnabled() && !abortSignal?.aborted) { const tc = await provisionPinnedToolchains(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger }); tc.push(...await provisionManifestTools(provisioned.workspaceDir, { signal: abortSignal, lockDir: join(getStateHome(), 'toolchains'), logger })); const store = await toolchainStoreLock(tc, { profileEnv: normalizeEnvMap(profileEnv), setupEnv: normalizeEnvMap(envelope?.setup?.env), signal: abortSignal, logger }); jobToolchainLockedEnv = store.lockedEnv; tc.push(...store.results); effectiveEnvelope = withToolchainNote(effectiveEnvelope, tc); jobToolchainEnv = toolchainEnv(tc); jobToolchainResults = tc; }
             // #545: Alire crate deps fetched on the host; alr gets private settings + XDG_RUNTIME_DIR (locked: profile/setup env can't diverge them from provisioning).
             if (provisioned?.workspaceDir && alireProvisionEnabled() && !abortSignal?.aborted) { const al = await provisionAlire(provisioned.workspaceDir, { jobTmpDir: jobTmpPath, signal: abortSignal, logger }); effectiveEnvelope = withAlireNote(effectiveEnvelope, al); jobToolchainLockedEnv = { ...jobToolchainLockedEnv, ...alireEnv(al) }; }
             // #413: per-job build environment (class-1 dirs under the run dir, shared
@@ -2849,6 +2850,9 @@ export async function workAgent(req, flags, ctx) {
               logPrefix: `[${jobType}] job ${job.jobKey}:`,
               rerun: async (nudgeText) => maskAgentResult(await runAgentJob(profile, job, {
                 ...runOpts,
+                // #691: rerun the exact image the first run used (its captured digest), so a
+                // tag moved between runs can't make the recorded `image` differ from what ran.
+                image: result.imageDigest || runOpts.image,
                 // The nudge re-emits a result; it continues no plan.
                 resumePlan: null,
                 nudgePayload: nudgeText,
@@ -3368,6 +3372,12 @@ export async function workAgent(req, flags, ctx) {
             });
           }
 
+          // #691: the digest was captured at launch (run-agent-job), so no await sits between the
+          // last abort check and settling; recheck anyway right before completing.
+          if (abortSignal?.aborted) {
+            logger.warn(`[${jobType}] job ${job.jobKey}: aborted before completion — not settling`);
+            return;
+          }
           const settled = await settleJob.complete({
             ...resultVars,
             [AGENT_RESULT_KEY]: resultEnvelope,
@@ -3378,6 +3388,9 @@ export async function workAgent(req, flags, ctx) {
             ...(gitResult
               ? { branch: gitResult.branch, commits: gitResult.commits, pushed: gitResult.pushed, pullRequest: gitResult.pr || null }
               : {}),
+            // #691: flat provenance vars (FEEL cannot read the dotted result envelope).
+            toolchain: resolvedToolchainVar(jobToolchainResults),
+            image: CONTAINER_SANDBOXES.has(sandbox) ? (result.imageDigest || null) : null,
             ...(buildWorldMarker(gitResult) ? { worldMarker: buildWorldMarker(gitResult) } : {}),
           });
           // The engine acknowledged completion: the WIP checkpoint is no longer needed.

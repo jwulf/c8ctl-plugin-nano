@@ -81,6 +81,75 @@ export function ghCommandClass(argv) {
   return verb && WORD.test(verb) ? `${first} ${verb}` : first;
 }
 
+const REPO_NAME = /^[A-Za-z0-9_.-]+$/;
+const isPlaceholder = (s) => /^(\{owner\}|\{repo\}|:owner|:repo)$/.test(s);
+/** `o/r`, `host/o/r` or a github.com URL → `o/r`; null when it is not one repository. */
+function repoOfRef(ref) {
+  if (typeof ref !== 'string' || !ref) return null;
+  const url = /^https?:\/\/(?:www\.)?github\.com\/([^/?#\s]+)\/([^/?#\s]+)/i.exec(ref);
+  let o; let r;
+  if (url) [, o, r] = url;
+  else if (/^https?:/i.test(ref)) return null;
+  else {
+    const parts = ref.split('/');
+    if (parts.length === 2) [o, r] = parts;
+    else if (parts.length === 3 && parts[0].toLowerCase() === 'github.com') [, o, r] = parts;
+    else return null;
+  }
+  r = r.replace(/\.git$/, '');
+  return REPO_NAME.test(o) && REPO_NAME.test(r) ? `${o}/${r}` : null;
+}
+
+/**
+ * The repository a brokered gh call actually targets, for usage attribution: an explicit
+ * `-R/--repo`, a github.com URL argument, a `gh api repos/<o>/<r>/…` endpoint, or the
+ * `o/r` positional of `gh repo <verb>`. `{owner}/{repo}` placeholders and calls with no
+ * explicit target fall back to `defaultRepo` (the workspace repo); a `gh api` call to a
+ * non-repository endpoint (`/user`, `graphql`, …) has no repository → null, so usage is
+ * never attributed to the wrong repo.
+ */
+export function ghCallTargetRepo(argv, defaultRepo = null) {
+  const args = Array.isArray(argv) ? argv.filter((a) => typeof a === 'string') : [];
+  const fallback = defaultRepo ? String(defaultRepo) : null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    let v = null;
+    if (a === '-R' || a === '--repo') v = args[i + 1];
+    else if (a.startsWith('--repo=')) v = a.slice(7);
+    else if (/^-R./.test(a)) v = a.slice(2);
+    else continue;
+    return repoOfRef(v) || null;
+  }
+  for (const a of args) {
+    if (/^https?:\/\//i.test(a)) {
+      const r = repoOfRef(a);
+      if (r) return r;
+    }
+  }
+  const command = ghCommandClass(args);
+  if (command.startsWith('api')) {
+    if (command === 'api graphql') return fallback && args.some((a) => /\{owner\}|\{repo\}/.test(a)) ? fallback : null;
+    for (const a of args) {
+      const m = /^\/?repos\/([^/?#\s]+)\/([^/?#\s]+)/.exec(a);
+      if (!m) continue;
+      if (isPlaceholder(m[1]) || isPlaceholder(m[2])) return fallback;
+      return repoOfRef(`${m[1]}/${m[2]}`);
+    }
+    return null;
+  }
+  if (command.startsWith('repo ')) {
+    const verb = command.slice(5);
+    const vi = args.indexOf(verb);
+    for (let k = vi + 1; vi >= 0 && k < args.length; k++) {
+      if (args[k].startsWith('-')) continue;
+      const r = repoOfRef(args[k]);
+      if (r) return r;
+      break;
+    }
+  }
+  return fallback;
+}
+
 /** The quota pool a command class spends, per nwf's table: REST `gh api` + REST-backed porcelain → core; else graphql. */
 export function ghCommandPool(command) {
   if (command === 'version' || command === 'other') return 'none';
@@ -279,7 +348,7 @@ export function createGhUsageReporter({
         const rec = {
           ts: new Date(start).toISOString(), host, worker, jobType: meta.jobType || 'unknown',
           ...(meta.jobKey != null ? { jobKey: String(meta.jobKey) } : {}),
-          ...(meta.repo ? { repo: String(meta.repo) } : {}),
+          ...((r) => (r ? { repo: r } : {}))(ghCallTargetRepo(argv, meta.repo)),
           command, pool: ghCommandPool(command),
           exitCode: Number.isInteger(exitCode) ? exitCode : 1,
           rateLimited: isRateLimitedText(stderr, exitCode !== 0 ? stdout : ''),

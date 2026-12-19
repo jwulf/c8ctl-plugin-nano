@@ -1234,7 +1234,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       // Issue #553: per-call usage (normalised class, pool, rate limit, duration). The hook is
       // fire-and-forget: it never delays, changes or fails the brokered call.
       let usageEnd = null;
-      try { usageEnd = typeof usage === 'function' ? usage({ repo: decision.repo || null }) : null; } catch { usageEnd = null; }
+      try { usageEnd = typeof usage === 'function' ? usage({ repo: decision.repo || null /* the default; the reporter resolves the call's explicit target from argv */ }) : null; } catch { usageEnd = null; }
       const tails = { out: '', err: '' };
       const keepTail = (k, d) => { if (!usageEnd) return; tails[k] = (tails[k] + d.toString('utf8')).slice(-8192); };
       const reportUsage = (exitCode) => {

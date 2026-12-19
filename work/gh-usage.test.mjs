@@ -462,3 +462,23 @@ test('supervisorServiceEnv keeps the usage opt-out and endpoint override (#553)'
   const unit = buildSystemdUserUnit({ exec: '/n', entry: '/e', env });
   assert.match(unit, /NANO_GH_USAGE=off/);
 });
+
+test('ghCallTargetRepo attributes usage to the call target, not the workspace default (#553)', async () => {
+  const { ghCallTargetRepo: t } = await import('./gh-usage.mjs');
+  const d = 'acme/app';
+  assert.equal(t(['api', 'repos/other/repo/issues'], d), 'other/repo');
+  assert.equal(t(['api', '/repos/other/repo'], d), 'other/repo');
+  assert.equal(t(['api', 'repos/{owner}/{repo}/pulls'], d), d);
+  assert.equal(t(['api', 'user'], d), null);
+  assert.equal(t(['api', 'graphql', '-f', 'query=x'], d), null);
+  assert.equal(t(['api', 'graphql', '-F', 'o={owner}'], d), d);
+  assert.equal(t(['repo', 'view', 'other/repo'], d), 'other/repo');
+  assert.equal(t(['repo', 'view', '--json', 'name'], d), d);
+  assert.equal(t(['pr', 'view', 'https://github.com/other/repo/pull/3'], d), 'other/repo');
+  assert.equal(t(['pr', '-R', 'other/repo', 'view', '1'], d), 'other/repo');
+  assert.equal(t(['issue', 'list', '--repo=github.com/other/repo'], d), 'other/repo');
+  assert.equal(t(['issue', 'list', '-Rother/repo'], d), 'other/repo');
+  assert.equal(t(['pr', 'list', '-R', 'bad'], d), null);
+  assert.equal(t(['pr', 'list'], d), d);
+  assert.equal(t(['pr', 'list'], null), null);
+});

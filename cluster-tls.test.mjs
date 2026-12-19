@@ -511,3 +511,41 @@ test('acquireTlsOutLock serializes issuance, breaks dead-pid locks and is releas
   assert.ok(heldDuringRun);
   assert.ok(!existsSync(lockFile));
 });
+
+// #552 review: a second waiter that saw the same dead owner must not unlink the
+// live replacement lock; a release must not unlink a successor's lock.
+test('stale-lock takeover and release are ownership-checked', async () => {
+  const { acquireTlsOutLock, breakStaleTlsLock } = await import('./lib/process.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'tlslock2-'));
+  const out = join(base, 'shared');
+  const lockFile = join(base, '.shared.nano-issue.lock');
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf-8' }).stdout;
+  writeFileSync(lockFile, dead);
+  // Waiter A breaks the stale lock and acquires; waiter B still holds the stale view.
+  const releaseA = acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 });
+  const live = readFileSync(lockFile, 'utf-8');
+  assert.equal(breakStaleTlsLock(lockFile, dead), true);
+  assert.equal(readFileSync(lockFile, 'utf-8'), live, 'live replacement lock survives');
+  // A busy breaker makes the other waiter back off.
+  writeFileSync(`${lockFile}.break`, '');
+  assert.equal(breakStaleTlsLock(lockFile, live), false);
+  assert.equal(readFileSync(lockFile, 'utf-8'), live);
+  rmSync(`${lockFile}.break`);
+  // A release after the lock was taken over does not unlink the successor's lock.
+  writeFileSync(lockFile, 'other');
+  releaseA();
+  assert.equal(readFileSync(lockFile, 'utf-8'), 'other');
+});
+
+test('issue-client --out key/cert collision check is case-insensitive', async () => {
+  const { buildClusterTlsClientArgs } = await import('./lib/process.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'tlscase-'));
+  const dir = join(base, 'tls');
+  const out = join(base, 'shared');
+  mkdirSync(out, { recursive: true });
+  writeFileSync(join(out, 'WORKER.pem'), 'c');
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'WORKER-KEY', out }), /private key of client "WORKER"/);
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'worker-Key', out }), /private key of client "worker"/);
+  writeFileSync(join(out, 'A-KEY-KEY.pem'), 'c');
+  assert.throws(() => buildClusterTlsClientArgs({ dir, name: 'a', out }), /certificate of client "a-key"/);
+});

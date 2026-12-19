@@ -16,6 +16,7 @@
 
 import { spawn as nodeSpawn } from 'node:child_process';
 import { trackCachedRead } from '../lib/engine-read-stats.mjs';
+import { findHttpStatus } from '../lib/http-auth-status.mjs';
 
 export const ENGINE_UNREACHABLE_DEFAULT_FAILURES = 5;
 export const ENGINE_UNREACHABLE_DEFAULT_MS = 180_000;
@@ -52,19 +53,14 @@ export function resolveEngineHealthConfig({ profile = {}, flags = {}, env = proc
 
 /**
  * #502: the HTTP status of a structured engine auth rejection (401/403), else null.
- * Reads `status` / `statusCode` / `response.status` on the error and its `cause`
- * chain (the raw engine client and the SDK path both attach it). Never a
- * message regex: a transport error mentioning "401" must not count.
+ * Delegates to the shared classifier (`findHttpStatus`): the FIRST structured
+ * status in the bounded cause chain decides, so an outer 503 wrapping a 401
+ * cause is an outage and `response.statusCode: 401` is an auth rejection.
+ * Never a message regex: a transport error mentioning "401" must not count.
  */
 export function engineAuthStatus(err) {
-  let e = err;
-  for (let depth = 0; e && typeof e === 'object' && depth < 5; depth += 1, e = e.cause) {
-    for (const v of [e.status, e.statusCode, e.response?.status]) {
-      const n = Number(v);
-      if (n === 401 || n === 403) return n;
-    }
-  }
-  return null;
+  const n = findHttpStatus(err);
+  return n === 401 || n === 403 ? n : null;
 }
 
 const errMessage = (err) => String(err?.message ?? err ?? 'unknown error').replace(/[<>]/g, '').slice(0, 300);
@@ -74,7 +70,7 @@ const errMessage = (err) => String(err?.message ?? err ?? 'unknown error').repla
  * (call it from a timer: a hung poll produces no outcome to react to).
  * `onTransition(state, previous)` fires once per change.
  */
-export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILURES, afterMs = ENGINE_UNREACHABLE_DEFAULT_MS, now = Date.now, onTransition = null, requestTimeoutMs = 0, authFailures = ENGINE_AUTH_REJECTED_DEFAULT_FAILURES, authAfterMs = ENGINE_AUTH_REJECTED_DEFAULT_MS } = {}) {
+export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILURES, afterMs = ENGINE_UNREACHABLE_DEFAULT_MS, now = Date.now, onTransition = null, pendingAuthRecovery = false, onAuthRecovered = null, requestTimeoutMs = 0, authFailures = ENGINE_AUTH_REJECTED_DEFAULT_FAILURES, authAfterMs = ENGINE_AUTH_REJECTED_DEFAULT_MS } = {}) {
   // A pending request is only "stalled" once it outlives BOTH afterMs and its own
   // long-poll request timeout (plus slack): a healthy idle long poll may legitimately
   // stay pending for the whole --poll-timeout.
@@ -151,6 +147,12 @@ export function createEngineHealth({ failures = ENGINE_UNREACHABLE_DEFAULT_FAILU
       // fire after N consecutive failures with no success in between.
       const discovery = isDiscovery(opts);
       if (!discovery) activationSeen = true;
+      // #502: a worker respawned after a profile-change drain carries the previous
+      // process's auth-rejected state; its first successful ACTIVATION is the recovery.
+      if (!discovery && pendingAuthRecovery) {
+        pendingAuthRecovery = false;
+        try { onAuthRecovered?.(); } catch { /* best effort */ }
+      }
       consecutiveFailures = 0;
       streakStartAt = null;
       stallStreak = 0;

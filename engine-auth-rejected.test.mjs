@@ -218,3 +218,24 @@ test('standalone nano work never drains itself on a profile change (no superviso
   assert.ok(guard > 0, 'tick must guard on the supervisor activity file');
   assert.ok(guard < tick.indexOf('requestAuthRestart()'), 'guard must precede the drain');
 });
+
+test('#502 review: shared status parser + respawn recovery', async (t) => {
+  await t.test('engineAuthStatus follows the first structured status (findHttpStatus)', async () => {
+    const { engineAuthStatus } = await import('./work/engine-health.mjs');
+    assert.equal(engineAuthStatus({ status: 503, cause: { status: 401 } }), null);
+    assert.equal(engineAuthStatus({ response: { statusCode: 401 } }), 401);
+    assert.equal(engineAuthStatus({ status: '403' }), 403);
+    assert.equal(engineAuthStatus({ message: 'got 401' }), null);
+  });
+  await t.test('pendingAuthRecovery fires once on the first successful activation only', async () => {
+    const { createEngineHealth } = await import('./work/engine-health.mjs');
+    let n = 0;
+    const h = createEngineHealth({ pendingAuthRecovery: true, onAuthRecovered: () => { n += 1; } });
+    h.recordSuccess({ source: 'discovery' });
+    assert.equal(n, 0);
+    h.recordSuccess();
+    h.recordSuccess();
+    assert.equal(n, 1);
+    h.dispose();
+  });
+});

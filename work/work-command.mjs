@@ -1034,7 +1034,15 @@ export async function workAgent(req, flags, ctx) {
     ? createUnreachableHook({ command: engineHealthCfg.hook, minIntervalMs: engineHealthCfg.hookMinIntervalMs, logger })
     : null;
   let engineHealthStopped = false;
+  // #502: a profile-change drain leaves a marker beside the activity file so the
+  // respawned worker logs the auth recovery once its first activation succeeds.
+  const authRestartMarker = activityFile ? `${activityFile}.auth-restart` : null;
   const engineHealth = createEngineHealth({
+    pendingAuthRecovery: Boolean(authRestartMarker && existsSync(authRestartMarker)),
+    onAuthRecovered: () => {
+      logger.info(`engine auth ok again${workerEngine ? ` (${workerEngine})` : ''} — activations succeeding with the updated profile`);
+      try { if (authRestartMarker) rmSync(authRestartMarker, { force: true }); } catch { /* best effort */ }
+    },
     failures: engineHealthCfg.failures,
     afterMs: engineHealthCfg.afterMs,
     authFailures: engineHealthCfg.authFailures,
@@ -1073,6 +1081,7 @@ export async function workAgent(req, flags, ctx) {
       return;
     }
     if (typeof requestAuthRestart !== 'function') { authRestartRequested = false; return; }
+    try { writeFileSync(authRestartMarker, String(Date.now()), { mode: 0o600 }); } catch { /* best effort */ }
     logger.info(`c8ctl profile changed while the engine rejected its credential — draining this worker so the supervisor restarts it with the updated profile`);
     try { requestAuthRestart(); } catch (err) { authRestartRequested = false; logger.warn(`auth-rejected restart failed: ${err?.message || err}`); }
   };

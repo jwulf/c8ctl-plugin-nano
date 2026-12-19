@@ -14,6 +14,7 @@ import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { isGitAuthFailure } from './git-identity.mjs';
 import { commitMessagesOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
+import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
 
 /**
@@ -442,6 +443,39 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     else noteScanFail('rev-list startSha..refs/heads/<branch>', bl);
   }
 
+  // Issue #673: the harness rebased on a scratch branch / detached HEAD and left the
+  // work branch behind. When exactly one stray tip is an unambiguous rebase (or
+  // fast-forward) of the work branch, adopt it instead of refusing the push.
+  let adoptLeaseSha = null;
+  if (workingBranch && !noCommitYet && !scanFailed && offBranchStray.length > 0 && coerceBool(envelope.branch?.push, true)) {
+    // Credential-free, hook-free runner: the workspace is agent-writable (see adoptionGitEnv).
+    const adoptEnv = adoptionGitEnv(gitEnv);
+    const git = (args) => runGit(args, { cwd: workspaceDir, env: adoptEnv, timeoutMs: netTimeoutMs() });
+    const adopt = adoptRebasedStray({ workspaceDir, workingBranch, baseBranch: String(effectiveBase || envelope.branch?.base || ''), strays: offBranchStray, git });
+    if (adopt.adopted) {
+      adoptLeaseSha = adopt.leaseSha;
+      out.adoptedStray = { from: adopt.from, to: adopt.to, kind: adopt.kind, forced: !!adopt.leaseSha };
+      log.warn?.(`finalizeGit${cs}: the harness left ${adopt.kind === 'rebase' ? 'a rebase' : 'commits'} of '${workingBranch}' off the branch — moved '${workingBranch}' ${adopt.from.slice(0, 12)} -> ${adopt.to.slice(0, 12)} (${adopt.kind})${adopt.leaseSha ? ', pushing with --force-with-lease' : ''}`);
+      // Re-scan: the superseded pre-rebase commits (reachable from the old tip) are not strays.
+      const rescan = (extra) => runGit(['rev-list', extra, '--not', '--remotes', `refs/heads/${workingBranch}`, adopt.from], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+      const b = rescan('--branches'); const r = rescan('--reflog');
+      if (b.status === 0 && r.status === 0) offBranchStray = [...new Set([...b.stdout.trim().split('\n'), ...r.stdout.trim().split('\n')].filter(Boolean))];
+      else noteScanFail('rev-list (after adopting a rebase)', b.status === 0 ? r : b);
+      const range = startSha ? `${startSha}..refs/heads/${workingBranch}` : `refs/heads/${workingBranch}`;
+      const bl = runGit(['rev-list', range], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+      if (bl.status === 0) branchCommits = bl.stdout.trim().split('\n').filter(Boolean);
+      else noteScanFail('rev-list startSha..refs/heads/<branch> (after adopting a rebase)', bl);
+      const hn = runGit(['rev-parse', 'HEAD'], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+      if (hn.status === 0) out.headSha = (hn.stdout || '').trim() || out.headSha;
+      if (startSha) {
+        const cl = runGit(['rev-list', `${startSha}..HEAD`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+        if (cl.status === 0) out.commits = cl.stdout.trim().split('\n').filter(Boolean);
+      }
+    } else {
+      log.debug?.(`finalizeGit${cs}: not adopting stray commits for '${workingBranch}': ${adopt.reason}`);
+    }
+  }
+
   if (!workingBranch) {
     out.detached = true; // clone landed on a tag/sha ⇒ no branch to push
   } else if (coerceBool(envelope.branch?.push, true) && scanFailed) {
@@ -731,7 +765,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       pushOutcome = finPushEnv === null
         ? { push: { status: 1, stdout: '', stderr: 'git (nano): push refused — could not install the secret-scan coverage guard\n', refused: 'could not install the secret-scan coverage guard' }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 }
         : runPushSync(pushWithAuthRecovery({
-          pushArgs: ['--set-upstream', '--no-follow-tags', 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
+          pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
           workspaceDir, gitEnv: finPushEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
           prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
         }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));

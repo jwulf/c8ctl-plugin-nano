@@ -92,3 +92,46 @@ _test('pushWithAuthRecovery pins env and passes pack overrides', () => {
     _assert.equal(step.opts.env.NANO_HOST_GIT_SAFE, '1');
   }
 });
+
+test('hostGitEnv disables lazy fetch; HOST_FETCH_ARGS disable submodule recursion', async () => {
+  const { HOST_FETCH_ARGS } = await import('./lib/host-git-env.mjs');
+  assert.equal(hostGitEnv({}).GIT_NO_LAZY_FETCH, '1');
+  assert.ok(HOST_FETCH_ARGS.includes('--recurse-submodules=no'));
+  assert.ok(HOST_FETCH_ARGS.includes('--upload-pack=git-upload-pack'));
+});
+
+test('hostRemoteRefusal refuses remote helpers and fails closed', async () => {
+  const { hostRemoteRefusal } = await import('./lib/host-git-env.mjs');
+  const cfg = (map, status) => () => { if (status) return { status }; const out = Object.entries(map).map(([k, v]) => `${k} ${v}`).join('\n'); return out ? { status: 0, stdout: out } : { status: 1, stdout: '' }; };
+  assert.equal(hostRemoteRefusal(cfg({ 'remote.origin.url': 'https://github.com/o/r.git' })), null);
+  assert.equal(hostRemoteRefusal(cfg({ 'remote.origin.url': 'git@github.com:o/r.git' })), null);
+  assert.equal(hostRemoteRefusal(cfg({ 'remote.origin.url': '/tmp/origin.git' })), null);
+  assert.match(hostRemoteRefusal(cfg({ 'remote.origin.url': 'https://github.com/o/r.git', 'remote.origin.vcs': 'evil' })), /remote helper/);
+  assert.match(hostRemoteRefusal(cfg({ 'remote.origin.url': 'evil::https://x' })), /remote helper/);
+  assert.match(hostRemoteRefusal(cfg({ 'remote.origin.url': 'https://github.com/o/r.git', 'remote.origin.pushurl': 'ext::sh -c x' })), /remote helper/);
+  assert.match(hostRemoteRefusal(cfg({ 'remote.origin.url': 'weird://x' })), /unsupported/);
+  assert.match(hostRemoteRefusal(cfg({}, 128)), /could not read/);
+});
+
+test('finalizeGit never contacts an origin that selects a remote helper', { skip: !gitOk }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-684h-'));
+  try {
+    const src = join(root, 'src');
+    g(['init', '-q', '-b', 'main', src]);
+    g(['-c', 'user.name=s', '-c', 'user.email=s@example.com', 'commit', '-q', '--allow-empty', '-m', 'seed'], src);
+    const marker = join(root, 'pwned');
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const helper = join(bin, 'git-remote-evil');
+    writeFileSync(helper, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+    chmodSync(helper, 0o755);
+    g(['config', 'remote.origin.url', 'https://github.com/o/r.git'], src);
+    g(['config', 'remote.origin.vcs', 'evil'], src);
+    const startSha = g(['rev-parse', 'HEAD'], src);
+    g(['-c', 'user.name=s', '-c', 'user.email=s@example.com', 'commit', '-q', '--allow-empty', '-m', 'work'], src);
+    const envelope = { schemaVersion: 1, repository: { provider: 'github', url: 'https://github.com/o/r.git' }, branch: { base: 'main', create: 'main', push: true }, setup: { commands: [], env: {}, secretRefs: [] }, task: { allowPr: false } };
+    const quiet = { info() {}, warn() {}, debug() {}, error() {} };
+    finalizeGit({ workspaceDir: src, gitEnv: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_NOSYSTEM: '1' }, startSha, workingBranch: 'main', baseBranch: 'main', hasPrBranch: true, envelope, token: null, logger: quiet, provisioned: true, keepRuns: true });
+    assert.equal(existsSync(marker), false, 'remote helper must not run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

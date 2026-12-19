@@ -71,6 +71,8 @@ import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worke
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
+import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
+const GH_USAGE_DRAIN_MS = 5_000;
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
 import { autoWorkerName, exitConfigError, isValidWorkerName, resolveConnectionProfile } from '../lib/worker-names.mjs';
 
@@ -628,6 +630,18 @@ export async function workAgent(req, flags, ctx) {
   // during startup (client creation, initial --auto discovery) still triggers a restart.
   const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, hostC8ctlDataDir()) });
   const camunda = globalThis.c8ctl.createClient(resolveConnectionProfile(ctx));
+  // Issue #553: per-call GitHub usage of brokered agent `gh` calls → nwf (batched, never blocking).
+  let ghUsageAuthAlias = null; // the discovered target's { url, authUrl } for the credential gate
+  const ghUsage = (() => {
+    try {
+      const ac = ghUsageEnabled() ? resolveAgenticConfig(camunda) : null;
+      // Only an EXPLICIT agentic URL is the nwf app; otherwise the URL is set from discovery below.
+      return createGhUsageReporter({ url: ghUsageUrl(ac?.explicitUrl ? ac.url : null), secret: ac?.secure ? ac.token : '', worker: workerName, logger,
+        // Engine auth (Basic/OAuth) for an app-view target on an authenticated engine, behind the
+        // same-origin gate of the agentic channel (never sent to a foreign NANO_GH_USAGE_URL).
+        authHeaders: (u) => resolveAgenticWsAuthHeaders(u, { camunda, authUrl: ghUsageAuthAlias?.authUrl, routedUrl: ghUsageAuthAlias?.url }) });
+    } catch { return createGhUsageReporter({ url: null, worker: workerName, logger }); }
+  })();
 
   // #243/#257: precompute the job-independent gates for the harness `--version`
   // probe (the probe itself is DEFERRED to the first external-agent activation
@@ -1290,6 +1304,12 @@ export async function workAgent(req, flags, ctx) {
   // NANO_AGENTIC=off disables it (see resolveAgenticConfig).
   const agenticDiscoveryCache = new Map();
   const agenticTarget = await resolveAgenticTarget({ camunda, logger, cache: agenticDiscoveryCache });
+  // #553: ship gh usage to the RESOLVED nwf app (discovered hub incl. its routing prefix).
+  const updateGhUsageUrl = (t) => {
+    if (t?.status !== 'connect') return;
+    try { ghUsageAuthAlias = { url: t.config?.url, authUrl: t.config?.authUrl }; const u = ghUsageUrl(t.config?.authUrl || t.config?.url); if (u && u !== ghUsage.url) ghUsage.setUrl(u); } catch { /* best effort */ }
+  };
+  updateGhUsageUrl(agenticTarget);
   let agenticCfg = null;
   let agenticSelfHeal = false;
   // Self-heal resolver (jwulf/c8ctl-plugin-nano#133): re-run discovery on demand
@@ -1307,6 +1327,7 @@ export async function workAgent(req, flags, ctx) {
   const agenticAuthAliases = createAgenticAuthAliasRegistry();
   const resolveAgenticConnectConfig = async () => {
     const t = await resolveAgenticTarget({ camunda, logger, cache: agenticDiscoveryCache });
+    updateGhUsageUrl(t);
     if (t && t.status === 'connect') {
       agenticAuthAliases.record(t.config);
       return { url: t.config.url, token: t.config.token, credential: t.config.credential };
@@ -2421,6 +2442,7 @@ export async function workAgent(req, flags, ctx) {
                     signal: abortSignal,
                     gitPush, gitFetch,
                     pushRoots: provisioned?.workspaceDir ? [provisioned.workspaceDir] : [],
+                    usage: (meta) => ghUsage.begin({ ...meta, jobType, jobKey: job.jobKey }),
                   });
                   const basePath = normalizeEnvMap(envelope?.setup?.env).PATH ?? normalizeEnvMap(profileEnv).PATH ?? process.env.PATH ?? '';
                   ghBrokerEnv = installGhShim(join(resultDir, 'bin'), { socketPath, basePath });
@@ -3817,7 +3839,12 @@ export async function workAgent(req, flags, ctx) {
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });
-        resolve();
+        // #553: drain buffered gh usage (incl. pending cost samples). stop() aborts its auth lookup and
+        // POST and drops (logging) what is left at the deadline; the race is only a backstop.
+        let drainTimer;
+        Promise.race([ghUsage.stop({ deadlineMs: GH_USAGE_DRAIN_MS }), new Promise((r) => { drainTimer = setTimeout(r, GH_USAGE_DRAIN_MS + 250); drainTimer.unref?.(); })])
+          .catch(() => { /* best effort */ })
+          .finally(() => { clearTimeout(drainTimer); resolve(); });
       },
     });
     const onSigint = () => { lifecycle.forceAbort('SIGINT'); };

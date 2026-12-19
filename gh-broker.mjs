@@ -250,7 +250,7 @@ const FILE_POSITIONAL = new Set(['gist create', 'ssh-key add', 'repo deploy-key 
 /** Host file/dir flags per command (read or write a host path regardless of value). */
 const HOST_PATH_FLAGS = { 'gist edit': ['-a', '--add'], 'repo create': ['-s', '--source', '-c', '--clone'], 'repo fork': ['--clone'], 'attestation trusted-root': ['--tuf-root'], 'attestation verify': ['-b', '--bundle', '--custom-trusted-root'], 'repo read-file': ['-o', '--output'] };
 /** Flags whose value names a repository (possibly HOST/OWNER/REPO) besides -R/--repo. */
-function valueFlagsFor(key) {
+export function valueFlagsFor(key) {
   const bool = Object.hasOwn(BOOLEAN_OVERRIDES, key) ? BOOLEAN_OVERRIDES[key] : [];
   const extra = Object.hasOwn(VALUE_FLAGS, key) && key !== 'common' ? VALUE_FLAGS[key] : [];
   return [...VALUE_FLAGS.common, ...extra].filter((f) => !bool.includes(f));
@@ -1082,11 +1082,12 @@ export function redactText(text, secrets = []) {
 
 /**
  * Start the per-job broker. Returns { socketPath, close() }.
- * opts: { socketPath, scope, roots (dirs the agent cwd may be in), defaultCwd, ghBin='gh', env (host env for the real gh), logger, audit: { jobKey, elementInstanceKey, jobType }, timeoutMs }
+ * opts: { usage (issue #553: `(meta) => end(result)` per allowed gh call, fire-and-forget), socketPath, scope, roots (dirs the agent cwd may be in), defaultCwd, ghBin='gh', env (host env for the real gh), logger, audit: { jobKey, elementInstanceKey, jobType }, timeoutMs }
  */
-export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, gitPush = null, gitFetch = null, pushRoots = null, _spawn = spawn, _cwdContext = cwdContext }) {
+export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd = null, ghBin = 'gh', env = process.env, logger = console, audit = {}, timeoutMs = 300_000, signal = null, gitPush = null, gitFetch = null, pushRoots = null, usage = null, _spawn = spawn, _cwdContext = cwdContext }) {
   try { rmSync(socketPath, { force: true }); } catch { /* fresh */ }
   const children = new Set();
+  const samples = new Set(); // kill() of each pending cost-sample child (issue #553)
   const sockets = new Set();
   let closing = false;
   const activePushes = new Set();
@@ -1230,14 +1231,46 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         attemptRec = { argv: (Array.isArray(decision.argv) ? decision.argv : argv).slice(), stdinText, exitCode: null, repo: decision.repo || null };
         lastPrCreate = attemptRec;
       }
+      // Issue #553: per-call usage (normalised class, pool, rate limit, duration). The hook is
+      // fire-and-forget: it never delays, changes or fails the brokered call.
+      let usageEnd = null;
+      try { usageEnd = typeof usage === 'function' ? usage({ repo: decision.repo || null /* the default; the reporter resolves the call's explicit target from argv */ }) : null; } catch { usageEnd = null; }
+      const tails = { out: '', err: '' };
+      const keepTail = (k, d) => { if (!usageEnd) return; tails[k] = (tails[k] + d.toString('utf8')).slice(-8192); };
+      const reportUsage = (exitCode) => {
+        if (!usageEnd) return;
+        const end = usageEnd; usageEnd = null;
+        // The cost sample is tracked (killed with its process group on close() or when the usage
+        // reporter aborts `signal` at stop) and unref'd, so it can never keep a drained worker alive.
+        const sample = ({ signal: sig = null } = {}) => new Promise((res) => {
+          let sc = null; let onAbort = null;
+          const kill = () => { try { if (sc?.pid) process.kill(-sc.pid, 'SIGKILL'); } catch { try { sc?.kill('SIGKILL'); } catch { /* gone */ } } };
+          try {
+            if (sig?.aborted || closing) return res('');
+            // spawn, not execFile: execFile ignores `detached`, and the kill targets the GROUP so
+            // descendants of the sampler die with it. Output is capped; a timeout kills the group.
+            sc = _spawn(ghBin, ['api', 'rate_limit'], { cwd: BROKER_EXEC_CWD, env: runEnv, stdio: ['ignore', 'pipe', 'ignore'], detached: process.platform !== 'win32' });
+            let buf = ''; let done = false;
+            const t = setTimeout(kill, 10_000); t.unref?.();
+            const settle = (v) => { if (done) return; done = true; clearTimeout(t); samples.delete(kill); if (onAbort) sig.removeEventListener('abort', onAbort); res(v); };
+            sc.stdout?.on('data', (d) => { if (buf.length < 1024 * 1024) buf += d.toString('utf8'); else kill(); });
+            sc.on('error', () => settle(''));
+            sc.on('close', (code) => settle(code === 0 && buf.length <= 1024 * 1024 ? buf : ''));
+            samples.add(kill);
+            sc.unref?.(); sc.stdout?.unref?.(); sc.stderr?.unref?.(); sc.stdin?.unref?.();
+            if (sig) { onAbort = () => { kill(); res(''); }; sig.addEventListener('abort', onAbort, { once: true }); }
+          } catch { res(''); }
+        });
+        try { end({ argv: decision.argv, exitCode, stderr: tails.err, stdout: tails.out, sample }); } catch { /* never affects the call */ }
+      };
       let child;
-      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: { ...runEnv, ...(decision.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { return finish(127, `gh broker: cannot run gh (${e?.message})`); }
+      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: { ...runEnv, ...(decision.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { finish(127, `gh broker: cannot run gh (${e?.message})`); reportUsage(127); return; }
       children.add(child); mine.add(child);
       if (callerGone) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
       const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
-      child.stdout.on('data', (d) => send({ t: 'out', d: d.toString('base64') }));
-      child.stderr.on('data', (d) => send({ t: 'err', d: d.toString('base64') }));
-      child.on('error', (e) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); });
+      child.stdout.on('data', (d) => { send({ t: 'out', d: d.toString('base64') }); keepTail('out', d); });
+      child.stderr.on('data', (d) => { send({ t: 'err', d: d.toString('base64') }); keepTail('err', d); });
+      child.on('error', (e) => { clearTimeout(timer); children.delete(child); mine.delete(child); finish(127, `gh broker: cannot run gh (${e?.message})`); reportUsage(127); });
       child.on('close', (code, signal) => {
         clearTimeout(timer); children.delete(child); mine.delete(child);
         const exitCode = code ?? (signal ? 128 : 1);
@@ -1245,6 +1278,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         // the worker parses it with recovered-pr.mjs `parsePrCreateAttempt`.
         if (attemptRec) attemptRec.exitCode = exitCode;
         finish(exitCode);
+        reportUsage(exitCode);
       });
       child.stdin.on('error', () => {});
       try { child.stdin.end(req.stdin ? Buffer.from(req.stdin, 'base64') : undefined); } catch { /* closed */ }
@@ -1260,6 +1294,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
       for (const k of pushAborts) { try { k(); } catch { /* gone */ } }
       for (const so of sockets) { try { so.destroy(); } catch { /* gone */ } }
       for (const c of children) { try { c.kill('SIGKILL'); } catch { /* gone */ } }
+      for (const k of [...samples]) { samples.delete(k); try { k(); } catch { /* gone */ } }
       server.close(() => res());
       try { rmSync(socketPath, { force: true }); } catch { /* best effort */ }
       setTimeout(res, 1000).unref?.();

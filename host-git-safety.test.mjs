@@ -85,7 +85,7 @@ _test('hostGitEnv underExisting keeps caller pins winning (broker sshCommand gat
   _assert.equal(last['core.fsmonitor'], 'false');
 });
 _test('pushWithAuthRecovery pins env and passes pack overrides', () => {
-  for (const [verb, arg] of [['push', '--receive-pack=git-receive-pack'], ['fetch', '--upload-pack=git-upload-pack']]) {
+  for (const [verb, arg] of [['push', '--receive-pack=git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c receive.procReceiveRefs= receive-pack'], ['fetch', '--upload-pack=git-upload-pack']]) {
     const g = _pwar({ pushArgs: ['origin', 'x'], workspaceDir: '/tmp', gitEnv: {}, token: null, verb });
     const step = g.next().value;
     _assert.ok(step.args.includes(arg), verb);
@@ -159,4 +159,94 @@ test('finalizeGit never contacts an origin that selects a remote helper', { skip
     finalizeGit({ workspaceDir: src, gitEnv: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_NOSYSTEM: '1' }, startSha, workingBranch: 'main', baseBranch: 'main', hasPrBranch: true, envelope, token: null, logger: quiet, provisioned: true, keepRuns: true });
     assert.equal(existsSync(marker), false, 'remote helper must not run');
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('hostGitEnv: repo protocol.<helper>.allow cannot re-enable a helper (GIT_ALLOW_PROTOCOL)', { skip: !gitOk }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-684p-'));
+  try {
+    const repo = join(root, 'r');
+    g(['init', '-q', repo]);
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    const marker = join(root, 'pwned');
+    writeFileSync(join(bin, 'git-remote-evil'), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+    chmodSync(join(bin, 'git-remote-evil'), 0o755);
+    g(['config', 'remote.origin.url', 'https://github.com/o/r.git'], repo);
+    g(['config', 'protocol.evil.allow', 'always'], repo);
+    g(['config', 'url.evil::x.insteadOf', 'https://github.com/'], repo);
+    g(['config', 'url.evil::y.pushInsteadOf', 'https://github.com/'], repo);
+    const env = hostGitEnv({ ...process.env, PATH: `${bin}:${process.env.PATH}`, GIT_CONFIG_NOSYSTEM: '1' });
+    spawnSync('git', ['ls-remote', 'origin'], { cwd: repo, env, encoding: 'utf8', timeout: 20_000 });
+    spawnSync('git', ['push', 'origin', 'HEAD:refs/heads/x'], { cwd: repo, env, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(existsSync(marker), false, 'remote helper must not run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('hostAllowedProtocols never widens a caller allowlist', async () => {
+  const { hostAllowedProtocols } = await import('./lib/host-git-env.mjs');
+  assert.equal(hostAllowedProtocols(undefined), 'https:http:ssh:git:file');
+  assert.equal(hostAllowedProtocols('https:evil'), 'https');
+  assert.equal(hostAllowedProtocols('none'), 'none');
+  assert.equal(hostGitEnv({ GIT_ALLOW_PROTOCOL: 'ssh' }).GIT_ALLOW_PROTOCOL, 'ssh');
+});
+
+test('hostGitEnv: a planted core.gitProxy never runs (GIT_PROXY_COMMAND pinned empty)', { skip: !gitOk }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-684x-'));
+  try {
+    const repo = join(root, 'r');
+    g(['init', '-q', repo]);
+    const marker = join(root, 'pwned');
+    const proxy = join(root, 'proxy.sh');
+    writeFileSync(proxy, `#!/bin/sh\ntouch '${marker}'\nexit 1\n`);
+    chmodSync(proxy, 0o755);
+    g(['config', 'remote.origin.url', 'git://127.0.0.1:1/r.git'], repo);
+    g(['config', 'core.gitProxy', `${proxy} for 127.0.0.1`], repo);
+    const env = hostGitEnv({ ...process.env, GIT_CONFIG_NOSYSTEM: '1' });
+    assert.equal(env.GIT_PROXY_COMMAND, '');
+    spawnSync('git', ['fetch', '--upload-pack=git-upload-pack', 'origin'], { cwd: repo, env, encoding: 'utf8', timeout: 20_000 });
+    assert.equal(existsSync(marker), false, 'proxy command must not run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('host push to a local destination never runs the destination repo hooks', { skip: !gitOk }, async () => {
+  const { pushWithAuthRecovery } = await import('./work/finalize.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'nano-684d-'));
+  try {
+    const ws = join(root, 'ws');
+    const dest = join(root, 'dest.git');
+    g(['init', '-q', '--bare', dest]);
+    const marker = join(root, 'pwned');
+    for (const h of ['pre-receive', 'update', 'post-receive']) {
+      writeFileSync(join(dest, 'hooks', h), `#!/bin/sh\ntouch '${marker}'\nexit 0\n`);
+      chmodSync(join(dest, 'hooks', h), 0o755);
+    }
+    g(['init', '-q', '-b', 'main', ws]);
+    g(['-c', 'user.name=s', '-c', 'user.email=s@example.com', 'commit', '-q', '--allow-empty', '-m', 'x'], ws);
+    g(['config', 'remote.origin.url', `file://${dest}`], ws);
+    for (const pushArgs of [['origin', 'HEAD:refs/heads/a'], [dest, 'HEAD:refs/heads/b']]) {
+      const gen = pushWithAuthRecovery({ pushArgs, workspaceDir: ws, gitEnv: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' }, token: null });
+      let step = gen.next();
+      while (!step.done) {
+        const r = spawnSync('git', step.value.args, { cwd: step.value.opts.cwd, env: step.value.opts.env, encoding: 'utf8', timeout: 20_000 });
+        step = gen.next(r);
+      }
+      assert.equal(step.value.push.status, 0, step.value.push.stderr);
+    }
+    assert.equal(existsSync(marker), false, 'destination hooks must not run');
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('hostReceivePackArg keeps the plain program only for network destinations', async () => {
+  const { hostReceivePackArg, HOST_RECEIVE_PACK_ARG, HOST_LOCAL_RECEIVE_PACK_ARG } = await import('./lib/host-git-env.mjs');
+  const fake = (urls, rewrites = false) => (args) => {
+    if (args[0] === 'remote' && args.length === 1) return { status: 0, stdout: 'origin\n' };
+    if (args[0] === 'remote') return { status: 0, stdout: urls.join('\n') };
+    return { status: rewrites ? 0 : 1, stdout: '' };
+  };
+  assert.equal(hostReceivePackArg({ run: fake(['git@github.com:o/r.git']), pushArgs: ['origin'] }), HOST_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run: fake(['/tmp/x.git']), pushArgs: ['origin'] }), HOST_LOCAL_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run: fake(['https://github.com/o/r.git']), pushArgs: ['ssh://github.com/o/r.git'] }), HOST_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run: fake(['https://github.com/o/r.git'], true), pushArgs: ['ssh://github.com/o/r.git'] }), HOST_LOCAL_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run: () => ({ status: 128 }) }), HOST_LOCAL_RECEIVE_PACK_ARG);
+  assert.equal(hostReceivePackArg({ run: () => { throw new Error('x'); } }), HOST_LOCAL_RECEIVE_PACK_ARG);
 });

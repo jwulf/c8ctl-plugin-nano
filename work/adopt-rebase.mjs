@@ -130,5 +130,11 @@ export function adoptionGitEnv(gitEnv) {
   env.GIT_CONFIG_NOSYSTEM = '1';
   env.GIT_CONFIG_GLOBAL = '/dev/null';
   env.GIT_TERMINAL_PROMPT = '0';
+  // Never lazily fetch missing objects from an (agent-configurable) promisor remote:
+  // a repo-level `protocol.<name>.allow=always` would otherwise let `git cherry` run
+  // a remote helper on the host (git >= 2.45; older git ignores it, and the
+  // allow-list below blocks every transport, overriding any repo-level protocol.*.allow).
+  env.GIT_NO_LAZY_FETCH = '1';
+  env.GIT_ALLOW_PROTOCOL = 'none'; // no transport at all: adoption is local-only
   return env;
 }

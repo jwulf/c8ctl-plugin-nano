@@ -173,7 +173,7 @@ test('adoption runs no agent-planted hook, fsmonitor or checkout filter', { skip
     const script = (name) => { const f = join(root, `${name}.sh`); writeFileSync(f, `#!/bin/sh\ntr "\\\\0" " " < /proc/$PPID/cmdline >> '${mark(name)}'\necho >> '${mark(name)}'\ncat\n`); chmodSync(f, 0o755); return f; };
     const hooks = join(ws, '.git', 'hooks');
     mkdirSync(hooks, { recursive: true });
-    for (const h of ['reference-transaction', 'post-checkout', 'post-rewrite']) { writeFileSync(join(hooks, h), `#!/bin/sh\ntouch '${mark(h)}'\n`); chmodSync(join(hooks, h), 0o755); }
+    for (const h of ['reference-transaction', 'post-checkout', 'post-rewrite']) { writeFileSync(join(hooks, h), `#!/bin/sh\ntr "\\\\0" " " < /proc/$PPID/cmdline >> '${mark(h)}'\necho >> '${mark(h)}'\ncat > /dev/null\n`); chmodSync(join(hooks, h), 0o755); }
     g(['config', 'core.fsmonitor', script('fsmonitor')], ws);
     g(['config', 'filter.evil.smudge', script('smudge')], ws);
     g(['config', 'filter.evil.clean', script('clean')], ws);
@@ -181,12 +181,12 @@ test('adoption runs no agent-planted hook, fsmonitor or checkout filter', { skip
 
     const out = finalizeGit({ ...prov, envelope, token: null });
     assert.equal(out.adoptedStray?.to, rebased, JSON.stringify(out));
-    // Hooks and filters must never run. fsmonitor may be invoked by finalizeGit's
-    // pre-existing base fetch (tracked separately); it must never be invoked by an
-    // adoption command.
+    // finalizeGit's pre-existing fetch/push may still reach planted code (tracked in
+    // https://github.com/jwulf/c8ctl-plugin-nano/issues/684); no ADOPTION command may.
     const ran = (m) => (existsSync(mark(m)) ? readFileSync(mark(m), 'utf8') : '');
-    for (const m of ['reference-transaction', 'post-checkout', 'post-rewrite', 'smudge', 'clean']) assert.equal(existsSync(mark(m)), false, `${m} must not run during adoption`);
-    assert.doesNotMatch(ran('fsmonitor'), /update-ref|symbolic-ref|reset|checkout|read-tree/, 'no adoption command invokes fsmonitor');
+    for (const m of ['reference-transaction', 'post-checkout', 'post-rewrite', 'fsmonitor', 'smudge', 'clean']) {
+      assert.doesNotMatch(ran(m), /update-ref|symbolic-ref|reset|checkout|read-tree|cherry|merge-base/, `${m} must not be invoked by an adoption command`);
+    }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -202,4 +202,6 @@ test('adoptionGitEnv strips credentials and disables hooks and fsmonitor', () =>
   assert.equal(cfg['core.hooksPath'], '/dev/null');
   assert.equal(cfg['core.fsmonitor'], 'false');
   assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+  assert.equal(env.GIT_NO_LAZY_FETCH, '1', 'no lazy fetch from a promisor remote');
+  assert.equal(env.GIT_ALLOW_PROTOCOL, 'none', 'no transport overrides a repo protocol.*.allow');
 });

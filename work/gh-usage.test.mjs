@@ -490,3 +490,21 @@ test('ghCallTargetRepo attributes usage to the call target, not the workspace de
   assert.equal(t(['api', '-X', 'GET', 'repos/other/repo', '-f', 'q=repos/x/y'], d), 'other/repo');
   assert.equal(t(['api', 'user', '-f', 'u=repos/x/y'], d), null);
 });
+
+test('ghCallTargetRepo resolves partial placeholders and prefers a URL selector over -R (#700)', async () => {
+  const { ghCallTargetRepo: t } = await import('./gh-usage.mjs');
+  const d = 'acme/app';
+  assert.equal(t(['api', 'repos/{owner}/x/issues'], d), 'acme/x');
+  assert.equal(t(['api', 'repos/other/{repo}/pulls'], d), 'other/app');
+  assert.equal(t(['api', 'repos/:owner/x'], d), 'acme/x');
+  assert.equal(t(['api', 'repos/other/:repo'], d), 'other/app');
+  assert.equal(t(['api', 'repos/{owner}/x'], null), null);
+  assert.equal(t(['api', 'repos/{owner}/{repo}'], null), null);
+  assert.equal(t(['pr', 'view', 'https://github.com/other/repo/pull/3', '-R', 'acme/app'], d), 'other/repo');
+  assert.equal(t(['issue', '-R', 'acme/app', 'view', 'https://github.com/other/repo/issues/3'], d), 'other/repo');
+  assert.equal(t(['pr', 'view', '3', '-R', 'other/repo'], d), 'other/repo');
+  assert.equal(t(['repo', 'view', 'x/y', '-R', 'other/repo'], d), 'other/repo');
+  // A URL-shaped search query is search text: the --repo restriction wins.
+  assert.equal(t(['search', 'issues', 'https://github.com/other/repo/issues/3', '--repo', 'acme/app'], 'z/z'), 'acme/app');
+  assert.equal(t(['search', 'prs', 'https://github.com/other/repo/pull/3', '-R', 'acme/app'], 'z/z'), 'acme/app');
+});

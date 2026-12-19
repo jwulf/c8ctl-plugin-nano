@@ -101,6 +101,8 @@ function repoOfRef(ref) {
   return REPO_NAME.test(o) && REPO_NAME.test(r) ? `${o}/${r}` : null;
 }
 
+const URL_SELECTOR_GROUPS = new Set(['pr', 'issue', 'repo', 'release', 'run', 'workflow']);
+
 /**
  * The repository a brokered gh call actually targets, for usage attribution: an explicit
  * `-R/--repo`, a github.com URL argument, a `gh api repos/<o>/<r>/…` endpoint, or the
@@ -117,25 +119,36 @@ export function ghCallTargetRepo(argv, defaultRepo = null) {
   // never read as a repository option or a selector positional.
   const { flags, positionals } = parseArgs(args, valueFlagsFor(command.startsWith('api') ? 'api' : command));
   const repoFlag = flags.find((f) => f.name === '-R' || f.name === '--repo');
-  if (repoFlag) return repoOfRef(typeof repoFlag.value === 'string' ? repoFlag.value : '') || null;
+  const flagRepo = repoFlag ? (repoOfRef(typeof repoFlag.value === 'string' ? repoFlag.value : '') || null) : undefined;
   // Positionals after the command words (`pr view <sel>`, `api <endpoint>`).
   const words = command.startsWith('api') ? 1 : command.split(' ').length;
   const operands = positionals.slice(words);
   if (command.startsWith('api')) {
+    if (flagRepo !== undefined) return flagRepo;
     if (command === 'api graphql') {
       return fallback && flags.some((f) => typeof f.value === 'string' && /\{owner\}|\{repo\}/.test(f.value)) ? fallback : null;
     }
     const m = /^\/?repos\/([^/?#\s]+)\/([^/?#\s]+)/.exec(operands[0] || '');
     if (!m) return null;
-    if (isPlaceholder(m[1]) || isPlaceholder(m[2])) return fallback;
-    return repoOfRef(`${m[1]}/${m[2]}`);
+    // Resolve each placeholder against the default repo (as gh does); a placeholder without a
+    // default repo is unattributable.
+    const [dOwner, dName] = fallback ? fallback.split('/') : [];
+    const owner = isPlaceholder(m[1]) ? (/owner/.test(m[1]) ? dOwner : dName) : m[1];
+    const name = isPlaceholder(m[2]) ? (/repo/.test(m[2]) ? dName : dOwner) : m[2];
+    if (!owner || !name) return null;
+    return repoOfRef(`${owner}/${name}`);
   }
   // Only a command's selector (its first operand) names the target: a URL or, for `repo <verb>`, `o/r`.
+  // A URL selector names the repo the call acts on and wins over a (possibly shim-inserted) -R.
+  // Only for commands whose first operand IS a selector (pr/issue/repo/…): a `search` query that
+  // looks like a URL is search text, so there the -R/--repo restriction still wins.
   const sel = operands[0];
+  const urlWins = URL_SELECTOR_GROUPS.has(command.split(' ')[0]);
   if (typeof sel === 'string') {
-    if (/^https?:\/\//i.test(sel)) { const r = repoOfRef(sel); if (r) return r; }
-    else if (command.startsWith('repo ')) { const r = repoOfRef(sel); if (r) return r; }
+    if (/^https?:\/\//i.test(sel) && (urlWins || flagRepo === undefined)) { const r = repoOfRef(sel); if (r) return r; }
+    else if (flagRepo === undefined && command.startsWith('repo ')) { const r = repoOfRef(sel); if (r) return r; }
   }
+  if (flagRepo !== undefined) return flagRepo;
   return fallback;
 }
 

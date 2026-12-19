@@ -84,7 +84,10 @@ async function startEngine(binary) {
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     if (child.exitCode !== null) { stop(); throw new Error(`nanobpmn exited (${child.exitCode}): ${log.slice(-2000)}`); }
-    try { if ((await fetch(`${url}/v2/topology`)).ok) return { url, stop, dir }; } catch { /* not yet */ }
+    // Bound each probe by the remaining startup budget: a server that accepts the connection but
+    // never answers must not hold the loop past the deadline (cleanup would then never register).
+    const budget = Math.max(1, deadline - Date.now());
+    try { if ((await fetch(`${url}/v2/topology`, { signal: AbortSignal.timeout(Math.min(budget, 5000)) })).ok) return { url, stop, dir }; } catch { /* not yet */ }
     await new Promise((r) => setTimeout(r, 200));
   }
   stop();
@@ -148,9 +151,11 @@ test('live Nano: K types, S slots — the race never holds more than S, every jo
   const seen = new Set();
   const held = [];
   let maxHeld = 0;
+  let partialActivations = 0;
   for (let round = 0; round < total * 6 && seen.size < total; round++) {
     const free = S - held.length;
     if (free > 0) {
+      if (free < S) partialActivations++;
       // The test's signal interrupts the race (and its retry timers) when the test times out.
       const batch = await rt.Effect.runPromise(rt.activateWinner(raced, types.map((type) => ({ type, freeSlots: free })), cfg), { signal: t.signal });
       assert.ok(batch.length <= free, `round ${round}: batch ${batch.length} exceeds free slots ${free}`);
@@ -163,14 +168,16 @@ test('live Nano: K types, S slots — the race never holds more than S, every jo
     }
     maxHeld = Math.max(maxHeld, held.length);
     assert.ok(held.length <= S, `round ${round}: ${held.length} jobs held, S=${S}`);
-    // Finish one job per round so slots free up gradually (a shared-capacity pool).
-    const done = held.shift();
+    // Finish a job only when the pool is full, so a job is retained between rounds and the race
+    // runs against a partially occupied pool (freeSlots < S), not only an empty one.
+    const done = held.length >= S ? held.shift() : undefined;
     if (done) { await client.complete(done.jobKey, { ok: true }, done.leaseToken); outstanding.delete(String(done.jobKey)); }
   }
   for (const j of held.splice(0)) { await client.complete(j.jobKey, { ok: true }, j.leaseToken); outstanding.delete(String(j.jobKey)); }
 
   assert.equal(seen.size, total, 'every job delivered');
-  assert.ok(maxHeld <= S && maxHeld >= 1);
+  assert.equal(maxHeld, S, `peak held ${maxHeld}: the pool never filled to S=${S}`);
+  assert.ok(partialActivations > 0, 'no activation ran against a partially occupied pool');
   // Credits are granted only per request: the server can never have pushed more than were asked for.
   assert.ok(pushed <= total, `server pushed ${pushed} jobs for ${total}`);
   // Pushed-but-unsettled jobs: the race holds at most S, and a losing subscription can buffer at

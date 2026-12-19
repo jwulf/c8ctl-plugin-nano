@@ -71,15 +71,16 @@ export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = 
   // fetch lands only in FETCH_HEAD), so upstream merged via FETCH_HEAD is excluded too.
   if (validBaseSha) excludes.push(String(baseSha));
   // #698: no base resolved (e.g. a tag checkout without branch.base/repository.baseRef). Fall back
-  // to the remote default branch (origin/HEAD) when the clone has it; otherwise walk only the
-  // first-parent chain so a merged-in upstream history (the merge's second parent) is skipped.
+  // to the remote default branch (origin/HEAD) when the clone has it, AND always walk only the
+  // first-parent chain: origin/HEAD may be stale (clone-time tip) while a newer upstream was merged
+  // via FETCH_HEAD, so the merge's second parent must be skipped either way.
   let firstParent = false;
   if (!excludes.length) {
+    firstParent = true;
     const t0 = budget();
     if (t0 <= 0) return fallback.slice();
     const v = runGit(['rev-parse', '--verify', '--quiet', 'refs/remotes/origin/HEAD^{commit}'], { cwd: workspaceDir, env: gitEnv, timeoutMs: t0 });
     if (v.status === 0 && (v.stdout || '').trim()) excludes.push((v.stdout || '').trim());
-    else firstParent = true;
   }
   if (startSha) excludes.push(startSha);
   if (!excludes.length) return fallback.slice();

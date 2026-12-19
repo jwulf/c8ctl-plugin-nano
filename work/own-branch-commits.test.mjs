@@ -235,8 +235,9 @@ test('recovery base fetch: only origin/<base> suppresses it, never a local base 
 });
 
 // #698: a tag checkout with no resolvable base that merged main.
-for (const withOriginHead of [false, true]) {
-  test(`tag checkout that merged main, no base (origin/HEAD ${withOriginHead ? 'present' : 'absent'}): upstream excluded`, (t) => {
+for (const originHead of ['absent', 'present', 'stale']) {
+  const withOriginHead = originHead !== 'absent';
+  test(`tag checkout that merged main, no base (origin/HEAD ${originHead}): upstream excluded`, (t) => {
     const dir = mkdtempSync(join(tmpdir(), 'own-commits-tag-'));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const git = (...a) => execFileSync('git', a, { cwd: dir, env, encoding: 'utf8' }).trim();
@@ -249,6 +250,8 @@ for (const withOriginHead of [false, true]) {
       git('update-ref', 'refs/remotes/origin/main', 'HEAD');
       git('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main');
     }
+    // Stale: upstream moved on after the clone-time origin/HEAD and is merged via FETCH_HEAD.
+    if (originHead === 'stale') commit('e', 'feat: newer upstream\n\nCloses #2');
     git('checkout', '-q', '-b', 'feat/x', 'v1');
     const startSha = git('rev-parse', 'HEAD');
     commit('b', 'feat: own work\n\nCloses #9');

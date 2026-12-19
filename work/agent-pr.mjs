@@ -43,6 +43,56 @@ export function commitMessagesOf(workspaceDir, gitEnv, shas, { deadline = 0 } = 
   return outList;
 }
 
+// #481: the commits that are THIS branch's own work, oldest first: reachable from
+// `tip` (the pushed work-branch tip; default HEAD) but not from the base (`merge-base..HEAD`, i.e. `HEAD --not origin/<base>`)
+// nor the clone's start commit, and never merge commits. A branch that merged the
+// base brings upstream commits into `startSha..HEAD`; their subjects/bodies must
+// never become the recovered PR's title or body. Falls back to `fallback` (minus
+// merge commits, when they can be identified) when the scan fails.
+export function ownBranchCommitsOf(workspaceDir, gitEnv, { base = '', baseSha = '', startSha = '', tip = '', workBranch = '', fallback = [], deadline = 0 } = {}) {
+  // The budget is recomputed before EVERY synchronous git call (they block heartbeats), so
+  // their cumulative duration never exceeds finalization's shared deadline.
+  const budget = () => (deadline ? Math.min(10_000, deadline - Date.now()) : 10_000);
+  if (budget() <= 0) return fallback.slice();
+  const excludes = [];
+  const validBaseSha = Boolean(baseSha && /^[0-9a-f]{40,64}$/i.test(String(baseSha)));
+  if (base) {
+    // The local base branch is agent-movable (e.g. fast-forwarded to the feature tip), so it is
+    // only a last resort: used when there is neither origin/<base> nor a valid fetched baseSha.
+    const refs = validBaseSha ? [`refs/remotes/origin/${base}`] : [`refs/remotes/origin/${base}`, `refs/heads/${base}`];
+    for (const ref of refs) {
+      const t = budget();
+      if (t <= 0) return fallback.slice();
+      const v = runGit(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
+      if (v.status === 0 && (v.stdout || '').trim()) { excludes.push((v.stdout || '').trim()); break; }
+    }
+  }
+  // The base commit finalization fetched (a single-branch clone has no base ref; the
+  // fetch lands only in FETCH_HEAD), so upstream merged via FETCH_HEAD is excluded too.
+  if (validBaseSha) excludes.push(String(baseSha));
+  if (startSha) excludes.push(startSha);
+  if (!excludes.length) return fallback.slice();
+  const t = budget();
+  if (t <= 0) return fallback.slice();
+  // Walk the pushed work-branch tip when known: the harness may leave HEAD on the base.
+  const r = runGit(['rev-list', '--no-merges', '--reverse', tip || 'HEAD', '--not', ...excludes], { cwd: workspaceDir, env: gitEnv, timeoutMs: t });
+  if (r.status !== 0) return fallback.slice();
+  const own = (r.stdout || '').trim().split('\n').filter(Boolean);
+  // An empty scan is trusted (e.g. a run that only merged the base, or fast-forwarded to an
+  // advanced base, adds no own work) UNLESS the base IS the work branch (explicit identity, never
+  // ancestry: a genuine base that contains the tip must keep the empty result) — then the scan
+  // proves nothing, so use the fallback minus merge commits so a recovered PR still opens.
+  if (!own.length && fallback.length && base && workBranch && base === workBranch) {
+    const t2 = budget();
+    if (t2 <= 0) return fallback.slice();
+    const m = runGit(['rev-list', '--no-walk=unsorted', '--no-merges', ...fallback], { cwd: workspaceDir, env: gitEnv, timeoutMs: t2 });
+    if (m.status !== 0) return fallback.slice();
+    const keep = new Set((m.stdout || '').trim().split('\n').filter(Boolean));
+    return fallback.filter((sha) => keep.has(sha));
+  }
+  return own;
+}
+
 // #477: open the recovered-delivery PR with the agent's own title/body (body on stdin,
 // never argv-interpolated into a shell). Ready unless `draft`.
 export function openRecoveredPr({ workspaceDir, token, branch, base, title, body, draft = false, timeoutMs = 30_000, repo = null }) {

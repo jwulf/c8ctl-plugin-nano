@@ -1,4 +1,5 @@
 import { countEngineRead } from './lib/engine-read-stats.mjs';
+import { isResourceBlock } from './tool-resources.mjs';
 // Engine-transcript resume (issue #239).
 //
 // Today a re-activated agent job cold-reruns from scratch, which is what makes the
@@ -274,6 +275,15 @@ function textForContentBlock(block) {
   return '';
 }
 
+// Never feed accounting data back into the model's context.
+function conversationText(turn) {
+  const content = turn.content;
+  if (turn.role === 'TOOL_RESULT' && Array.isArray(content) && isResourceBlock(content.at(-1))) {
+    return textForContent(content.slice(0, -1));
+  }
+  return textForContent(content);
+}
+
 // Join a turn's content blocks into one text blob.
 function textForContent(content) {
   if (!Array.isArray(content)) return '';
@@ -286,7 +296,7 @@ function isWorkTurn(turn) {
   if (!isPlainObject(turn)) return false;
   const role = isNonBlank(turn.role) ? String(turn.role).toUpperCase() : '';
   if (NON_WORK_ROLES.has(role)) return false;
-  const hasText = textForContent(turn.content) !== '';
+  const hasText = conversationText(turn) !== '';
   const hasToolCalls = Array.isArray(turn.toolCalls) && turn.toolCalls.length > 0;
   return hasText || hasToolCalls;
 }
@@ -337,7 +347,7 @@ function renderTurnLines(turn) {
   if (planBlobOf(turn)) return [];
   const role = isNonBlank(turn.role) ? String(turn.role).toUpperCase() : 'ASSISTANT';
   if (NON_WORK_ROLES.has(role)) return [];
-  const text = textForContent(turn.content);
+  const text = conversationText(turn);
   // TOOL_RESULT is handled FIRST — before the tool-CALL branch below — because an
   // engine TOOL_RESULT can carry EMPTY content (a side-effecting tool that returned
   // nothing) while still RETAINING its `toolCalls`. Falling through to the tool-call

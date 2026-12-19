@@ -361,6 +361,30 @@ test('a role change flushes the previous message into its own turn', async () =>
   assert.equal(appends[1].history[0].content[0].text, 'an answer');
 });
 
+test('bash usage rides the existing result, not its output or the resume prompt', async () => {
+  const { renderHistoryTurns } = await import('./agent-resume.mjs');
+  const counters = { wallUs: 300, userUs: 0, systemUs: 21, maxRssBytes: 4096 };
+  for (const [version, wallUs, status, valid] of [[1, 300, 'completed', true], [1, 300, 'failed', true],
+    [1, -1, 'completed', false], [1, '300', 'completed', false], [2, 300, 'completed', false]]) {
+    const client = fakeClient();
+    const p = makeProducer(client);
+    await p.activate();
+    p.ingest({ sessionUpdate: 'tool_call', toolCallId: 'b', title: 'bash', status: 'in_progress', rawInput: {} });
+    p.ingest({ sessionUpdate: 'tool_call_update', toolCallId: 'b', status, rawOutput: 'hello',
+      content: [{ type: 'content', content: { type: 'text', text: 'hello' } }],
+      _meta: { resources: { ...counters, version, wallUs, extra: 'not recorded' } } });
+    await p.complete(true);
+    const turns = client.calls.update.flatMap(u => u.history ?? []);
+    assert.equal(turns.length, 2);
+    const result = turns[1];
+    assert.equal(result.historyItemId, `${NS}:toolresult:b`);
+    assert.equal(result.content.length, valid ? 2 : 1);
+    if (valid) assert.deepEqual(result.content[1], { contentType: 'OBJECT', object: { kind: 'nano.toolResources.v1', ...counters } });
+    assert.match(renderHistoryTurns(turns), /hello/);
+    assert.doesNotMatch(renderHistoryTurns(turns), /maxRssBytes|not recorded/);
+  }
+});
+
 test('a tool_call appends an ASSISTANT turn with a toolCalls entry; a tool result appends a TOOL_RESULT turn', async () => {
   const client = fakeClient();
   const p = makeProducer(client);

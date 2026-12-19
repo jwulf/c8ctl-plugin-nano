@@ -482,3 +482,32 @@ test('tls issue-client --out replaces only the issued files and refuses CA/node 
     assert.equal(statSync(join(out, 'w1-key.pem')).mode & 0o777, 0o600);
   }
 });
+
+// #552 review: concurrent issuances into one --out are serialized by a cross-process lock
+// held from validation through installation.
+test('acquireTlsOutLock serializes issuance, breaks dead-pid locks and is released', async () => {
+  const { acquireTlsOutLock } = await import('./lib/process.mjs');
+  const base = mkdtempSync(join(tmpdir(), 'tlslock-'));
+  const out = join(base, 'shared');
+  const lockFile = join(base, '.shared.nano-issue.lock');
+  const release = acquireTlsOutLock(out);
+  assert.ok(existsSync(lockFile));
+  // A live holder blocks a second acquirer until timeout.
+  assert.throws(() => acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 }), /another certificate issuance/);
+  release();
+  assert.ok(!existsSync(lockFile));
+  // A lock left by a dead process is broken.
+  const dead = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf-8' });
+  writeFileSync(lockFile, dead.stdout);
+  acquireTlsOutLock(out, { timeoutMs: 100, pollMs: 10 })();
+  // tlsCommand holds the lock while the server runs and releases it after (also on failure).
+  const dir = join(base, 'tls');
+  mkdirSync(join(dir, 'ca'), { recursive: true });
+  writeFileSync(join(dir, 'ca', 'ca.pem'), 'ca');
+  const { tlsCommand } = await import('./lib/process.mjs');
+  let heldDuringRun = false;
+  const run = (_b, args) => { heldDuringRun = existsSync(lockFile); return { status: 1, stderr: 'boom' }; };
+  await assert.rejects(tlsCommand({ positional: ['issue-client'] }, { dir, name: 'w', out }, { run, binary: '/bin/f' }), /boom/);
+  assert.ok(heldDuringRun);
+  assert.ok(!existsSync(lockFile));
+});

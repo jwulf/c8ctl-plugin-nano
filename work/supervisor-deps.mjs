@@ -84,7 +84,7 @@ export async function createSupervisorDeps(opts = {}) {
   const rawEngine = createRawEngineClient({ baseUrl: rc.baseUrl, token: rc.token, authHeaders: resolvedAuthHeaders, worker, fetchImpl, camunda });
   // #548: Falcon push when the engine offers it (auto/falcon), REST otherwise.
   const { selectEngineTransport } = await import('./falcon-engine.mjs');
-  const selected = await selectEngineTransport({ mode: transportMode, camunda, rest: rawEngine, worker, connectTimeoutMs: falconConnectTimeoutMs });
+  const selected = await selectEngineTransport({ mode: transportMode, camunda, rest: rawEngine, worker, connectTimeoutMs: falconConnectTimeoutMs, logger: getLogger() });
   const activeEngine = selected.client;
   const engine = rt.makeEngineClient(engineHealth ? wrapRawEngineForHealth(activeEngine, engineHealth) : activeEngine);
   // `reconcileReader` (a raw `{ searchProcessDefinitionKeys, getProcessDefinitionXml }`)

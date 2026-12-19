@@ -381,3 +381,178 @@ test('compareVersions orders prereleases numerically', () => {
   assert.equal(compareVersions('4.8.0-alpha.118', '4.8.0-alpha.118'), 0);
   assert.equal(compareVersions('junk', '4.8.0'), null);
 });
+
+// Issue #634: buffered jobs of a removed type are dropped; a stalled stream is reported and reopened.
+test('retainTypes drops a removed type\'s buffer and logs the job keys; idle types are swept', async () => {
+  const f = fakeStream();
+  const warns = [];
+  let t = 1_000_000;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn: (m) => warns.push(m) }, typeIdleMs: 1000, stallMs: 0, now: () => t });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  for (const k of ['1', '2', '3']) f.subs.get('a').onJob({ jobKey: k, type: 'a', retries: 3 });
+  assert.deepEqual(c.retainTypes(['b']).sort(), ['1', '2', '3']);
+  assert.match(warns.join('\n'), /dropped 3 buffered job\(s\) of type a \(type removed\): 1, 2, 3/);
+  assert.equal(f.subs.get('a').closed, true);
+  // idle sweep: type b asked once, then not for > typeIdleMs
+  await c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  f.subs.get('b').onJob({ jobKey: '4', type: 'b', retries: 3 });
+  t += 5000;
+  await c.activate({ type: 'c', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  assert.equal(f.subs.get('b').closed, true);
+  assert.match(warns.join('\n'), /type b \(type no longer activated\): 4/);
+});
+
+test('a stalled stream (no frame, ping unanswered) fails activate and is reopened', async () => {
+  const f = fakeStream();
+  f.stream.ping = () => new Promise(() => {});
+  const f2 = fakeStream();
+  let t = 0;
+  let reopened = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => { reopened++; return f2.stream; } });
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []); // fresh: no probe
+  t = 1000;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /stalled.*reopened/.test(e.message));
+  assert.equal(reopened, 1);
+  assert.equal(f.stream.closed, true);
+  f2.push('a', 1);
+  assert.equal((await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 })).length, 1);
+  // an answered ping keeps the stream
+  f2.stream.ping = async () => {};
+  t = 5000;
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  assert.equal(reopened, 1);
+  // a closed socket is stalled even without ping
+  f2.stream.isOpen = false;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /socket closed/);
+});
+
+test('concurrent stalled activations share one recovery (no healthy replacement closed)', async () => {
+  const f = fakeStream();
+  f.stream.ping = () => new Promise(() => {});
+  let t = 0;
+  let reopened = 0;
+  const made = [];
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => { reopened++; const n = fakeStream(); made.push(n); return n.stream; } });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  await c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  t = 1000;
+  const rs = await Promise.allSettled([
+    c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }),
+    c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 5 }),
+  ]);
+  assert.ok(rs.every((r) => r.status === 'rejected'));
+  assert.equal(reopened, 1);
+  assert.notEqual(made[0].stream.closed, true);
+});
+
+test('a stream reopened after close() is closed, not adopted', async () => {
+  const f = fakeStream();
+  f.stream.ping = () => new Promise(() => {});
+  const f2 = fakeStream();
+  let t = 0;
+  let release;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: () => new Promise((r) => { release = () => r(f2.stream); }) });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  t = 1000;
+  const p = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  while (!release) await new Promise((r) => setTimeout(r, 1));
+  c.close();
+  release();
+  await assert.rejects(p, (e) => e.falconStalled && !/reopened/.test(e.message));
+  assert.equal(f2.stream.closed, true);
+});
+
+test('a closed stream that rejects subscribe() is reopened before setup', async () => {
+  for (const which of ['subscribe']) {
+    const f = fakeStream();
+    const f2 = fakeStream();
+    let reopened = 0;
+    const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, reopen: async () => { reopened++; return f2.stream; } });
+    f.stream.isOpen = false;
+    f.stream.subscribe = () => { throw new Error('stream closed'); };
+    await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /reopened/.test(e.message));
+    assert.equal(reopened, 1, which);
+    f2.push('a', 1);
+    assert.equal((await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 })).length, 1, which);
+  }
+});
+
+test('a subscription grant() that throws on a closed stream triggers reopen (not a pre-check)', async () => {
+  const f = fakeStream();
+  const f2 = fakeStream();
+  let reopened = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, reopen: async () => { reopened++; return f2.stream; } });
+  const origSub = f.stream.subscribe.bind(f.stream);
+  f.stream.subscribe = (o) => { const sub = origSub(o); sub.grant = () => { f.stream.closed = true; throw new Error('stream closed'); }; return sub; };
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled);
+  assert.equal(reopened, 1);
+});
+
+test('a frame that arrives while the ping is pending prevents a reopen', async () => {
+  const f = fakeStream();
+  let t = 0;
+  f.stream.ping = () => { t = 1000; f.stream.lastFrameAt = 1000; return new Promise(() => {}); };
+  let reopened = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => { reopened++; return fakeStream().stream; } });
+  t = 500;
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  assert.equal(reopened, 0);
+  assert.notEqual(f.stream.closed, true);
+  c.close();
+});
+
+test('idle types are swept without any further activate (last type removed)', async () => {
+  const f = fakeStream();
+  const warns = [];
+  let t = 1_000_000;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn: (m) => warns.push(m) }, typeIdleMs: 20, stallMs: 0, now: () => t });
+  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  f.subs.get('a').onJob({ jobKey: '9', type: 'a', retries: 3 });
+  t += 5000;
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(f.subs.get('a').closed, true);
+  assert.match(warns.join('\n'), /type a \(type no longer activated\): 9/);
+  c.close();
+});
+
+test('a stream without ping() (SDK JobStream: isOpen only) is refreshed once frames go stale', async () => {
+  const f = fakeStream();
+  delete f.stream.ping;
+  const f2 = fakeStream();
+  delete f2.stream.ping;
+  let t = 0;
+  let reopened = 0;
+  let fail = false;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, now: () => t, reopen: async () => { reopened++; if (fail) throw new Error('down'); return f2.stream; } });
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  t = 1000;
+  // open but silent: refreshed (not a failure), old stream closed
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+  assert.equal(reopened, 1);
+  assert.equal(f.stream.closed, true);
+  f2.push('a', 1);
+  assert.equal((await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 })).length, 1);
+  // a refresh that cannot reopen is reported as a stall
+  t = 5000;
+  fail = true;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /no ping; refresh failed/.test(e.message));
+});
+
+test('replacing the stream drops cached settlers: in-flight jobs settle over REST', async () => {
+  for (const withPing of [true, false]) {
+    const f = fakeStream();
+    if (withPing) f.stream.ping = () => new Promise(() => {});
+    let t = 0;
+    const restLog = [];
+    const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(restLog), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => fakeStream().stream });
+    f.push('a', 1);
+    const [job] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 });
+    t = 1000;
+    if (withPing) await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /reopened/);
+    else assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []);
+    assert.equal(f.stream.closed, true);
+    await c.complete(job.jobKey, { ok: 1 }, job.leaseToken);
+    assert.equal(f.settled.length, 0, `withPing=${withPing}`);
+    assert.equal(restLog.filter((e) => e[0] === 'complete').length, 1, `withPing=${withPing}`);
+  }
+});

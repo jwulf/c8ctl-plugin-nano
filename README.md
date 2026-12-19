@@ -1885,7 +1885,7 @@ Thresholds: `NANO_ENGINE_UNREACHABLE_FAILURES`, `NANO_ENGINE_UNREACHABLE_MS`,
 
 On a Nano engine, workers receive jobs over Nano's **Falcon** WebSocket by default (pushed
 jobs, one socket per worker), and over REST long-polls otherwise. Falcon needs c8ctl
-**>= 4.8.0-alpha.104** (the first whose bundled SDK has the Falcon job stream); an older
+**>= 4.8.0-alpha.118** (the first whose bundled SDK detects leased activation on Nano; alpha.104–117 have the Falcon job stream but fall back to REST); an older
 c8ctl, or a Camunda 8 engine, keeps using REST. Capacity and lease
 semantics are the same on both.
 

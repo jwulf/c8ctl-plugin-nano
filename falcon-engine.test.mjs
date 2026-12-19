@@ -3,7 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { MIN_C8CTL_FOR_FALCON, createFalconEngineClient, isOutcomeUnknown, resolveWorkerTransport, selectEngineTransport } from './work/falcon-engine.mjs';
+import { MIN_C8CTL_FOR_FALCON, compareVersions, createFalconEngineClient, isOutcomeUnknown, resolveWorkerTransport, selectEngineTransport } from './work/falcon-engine.mjs';
 import { settleRunError } from './work/git-exec.mjs';
 import { normalizeStoredProfile } from './lib/hires.mjs';
 import { buildActivityPayload } from './work/agentic.mjs';
@@ -354,5 +354,30 @@ test('Falcon is the default on Nano: auto picks Falcon when the SDK has openJobS
 test('minimum c8ctl for Falcon matches package.json c8ctl.minVersion', () => {
   const pkg = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
   assert.equal(pkg.c8ctl.minVersion, MIN_C8CTL_FOR_FALCON);
-  assert.equal(MIN_C8CTL_FOR_FALCON, '4.8.0-alpha.104');
+  assert.equal(MIN_C8CTL_FOR_FALCON, '4.8.0-alpha.118');
+});
+
+test('selectEngineTransport: no lease names the c8ctl upgrade on an old host c8ctl, the engine otherwise (issue #696)', async () => {
+  const rest = fakeRest();
+  const noLease = { openJobStream: async () => fakeStream({ leaseSupported: false }).stream };
+  const old = await selectEngineTransport({ mode: 'auto', camunda: noLease, rest, hostC8ctlVersion: '4.8.0-alpha.117' });
+  assert.equal(old.transport, 'rest');
+  assert.equal(old.reason, "the host c8ctl SDK can't detect leased activation on Nano; upgrade c8ctl to >= 4.8.0-alpha.118");
+  for (const v of ['4.8.0-alpha.118', '4.8.0', '4.9.1', null]) {
+    const cur = await selectEngineTransport({ mode: 'auto', camunda: noLease, rest, hostC8ctlVersion: v });
+    assert.equal(cur.reason, 'the engine does not support leased activation over Falcon', String(v));
+  }
+  await assert.rejects(selectEngineTransport({ mode: 'falcon', camunda: noLease, rest, hostC8ctlVersion: '4.8.0-alpha.104' }), /upgrade c8ctl/);
+  const f = fakeStream();
+  const ok = await selectEngineTransport({ mode: 'auto', camunda: { openJobStream: async () => f.stream }, rest, hostC8ctlVersion: '4.8.0-alpha.104' });
+  assert.equal(ok.transport, 'falcon');
+  assert.equal(ok.reason, undefined);
+  ok.client.close?.();
+});
+
+test('compareVersions orders prereleases numerically', () => {
+  assert.equal(compareVersions('4.8.0-alpha.99', '4.8.0-alpha.118'), -1);
+  assert.equal(compareVersions('4.8.0', '4.8.0-alpha.118'), 1);
+  assert.equal(compareVersions('4.8.0-alpha.118', '4.8.0-alpha.118'), 0);
+  assert.equal(compareVersions('junk', '4.8.0'), null);
 });

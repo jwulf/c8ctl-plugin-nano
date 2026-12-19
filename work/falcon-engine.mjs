@@ -24,6 +24,7 @@
 // outcome-unknown error is surfaced, never followed by an automatic failJob. `extendLock`
 // (updateJob) has no Falcon frame and uses the REST client.
 import { isOutcomeUnknown } from '../lib/outcome-unknown.mjs';
+import { probeHostSdkInfo } from '../lib/runtime.mjs';
 import { mapActivatedJob } from '../supervisor-engine.mjs';
 
 export const WORKER_TRANSPORTS = Object.freeze(['auto', 'rest', 'falcon']);
@@ -189,6 +190,43 @@ export function createFalconEngineClient({ stream, rest, worker, withLease = tru
 
 export { isOutcomeUnknown };
 
+function parseVersion(v) {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(String(v ?? '').trim());
+  if (!m) return null;
+  return { core: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ? m[4].split('.') : [] };
+}
+
+/** Semver precedence compare; null when either version is unparseable. */
+export function compareVersions(a, b) {
+  const x = parseVersion(a); const y = parseVersion(b);
+  if (!x || !y) return null;
+  for (let i = 0; i < 3; i++) if (x.core[i] !== y.core[i]) return x.core[i] < y.core[i] ? -1 : 1;
+  if (!x.pre.length || !y.pre.length) return x.pre.length === y.pre.length ? 0 : (x.pre.length ? -1 : 1);
+  for (let i = 0; i < Math.max(x.pre.length, y.pre.length); i++) {
+    const p = x.pre[i]; const q = y.pre[i];
+    if (p === undefined) return -1;
+    if (q === undefined) return 1;
+    if (p === q) continue;
+    const pn = /^\d+$/.test(p); const qn = /^\d+$/.test(q);
+    if (pn && qn) return Number(p) < Number(q) ? -1 : 1;
+    if (pn !== qn) return pn ? -1 : 1;
+    return p < q ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * Why `auto` fell back when the stream reports no lease support (issue #696): a c8ctl older than
+ * MIN_C8CTL_FOR_FALCON bundles an SDK that cannot detect leased activation on Nano, so blame
+ * the host c8ctl, not the engine. An unknown version keeps the engine message.
+ */
+export function leaseUnsupportedReason(hostC8ctlVersion) {
+  if (hostC8ctlVersion && compareVersions(hostC8ctlVersion, MIN_C8CTL_FOR_FALCON) === -1) {
+    return `the host c8ctl SDK can't detect leased activation on Nano; upgrade c8ctl to >= ${MIN_C8CTL_FOR_FALCON}`;
+  }
+  return 'the engine does not support leased activation over Falcon';
+}
+
 function settleError(verb, jobKey, err) {
   const out = new Error(`${verb} ${jobKey}: Falcon ${verb} failed: ${err?.message ?? err}`, { cause: err });
   if (isOutcomeUnknown(err)) out.outcomeUnknown = true;
@@ -197,10 +235,11 @@ function settleError(verb, jobKey, err) {
 
 /**
  * The first c8ctl release whose bundled SDK (@camunda8/orchestration-cluster-api
- * 11.0.0-alpha.54) exposes `openJobStream` (camunda/c8ctl#1507). From this version on,
- * `auto` uses Falcon on a Nano engine; mirrored by `c8ctl.minVersion` in package.json.
+ * 11.0.0-alpha.60) detects leased activation on Nano from `nano.falconPath`
+ * (camunda/c8ctl#1564; `openJobStream` itself arrived in alpha.104, but without lease
+ * detection, issue #696). From this version on, `auto` uses Falcon on a Nano engine; mirrored by `c8ctl.minVersion` in package.json.
  */
-export const MIN_C8CTL_FOR_FALCON = '4.8.0-alpha.104';
+export const MIN_C8CTL_FOR_FALCON = '4.8.0-alpha.118';
 
 /**
  * Choose the engine client for `mode` (`rest` | `auto` | `falcon`), like the SDK's
@@ -209,7 +248,7 @@ export const MIN_C8CTL_FOR_FALCON = '4.8.0-alpha.104';
  * host SDK has no `openJobStream`, the engine offers no Falcon endpoint, the WebSocket cannot
  * connect, or the server does not support leased activation; `falcon` throws instead.
  */
-export async function selectEngineTransport({ mode = 'auto', camunda, rest, worker, connectTimeoutMs } = {}) {
+export async function selectEngineTransport({ mode = 'auto', camunda, rest, worker, connectTimeoutMs, hostC8ctlVersion } = {}) {
   if (mode === 'rest') return { client: rest, transport: 'rest', reason: 'transport rest requested' };
   const fallback = (reason) => {
     if (mode === 'falcon') throw new Error(`worker transport falcon unavailable: ${reason}`);
@@ -230,7 +269,7 @@ export async function selectEngineTransport({ mode = 'auto', camunda, rest, work
   }
   if (!stream.leaseSupported) {
     try { stream.close(); } catch { /* ignore */ }
-    return fallback('the engine does not support leased activation over Falcon');
+    return fallback(leaseUnsupportedReason(hostC8ctlVersion === undefined ? probeHostSdkInfo().cliVersion : hostC8ctlVersion));
   }
   return { client: createFalconEngineClient({ stream, rest, worker }), transport: 'falcon' };
 }

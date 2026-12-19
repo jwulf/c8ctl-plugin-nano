@@ -419,9 +419,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `auto` (Falcon when the host SDK has `openJobStream` and the engine offers Falcon with leases,
   else REST; `falcon` fails instead). The transport in use is logged, rides the activity marker
   (`transport`) and the `supervisor status` ENGINE cell (`host [falcon]`). Drain revokes every
-  credit. Falcon is the default on Nano (issue #636): the minimum c8ctl is `4.8.0-alpha.104`
+  credit. Falcon is the default on Nano (issue #636): the minimum c8ctl is `4.8.0-alpha.118`
   (`MIN_C8CTL_FOR_FALCON`, mirrored in package.json `c8ctl.minVersion`), the first whose bundled
-  SDK has `openJobStream`; an older c8ctl falls back to REST naming that version.
+  SDK detects leased activation on Nano (`nano.falconPath`); an older c8ctl falls back to REST naming
+  that version — also when `openJobStream` exists but `leaseSupported` is false (alpha.104–117,
+  `leaseUnsupportedReason`, issue #696), instead of blaming the engine.
   Tests: `falcon-engine.test.mjs` (the race runs against both transports).
 - **Secret preflight (issue #467, `secret-preflight.mjs`).** A host, non-decide worker
   checks GITHUB_TOKEN (resolver, then a forced async `gh auth token`) BEFORE its activation

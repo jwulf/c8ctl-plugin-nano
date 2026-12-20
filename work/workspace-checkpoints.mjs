@@ -1,5 +1,5 @@
 // @ts-check
-/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
+/** @typedef {import('../types/c8ctl-sdk.ts').CamundaClient} CamundaClient */
 // WIP workspace checkpoint wiring. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';

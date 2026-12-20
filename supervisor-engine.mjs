@@ -63,7 +63,7 @@
  *
  * @typedef {import('./supervisor/src/ports.ts').ActivateRequest} ActivateRequest
  * @typedef {import('./supervisor/src/ports.ts').ActivatedJob} ActivatedJob
- * @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient
+ * @typedef {import('./types/c8ctl-sdk.ts').CamundaClient} CamundaClient
  */
 import { createActivationPool } from "./lib/activation-pool.mjs";
 

@@ -1307,16 +1307,21 @@ fails open. No-op without the variable and outside Linux/macOS. The hermetic `af
 removes listener-less control sockets the run left and test temp dirs older than a day.
 Tests: `owner-watchdog.test.mjs`.
 
-## SDK type checking (`npm run typecheck:worker`, issue #686)
+## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 
-`@camunda8/orchestration-cluster-api` is a **dev** dependency pinned to the version the
-supported c8ctl bundles (types only; at runtime the client still comes from
-`globalThis.c8ctl.createClient()`). `tsconfig.worker.json` type-checks the `// @ts-check`
+The SDK types come from c8ctl itself: `@camunda8/cli` is a **dev** dependency pinned exactly to
+the plugin's minimum c8ctl (`c8ctl.minVersion` in package.json, `MIN_C8CTL_FOR_FALCON`), and
+`types/c8ctl-sdk.ts` derives `CamundaClient` as
+`ReturnType<C8ctlPluginRuntime['createClient']>` (from `@camunda8/cli/runtime`), so the SDK
+version always follows c8ctl's own pin — there is no separate SDK dev dependency to drift. At
+runtime the client still comes from `globalThis.c8ctl.createClient()`. `sdk-types-pin.test.mjs`
+fails when the `@camunda8/cli` pin and `c8ctl.minVersion` disagree (bump both together).
+`tsconfig.worker.json` type-checks the `// @ts-check`
 modules that call the SDK (`work/linked-prompt.mjs`, `work/recovery-pointer.mjs`,
 `work/workspace-checkpoints.mjs`, `work/engine-fetch.mjs`, `supervisor-engine.mjs`,
 `agent-resume.mjs`, `work/work-command.mjs`), so a missing or wrong argument fails CI. Type the
 injected client with `Pick<CamundaClient, '<method>'>`; `work/work-command.mjs` types the
-client it gets from `createClient()` as `CamundaClient` (issue #707). Put new SDK calls in a
+client it gets from `createClient()` as `CamundaClient` (issue #707). Import both types from `types/c8ctl-sdk.ts`. Put new SDK calls in a
 checked module. Unchecked modules that a checked one imports may need a JSDoc `@param` on
 options objects (TypeScript otherwise infers them from the destructuring defaults only).
 The source-scan guard `work/sdk-consistency.test.mjs` is retired: the type check replaces it.

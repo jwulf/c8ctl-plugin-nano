@@ -1,5 +1,5 @@
 // @ts-check
-/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
+/** @typedef {import('./types/c8ctl-sdk.ts').CamundaClient} CamundaClient */
 /** The mandatory trailing options of every eventually consistent SDK read. @typedef {{ consistency: { waitUpToMs: number, abortSignal?: AbortSignal }, signal?: AbortSignal }} ReadConsistencyArg */
 /**
  * A probed SDK read (real method or legacy alias). The consistency argument is

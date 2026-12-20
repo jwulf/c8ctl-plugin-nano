@@ -1,5 +1,5 @@
 // @ts-check
-/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
+/** @typedef {import('../types/c8ctl-sdk.ts').CamundaClient} CamundaClient */
 // Engine auth resolution, transient fetch retry, auth-failure detection and engine base URLs. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { isHttpAuthError } from '../lib/http-auth-status.mjs';

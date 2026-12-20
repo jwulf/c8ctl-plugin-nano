@@ -81,7 +81,7 @@
     }
   },
   "devDependencies": {
-    "@camunda8/orchestration-cluster-api": "11.0.0-alpha.60",
+    "@camunda8/cli": "4.8.0-alpha.118",
     "@commitlint/cli": "^20.4.1",
     "@commitlint/config-conventional": "^20.4.1",
     "@nanobpm/engine-wasm": "^0.15.0",

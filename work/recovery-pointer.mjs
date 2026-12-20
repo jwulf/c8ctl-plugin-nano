@@ -3,7 +3,7 @@
 // path (issue #296). Moved out of work/work-command.mjs so its SDK calls are
 // type-checked against the SDK's own signatures (issue #686, `npm run typecheck:worker`).
 
-/** @typedef {import('@camunda8/orchestration-cluster-api').CamundaClient} CamundaClient */
+/** @typedef {import('../types/c8ctl-sdk.ts').CamundaClient} CamundaClient */
 
 /** The recovery signal fired while the slot lookup was pending. */
 class RecoveryAborted extends Error {}
@@ -30,7 +30,7 @@ export async function writeResumePointer({ camunda, job, jobType, refInfo, logge
       const lookup = camunda.searchVariables(
         // scopeKey: the engine key as a string (the SDK brands it; the injected client
         // takes the plain string at runtime).
-        { filter: { name: 'resumeFromCheckpoint', scopeKey: /** @type {import('@camunda8/orchestration-cluster-api').ProcessInstanceKey} */ (String(job.processInstanceKey)) }, truncateValues: false },
+        { filter: { name: 'resumeFromCheckpoint', scopeKey: /** @type {import('../types/c8ctl-sdk.ts').ProcessInstanceKey} */ (String(job.processInstanceKey)) }, truncateValues: false },
         // The SDK has no per-call `signal`; the consistency wait honours `abortSignal`.
         { consistency: { waitUpToMs: 0, abortSignal: signal } },
       );

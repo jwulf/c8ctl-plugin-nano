@@ -632,10 +632,10 @@ export async function workAgent(req, flags, ctx) {
   // #502: baseline the profile files BEFORE the client reads them, so a change
   // during startup (client creation, initial --auto discovery) still triggers a restart.
   const profileWatch = createProfileChangeWatch({ read: () => c8ctlProfileFingerprint(fingerprintC8ctlState, hostC8ctlDataDir()) });
-  // The host injects the bundled SDK client; type it as the pinned SDK's client so
+  // The host injects the bundled SDK client; type it as the client c8ctl's runtime returns (@camunda8/cli, issue #712) so
   // every call through it (and every checked module it is passed to) is
   // type-checked by `npm run typecheck:worker` (issue #707).
-  /** @type {import('@camunda8/orchestration-cluster-api').CamundaClient} */
+  /** @type {import('../types/c8ctl-sdk.ts').CamundaClient} */
   const camunda = globalThis.c8ctl.createClient(resolveConnectionProfile(ctx));
   // Issue #553: per-call GitHub usage of brokered agent `gh` calls → nwf (batched, never blocking).
   let ghUsageAuthAlias = null; // the discovered target's { url, authUrl } for the credential gate

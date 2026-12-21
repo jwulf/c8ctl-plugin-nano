@@ -542,6 +542,40 @@ test('issue #715 r7: a missing boundary-parent blob of a modified file is hydrat
   } finally { rmSync(up, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
 });
 
+test('issue #715 r10: an inherited blob modified by a LATER walked commit (unrelated first commit) is hydrated, with batched presence checks', () => {
+  const up = mkdtempSync(join(tmpdir(), 'nano-pss-iup-'));
+  const ws = mkdtempSync(join(tmpdir(), 'nano-pss-ipc-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', up]);
+    git(up, 'config', 'uploadpack.allowFilter', 'true');
+    git(up, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    writeFileSync(join(up, 'f.txt'), 'v1\n'); git(up, 'add', '.'); git(up, 'commit', '-q', '-m', 'c1');
+    rmSync(ws, { recursive: true, force: true });
+    execFileSync('git', ['clone', '-q', '--filter=blob:none', '--single-branch', '-b', 'main', `file://${up}`, ws]);
+    writeFileSync(join(up, 'f.txt'), 'v2\n'); git(up, 'commit', '-q', '-am', 'c2');
+    git(ws, 'fetch', '-q', '--filter=blob:none', 'origin', 'main');
+    const base = git(ws, 'rev-parse', 'FETCH_HEAD').trim();
+    git(ws, 'update-ref', 'refs/remotes/origin/main', base);
+    const oldBlob = git(ws, 'rev-parse', `${base}:f.txt`).trim();
+    const lazyOff = { ...process.env, GIT_NO_LAZY_FETCH: '1' };
+    assert.notEqual(spawnSync('git', ['-C', ws, 'cat-file', '-e', oldBlob], { env: lazyOff }).status, 0, 'precondition: the inherited blob is missing');
+    const mk = (entries, parent, msg) => {
+      const tree = execFileSync('git', ['-C', ws, 'mktree'], { input: entries.map(([n, v]) => `100644 blob ${execFileSync('git', ['-C', ws, 'hash-object', '-w', '--stdin'], { input: v, encoding: 'utf8' }).trim()}\t${n}\n`).join(''), encoding: 'utf8' }).trim();
+      return git(ws, 'commit-tree', tree, '-p', parent, '-m', msg).trim();
+    };
+    // First walked commit touches only an unrelated file; f.txt keeps the base's (missing) blob.
+    const t1 = execFileSync('git', ['-C', ws, 'mktree', '--missing'], { input: `100644 blob ${oldBlob}\tf.txt\n100644 blob ${execFileSync('git', ['-C', ws, 'hash-object', '-w', '--stdin'], { input: 'g\n', encoding: 'utf8' }).trim()}\tg.txt\n`, encoding: 'utf8' }).trim();
+    const c1 = git(ws, 'commit-tree', t1, '-p', base, '-m', 'unrelated').trim();
+    const c2 = mk([['f.txt', 'v3\n'], ['g.txt', 'g\n']], c1, 'modify f');
+    git(ws, 'update-ref', 'refs/heads/main', c2);
+    const real = (args, opts) => spawnSync('git', ['-C', ws, ...args], { encoding: 'utf8', env: opts.hydrate ? opts.env : { ...opts.env, GIT_NO_LAZY_FETCH: '1' } });
+    const fetched = []; const calls = [];
+    assert.equal(scanPushForSecrets({ workspaceDir: ws, trustedTips: [base], pushArgs: ['origin', 'main'], _runGit: (args, opts) => { calls.push(args); if (opts.hydrate) fetched.push(...opts.hydrate.oids); return real(args, opts); } }), null);
+    assert.ok(fetched.includes(oldBlob), 'the inherited blob is hydrated');
+    assert.ok(!calls.some((a) => a.includes('cat-file') || a.includes('diff-tree')), 'no per-blob / per-parent subprocess');
+  } finally { rmSync(up, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
+});
+
 test('issue #715 r7: a refused hydrate audit is not cached — the next hydrate step and the next push re-audit', () => {
   const calls = [];
   const runner = (args) => { calls.push(args); return { status: 0, stdout: '', stderr: '' }; };

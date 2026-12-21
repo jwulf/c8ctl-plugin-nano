@@ -229,7 +229,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `NANO_CODER_CONFIG` pointing at `<stateHome>/agent-memory/nano-coder-config.toml`: a copy of the operator's
   nano-coder config (`NANO_CODER_CONFIG`, else `$XDG_CONFIG_HOME` or `~/.config` + `/nano-coder/config.toml`) with the
   top-level `memory_dir` pinned to `<stateHome>/agent-memory/memory` and the original added to `[sandbox] deny_read`
-  (TOML-aware rewrite; unparseable input fails open), so fleet jobs never recall or write the operator's
+  (TOML-aware rewrite; unparseable input fails open). Secret-bearing keys (API keys, tokens, passwords) are stripped from the copy, so jobs take API keys from the environment; stale copies are deleted, so fleet jobs never recall or write the operator's
   interactive memory store. Layered under profile/setup env (operator wins). Opt out with config.json
   `agentMemory: "shared"` or `NANO_AGENT_MEMORY=shared` (env wins). Fail-open. Tests: `lib/agent-memory.test.mjs`.
 - **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the

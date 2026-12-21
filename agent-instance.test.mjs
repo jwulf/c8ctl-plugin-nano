@@ -385,6 +385,27 @@ test('bash usage rides the existing result, not its output or the resume prompt'
   }
 });
 
+test('memorySample rides ACP through history serialization and replay', async () => {
+  const { renderHistoryTurns } = await import('./agent-resume.mjs');
+  const counters = { wallUs: 3_000_000, userUs: 1, systemUs: 2, maxRssBytes: 8192 };
+  const memorySample = { version: 1, rssMiBMs: 1024, coveredMs: 2900, sampleCount: 29, intervalMs: 100, scope: 'process-tree', partial: true };
+  for (const [ms, keep] of [[memorySample, true], [{ ...memorySample, scope: 'host' }, false], [{ ...memorySample, pid: 9 }, true]]) {
+    const client = fakeClient();
+    const p = makeProducer(client);
+    await p.activate();
+    p.ingest({ sessionUpdate: 'tool_call', toolCallId: 'b', title: 'bash', status: 'in_progress', rawInput: {} });
+    p.ingest({ sessionUpdate: 'tool_call_update', toolCallId: 'b', status: 'completed', rawOutput: 'hi',
+      content: [{ type: 'content', content: { type: 'text', text: 'hi' } }],
+      _meta: { resources: { version: 1, ...counters, memorySample: ms } } });
+    await p.complete(true);
+    const turns = JSON.parse(JSON.stringify(client.calls.update.flatMap(u => u.history ?? [])));
+    const object = turns[1].content[1].object;
+    assert.deepEqual(object, { kind: 'nano.toolResources.v1', ...counters, ...(keep ? { memorySample } : {}) });
+    assert.doesNotMatch(JSON.stringify(turns), /"pid"/);
+    assert.doesNotMatch(renderHistoryTurns(turns), /memorySample|rssMiBMs/);
+  }
+});
+
 test('a tool_call appends an ASSISTANT turn with a toolCalls entry; a tool result appends a TOOL_RESULT turn', async () => {
   const client = fakeClient();
   const p = makeProducer(client);

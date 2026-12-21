@@ -233,7 +233,7 @@ test('#439 r3: real git — context-completed multi-line value and custom diff i
 
 test('#439 r5: a git log failure is refused even when stderr says "unknown revision"', () => {
   const runGit = (args) => {
-    if (args.includes('rev-parse') && args.includes('HEAD')) return { status: 0, stdout: 'a'.repeat(40) + '\n', stderr: '' };
+    if (args.includes('rev-parse') && args.includes('--verify')) return { status: 0, stdout: 'a'.repeat(40) + '\n', stderr: '' };
     if (args.includes('rev-parse')) return { status: 0, stdout: '', stderr: '' };
     if (args.includes('log')) return { status: 128, stdout: '', stderr: "fatal: ambiguous argument 'HEAD': unknown revision" };
     return { status: 0, stdout: '', stderr: '' };
@@ -467,4 +467,38 @@ test('issue #715 r2: pushRemoteOf honours --repo', () => {
   assert.equal(pushRemoteOf(['--repo', 'fork']), 'fork');
   assert.equal(pushRemoteOf(['up', 'main']), 'up');
   assert.equal(pushRemoteOf([]), 'origin');
+});
+
+test('issue #715 r3: hydrateStoreRefusal refuses a planted metadata symlink and a redirected store', async () => {
+  const { hydrateStoreRefusal } = await import('./lib/fetch-head-isolation.mjs');
+  const { mkdirSync, symlinkSync } = await import('node:fs');
+  const dir = mkdtempSync(join(tmpdir(), 'nano-hyd-'));
+  try {
+    execFileSync('git', ['init', '-q', dir]);
+    assert.equal(hydrateStoreRefusal(dir), null);
+    const out = mkdtempSync(join(tmpdir(), 'nano-hyd-out-'));
+    rmSync(join(dir, '.git', 'objects', 'pack'), { recursive: true, force: true });
+    symlinkSync(out, join(dir, '.git', 'objects', 'pack'));
+    assert.match(hydrateStoreRefusal(dir), /symlink/);
+    rmSync(join(dir, '.git', 'objects', 'pack'));
+    mkdirSync(join(dir, '.git', 'objects', 'pack'));
+    writeFileSync(join(dir, '.git', 'commondir'), '/elsewhere\n');
+    assert.match(hydrateStoreRefusal(dir), /redirects the repository store/);
+    rmSync(out, { recursive: true, force: true });
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('issue #715 r3: a failed hydration is named when the scan then fails', () => {
+  const runGit = (args, opts) => {
+    if (opts?.hydrate) return { status: 1, stdout: '', stderr: 'git (nano): hydration refused — repository config sets fetch.bundleURI; remove it\n' };
+    if (args.includes('rev-parse') && args.includes('--verify')) return { status: 0, stdout: 'a'.repeat(40) + '\n', stderr: '' };
+    if (args.includes('--remotes')) return { status: 0, stdout: '', stderr: '' };
+    if (args.includes('remote.origin.promisor')) return { status: 0, stdout: 'true\n', stderr: '' };
+    if (args.includes('--missing=print')) return { status: 0, stdout: '?' + 'b'.repeat(40) + '\n', stderr: '' };
+    if (args.includes('log')) return { status: 128, stdout: '', stderr: 'fatal: missing blob object\n' };
+    return { status: 0, stdout: '', stderr: '' };
+  };
+  const why = scanPushForSecrets({ workspaceDir: '/nonexistent', gitEnv: {}, pushArgs: ['origin', 'x'], secretValues: [], _runGit: runGit });
+  assert.match(why, /missing blob object/);
+  assert.match(why, /hydrating missing blobs failed: .*fetch\.bundleURI/);
 });

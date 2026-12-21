@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
 import { CLIENT_CERT_CONFIG_RE, scrubCredentialEnv, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
-import { prepareIsolatedFetch, readRegularFileNoFollow, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
+import { prepareIsolatedFetch, readRegularFileNoFollow, workspaceGitStoreRefusal, hydrateStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { brokerPushQueues, brokeredPushFailureSummary, credArgs, describeGitFailure, hostGitHttp, isTransientPushDisconnect, oneLineLog, redactToken, runGit, runGitAsyncForPush, runPushAsync, runPushSync, writeAskpass } from './git-exec.mjs';
@@ -328,7 +328,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
       rebindToken: credTokenFile ? (fresh) => { writeFileSync(credTokenFile, fresh, { mode: 0o600 }); return true; } : null,
       timeoutMs: () => timeoutMs, log: logger, label, prePushCheck: pushScan,
-      hydrateRemote: trackingRemote || dest, hydrateRefusal: () => brokerRemoteConfigRefusal(localGit, { verb: 'fetch', trackingRemote, dest }),
+      hydrateRemote: trackingRemote || dest, hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal(localGit, { verb: 'fetch', trackingRemote, dest }),
     }), (args, opts) => (opts?.scan ? runGitAsyncForPush(args, { ...opts, signal }) : runner(args, opts)));
     let outcome = await attempt();
     // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
@@ -858,7 +858,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         : runPushSync(pushWithAuthRecovery({
           pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
           workspaceDir, gitEnv: finPushEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
-          hydrateRemote: 'origin', hydrateRefusal: () => brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: 5000 }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
+          hydrateRemote: 'origin', hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: 5000 }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
           prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
         }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
     } finally {

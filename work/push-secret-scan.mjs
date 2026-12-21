@@ -223,6 +223,7 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   // branch rebased onto a newer base). The scan never lazy-fetches, so list the missing objects
   // first and download them in batched explicit fetches (`hydrate` steps: the push driver runs
   // them with its credentials). The scan itself stays lazy-fetch-free and still fails closed.
+  let hydrateNote = ''; // #715 r3: the first failed hydration's reason, named if the scan then fails
   const promisor = yield step(['config', '--get', 'remote.origin.promisor'], 10_000);
   if (promisor.status === 0 && String(promisor.stdout || '').trim().toLowerCase() === 'true') {
     const ml = yield step(['rev-list', '--objects', '--no-object-names', '--missing=print', ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
@@ -231,7 +232,8 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
     for (let i = 0; i < missing.length; i += HYDRATE_BATCH) {
       const oids = missing.slice(i, i + HYDRATE_BATCH);
       // A failed hydrate is not fatal here: the scan below then fails closed and names the cause.
-      yield { args: ['fetch', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', remote, ...oids], opts: { cwd: workspaceDir, env: hydrateEnv(gitEnv), timeoutMs: budget(120_000), hydrate: { remote, oids } } };
+      const hr = yield { args: ['fetch', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', remote, ...oids], opts: { cwd: workspaceDir, env: hydrateEnv(gitEnv), timeoutMs: budget(120_000), hydrate: { remote, oids } } };
+      if (hr && hr.status !== 0 && !hydrateNote) hydrateNote = gitStderrLine(hr) || `git fetch exited ${hr.status ?? 'null'}${hr.timedOut ? ', timed out' : ''}`;
     }
   }
   const nonce = randomBytes(12).toString('hex');
@@ -240,7 +242,7 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   const r = yield step(['-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   if (r.status !== 0) {
     const why = gitStderrLine(r);
-    return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}${why ? `: ${why}` : ''}); refusing to publish unscanned commits`;
+    return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}${why ? `: ${why}` : ''}${hydrateNote ? `; hydrating missing blobs failed: ${hydrateNote}` : ''}); refusing to publish unscanned commits`;
   }
   // A commit declaring an `encoding` header has its message recoded by %B, which could hide a
   // known value stored verbatim; scan the RAW message bytes of every such commit too. The check

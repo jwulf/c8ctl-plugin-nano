@@ -2821,6 +2821,6 @@ Two caches keep the worker fleet from hammering the engine's unindexed reads:
 
 Host jobs run nano-coder with their own memory store, `<stateHome>/agent-memory/memory`, instead of the
 operator's interactive one, so operator notes are never recalled into fleet jobs and agents never write
-into it. The worker derives `<stateHome>/agent-memory/nano-coder-config.toml` from your nano-coder config
+into it. The worker derives `<stateHome>/agent-memory/nano-coder-config-<hash>.toml` (content-addressed, so workers with different source configs never overwrite each other) from your nano-coder config
 with `memory_dir` overridden and sets `NANO_CODER_CONFIG` to it. To share the operator store anyway, set
 `agentMemory: "shared"` in config.json or `NANO_AGENT_MEMORY=shared`.

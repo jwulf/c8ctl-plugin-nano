@@ -226,10 +226,10 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `off`/`0` disables), layered under profile/setup env so an operator override wins. Tests:
   `lib/test-concurrency.test.mjs`.
 - **Agent memory isolation (issue #717, `lib/agent-memory.mjs`).** Every HOST job (and decide run) gets
-  `NANO_CODER_CONFIG` pointing at `<stateHome>/agent-memory/nano-coder-config.toml`: a copy of the operator's
+  `NANO_CODER_CONFIG` pointing at `<stateHome>/agent-memory/nano-coder-config-<hash>.toml` (content-addressed, so workers with different source configs never overwrite each other): a copy of the operator's
   nano-coder config (`NANO_CODER_CONFIG`, else `$XDG_CONFIG_HOME` or `~/.config` + `/nano-coder/config.toml`) with the
   top-level `memory_dir` pinned to `<stateHome>/agent-memory/memory` and the original added to `[sandbox] deny_read`
-  (TOML-aware rewrite; unparseable input fails open). Secret-bearing keys (API keys, tokens, passwords) are stripped from the copy (env-var selectors like `api_key_env` and token limits like `max_tokens` are kept), so jobs take API keys from the environment; stale temp files of dead writers and non-stripped copies are deleted (never a concurrent worker's live output), so fleet jobs never recall or write the operator's
+  (TOML-aware rewrite; unparseable input fails open). Secret-bearing keys (API keys, tokens, passwords, cookies, named `[secrets.*]` sources) are stripped from the copy (env-var selectors like `api_key_env` and token limits like `max_tokens` are kept), so jobs take API keys from the environment; stale temp files of dead writers and non-stripped copies are deleted (never a concurrent worker's live output), so fleet jobs never recall or write the operator's
   interactive memory store. Layered under profile/setup env (operator wins). Opt out with config.json
   `agentMemory: "shared"` or `NANO_AGENT_MEMORY=shared` (env wins). Fail-open. Tests: `lib/agent-memory.test.mjs`.
 - **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the

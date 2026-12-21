@@ -98,15 +98,15 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
       // SSH gate service, never the push env's receive-pack one; (d) gets the same one-shot
       // gh-cache token recovery as the push, and a refreshed credential carries to later steps.
       const gen = why;
-      let audited = null;
       let s = gen.next();
       while (!s.done) {
         const h = s.value?.opts?.hydrate;
         let res;
         if (h) {
-          // Only a passed audit is reused within this scan; a refusal (possibly a transient probe
-          // failure) is re-evaluated on the next hydrate step, and nothing carries to a retry.
-          if (audited !== '') audited = (typeof hydrateRefusal === 'function' ? hydrateRefusal() : null) || '';
+          // #715 r11: audit before EVERY credentialed fetch attempt (no cached pass): the agent can
+          // change the store or fetch config while an earlier asynchronous fetch runs.
+          const audit = () => (typeof hydrateRefusal === 'function' ? hydrateRefusal() : null) || '';
+          const audited = audit();
           if (audited) res = { status: 1, stdout: '', stderr: `git (nano): hydration refused — ${audited}\n` };
           else {
             const fetchArgs = ['fetch', ...HOST_FETCH_ARGS, '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', hydrateRemote || h.remote, ...h.oids];
@@ -119,7 +119,9 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
                 log?.info?.(`${label}: hydrate fetch auth failed — the cached gh token may be stale; re-read it and retrying once`);
                 gitEnv = freshTokenEnv(gitEnv, fresh, { rebindToken, workspaceDir });
                 token = fresh;
-                res = yield { args: [...credArgs(gitEnv), ...fetchArgs], opts: { cwd: workspaceDir, env: fetchEnv(gitEnv), timeoutMs: timeoutMs() } };
+                const again = audit();
+                res = again ? { status: 1, stdout: '', stderr: `git (nano): hydration refused — ${again}\n` }
+                  : yield { args: [...credArgs(gitEnv), ...fetchArgs], opts: { cwd: workspaceDir, env: fetchEnv(gitEnv), timeoutMs: timeoutMs() } };
               }
             }
           }

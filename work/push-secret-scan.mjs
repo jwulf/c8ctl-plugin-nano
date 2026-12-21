@@ -247,9 +247,14 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
         cand.push(m[2]);
       }
       for (let i = 0; i < cand.length; i += PRESENCE_BATCH) {
-        const pr = yield step(['rev-list', '--objects', '--no-object-names', '--missing=print', '--no-walk', ...cand.slice(i, i + PRESENCE_BATCH), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+        // #715 r11: `--ignore-missing` skips an absent command-line tip on every git version (git
+        // < 2.45 dies with `bad object` on one even with --missing=print), so presence is "printed
+        // as a plain id"; every candidate not printed that way is missing and gets hydrated.
+        const batch = cand.slice(i, i + PRESENCE_BATCH);
+        const pr = yield step(['rev-list', '--objects', '--no-object-names', '--ignore-missing', '--missing=print', '--no-walk', ...batch, '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
         if (pr.status !== 0) continue; // the scan below fails closed and names the cause
-        for (const l of String(pr.stdout || '').split('\n')) if (/^\?[0-9a-f]{40,64}$/.test(l.trim())) missing.push(l.trim().slice(1));
+        const present = new Set(String(pr.stdout || '').split('\n').map((l) => l.trim()).filter((l) => /^[0-9a-f]{40,64}$/.test(l)));
+        for (const o of batch) if (!present.has(o)) missing.push(o);
       }
     }
     const remote = pushRemoteOf(pushArgs);

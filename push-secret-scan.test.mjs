@@ -573,6 +573,8 @@ test('issue #715 r10: an inherited blob modified by a LATER walked commit (unrel
     assert.equal(scanPushForSecrets({ workspaceDir: ws, trustedTips: [base], pushArgs: ['origin', 'main'], _runGit: (args, opts) => { calls.push(args); if (opts.hydrate) fetched.push(...opts.hydrate.oids); return real(args, opts); } }), null);
     assert.ok(fetched.includes(oldBlob), 'the inherited blob is hydrated');
     assert.ok(!calls.some((a) => a.includes('cat-file') || a.includes('diff-tree')), 'no per-blob / per-parent subprocess');
+    // #715 r11: git < 2.45 dies on a missing --no-walk tip; every presence check must pass --ignore-missing.
+    assert.ok(calls.filter((a) => a.includes('--no-walk') && a.includes('rev-list')).every((a) => a.includes('--ignore-missing')));
   } finally { rmSync(up, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
 });
 
@@ -595,4 +597,21 @@ test('issue #715 r7: a refused hydrate audit is not cached — the next hydrate 
   audits = 0; calls.length = 0; results.length = 0;
   runPushSync(pushWithAuthRecovery({ pushArgs: ['origin', 'x'], workspaceDir: '/nonexistent', gitEnv: {}, token: null, prePushCheck: () => check(), hydrateRefusal: refusal }), runner);
   assert.equal(audits, 2);
+});
+
+test('issue #715 r11: a passed hydrate audit is never cached — every fetch attempt (incl. the auth retry) re-audits', () => {
+  const calls = [];
+  const runner = (args) => { calls.push(args); return { status: 0, stdout: '', stderr: '' }; };
+  let audits = 0;
+  const refusal = () => (++audits === 2 ? 'store swapped' : null);
+  const results = [];
+  function* check() {
+    results.push(yield { args: ['fetch'], opts: { hydrate: { remote: 'origin', oids: ['a1'] } } });
+    results.push(yield { args: ['fetch'], opts: { hydrate: { remote: 'origin', oids: ['a2'] } } });
+    return 'stop';
+  }
+  runPushSync(pushWithAuthRecovery({ pushArgs: ['origin', 'x'], workspaceDir: '/nonexistent', gitEnv: {}, token: null, prePushCheck: () => check(), hydrateRefusal: refusal }), runner);
+  assert.equal(results[0].status, 0);
+  assert.equal(results[1].status, 1, 'the audit after a pass is run again and its refusal honoured');
+  assert.ok(calls.some((a) => a.includes('a1')) && !calls.some((a) => a.includes('a2')));
 });

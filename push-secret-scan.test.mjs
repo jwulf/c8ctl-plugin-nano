@@ -6,7 +6,7 @@ import { scanCoverageViolation, installProtectedRefGuard } from './gh-broker.mjs
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { findSecretInLog, scanPushForSecrets, pushSecretScanEnabled } from './work/push-secret-scan.mjs';
+import { findSecretInLog, scanPushForSecrets, pushSecretScanEnabled, pushRemoteOf } from './work/push-secret-scan.mjs';
 import { pushWithAuthRecovery } from './work/finalize.mjs';
 import { runPushSync } from './work/git-exec.mjs';
 
@@ -436,4 +436,35 @@ test('issue #715: pushWithAuthRecovery runs a scan hydrate step as a credentiale
   assert.equal(out.push.refused, 'stop');
   const f = seen.find((s) => s.args.includes('fetch'));
   assert.ok(f && f.args.includes('abc') && f.opts.env.MARK === '1' && !f.opts.hydrate);
+});
+
+test('issue #715 r2: a hydrate step runs the fetch audits first; a refusal skips the fetch and fails the scan closed', () => {
+  const seen = [];
+  const runner = (args, opts) => { seen.push({ args, opts }); return { status: 0, stdout: '', stderr: '' }; };
+  let got = null;
+  function* check() { got = yield { args: ['fetch'], opts: { hydrate: { remote: 'origin', oids: ['abc'] } } }; return 'stop'; }
+  runPushSync(pushWithAuthRecovery({ pushArgs: ['origin', 'x'], workspaceDir: '/nonexistent', gitEnv: {}, token: null, prePushCheck: () => check(), hydrateRefusal: () => 'repository config sets fetch.bundleURI; remove it' }), runner);
+  assert.equal(got.status, 1);
+  assert.match(got.stderr, /fetch\.bundleURI/);
+  assert.ok(!seen.some((s) => s.args.includes('fetch')));
+});
+
+test('issue #715 r2: a hydrate fetch uses the broker-resolved remote and the upload-pack SSH gate; the push keeps receive-pack', () => {
+  const seen = [];
+  const runner = (args, opts) => { seen.push({ args, opts }); return { status: 0, stdout: '', stderr: '' }; };
+  function* check() { yield { args: ['fetch'], opts: { hydrate: { remote: 'origin', oids: ['abc'] } } }; return null; }
+  const env = { NANO_SSH_ONLY_REPO: 'o/r', NANO_SSH_GATE_SERVICE: 'git-receive-pack' };
+  runPushSync(pushWithAuthRecovery({ pushArgs: ['--repo=fork', 'x'], workspaceDir: '/nonexistent', gitEnv: env, token: null, prePushCheck: () => check(), hydrateRemote: 'fork', hydrateRefusal: () => null }), runner);
+  const f = seen.find((s) => s.args.includes('abc'));
+  assert.ok(f.args.includes('fork') && !f.args.includes('origin'));
+  assert.equal(f.opts.env.NANO_SSH_GATE_SERVICE, 'git-upload-pack');
+  const p = seen.find((s) => s.args.includes('push'));
+  assert.equal(p.opts.env.NANO_SSH_GATE_SERVICE, 'git-receive-pack');
+});
+
+test('issue #715 r2: pushRemoteOf honours --repo', () => {
+  assert.equal(pushRemoteOf(['--repo=fork', 'main']), 'fork');
+  assert.equal(pushRemoteOf(['--repo', 'fork']), 'fork');
+  assert.equal(pushRemoteOf(['up', 'main']), 'up');
+  assert.equal(pushRemoteOf([]), 'origin');
 });

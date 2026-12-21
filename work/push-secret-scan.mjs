@@ -115,11 +115,13 @@ const ENCODING_BATCH = 500;
 
 const HYDRATE_BATCH = 256;
 
-/** Pure: the remote a push names (first positional), else `origin`. */
+/** Pure: the remote a push names (first positional, else `--repo`), else `origin`. The broker passes its resolved remote instead. */
 export function pushRemoteOf(pushArgs = []) {
   for (let i = 0; i < pushArgs.length; i++) {
     const a = String(pushArgs[i]);
     if (a === '--') { const n = pushArgs[i + 1]; return n && /^[A-Za-z0-9._-]+$/.test(n) ? n : 'origin'; }
+    if (a === '--repo') { const n = String(pushArgs[i + 1] ?? ''); return /^[A-Za-z0-9._-]+$/.test(n) ? n : 'origin'; }
+    if (a.startsWith('--repo=')) { const n = a.slice(7); return /^[A-Za-z0-9._-]+$/.test(n) ? n : 'origin'; }
     if (a.startsWith('-')) { if (PUSH_VALUE_OPTS.has(a)) i++; continue; }
     return /^[A-Za-z0-9._-]+$/.test(a) ? a : 'origin';
   }

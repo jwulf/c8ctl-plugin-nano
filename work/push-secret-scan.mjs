@@ -228,6 +228,30 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   if (promisor.status === 0 && String(promisor.stdout || '').trim().toLowerCase() === 'true') {
     const ml = yield step(['rev-list', '--objects', '--no-object-names', '--missing=print', ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
     const missing = ml.status === 0 ? [...new Set(String(ml.stdout || '').split('\n').map((l) => l.trim()).filter((l) => /^\?[0-9a-f]{40,64}$/.test(l)).map((l) => l.slice(1)))] : [];
+    // #715 r7: `git log -p` diffs each walked commit against its parents, and a parent outside the
+    // walk (the excluded boundary) is not listed above — the pre-image blobs of the paths such a
+    // commit changes may still be missing. Find every (commit, boundary parent) pair, read the
+    // changed paths' old blob ids from the trees (no blob content needed) and add the missing ones.
+    const pl = yield step(['rev-list', '--parents', ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+    if (pl.status === 0) {
+      const rows = String(pl.stdout || '').split('\n').map((l) => l.trim().split(/\s+/)).filter((r) => /^[0-9a-f]{40,64}$/.test(r[0] || ''));
+      const walked = new Set(rows.map((r) => r[0]));
+      const seen = new Set(missing);
+      for (const [child, ...parents] of rows) {
+        for (const parent of parents) {
+          if (walked.has(parent) || !/^[0-9a-f]{40,64}$/.test(parent)) continue;
+          const dt = yield step(['diff-tree', '-r', '--no-renames', '--raw', '--no-abbrev', parent, child, '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+          if (dt.status !== 0) continue; // the scan below fails closed and names the cause
+          for (const line of String(dt.stdout || '').split('\n')) {
+            const m = /^:(\d{6}) \d{6} ([0-9a-f]{40,64}) [0-9a-f]{40,64} /.exec(line);
+            if (!m || m[1] === '000000' || m[1] === '160000' || /^0+$/.test(m[2]) || seen.has(m[2])) continue;
+            seen.add(m[2]);
+            const has = yield step(['cat-file', '-e', m[2]], 10_000);
+            if (has.status !== 0) missing.push(m[2]);
+          }
+        }
+      }
+    }
     const remote = pushRemoteOf(pushArgs);
     for (let i = 0; i < missing.length; i += HYDRATE_BATCH) {
       const oids = missing.slice(i, i + HYDRATE_BATCH);

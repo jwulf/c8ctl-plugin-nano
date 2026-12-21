@@ -502,3 +502,63 @@ test('issue #715 r3: a failed hydration is named when the scan then fails', () =
   assert.match(why, /missing blob object/);
   assert.match(why, /hydrating missing blobs failed: .*fetch\.bundleURI/);
 });
+
+test('issue #715 r7: a missing boundary-parent blob of a modified file is hydrated (else refused with git\'s stderr); a failed hydrate is retried by the next scan', () => {
+  const up = mkdtempSync(join(tmpdir(), 'nano-pss-bup-'));
+  const ws = mkdtempSync(join(tmpdir(), 'nano-pss-bpc-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', up]);
+    git(up, 'config', 'uploadpack.allowFilter', 'true');
+    git(up, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    writeFileSync(join(up, 'f.txt'), 'v1\n'); git(up, 'add', '.'); git(up, 'commit', '-q', '-m', 'c1');
+    rmSync(ws, { recursive: true, force: true });
+    execFileSync('git', ['clone', '-q', '--filter=blob:none', '--single-branch', '-b', 'main', `file://${up}`, ws]);
+    writeFileSync(join(up, 'f.txt'), 'v2\n'); git(up, 'commit', '-q', '-am', 'c2');
+    git(ws, 'fetch', '-q', '--filter=blob:none', 'origin', 'main');
+    const base = git(ws, 'rev-parse', 'FETCH_HEAD').trim();
+    git(ws, 'update-ref', 'refs/remotes/origin/main', base);
+    const oldBlob = git(ws, 'rev-parse', `${base}:f.txt`).trim();
+    const lazyOff = { ...process.env, GIT_NO_LAZY_FETCH: '1' };
+    assert.notEqual(spawnSync('git', ['-C', ws, 'cat-file', '-e', oldBlob], { env: lazyOff }).status, 0, 'precondition: the boundary blob is missing');
+    // The agent's commit on the new base modifies f.txt (its new blob is local).
+    const blob = execFileSync('git', ['-C', ws, 'hash-object', '-w', '--stdin'], { input: 'v3\n', encoding: 'utf8' }).trim();
+    const tree = execFileSync('git', ['-C', ws, 'mktree'], { input: `100644 blob ${blob}\tf.txt\n`, encoding: 'utf8' }).trim();
+    const c = git(ws, 'commit-tree', tree, '-p', base, '-m', 'agent work').trim();
+    git(ws, 'update-ref', 'refs/heads/main', c);
+    const ml = spawnSync('git', ['-C', ws, 'rev-list', '--objects', '--missing=print', c, '--not', base], { encoding: 'utf8', env: lazyOff }).stdout;
+    assert.doesNotMatch(ml, /^\?/m, 'precondition: the walk itself lists nothing missing');
+    const real = (args, opts) => spawnSync('git', ['-C', ws, ...args], { encoding: 'utf8', env: opts.hydrate ? opts.env : { ...opts.env, GIT_NO_LAZY_FETCH: '1' } });
+    const fetched = [];
+    // A transient hydrate failure: the boundary blob was requested, and the scan refuses naming git's stderr.
+    const why = scanPushForSecrets({ workspaceDir: ws, trustedTips: [base], pushArgs: ['origin', 'main'], _runGit: (args, opts) => { if (opts.hydrate) { fetched.push(...opts.hydrate.oids); return { status: 128, stdout: '', stderr: 'fatal: transient network error\n' }; } return real(args, opts); } });
+    assert.ok(fetched.includes(oldBlob), 'the boundary-parent blob is hydrated');
+    assert.match(why, /could not complete \(git log exited/);
+    assert.match(why, /hydrating missing blobs failed: fatal: transient network error/);
+    // The next scan (a push retry) tries the hydrate again — nothing was cached — and passes.
+    fetched.length = 0;
+    assert.equal(scanPushForSecrets({ workspaceDir: ws, trustedTips: [base], pushArgs: ['origin', 'main'], _runGit: (args, opts) => { if (opts.hydrate) fetched.push(...opts.hydrate.oids); return real(args, opts); } }), null);
+    assert.ok(fetched.includes(oldBlob), 'the retry fetches again');
+    assert.equal(spawnSync('git', ['-C', ws, 'cat-file', '-e', oldBlob], { env: lazyOff }).status, 0);
+  } finally { rmSync(up, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
+});
+
+test('issue #715 r7: a refused hydrate audit is not cached — the next hydrate step and the next push re-audit', () => {
+  const calls = [];
+  const runner = (args) => { calls.push(args); return { status: 0, stdout: '', stderr: '' }; };
+  let audits = 0;
+  const refusal = () => (++audits === 1 ? 'probe timed out' : null);
+  const results = [];
+  function* check() {
+    results.push(yield { args: ['fetch'], opts: { hydrate: { remote: 'origin', oids: ['a1'] } } });
+    results.push(yield { args: ['fetch'], opts: { hydrate: { remote: 'origin', oids: ['a2'] } } });
+    return 'stop';
+  }
+  runPushSync(pushWithAuthRecovery({ pushArgs: ['origin', 'x'], workspaceDir: '/nonexistent', gitEnv: {}, token: null, prePushCheck: () => check(), hydrateRefusal: refusal }), runner);
+  assert.equal(results[0].status, 1);
+  assert.equal(results[1].status, 0, 'the second step re-audits after a refusal');
+  assert.ok(calls.some((a) => a.includes('a2')) && !calls.some((a) => a.includes('a1')));
+  // A second push (retry) re-audits from scratch.
+  audits = 0; calls.length = 0; results.length = 0;
+  runPushSync(pushWithAuthRecovery({ pushArgs: ['origin', 'x'], workspaceDir: '/nonexistent', gitEnv: {}, token: null, prePushCheck: () => check(), hydrateRefusal: refusal }), runner);
+  assert.equal(audits, 2);
+});

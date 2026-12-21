@@ -104,7 +104,9 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
         const h = s.value?.opts?.hydrate;
         let res;
         if (h) {
-          if (audited === null) audited = (typeof hydrateRefusal === 'function' ? hydrateRefusal() : null) || '';
+          // Only a passed audit is reused within this scan; a refusal (possibly a transient probe
+          // failure) is re-evaluated on the next hydrate step, and nothing carries to a retry.
+          if (audited !== '') audited = (typeof hydrateRefusal === 'function' ? hydrateRefusal() : null) || '';
           if (audited) res = { status: 1, stdout: '', stderr: `git (nano): hydration refused — ${audited}\n` };
           else {
             const fetchArgs = ['fetch', ...HOST_FETCH_ARGS, '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', hydrateRemote || h.remote, ...h.oids];

@@ -393,3 +393,47 @@ test('#439 r8: withoutCoverageGuard keeps the auth-retry env and drops only the 
   assert.equal(out.GIT_CONFIG_KEY_0, 'a.b');
   assert.equal(out.PATH, '/bin');
 });
+
+test('issue #715: a blob:none clone rebased onto a newer base hydrates missing blobs and passes the scan (lazy fetch stays off)', () => {
+  const up = mkdtempSync(join(tmpdir(), 'nano-pss-up-'));
+  const ws = mkdtempSync(join(tmpdir(), 'nano-pss-pc-'));
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', up]);
+    git(up, 'config', 'uploadpack.allowFilter', 'true');
+    git(up, 'config', 'uploadpack.allowAnySHA1InWant', 'true');
+    writeFileSync(join(up, 'f.txt'), 'v1\n'); git(up, 'add', '.'); git(up, 'commit', '-q', '-m', 'c1');
+    rmSync(ws, { recursive: true, force: true });
+    execFileSync('git', ['clone', '-q', '--filter=blob:none', '--single-branch', '-b', 'main', `file://${up}`, ws]);
+    const start = git(ws, 'rev-parse', 'HEAD').trim();
+    // Upstream moves on (two blob versions; the intermediate one never reaches the clone's checkout).
+    writeFileSync(join(up, 'f.txt'), 'v2\n'); git(up, 'commit', '-q', '-am', 'c2');
+    writeFileSync(join(up, 'f.txt'), 'v3\n'); git(up, 'commit', '-q', '-am', 'c3');
+    git(ws, 'fetch', '-q', '--filter=blob:none', 'origin', 'main');
+    git(ws, 'update-ref', 'refs/remotes/origin/main', 'FETCH_HEAD');
+    // The agent's branch, rebased onto the new base: built without checking out the missing blobs.
+    const tree = git(ws, 'rev-parse', 'FETCH_HEAD^{tree}').trim();
+    const c = git(ws, 'commit-tree', tree, '-p', 'FETCH_HEAD', '-m', 'agent work').trim();
+    git(ws, 'update-ref', 'refs/heads/main', c);
+    const missing = spawnSync('git', ['-C', ws, 'rev-list', '--objects', '--missing=print', c, '--not', start], { encoding: 'utf8', env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } }).stdout;
+    assert.match(missing, /^\?[0-9a-f]{40}/m, 'precondition: the walk reaches missing blobs');
+    assert.equal(scanPushForSecrets({ workspaceDir: ws, trustedTips: [start], pushArgs: ['origin', 'main'] }), null);
+    // Without hydration (fetch steps fail), the refusal names git's stderr cause.
+    const why = scanPushForSecrets({ workspaceDir: ws, trustedTips: [start], _runGit: (args, opts) => opts.hydrate ? { status: 1, stdout: '', stderr: 'nope' } : spawnSync('git', ['-C', ws, ...args], { encoding: 'utf8', env: { ...opts.env, GIT_NO_LAZY_FETCH: '1' } }) });
+    assert.equal(why, null, 'already hydrated by the first scan');
+  } finally { rmSync(up, { recursive: true, force: true }); rmSync(ws, { recursive: true, force: true }); }
+});
+
+test('issue #715: a git log failure includes git\'s stderr in the refusal', () => {
+  const why = scanPushForSecrets({ workspaceDir: '/x', _runGit: (args) => args.includes('log') ? { status: 128, stdout: '', stderr: 'fatal: missing blob object \'abc\'\n' } : { status: 0, stdout: '' } });
+  assert.match(why, /exited 128: fatal: missing blob object/);
+});
+
+test('issue #715: pushWithAuthRecovery runs a scan hydrate step as a credentialed fetch with the push env', () => {
+  const seen = [];
+  const runner = (args, opts) => { seen.push({ args, opts }); return { status: 0, stdout: '', stderr: '' }; };
+  function* check() { const r = yield { args: ['fetch', 'origin', 'abc'], opts: { hydrate: { remote: 'origin', oids: ['abc'] } } }; assert.equal(r.status, 0); return 'stop'; }
+  const out = runPushSync(pushWithAuthRecovery({ pushArgs: ['origin', 'x'], workspaceDir: '/nonexistent', gitEnv: { MARK: '1' }, token: null, prePushCheck: () => check() }), runner);
+  assert.equal(out.push.refused, 'stop');
+  const f = seen.find((s) => s.args.includes('fetch'));
+  assert.ok(f && f.args.includes('abc') && f.opts.env.MARK === '1' && !f.opts.hydrate);
+});

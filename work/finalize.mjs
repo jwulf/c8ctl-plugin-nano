@@ -73,7 +73,20 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
     // A check may be a step generator (scanPushForSecretsSteps): its git steps run through this
     // generator's driver, so the broker's scan is asynchronous and abortable like the push.
     let why = prePushCheck();
-    if (why && typeof why.next === 'function') why = yield* why;
+    if (why && typeof why.next === 'function') {
+      // Issue #715: a scan `hydrate` step (missing partial-clone blobs) runs as a credentialed
+      // fetch with this push's env; every other scan step runs as given.
+      const gen = why;
+      let s = gen.next();
+      while (!s.done) {
+        const h = s.value?.opts?.hydrate;
+        const res = h
+          ? yield { args: [...credArgs(gitEnv), 'fetch', ...HOST_FETCH_ARGS, '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', h.remote, ...h.oids], opts: { cwd: workspaceDir, env: gitEnv, timeoutMs: timeoutMs() } }
+          : yield s.value;
+        s = gen.next(res);
+      }
+      why = s.value;
+    }
     if (why) {
       log?.warn?.(`${label}: push refused — ${why}`);
       return { push: { status: 1, stdout: '', stderr: `git (nano): push refused — ${why}\n`, refused: why }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 };

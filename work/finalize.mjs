@@ -858,7 +858,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         : runPushSync(pushWithAuthRecovery({
           pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
           workspaceDir, gitEnv: finPushEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
-          hydrateRemote: 'origin', hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: 5000 }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
+          hydrateRemote: 'origin', hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: Math.min(5000, netTimeoutMs()) }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
           prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
         }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
     } finally {

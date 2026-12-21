@@ -321,10 +321,13 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
     // #439: scan once per brokered push (a transport retry reuses the verdict). The scan runs as
     // steps of the push generator, so runPushAsync drives it off the event loop with `signal`.
-    let scanned; // undefined = not yet scanned
-    const pushScan = () => (scanned !== undefined ? scanned : (function* () {
-      scanned = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
-      return scanned;
+    // Only a CLEAN verdict (null) is reused: a refusal (e.g. a transiently failed hydrate fetch)
+    // is never cached, so a retry scans — and hydrates — again (issue #715).
+    let scanned; // undefined = no clean scan yet
+    const pushScan = () => (scanned === null ? null : (function* () {
+      const v = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
+      if (v == null) scanned = null;
+      return v;
     })());
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,

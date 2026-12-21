@@ -361,7 +361,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   remote-tracking ref (`git log -p`, commit messages + ADDED lines only, credential-free,
   `GIT_NO_LAZY_FETCH`) for the job's secret values (the job masker's known values + the repo token) and
   `SECRET_CONTENT_PATTERNS`, and refuses the push naming the commit and match kind (never the value).
-  An incomplete scan fails closed. `NANO_PUSH_SECRET_SCAN=off` disables it. Tests: `push-secret-scan.test.mjs`.
+  In a partial clone the blobs the walk needs are first listed (`rev-list --missing=print`) and fetched in batches as `hydrate` steps, which `pushWithAuthRecovery` runs as credentialed fetches (issue #715) — including the pre-image blobs of paths a walked commit changes against an excluded boundary parent; nothing (a failed fetch or a refused audit) is cached across steps or retries; the scan itself stays lazy-fetch-free and a `git log` failure names git's stderr. An incomplete scan fails closed. `NANO_PUSH_SECRET_SCAN=off` disables it. Tests: `push-secret-scan.test.mjs`.
 - **Partial clones + `git fetch` broker (issue #505, `lib/partial-clone.mjs`).** A blob-filtered
   (`repository.filter`) workspace is hydrated on the host before the harness starts: `origin/<base>`
   is fetched when the single-branch clone lacks it, and every missing blob of HEAD, `origin/<base>`

@@ -113,6 +113,37 @@ export function scannedCommitsOf(text, nonce) {
 // Options of `git push` that take a separate value (so the value is not a remote/refspec).
 const ENCODING_BATCH = 500;
 
+const HYDRATE_BATCH = 256;
+
+/** Pure: the remote a push names (first positional, else `--repo`), else `origin`. The broker passes its resolved remote instead. */
+export function pushRemoteOf(pushArgs = []) {
+  for (let i = 0; i < pushArgs.length; i++) {
+    const a = String(pushArgs[i]);
+    if (a === '--') { const n = pushArgs[i + 1]; return n && /^[A-Za-z0-9._-]+$/.test(n) ? n : 'origin'; }
+    if (a === '--repo') { const n = String(pushArgs[i + 1] ?? ''); return /^[A-Za-z0-9._-]+$/.test(n) ? n : 'origin'; }
+    if (a.startsWith('--repo=')) { const n = a.slice(7); return /^[A-Za-z0-9._-]+$/.test(n) ? n : 'origin'; }
+    if (a.startsWith('-')) { if (PUSH_VALUE_OPTS.has(a)) i++; continue; }
+    return /^[A-Za-z0-9._-]+$/.test(a) ? a : 'origin';
+  }
+  return 'origin';
+}
+
+/** Env for an uncredentialed hydrate fetch (the sync driver); the push driver substitutes its own. */
+/** Blob ids per batched presence check (bounded argv). */
+const PRESENCE_BATCH = 500;
+
+function hydrateEnv(gitEnv) {
+  const e = { ...(gitEnv || process.env) };
+  delete e.GIT_NO_LAZY_FETCH;
+  return e;
+}
+
+/** The last non-empty stderr line of a git result, userinfo-redacted and bounded. */
+function gitStderrLine(r) {
+  const lines = String(r?.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
+  return (lines[lines.length - 1] || '').replace(/(\w+:\/\/)[^/@\s]*@/g, '$1').slice(0, 200);
+}
+
 const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
 
 /** Pure: the explicit refspec sources of push argv (`[+]src[:dst]`, after the remote). */
@@ -191,12 +222,56 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
     if (refs.status !== 0) return 'the pre-push secret scan could not complete (listing local refs failed); refusing to publish unscanned commits';
     if (!String(refs.stdout || '').split('\n').some((x) => x.trim() && !x.trim().startsWith('refs/remotes/'))) return recordCoverage({ commits: [], exclude });
   }
+  // Issue #715: a blob:none partial clone may lack blobs of commits the walk reaches (e.g. a
+  // branch rebased onto a newer base). The scan never lazy-fetches, so list the missing objects
+  // first and download them in batched explicit fetches (`hydrate` steps: the push driver runs
+  // them with its credentials). The scan itself stays lazy-fetch-free and still fails closed.
+  let hydrateNote = ''; // #715 r3: the first failed hydration's reason, named if the scan then fails
+  const promisor = yield step(['config', '--get', 'remote.origin.promisor'], 10_000);
+  if (promisor.status === 0 && String(promisor.stdout || '').trim().toLowerCase() === 'true') {
+    const ml = yield step(['rev-list', '--objects', '--no-object-names', '--missing=print', ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+    const missing = ml.status === 0 ? [...new Set(String(ml.stdout || '').split('\n').map((l) => l.trim()).filter((l) => /^\?[0-9a-f]{40,64}$/.test(l)).map((l) => l.slice(1)))] : [];
+    // #715 r7/r10: `git log -p` diffs each walked commit against EVERY parent, and a pre-image blob
+    // can be inherited from the excluded base even when that parent is itself walked (an unrelated
+    // first commit, then a later commit modifying an old file) — the listing above omits it. Read the
+    // old blob ids of every walked parent diff in ONE `log --raw` (trees only, no blob content), then
+    // check their presence in batched `rev-list --no-walk --missing=print` calls (no per-blob spawn).
+    const pre = yield step(['log', '--raw', '--no-abbrev', '--no-renames', '--diff-merges=separate', '--root', '--format=', ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+    if (pre.status === 0) {
+      const seen = new Set(missing);
+      const cand = [];
+      for (const line of String(pre.stdout || '').split('\n')) {
+        const m = /^:(\d{6}) \d{6} ([0-9a-f]{40,64}) [0-9a-f]{40,64} /.exec(line);
+        if (!m || m[1] === '000000' || m[1] === '160000' || /^0+$/.test(m[2]) || seen.has(m[2])) continue;
+        seen.add(m[2]);
+        cand.push(m[2]);
+      }
+      for (let i = 0; i < cand.length; i += PRESENCE_BATCH) {
+        // #715 r11: `--ignore-missing` skips an absent command-line tip on every git version (git
+        // < 2.45 dies with `bad object` on one even with --missing=print), so presence is "printed
+        // as a plain id"; every candidate not printed that way is missing and gets hydrated.
+        const batch = cand.slice(i, i + PRESENCE_BATCH);
+        const pr = yield step(['rev-list', '--objects', '--no-object-names', '--ignore-missing', '--missing=print', '--no-walk', ...batch, '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+        if (pr.status !== 0) continue; // the scan below fails closed and names the cause
+        const present = new Set(String(pr.stdout || '').split('\n').map((l) => l.trim()).filter((l) => /^[0-9a-f]{40,64}$/.test(l)));
+        for (const o of batch) if (!present.has(o)) missing.push(o);
+      }
+    }
+    const remote = pushRemoteOf(pushArgs);
+    for (let i = 0; i < missing.length; i += HYDRATE_BATCH) {
+      const oids = missing.slice(i, i + HYDRATE_BATCH);
+      // A failed hydrate is not fatal here: the scan below then fails closed and names the cause.
+      const hr = yield { args: ['fetch', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', remote, ...oids], opts: { cwd: workspaceDir, env: hydrateEnv(gitEnv), timeoutMs: budget(120_000), hydrate: { remote, oids } } };
+      if (hr && hr.status !== 0 && !hydrateNote) hydrateNote = gitStderrLine(hr) || `git fetch exited ${hr.status ?? 'null'}${hr.timedOut ? ', timed out' : ''}`;
+    }
+  }
   const nonce = randomBytes(12).toString('hex');
   // Enough context that every line of a multi-line known value adjoining an addition is visible.
   const ctx = Math.max(3, ...normalizeSecretValues(secretValues).map((v) => v.split('\n').length));
   const r = yield step(['-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   if (r.status !== 0) {
-    return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}); refusing to publish unscanned commits`;
+    const why = gitStderrLine(r);
+    return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}${why ? `: ${why}` : ''}${hydrateNote ? `; hydrating missing blobs failed: ${hydrateNote}` : ''}); refusing to publish unscanned commits`;
   }
   // A commit declaring an `encoding` header has its message recoded by %B, which could hide a
   // known value stored verbatim; scan the RAW message bytes of every such commit too. The check

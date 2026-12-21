@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { agentSucceeded, attemptTargetsJob, buildRecoveredPrContent, githubRepoOfUrl } from '../recovered-pr.mjs';
 import { CLIENT_CERT_CONFIG_RE, scrubCredentialEnv, agentClientCertConfig, agentUrlRewritesFor, brokerCredentialConfig, brokerCredentialHelperScript, brokerCredentialScope, brokerPushEnv, brokerRemoteConfigRefusal, brokerPushUrlConfig, sshPushGateScript, installProtectedRefGuard } from '../gh-broker.mjs';
-import { prepareIsolatedFetch, readRegularFileNoFollow, workspaceGitStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
+import { prepareIsolatedFetch, readRegularFileNoFollow, workspaceGitStoreRefusal, hydrateStoreRefusal, publishFetchResult, cleanupIsolatedFetch } from '../lib/fetch-head-isolation.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { brokerPushQueues, brokeredPushFailureSummary, credArgs, describeGitFailure, hostGitHttp, isTransientPushDisconnect, oneLineLog, redactToken, runGit, runGitAsyncForPush, runPushAsync, runPushSync, writeAskpass } from './git-exec.mjs';
@@ -58,7 +58,23 @@ export function withoutCoverageGuard(after, base, guarded) {
 // Credential plumbing: `credArgs()` (no credential helper), the askpass/GIT_TOKEN env,
 // and the #293 one-shot fresh-token retry on an auth failure of a gh-cache token.
 // Returns { push, gitEnv, token, pushFailureToken, pushFailureTimeout }.
-export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push', rebindToken = null, prePushCheck = null }) {
+/** #293: the env for a retry with a fresh gh token (rebound into the helper's file, else GIT_TOKEN + askpass). */
+function freshTokenEnv(gitEnv, fresh, { rebindToken, workspaceDir }) {
+  // Issue #518: a caller whose credential helper reads the token from a 0600 file rebinds it
+  // there, so the token never enters the push child's environment (/proc/<pid>/environ).
+  const rebound = rebindToken ? rebindToken(fresh) : false;
+  const retryEnv = rebound ? { ...gitEnv } : { ...gitEnv, GIT_TOKEN: fresh };
+  if (!rebound && !retryEnv.GIT_ASKPASS) {
+    const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
+    if (retryAskpass) {
+      retryEnv.GIT_ASKPASS = retryAskpass;
+      delete retryEnv.GIT_CONFIG_GLOBAL;
+    }
+  }
+  return retryEnv;
+}
+
+export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, credentialSource = null, timeoutMs = () => 120_000, log = null, label = 'git push', verb = 'push', rebindToken = null, prePushCheck = null, hydrateRemote = null, hydrateRefusal = null }) {
   // Issue #684: host git in an agent workspace never runs repo-configured programs.
   // Pinned UNDER the caller's entries: the broker's sshCommand gate / pre-push hooksPath must win.
   gitEnv = hostGitEnv(gitEnv || process.env, { underExisting: true });
@@ -73,7 +89,47 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
     // A check may be a step generator (scanPushForSecretsSteps): its git steps run through this
     // generator's driver, so the broker's scan is asynchronous and abortable like the push.
     let why = prePushCheck();
-    if (why && typeof why.next === 'function') why = yield* why;
+    if (why && typeof why.next === 'function') {
+      // Issue #715: a scan `hydrate` step (missing partial-clone blobs) runs as a credentialed
+      // fetch with this push's env; every other scan step runs as given.
+      // Issue #715 r2: the hydrate fetch (a) passes the fetch-specific config audits first
+      // (`hydrateRefusal`, e.g. fetch.bundleURI) — a refusal skips it and the scan fails closed;
+      // (b) fetches from the broker-resolved remote (`hydrateRemote`); (c) gets the upload-pack
+      // SSH gate service, never the push env's receive-pack one; (d) gets the same one-shot
+      // gh-cache token recovery as the push, and a refreshed credential carries to later steps.
+      const gen = why;
+      let s = gen.next();
+      while (!s.done) {
+        const h = s.value?.opts?.hydrate;
+        let res;
+        if (h) {
+          // #715 r11: audit before EVERY credentialed fetch attempt (no cached pass): the agent can
+          // change the store or fetch config while an earlier asynchronous fetch runs.
+          const audit = () => (typeof hydrateRefusal === 'function' ? hydrateRefusal() : null) || '';
+          const audited = audit();
+          if (audited) res = { status: 1, stdout: '', stderr: `git (nano): hydration refused — ${audited}\n` };
+          else {
+            const fetchArgs = ['fetch', ...HOST_FETCH_ARGS, '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', hydrateRemote || h.remote, ...h.oids];
+            const fetchEnv = (e) => (e.NANO_SSH_ONLY_REPO ? { ...e, NANO_SSH_GATE_SERVICE: 'git-upload-pack' } : e);
+            const hTimeout = timeoutMs();
+            res = yield { args: [...credArgs(gitEnv), ...fetchArgs], opts: { cwd: workspaceDir, env: fetchEnv(gitEnv), timeoutMs: hTimeout } };
+            if (res.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git fetch', res, { token, timeoutMs: hTimeout }))) {
+              const fresh = recoverGhTokenAfterAuthFailure(token, { budgetMs: timeoutMs() });
+              if (fresh) {
+                log?.info?.(`${label}: hydrate fetch auth failed — the cached gh token may be stale; re-read it and retrying once`);
+                gitEnv = freshTokenEnv(gitEnv, fresh, { rebindToken, workspaceDir });
+                token = fresh;
+                const again = audit();
+                res = again ? { status: 1, stdout: '', stderr: `git (nano): hydration refused — ${again}\n` }
+                  : yield { args: [...credArgs(gitEnv), ...fetchArgs], opts: { cwd: workspaceDir, env: fetchEnv(gitEnv), timeoutMs: timeoutMs() } };
+              }
+            }
+          }
+        } else res = yield s.value;
+        s = gen.next(res);
+      }
+      why = s.value;
+    }
     if (why) {
       log?.warn?.(`${label}: push refused — ${why}`);
       return { push: { status: 1, stdout: '', stderr: `git (nano): push refused — ${why}\n`, refused: why }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 };
@@ -93,15 +149,7 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
       log?.info?.(`${label}: git push auth failed — the cached gh token may be stale; re-read it (${describeGhAuthToken(ghAuthTokenInfo())}) and retrying the push once`);
       // Issue #518: a caller whose credential helper reads the token from a 0600 file rebinds it
       // there, so the token never enters the push child's environment (/proc/<pid>/environ).
-      const rebound = rebindToken ? rebindToken(fresh) : false;
-      const retryEnv = rebound ? { ...gitEnv } : { ...gitEnv, GIT_TOKEN: fresh };
-      if (!rebound && !retryEnv.GIT_ASKPASS) {
-        const retryAskpass = writeAskpass(dirname(workspaceDir), fresh);
-        if (retryAskpass) {
-          retryEnv.GIT_ASKPASS = retryAskpass;
-          delete retryEnv.GIT_CONFIG_GLOBAL;
-        }
-      }
+      const retryEnv = freshTokenEnv(gitEnv, fresh, { rebindToken, workspaceDir });
       const retryTimeout = timeoutMs();
       const retry = yield { args: [...credArgs(retryEnv), verb, ...packArgs, ...pushArgs], opts: { cwd: workspaceDir, env: retryEnv, timeoutMs: retryTimeout } };
       gitEnv = retryEnv;
@@ -275,15 +323,19 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     // never re-pushes with the known-stale token (nor re-reads gh auth for it).
     // #439: scan once per brokered push (a transport retry reuses the verdict). The scan runs as
     // steps of the push generator, so runPushAsync drives it off the event loop with `signal`.
-    let scanned; // undefined = not yet scanned
-    const pushScan = () => (scanned !== undefined ? scanned : (function* () {
-      scanned = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
-      return scanned;
+    // Only a CLEAN verdict (null) is reused: a refusal (e.g. a transiently failed hydrate fetch)
+    // is never cached, so a retry scans — and hydrates — again (issue #715).
+    let scanned; // undefined = no clean scan yet
+    const pushScan = () => (scanned === null ? null : (function* () {
+      const v = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
+      if (v == null) scanned = null;
+      return v;
     })());
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
       rebindToken: credTokenFile ? (fresh) => { writeFileSync(credTokenFile, fresh, { mode: 0o600 }); return true; } : null,
       timeoutMs: () => timeoutMs, log: logger, label, prePushCheck: pushScan,
+      hydrateRemote: trackingRemote || dest, hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal(localGit, { verb: 'fetch', trackingRemote, dest }),
     }), (args, opts) => (opts?.scan ? runGitAsyncForPush(args, { ...opts, signal }) : runner(args, opts)));
     let outcome = await attempt();
     // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
@@ -813,6 +865,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         : runPushSync(pushWithAuthRecovery({
           pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
           workspaceDir, gitEnv: finPushEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
+          hydrateRemote: 'origin', hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: Math.min(5000, netTimeoutMs()) }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
           prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
         }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
     } finally {

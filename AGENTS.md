@@ -225,6 +225,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `TEST_CONCURRENCY` (default 2; config.json `testConcurrency` or `NANO_TEST_CONCURRENCY`, env wins,
   `off`/`0` disables), layered under profile/setup env so an operator override wins. Tests:
   `lib/test-concurrency.test.mjs`.
+- **Agent memory isolation (issue #717, `lib/agent-memory.mjs`).** Every HOST job (and decide run) gets
+  `NANO_CODER_CONFIG` pointing at `<stateHome>/agent-memory/nano-coder-config.toml`: a copy of the operator's
+  nano-coder config (`NANO_CODER_CONFIG`, else `~/.config/nano-coder/config.toml`) with the top-level
+  `memory_dir` pinned to `<stateHome>/agent-memory/memory`, so fleet jobs never recall or write the operator's
+  interactive memory store. Layered under profile/setup env (operator wins). Opt out with config.json
+  `agentMemory: "shared"` or `NANO_AGENT_MEMORY=shared` (env wins). Fail-open. Tests: `lib/agent-memory.test.mjs`.
 - **Per-job build environment (issue #413, `build-env.mjs`).** Host jobs get env from the
   data table `BUILD_ENV_TOOLCHAINS` (`resolveBuildEnvConfig` merges config.json `buildEnv` +
   `NANO_BUILD_*`): class-1 per-run output under `jobBuildDirFor` (beside the TMPDIR), class-2

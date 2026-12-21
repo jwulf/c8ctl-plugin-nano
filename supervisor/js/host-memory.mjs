@@ -83,7 +83,7 @@ export function resolveHostMemoryConfig(conf = {}, env = process.env, { readSecr
   const host = hostToken(env.NANO_HOST_MEMORY_HOST || c.host || hostname());
   let secret = env.NANO_AGENTIC_SECRET || env.NANO_PR_WEBHOOK_SECRET || '';
   if (!secret && url && !off) {
-    try { const s = readSecrets() || {}; secret = s.NANO_AGENTIC_SECRET || s.NANO_PR_WEBHOOK_SECRET || ''; } catch { secret = ''; }
+    try { const r = readSecrets() || {}; const s = r.secrets && typeof r.secrets === 'object' ? r.secrets : r; secret = s.NANO_AGENTIC_SECRET || s.NANO_PR_WEBHOOK_SECRET || ''; } catch { secret = ''; }
   }
   let reason = null;
   if (off) reason = 'disabled';

@@ -137,6 +137,8 @@ test('config: off unless an explicit URL; origin checks; least-privilege secret;
   assert.equal(resolveHostMemoryConfig({ url: 'https://example.com' }, { NANO_AGENTIC_SECRET: 's', NANO_HOST_MEMORY: 'off' }, { readSecrets: none }).enabled, false);
   assert.equal(resolveHostMemoryConfig({ url: 'https://example.com' }, {}, { readSecrets: none }).reason.includes('secret'), true);
   assert.equal(resolveHostMemoryConfig({ url: 'https://example.com' }, {}, { readSecrets: () => ({ NANO_PR_WEBHOOK_SECRET: 'w' }) }).secret, 'w');
+  // readSecretsFile() shape: { secrets, exists, error, insecureMode }
+  assert.equal(resolveHostMemoryConfig({ url: 'https://example.com' }, {}, { readSecrets: () => ({ secrets: { NANO_AGENTIC_SECRET: 'a' }, exists: true, error: null }) }).secret, 'a');
   assert.equal(hostMemoryIngestUrl('http://example.com'), null, 'plain http only to loopback');
   assert.equal(hostMemoryIngestUrl('http://localhost:3000'), 'http://localhost:3000/app/api/agentic/host-memory');
   assert.equal(hostMemoryIngestUrl('https://u:p@example.com'), null);

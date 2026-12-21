@@ -808,9 +808,9 @@ export async function runSupervisorDaemon() {
       hostMemory = createHostMemoryReporter({
         config: hmConf,
         logger: { warn: dlog, debug: () => {} },
-        listWorkerPids: () => [...workers.values()].flatMap((w) => [w.pid && isPidAlive(w.pid) ? w.pid : null,
+        listWorkerPids: () => [...workers.values()].flatMap((w) => [...(w.pid && isPidAlive(w.pid) ? [w.pid] : []),
           ...(Array.isArray(w.retiring) ? w.retiring : []).filter((r) => r && !r.exited && r.pid && isPidAlive(r.pid)).map((r) => r.pid)])
-          .filter((p, i, a) => p === null || a.indexOf(p) === i),
+          .filter((p, i, a) => a.indexOf(p) === i), // live workers only (dead/config-failed records excluded)
       });
       hostMemory.start();
       dlog(`host memory telemetry: sampling every ${Math.round(hmConf.intervalMs / 1000)}s as host '${hmConf.host}'`);

@@ -80,6 +80,16 @@ It refuses a move that would leave a module depending on the entry, cut a
 statement, or move a `let` that code left behind assigns. See the header of the
 script for the spec format and the steps after a move.
 
+## Host memory telemetry (issue #720, `supervisor/js/host-memory.mjs`, `docs/host-memory.md`)
+
+The supervisor DAEMON (not workers) samples the host once per tick when `hostMemory.url` /
+`NANO_HOST_MEMORY_URL` is set (off otherwise; `NANO_HOST_MEMORY=off` wins) and POSTs `hostMemory.v1`
+batches (nano-workforce #1824 contract; fixture copy in `test-support/fixtures/host-memory-v1.json`) to
+`/app/api/agentic/host-memory` with `x-hook-secret` = the agentic ingest secret. Worker RSS is one `ps`
+table per tick, distinct pids across trees (`sumWorkerTrees`); unreadable metrics are `null`, never 0.
+Bounded buffer + backoff; 401/403/404/405/410 pause an hour. Advisory: no admission/enforcement.
+Tests: `supervisor/js/host-memory.test.mjs`.
+
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)
 
 `nano tls init|issue|status` wraps the bundled server's `cluster-tls init|issue`

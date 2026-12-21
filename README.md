@@ -1497,6 +1497,14 @@ For a host running a whole fleet, layer these limits with a fleet cap, `OOMPolic
 OOM-score protection for the engine and operator sessions: see
 [docs/fleet-memory-protection.md](docs/fleet-memory-protection.md).
 
+### Host memory telemetry (opt-in)
+
+With `hostMemory.url` in config.json (or `NANO_HOST_MEMORY_URL`) the supervisor daemon samples the
+host once per tick (default 60 s): total/available memory, OS pressure, swap use and swap-in/out
+rates, and the same-tick RSS of every supervised worker tree. It POSTs `hostMemory.v1` batches to
+Workforce with the agentic ingest secret. Unsupported readings are `null`, never 0. Advisory only.
+See [docs/host-memory.md](docs/host-memory.md) (configuration, failure behaviour, rollout/rollback).
+
 ## Supervising a fleet of workers: `supervisor`
 
 Running several workers means several `nano work` foreground processes — one

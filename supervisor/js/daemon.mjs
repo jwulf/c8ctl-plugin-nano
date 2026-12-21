@@ -11,7 +11,8 @@ import { createCpuAffinityBalancer, pinnedSpawnCommand } from '../../lib/cpu-aff
 import { credentialIsolationStatus, fleetCredentialIsolation, staleAdoptedWorkerIds } from '../../gh-broker.mjs';
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
 import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
-import { pluginPackage } from '../../lib/config.mjs';
+import { pluginPackage, readConfig } from '../../lib/config.mjs';
+import { createHostMemoryReporter, resolveHostMemoryConfig } from './host-memory.mjs';
 import { SUPERVISOR_HANDOFF_RETIRE_WAIT_MS, awaitPidExit, isPidAlive } from '../../lib/process.mjs';
 import { readHires, readHiresStrict } from '../../lib/hires.mjs';
 import { SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, decodeFrames, encodeFrame, readSupervisorState, runningSupervisor, stateFromStatus, supervisorRequest, writeSupervisorState } from '../../lib/supervisor-client.mjs';
@@ -798,6 +799,25 @@ export async function runSupervisorDaemon() {
   }, Math.min(15_000, Math.max(1_000, Math.floor(stoppingIdleMs / 4))));
   try { wedgeTimer.unref(); } catch { /* best effort */ }
 
+  // #720: host memory telemetry (advisory, opt-in by an explicit ingest URL): one sample per host per
+  // tick, same-tick RSS of every distinct supervised worker tree. Never affects the workers.
+  let hostMemory = null;
+  try {
+    const hmConf = resolveHostMemoryConfig(readConfig().hostMemory);
+    if (hmConf.enabled) {
+      hostMemory = createHostMemoryReporter({
+        config: hmConf,
+        logger: { warn: dlog, debug: () => {} },
+        listWorkerPids: () => [...workers.values()].flatMap((w) => [w.pid && isPidAlive(w.pid) ? w.pid : null,
+          ...(Array.isArray(w.retiring) ? w.retiring : []).filter((r) => r && !r.exited && r.pid && isPidAlive(r.pid)).map((r) => r.pid)])
+          .filter((p, i, a) => p === null || a.indexOf(p) === i),
+      });
+      hostMemory.start();
+      dlog(`host memory telemetry: sampling every ${Math.round(hmConf.intervalMs / 1000)}s as host '${hmConf.host}'`);
+    } else if (hmConf.reason !== 'no ingest URL configured') dlog(`host memory telemetry off: ${hmConf.reason}`);
+  } catch (err) { dlog(`host memory telemetry not started: ${err?.message || err}`); hostMemory = null; }
+  const stopHostMemory = async () => { const h = hostMemory; hostMemory = null; if (h) { try { await h.stop({ deadlineMs: 3_000 }); } catch { /* best effort */ } } };
+
   // #340 review: live old-code children of a worker (surge reload).
   const liveRetiring = (w) => (Array.isArray(w.retiring) ? w.retiring : []).filter((r) => r && !r.exited && isPidAlive(r.pid));
   // Complete a drain-remove ONLY once the current child AND every retiring
@@ -1299,6 +1319,7 @@ export async function runSupervisorDaemon() {
     dlog(`received ${signal || 'stop'} — ${force ? 'stopping' : 'draining'} ${workers.size} worker(s)`);
     if (!force) broadcast({ type: 'event', event: 'draining', workers: [...workers.values()].map(workerPublic) });
     await Promise.all([...[...workers.keys()].map((id) => stopWorker(id, { force })), stopRetiring(force)]);
+    await stopHostMemory();
     if (monitorTimer) { try { clearInterval(monitorTimer); } catch { /* ignore */ } monitorTimer = null; }
     if (quiesceKeepalive) { try { clearInterval(quiesceKeepalive); } catch { /* ignore */ } quiesceKeepalive = null; }
     broadcast({ type: 'event', event: 'daemon-stop' });
@@ -2035,6 +2056,7 @@ export async function runSupervisorDaemon() {
     // and any write now would clobber it with the exiting predecessor's state.
     handedOver = true;
     quiesceSnapshotIds = null;
+    void stopHostMemory(); // #720: the successor samples now
     if (monitorTimer) { try { clearInterval(monitorTimer); } catch { /* ignore */ } monitorTimer = null; }
     if (quiesceKeepalive) { try { clearInterval(quiesceKeepalive); } catch { /* ignore */ } quiesceKeepalive = null; }
     if (successorWatchTimer) { try { clearInterval(successorWatchTimer); } catch { /* ignore */ } successorWatchTimer = null; }

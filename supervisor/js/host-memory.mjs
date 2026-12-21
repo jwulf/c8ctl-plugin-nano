@@ -124,15 +124,15 @@ export function parseLinuxPsi(text) {
   return v < 10 ? 'normal' : v < 40 ? 'warning' : 'critical';
 }
 
-/** macOS `vm_stat` → page size, available bytes (free + inactive + speculative + purgeable) and swap page counters. */
+/** macOS `vm_stat` → page size, available bytes (free + inactive + speculative; purgeable pages overlap active/inactive so are not added) and swap page counters. */
 export function parseVmStatDarwin(text) {
   const t = String(text ?? '');
   const ps = /page size of (\d+) bytes/.exec(t);
   const pageSize = ps ? Number(ps[1]) : null;
   const get = (label) => { const m = new RegExp(`^${label}:\\s+(\\d+)\\.?`, 'm').exec(t); return m ? Number(m[1]) : null; };
   const free = get('Pages free'); const inactive = get('Pages inactive');
-  const spec = get('Pages speculative'); const purge = get('Pages purgeable');
-  const availableBytes = pageSize && free != null && inactive != null ? (free + inactive + (spec ?? 0) + (purge ?? 0)) * pageSize : null;
+  const spec = get('Pages speculative');
+  const availableBytes = pageSize && free != null && inactive != null ? (free + inactive + (spec ?? 0)) * pageSize : null;
   return { pageSize, availableBytes, swapInPages: get('Swapins'), swapOutPages: get('Swapouts') };
 }
 

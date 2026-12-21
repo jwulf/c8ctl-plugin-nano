@@ -56,7 +56,7 @@ Swapouts:                                   700.
 `;
 
 test('macOS fixtures: vm_stat, swapusage, pressure level', () => {
-  assert.deepEqual(parseVmStatDarwin(VM_STAT), { pageSize: 16384, availableBytes: 31500 * 16384, swapInPages: 300, swapOutPages: 700 });
+  assert.deepEqual(parseVmStatDarwin(VM_STAT), { pageSize: 16384, availableBytes: 31000 * 16384, swapInPages: 300, swapOutPages: 700 });
   assert.equal(parseSwapusageDarwin('total = 2048.00M  used = 1024.50M  free = 1023.50M  (encrypted)'), Math.round(1024.5 * 1024 ** 2));
   assert.equal(parseSwapusageDarwin('garbage'), null);
   assert.equal(darwinPressure('1\n'), 'normal');
@@ -82,7 +82,7 @@ test('readHostMetrics: linux, darwin and unsupported platforms', async () => {
   assert.deepEqual([noPsi.pressure, noPsi.pressureSource, noPsi.swapInPages, noPsi.pageSize], [null, null, null, null]);
   const mac = await readHostMetrics({ platform: 'darwin', total: () => 64 * 1024 ** 3, exec: fakeExec({ vm_stat: VM_STAT, 'sysctl -n vm.swapusage': 'total = 1.00G used = 512.00M free = 512.00M', 'sysctl -n kern.memorystatus_vm_pressure_level': '2' }) });
   assert.equal(mac.totalBytes, 64 * 1024 ** 3);
-  assert.equal(mac.availableBytes, 31500 * 16384);
+  assert.equal(mac.availableBytes, 31000 * 16384);
   assert.equal(mac.swapUsedBytes, 512 * 1024 ** 2);
   assert.deepEqual([mac.pressure, mac.pressureSource], ['warning', 'macos-memory-pressure']);
   const macFail = await readHostMetrics({ platform: 'darwin', total: () => 1024, exec: fakeExec({}) });

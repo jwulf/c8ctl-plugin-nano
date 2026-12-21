@@ -11,7 +11,7 @@ daemon — never per command:
 
 | Field | Linux | macOS |
 | --- | --- | --- |
-| `totalBytes` / `availableBytes` | `/proc/meminfo` `MemTotal` / `MemAvailable` | `os.totalmem()` / `vm_stat` free + inactive + speculative + purgeable pages |
+| `totalBytes` / `availableBytes` | `/proc/meminfo` `MemTotal` / `MemAvailable` | `os.totalmem()` / `vm_stat` free + inactive + speculative pages (purgeable overlaps the page lists, so it is not added) |
 | `swapUsedBytes` | `SwapTotal − SwapFree` | `sysctl vm.swapusage` `used` |
 | `swapIn/OutBytesPerSec` | `/proc/vmstat` `pswpin`/`pswpout` × `getconf PAGESIZE` | `vm_stat` `Swapins`/`Swapouts` × its page size |
 | `pressure` / `pressureSource` | PSI `some avg10` (< 10 normal, < 40 warning, else critical), `linux-psi` | `kern.memorystatus_vm_pressure_level` 1/2/4, `macos-memory-pressure` |

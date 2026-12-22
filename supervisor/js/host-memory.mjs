@@ -18,9 +18,11 @@
 //     or unconfigured Workforce (401/403/404/405/410) pauses sending for a long cooldown, and no
 //     error ever reaches the workers. Advisory only: no scheduling, enforcement or admission change.
 import { execFile } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { hostname as osHostname, platform as osPlatform, totalmem } from 'node:os';
 import { parsePsTable, treeRssBytes } from '../../lib/memory-limits.mjs';
+import { agentRunsRoot, getStateHome } from '../../lib/paths.mjs';
 import { defaultSecretsFilePath, readSecretsFile } from '../../lib/secrets-file.mjs';
 
 export const HOST_MEMORY_VERSION = 1;
@@ -40,7 +42,54 @@ export const HOST_MEMORY_UNAVAILABLE_COOLDOWN_MS = 60 * 60_000;
 export const HOST_MEMORY_POST_TIMEOUT_MS = 15_000;
 export const HOST_MEMORY_PROBE_TIMEOUT_MS = 5_000;
 /** Env a supervisor service must keep for this feature (the service env is curated). */
-export const HOST_MEMORY_ENV_KEYS = ['NANO_HOST_MEMORY', 'NANO_HOST_MEMORY_URL', 'NANO_HOST_MEMORY_INTERVAL_MS', 'NANO_HOST_MEMORY_HOST'];
+export const HOST_MEMORY_ENV_KEYS = ['NANO_HOST_MEMORY', 'NANO_HOST_MEMORY_URL', 'NANO_HOST_MEMORY_INTERVAL_MS', 'NANO_HOST_MEMORY_HOST', 'NANO_HOST_MEMORY_KEY_FILE'];
+/**
+ * Per-host key (issue #726): issued by an operator on the Workforce side, presented as `x-host-key`.
+ * Only a PATH may come from the environment (`NANO_HOST_MEMORY_KEY_FILE`); the key itself never rides
+ * an env var, so no child process can inherit it. These names are stripped from every child env.
+ */
+export const HOST_KEY_HEADER = 'x-host-key';
+export const HOST_KEY_ENV_DENY = ['NANO_HOST_MEMORY_KEY', 'NANO_HOST_KEY', 'NANO_HOST_MEMORY_KEY_FILE'];
+export const HOST_KEY_ISSUE_HINT = 'an operator must issue one on the Workforce host (`npm run host-key:issue -- <app db> <host>`) and install it in the key file';
+export const HOST_KEY_ROTATE_HINT = 'an operator must issue or rotate it (`npm run host-key:issue -- <app db> <host> --rotate`) and install the new key';
+
+/** Default key file: `<stateHome>/host-memory.key` (0600, outside every agent run dir). */
+export function defaultHostKeyFile() { return join(getStateHome(), 'host-memory.key'); }
+
+/** Remove every host-key variable from a child env (in place; returns it). */
+export function stripHostKeyEnv(env) {
+  for (const k of HOST_KEY_ENV_DENY) delete env[k];
+  return env;
+}
+
+const within = (root, p) => { const r = relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith(`..${sep}`) && !r.startsWith('../') && !isAbsolute(r)); };
+
+/**
+ * Read this host's key. `keyFile` (preferred) or `inlineKey` (config.json `hostMemory.key`). Returns
+ * `{ key, source, warning, error }` — never logs the key. A file readable by group/other gets a
+ * warning; a file inside the agent runs root (sandbox-readable job workspaces) is refused.
+ */
+export function loadHostKey({ keyFile = null, inlineKey = null, readFile = readFileSync, stat = statSync, runsRoot = agentRunsRoot, platform = osPlatform(), realpath = realpathSync } = {}) {
+  if (keyFile) {
+    const path = resolvePath(String(keyFile));
+    let real = path; try { real = realpath(path); } catch { /* checked by the read below */ }
+    let root = null; try { root = resolvePath(runsRoot()); } catch { root = null; }
+    if (root) {
+      let realRoot = root; try { realRoot = realpath(root); } catch { /* not created yet */ }
+      if (within(root, path) || within(realRoot, real)) return { key: null, source: 'file', warning: null, error: 'host key file is inside the agent runs directory (readable by agent jobs); move it out' };
+    }
+    let text;
+    try { text = readFile(path, 'utf8'); } catch (err) { return { key: null, source: 'file', warning: null, error: err?.code === 'ENOENT' ? 'no host key file' : `host key file unreadable (${err?.code || 'error'})` }; }
+    let warning = null;
+    if (platform !== 'win32') {
+      try { const m = stat(path).mode; if (m & 0o077) warning = `host key file is readable by other users (mode ${(m & 0o777).toString(8)}); run chmod 600 on it`; } catch { /* best effort */ }
+    }
+    const key = String(text ?? '').trim();
+    return { key: key || null, source: 'file', warning, error: key ? null : 'host key file is empty' };
+  }
+  const key = String(inlineKey ?? '').trim();
+  return { key: key || null, source: key ? 'config' : null, warning: null, error: key ? null : 'no host key configured' };
+}
 
 const HOST_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -91,8 +140,14 @@ export function resolveHostMemoryConfig(conf = {}, env = process.env, { readSecr
   else if (!url) reason = 'ingest URL rejected (https, or http to localhost, without credentials)';
   else if (!host) reason = 'host name is not a valid token (set NANO_HOST_MEMORY_HOST)';
   else if (!secret) reason = 'no ingest secret (NANO_AGENTIC_SECRET / NANO_PR_WEBHOOK_SECRET)';
-  return { enabled: reason === null, reason, url, intervalMs, host, secret };
+  // #726: the key PATH may come from env/config; an inline key only from config.json (never env).
+  const keyFile = env.NANO_HOST_MEMORY_KEY_FILE || c.keyFile || (c.key ? null : defaultHostKeyFileSafe());
+  const inlineKey = env.NANO_HOST_MEMORY_KEY_FILE || c.keyFile ? null : (typeof c.key === 'string' ? c.key : null);
+  const ignoredEnvKey = !!(env.NANO_HOST_MEMORY_KEY || env.NANO_HOST_KEY);
+  return { enabled: reason === null, reason, url, intervalMs, host, secret, keyFile, ignoredEnvKey, loadKey: () => loadHostKey({ keyFile, inlineKey }) };
 }
+
+function defaultHostKeyFileSafe() { try { return defaultHostKeyFile(); } catch { return null; } }
 
 // ── platform parsers (pure) ────────────────────────────────────────────────────────────────
 
@@ -279,7 +334,31 @@ export function createHostMemoryReporter({
   const buffer = [];
   let prevCounters = null; let timer = null; let ticking = null; let posting = null; let stopped = false;
   let failures = 0; let pausedUntil = 0; let lastSampleMs = 0;
-  const stats = { samples: 0, sent: 0, dropped: 0, failures: 0, lastError: null };
+  const stats = { samples: 0, sent: 0, dropped: 0, failures: 0, lastError: null, hostKey: 'unknown' };
+  // #726 per-host key state. The key value lives only in this closure; never logged or sent elsewhere.
+  let loadKey = typeof config.loadKey === 'function' ? config.loadKey : () => ({ key: config.key ?? null, error: config.key ? null : 'no host key configured' });
+  let hostKey = null; let rejectedKey = null; let authPaused = false;
+  let lastKeyNote = null; let last401LogMs = -Infinity; const loggedWarnings = new Set();
+  if (config.ignoredEnvKey) logger.warn?.('[host-memory] ignoring a host key in the environment (it would leak into agent processes); put it in the key file');
+  /** Re-read the key (file rotation / config reload). A key different from a rejected one resumes sending. */
+  const refreshKey = () => {
+    let r;
+    try { r = loadKey() || {}; } catch { r = { key: null, error: 'host key unreadable' }; }
+    if (r.warning && !loggedWarnings.has(r.warning)) { loggedWarnings.add(r.warning); logger.warn?.(`[host-memory] ${r.warning}`); }
+    const next = r.key || null;
+    if (!next) {
+      const note = r.error || 'no host key configured';
+      if (lastKeyNote !== note) { lastKeyNote = note; logger.warn?.(`[host-memory] ${note}: samples are kept but not sent; ${HOST_KEY_ISSUE_HINT}`); }
+      stats.hostKey = 'missing';
+    } else {
+      if (next !== hostKey && hostKey !== null) logger.warn?.('[host-memory] host key changed; resending buffered samples');
+      lastKeyNote = null;
+      stats.hostKey = next === rejectedKey ? 'rejected' : 'loaded';
+      if (authPaused && next !== rejectedKey) { authPaused = false; pausedUntil = 0; rejectedKey = null; }
+    }
+    hostKey = next;
+    return hostKey;
+  };
   const stopCtl = new AbortController();
 
   const enqueue = (s) => {
@@ -305,18 +384,21 @@ export function createHostMemoryReporter({
 
   const flush = () => {
     if (posting) return posting;
+    refreshKey();
     if (!config.url || !fetchImpl || buffer.length === 0 || now() < pausedUntil) return Promise.resolve();
+    if (!hostKey) { while (buffer.length > bufferMax) { buffer.shift(); stats.dropped++; } return Promise.resolve(); } // certain to be refused
     // Never send what the app would reject as past retention.
     while (buffer.length && Date.parse(buffer[0].sampledAt) < now() - HOST_MEMORY_MAX_AGE_MS) { buffer.shift(); stats.dropped++; }
     const batch = buffer.splice(0, batchMax);
     if (!batch.length) return Promise.resolve();
+    const key = hostKey;
     posting = (async () => {
       let status = 0;
       try {
         const parts = [stopCtl.signal, AbortSignal.timeout?.(postTimeoutMs)].filter(Boolean);
         const res = await fetchImpl(config.url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json', 'x-hook-secret': config.secret },
+          headers: { 'content-type': 'application/json', 'x-hook-secret': config.secret, [HOST_KEY_HEADER]: key },
           body: JSON.stringify({ samples: batch }),
           signal: AbortSignal.any ? AbortSignal.any(parts) : parts[parts.length - 1],
           redirect: 'manual', // never forward the secret to an unvalidated redirect target
@@ -329,7 +411,18 @@ export function createHostMemoryReporter({
           return;
         }
       } catch (err) { stats.lastError = err?.name === 'AbortError' ? 'timeout' : 'network error'; }
-      if ([401, 403, 404, 405, 410].includes(status)) {
+      if (status === 401) {
+        // #726: key missing, wrong or revoked. Keep the samples; resume as soon as a different key is
+        // loaded (checked every tick), else retry after the long cooldown. Log at most once per cooldown.
+        buffer.unshift(...batch);
+        rejectedKey = key; authPaused = true; stats.hostKey = 'rejected';
+        pausedUntil = now() + cooldownMs;
+        stats.lastError = 'HTTP 401'; stats.failures++;
+        if (now() - last401LogMs >= cooldownMs) {
+          last401LogMs = now();
+          logger.warn?.(`[host-memory] Workforce refused the host key (HTTP 401: missing, wrong or revoked); ${HOST_KEY_ROTATE_HINT}. Samples are kept and resent once a new key is loaded`);
+        }
+      } else if ([403, 404, 405, 410].includes(status)) {
         // Older Workforce (no route) or no/mismatched secret: keep the samples, pause for a long cooldown.
         buffer.unshift(...batch);
         pausedUntil = now() + cooldownMs;
@@ -371,6 +464,12 @@ export function createHostMemoryReporter({
     sampleOnce,
     tick,
     flush,
+    /**
+     * Re-read the key now (config reload); resumes a 401 pause when the key changed. A `loader` (from a
+     * freshly resolved config) replaces the startup one, so a changed `hostMemory.key`/`keyFile` is
+     * adopted without a restart; the buffer is kept.
+     */
+    reloadKey(loader) { if (typeof loader === 'function') loadKey = loader; refreshKey(); },
     start() { if (!stopped && !timer) arm(); },
     async stop({ deadlineMs = 3_000 } = {}) {
       stopped = true;

@@ -1502,7 +1502,14 @@ OOM-score protection for the engine and operator sessions: see
 With `hostMemory.url` in config.json (or `NANO_HOST_MEMORY_URL`) the supervisor daemon samples the
 host once per tick (default 60 s): total/available memory, OS pressure, swap use and swap-in/out
 rates, and the same-tick RSS of every supervised worker tree. It POSTs `hostMemory.v1` batches to
-Workforce with the agentic ingest secret. Unsupported readings are `null`, never 0. Advisory only.
+Workforce with the agentic ingest secret and this host's key (`x-host-key`). Unsupported readings are
+`null`, never 0. Advisory only.
+
+The host key is issued by an operator on the Workforce host (`npm run host-key:issue -- <app db>
+<host>`, add `--rotate` to rotate) and installed, mode 600, in `<stateHome>/host-memory.key` (or the
+path in `hostMemory.keyFile` / `NANO_HOST_MEMORY_KEY_FILE`); `supervisor reload` picks up a new key.
+Without a key nothing is sent; on a 401 samples stay buffered until a new key is loaded. The key never
+enters worker or agent environments.
 See [docs/host-memory.md](docs/host-memory.md) (configuration, failure behaviour, rollout/rollback).
 
 ## Supervising a fleet of workers: `supervisor`

@@ -50,13 +50,58 @@ The request carries `x-hook-secret` = the agentic ingest secret the workers alre
 (`NANO_AGENTIC_SECRET`, else `NANO_PR_WEBHOOK_SECRET`, from the environment or `secrets.env`).
 No operator credential is used. Redirects are never followed (the secret is not forwarded).
 
+## Host key (issue #726)
+
+Workforce binds host memory samples to a **per-host key**: ingest refuses a batch without a valid
+`x-host-key` (HTTP 401) and rejects any sample whose `host` is not the key's host. Keys are **issued
+by an operator** on the Workforce side — the supervisor never claims one.
+
+**Install a key**
+
+1. On the Workforce host, issue the key for this worker host (the `host` name above):
+
+   ```sh
+   npm run host-key:issue -- <app db> <host>
+   ```
+
+2. On the worker host, write it to the key file and make it private:
+
+   ```sh
+   install -m 600 /dev/null ~/.local/share/c8ctl-nano/host-memory.key   # <stateHome>/host-memory.key
+   printf '%s\n' '<key>' > ~/.local/share/c8ctl-nano/host-memory.key
+   ```
+
+3. Run `supervisor reload` (or restart the supervisor). The key file is also re-read on every tick,
+   so a new key is picked up within one interval even without a reload.
+
+**Rotate a key:** `npm run host-key:issue -- <app db> <host> --rotate` on the Workforce host, then
+replace the key file content as above. Samples refused with the old key stay buffered and are resent
+once the new key is loaded.
+
+| Setting | Env | Meaning |
+| --- | --- | --- |
+| `keyFile` | `NANO_HOST_MEMORY_KEY_FILE` | Path of the key file (preferred). Default `<stateHome>/host-memory.key`. |
+| `key` | — | Inline key in config.json (used only when no key file is configured). |
+
+- The key is never logged, never sent in telemetry and never put in the environment: a key in an
+  environment variable (`NANO_HOST_MEMORY_KEY`) is ignored with a warning, and the host-key variables
+  are stripped from every worker's environment, so agent processes cannot inherit it.
+- The supervisor warns (without printing the key) when the key file is readable by other users, and
+  refuses a key file inside the agent runs directory (job workspaces readable by agents).
+- **No key configured:** one log line says an operator must issue one; samples are buffered (bounded)
+  but not sent, since they would certainly be refused.
+- **HTTP 401** (key missing, wrong or revoked): a log line (at most once an hour) says an operator must
+  issue or rotate the key. Samples stay in the bounded buffer; sending resumes as soon as a different
+  key is loaded (or retries with the same key after an hour).
+
 ## Failure behaviour
 
 - Samples are buffered (bounded to one day at the default cadence; oldest dropped) and sent in
   batches of up to 100. Samples older than the app's retention are dropped before sending.
 - Network errors, 408/429 and 5xx back off exponentially (capped at 30 min) and resend the same
   samples; duplicates are ignored by the app.
-- 401/403/404/405/410 (secret not accepted, or an older Workforce without the route) log one line and
+- 401: see [Host key](#host-key-issue-726).
+- 403/404/405/410 (secret not accepted, or an older Workforce without the route) log one line and
   pause sending for an hour — no retry storm.
 - Other 4xx drop the batch. Nothing here can block, fail or slow a worker; teardown stops the timer
   and makes one flush attempt bounded to 3 s. During a daemon upgrade the old daemon stops sampling
@@ -64,7 +109,8 @@ No operator credential is used. Redirects are never followed (the secret is not 
 
 ## Rollout and rollback
 
-1. Deploy the Workforce side (nano-workforce #1824) first; confirm the host is enrolled.
+1. Deploy the Workforce side (nano-workforce #1824) first; confirm the host is enrolled and install
+   its host key (see above).
 2. On one worker host set `hostMemory.url` (or `NANO_HOST_MEMORY_URL`) and restart the supervisor
    (`supervisor reload` or the service). The daemon log shows
    `host memory telemetry: sampling every 60s as host '<host>'`.

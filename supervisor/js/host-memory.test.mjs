@@ -5,8 +5,11 @@ import { readFileSync } from 'node:fs';
 import {
   HOST_MEMORY_MIN_INTERVAL_MS, buildHostMemorySample, createHostMemoryReporter, darwinPressure, hostMemoryIngestUrl,
   hostToken, parseLinuxPsi, parseMeminfo, parseSwapusageDarwin, parseVmStatDarwin, parseVmstat, readHostMetrics,
-  resolveHostMemoryConfig, sumWorkerTrees, swapRates,
+  resolveHostMemoryConfig, sumWorkerTrees, swapRates, loadHostKey, stripHostKeyEnv, HOST_KEY_ENV_DENY,
 } from './host-memory.mjs';
+import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 const FIXTURE = JSON.parse(readFileSync(new URL('../../test-support/fixtures/host-memory-v1.json', import.meta.url), 'utf8'));
 const CONTRACT_FIELDS = Object.keys(FIXTURE.samples[0]).sort();
@@ -147,7 +150,7 @@ test('config: off unless an explicit URL; origin checks; least-privilege secret;
   assert.equal(hostToken('///'), null);
 });
 
-function harness({ responses = [], pids = [100] } = {}) {
+function harness({ responses = [], pids = [100], loadKey = () => ({ key: 'hk-1' }), bufferMax } = {}) {
   let t = Date.UTC(2026, 11, 21, 7, 0, 0);
   const calls = [];
   const logs = [];
@@ -159,7 +162,8 @@ function harness({ responses = [], pids = [100] } = {}) {
   };
   let counter = 0;
   const rep = createHostMemoryReporter({
-    config: { url: 'https://example.com/app/api/agentic/host-memory', secret: 'sek', host: 'worker-1', intervalMs: 60_000 },
+    config: { url: 'https://example.com/app/api/agentic/host-memory', secret: 'sek', host: 'worker-1', intervalMs: 60_000, loadKey: () => loadKey() },
+    ...(bufferMax ? { bufferMax } : {}),
     listWorkerPids: () => pids, fetchImpl, now: () => t, logger: { warn: (m) => logs.push(m), debug: () => {} },
     readMetrics: async () => ({ totalBytes: 1000, availableBytes: 500, swapUsedBytes: 0, swapInPages: (counter += 10), swapOutPages: 0, pageSize: 4096, pressure: 'normal', pressureSource: 'linux-psi' }),
     readTable: async () => [row(100, 1, 1)],
@@ -220,7 +224,7 @@ test('reporter: buffer is bounded and old samples past retention are not sent', 
 test('reporter teardown: stop clears the timer, flushes bounded, never throws, stops sampling', async () => {
   let cleared = 0;
   const hung = createHostMemoryReporter({
-    config: { url: 'https://example.com/x', secret: 's', host: 'h', intervalMs: 60_000 },
+    config: { url: 'https://example.com/x', secret: 's', host: 'h', intervalMs: 60_000, key: 'k' },
     fetchImpl: (_u, init) => new Promise((_r, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted')))),
     readMetrics: async () => ({}), readTable: async () => null,
     setTimer: () => 7, clearTimer: () => { cleared++; },
@@ -244,4 +248,129 @@ test('overhead: a tick on a large process table stays cheap', async () => {
   const r = sumWorkerTrees([2, 50, 100, 150], table);
   assert.ok(r.workerTreeRssBytes > 0);
   assert.ok(performance.now() - t0 < 1000);
+});
+
+// ── #726: per-host key ─────────────────────────────────────────────────────────────────────
+
+test('host key: x-host-key is sent on every batch and never logged', async () => {
+  const h = harness();
+  await h.rep.tick(); h.advance(60_000); await h.rep.tick();
+  assert.equal(h.calls.length, 2);
+  for (const c of h.calls) assert.equal(c.init.headers['x-host-key'], 'hk-1');
+  assert.ok(!JSON.stringify(h.calls.map((c) => c.body)).includes('hk-1'), 'key is not in the telemetry body');
+  assert.ok(!h.logs.join('\n').includes('hk-1'));
+});
+
+test('host key: none configured → one log line, nothing sent, samples buffered (bounded)', async () => {
+  const h = harness({ loadKey: () => ({ key: null, error: 'no host key file' }), bufferMax: 3 });
+  for (let i = 0; i < 5; i++) { await h.rep.tick(); h.advance(60_000); }
+  assert.equal(h.calls.length, 0, 'batches certain to be refused are not sent');
+  assert.equal(h.logs.length, 1);
+  assert.match(h.logs[0], /operator must issue/);
+  assert.equal(h.rep.stats().buffered, 3);
+  assert.equal(h.rep.stats().hostKey, 'missing');
+});
+
+test('host key: 401 keeps samples; a newly loaded key resends them; log is rate-limited; buffer bounded', async () => {
+  let key = 'old';
+  const h = harness({ responses: [{ status: 401 }], loadKey: () => ({ key }), bufferMax: 4 });
+  await h.rep.tick();
+  for (let i = 0; i < 5; i++) { h.advance(60_000); await h.rep.tick(); }
+  assert.equal(h.calls.length, 1, 'no resend with the rejected key inside the cooldown');
+  assert.equal(h.logs.filter((l) => /HTTP 401/.test(l)).length, 1);
+  assert.match(h.logs[0], /rotate/);
+  assert.equal(h.rep.stats().buffered, 4, 'buffer stays bounded while refused');
+  assert.equal(h.rep.stats().hostKey, 'rejected');
+  key = 'new';
+  h.advance(60_000); await h.rep.tick();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].init.headers['x-host-key'], 'new');
+  assert.equal(h.calls[1].body.samples.length, 4, 'buffered samples resent');
+  assert.equal(h.rep.stats().buffered, 0);
+  assert.ok(!h.logs.join('\n').includes('old') && !h.logs.join('\n').includes('new"'));
+});
+
+test('host key: reloadKey picks up a rotated key file', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hk-'));
+  const file = join(dir, 'host.key');
+  writeFileSync(file, 'first\n', { mode: 0o600 });
+  const h = harness({ responses: [{ status: 401 }], loadKey: () => loadHostKey({ keyFile: file, runsRoot: () => join(dir, 'runs') }) });
+  await h.rep.tick();
+  assert.equal(h.calls[0].init.headers['x-host-key'], 'first');
+  writeFileSync(file, 'second\n');
+  h.rep.reloadKey();
+  await h.rep.flush();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].init.headers['x-host-key'], 'second');
+});
+
+test('loadHostKey: file preferred, insecure mode warned without the key, runs-dir file refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hk-'));
+  const runs = join(dir, 'runs'); mkdirSync(runs);
+  const file = join(dir, 'host.key');
+  writeFileSync(file, '  sekrit-key \n'); chmodSync(file, 0o644);
+  const r = loadHostKey({ keyFile: file, inlineKey: 'inline', runsRoot: () => runs, platform: 'linux' });
+  assert.equal(r.key, 'sekrit-key');
+  assert.match(r.warning, /readable by other users/);
+  assert.ok(!r.warning.includes('sekrit'));
+  chmodSync(file, 0o600);
+  assert.equal(loadHostKey({ keyFile: file, runsRoot: () => runs, platform: 'linux' }).warning, null);
+  assert.equal(loadHostKey({ inlineKey: 'inline', runsRoot: () => runs }).key, 'inline');
+  assert.equal(loadHostKey({ keyFile: join(dir, 'missing'), runsRoot: () => runs }).key, null);
+  const inRuns = join(runs, 'host.key'); writeFileSync(inRuns, 'x', { mode: 0o600 });
+  const refused = loadHostKey({ keyFile: inRuns, runsRoot: () => runs });
+  assert.equal(refused.key, null);
+  assert.match(refused.error, /agent runs directory/);
+});
+
+test('config: key only from a file path or config.json; an env key is ignored', () => {
+  const none = () => ({});
+  const c = resolveHostMemoryConfig({ url: 'https://example.com' }, { NANO_AGENTIC_SECRET: 's', NANO_HOST_MEMORY_KEY: 'envkey', NANO_HOST_MEMORY_KEY_FILE: '/nonexistent/k' }, { readSecrets: none });
+  assert.equal(c.ignoredEnvKey, true);
+  assert.equal(c.keyFile, '/nonexistent/k');
+  assert.equal(c.loadKey().key, null, 'the env key value is never used');
+  assert.ok(!JSON.stringify(c).includes('envkey'));
+  const inline = resolveHostMemoryConfig({ url: 'https://example.com', key: 'cfgkey' }, { NANO_AGENTIC_SECRET: 's' }, { readSecrets: none });
+  assert.equal(inline.loadKey().key, 'cfgkey');
+});
+
+test('agent child processes get neither the key nor its file', async () => {
+  // The daemon spawns every worker with stripHostKeyEnv({ ...process.env, … }) (supervisor/js/daemon.mjs).
+  const daemonSrc = readFileSync(new URL('./daemon.mjs', import.meta.url), 'utf8');
+  assert.match(daemonSrc, /const childEnv = \{ \.\.\.process\.env[^\n]*\n(?:\s*\/\/[^\n]*\n)*\s*stripHostKeyEnv\(childEnv\);/);
+  const env = { PATH: '/bin', NANO_HOST_MEMORY_KEY: 'k', NANO_HOST_KEY: 'k', NANO_HOST_MEMORY_KEY_FILE: '/x/host.key', OTHER: '1' };
+  stripHostKeyEnv(env);
+  for (const k of HOST_KEY_ENV_DENY) assert.equal(env[k], undefined);
+  assert.equal(env.OTHER, '1');
+  // A real child spawned with that env sees no key variable.
+  const { execFileSync } = await import('node:child_process');
+  const out = execFileSync(process.execPath, ['-e', 'process.stdout.write(JSON.stringify(Object.keys(process.env).filter((k) => /HOST_(MEMORY_)?KEY/.test(k))))'], { env });
+  assert.equal(String(out), '[]');
+  // The key file must not live where agent jobs can read it: it is refused inside the runs root,
+  // and the default lives at the state-home root, outside it, created 0600 by the operator.
+  const dir = mkdtempSync(join(tmpdir(), 'hk-'));
+  const runs = join(dir, 'agent-runs', 'run-1', 'nested'); mkdirSync(runs, { recursive: true });
+  const f = join(runs, 'k'); writeFileSync(f, 'v', { mode: 0o600 });
+  assert.equal(loadHostKey({ keyFile: f, runsRoot: () => join(dir, 'agent-runs') }).key, null);
+});
+
+test('loadHostKey: a runs-dir descendant named with a `..` prefix is still refused; a sibling is not', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hk-'));
+  const runs = join(dir, 'runs'); mkdirSync(join(runs, '..keys'), { recursive: true });
+  const inside = join(runs, '..keys', 'host.key'); writeFileSync(inside, 'k\n', { mode: 0o600 });
+  const r = loadHostKey({ keyFile: inside, runsRoot: () => runs, platform: 'linux' });
+  assert.equal(r.key, null); assert.match(r.error, /inside the agent runs/);
+  const outside = join(dir, 'host.key'); writeFileSync(outside, 'k\n', { mode: 0o600 });
+  assert.equal(loadHostKey({ keyFile: outside, runsRoot: () => runs, platform: 'linux' }).key, 'k');
+});
+
+test('host key: reloadKey(loader) adopts a changed key configuration without dropping the buffer', async () => {
+  const h = harness({ responses: [{ status: 401 }], loadKey: () => ({ key: 'old' }) });
+  await h.rep.tick();
+  assert.equal(h.calls[0].init.headers['x-host-key'], 'old');
+  h.rep.reloadKey(() => ({ key: 'fresh' }));
+  await h.rep.flush();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].init.headers['x-host-key'], 'fresh');
+  assert.ok(h.calls[1].body.samples.length >= 1, 'buffered samples resent');
 });

@@ -1686,7 +1686,7 @@ export async function runSupervisorDaemon() {
           break;
         }
         case 'reload': {
-          try { hostMemory?.reloadKey(); } catch { /* best effort (#726: pick up a rotated host key) */ }
+          try { hostMemory?.reloadKey(resolveHostMemoryConfig(readConfig().hostMemory).loadKey); } catch { /* best effort (#726: pick up a rotated host key) */ }
           // Hot code adoption: rolling graceful drain+respawn so worker children
           // re-read the updated plugin from disk with zero fleet downtime.
           // Accepts a single `target` token (id|profile|all) or a `targets`

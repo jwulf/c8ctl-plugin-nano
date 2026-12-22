@@ -353,3 +353,24 @@ test('agent child processes get neither the key nor its file', async () => {
   const f = join(runs, 'k'); writeFileSync(f, 'v', { mode: 0o600 });
   assert.equal(loadHostKey({ keyFile: f, runsRoot: () => join(dir, 'agent-runs') }).key, null);
 });
+
+test('loadHostKey: a runs-dir descendant named with a `..` prefix is still refused; a sibling is not', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'hk-'));
+  const runs = join(dir, 'runs'); mkdirSync(join(runs, '..keys'), { recursive: true });
+  const inside = join(runs, '..keys', 'host.key'); writeFileSync(inside, 'k\n', { mode: 0o600 });
+  const r = loadHostKey({ keyFile: inside, runsRoot: () => runs, platform: 'linux' });
+  assert.equal(r.key, null); assert.match(r.error, /inside the agent runs/);
+  const outside = join(dir, 'host.key'); writeFileSync(outside, 'k\n', { mode: 0o600 });
+  assert.equal(loadHostKey({ keyFile: outside, runsRoot: () => runs, platform: 'linux' }).key, 'k');
+});
+
+test('host key: reloadKey(loader) adopts a changed key configuration without dropping the buffer', async () => {
+  const h = harness({ responses: [{ status: 401 }], loadKey: () => ({ key: 'old' }) });
+  await h.rep.tick();
+  assert.equal(h.calls[0].init.headers['x-host-key'], 'old');
+  h.rep.reloadKey(() => ({ key: 'fresh' }));
+  await h.rep.flush();
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].init.headers['x-host-key'], 'fresh');
+  assert.ok(h.calls[1].body.samples.length >= 1, 'buffered samples resent');
+});

@@ -19,7 +19,7 @@
 //     error ever reaches the workers. Advisory only: no scheduling, enforcement or admission change.
 import { execFile } from 'node:child_process';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { isAbsolute, join, relative, resolve as resolvePath } from 'node:path';
+import { isAbsolute, join, relative, resolve as resolvePath, sep } from 'node:path';
 import { hostname as osHostname, platform as osPlatform, totalmem } from 'node:os';
 import { parsePsTable, treeRssBytes } from '../../lib/memory-limits.mjs';
 import { agentRunsRoot, getStateHome } from '../../lib/paths.mjs';
@@ -62,7 +62,7 @@ export function stripHostKeyEnv(env) {
   return env;
 }
 
-const within = (root, p) => { const r = relative(root, p); return r === '' || (!!r && !r.startsWith('..') && !isAbsolute(r)); };
+const within = (root, p) => { const r = relative(root, p); return r === '' || (!!r && r !== '..' && !r.startsWith(`..${sep}`) && !r.startsWith('../') && !isAbsolute(r)); };
 
 /**
  * Read this host's key. `keyFile` (preferred) or `inlineKey` (config.json `hostMemory.key`). Returns
@@ -336,7 +336,7 @@ export function createHostMemoryReporter({
   let failures = 0; let pausedUntil = 0; let lastSampleMs = 0;
   const stats = { samples: 0, sent: 0, dropped: 0, failures: 0, lastError: null, hostKey: 'unknown' };
   // #726 per-host key state. The key value lives only in this closure; never logged or sent elsewhere.
-  const loadKey = typeof config.loadKey === 'function' ? config.loadKey : () => ({ key: config.key ?? null, error: config.key ? null : 'no host key configured' });
+  let loadKey = typeof config.loadKey === 'function' ? config.loadKey : () => ({ key: config.key ?? null, error: config.key ? null : 'no host key configured' });
   let hostKey = null; let rejectedKey = null; let authPaused = false;
   let lastKeyNote = null; let last401LogMs = -Infinity; const loggedWarnings = new Set();
   if (config.ignoredEnvKey) logger.warn?.('[host-memory] ignoring a host key in the environment (it would leak into agent processes); put it in the key file');
@@ -464,8 +464,12 @@ export function createHostMemoryReporter({
     sampleOnce,
     tick,
     flush,
-    /** Re-read the key now (config reload); resumes a 401 pause when the key changed. */
-    reloadKey() { refreshKey(); },
+    /**
+     * Re-read the key now (config reload); resumes a 401 pause when the key changed. A `loader` (from a
+     * freshly resolved config) replaces the startup one, so a changed `hostMemory.key`/`keyFile` is
+     * adopted without a restart; the buffer is kept.
+     */
+    reloadKey(loader) { if (typeof loader === 'function') loadKey = loader; refreshKey(); },
     start() { if (!stopped && !timer) arm(); },
     async stop({ deadlineMs = 3_000 } = {}) {
       stopped = true;

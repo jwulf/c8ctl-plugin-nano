@@ -21,7 +21,7 @@ test('takes the assertion on the first job and releases on the last', () => {
   const logs = [];
   const g = createSleepGuard({ platform: 'darwin', env: {}, pid: 42, spawn, log: (m) => logs.push(m) });
   g.sync(1);
-  assert.deepEqual(calls.map((c) => [c.cmd, c.args]), [['caffeinate', ['-i', '-w', '42']]]);
+  assert.deepEqual(calls.map((c) => [c.cmd, c.args]), [['/usr/bin/caffeinate', ['-i', '-w', '42']]]);
   g.sync(2); g.sync(1);
   assert.equal(calls.length, 1);
   assert.equal(g.held, true);
@@ -111,4 +111,33 @@ test('NANO_SLEEP_GUARD reaches the LaunchAgent plist (#735)', async () => {
   const env = supervisorServiceEnv({ PATH: '/bin', NANO_SLEEP_GUARD: 'off' });
   assert.equal(env.NANO_SLEEP_GUARD, 'off');
   assert.match(buildLaunchAgentPlist({ label: 'l', exec: 'node', entry: 'e', env, stdoutPath: '/o', stderrPath: '/e' }), /<key>NANO_SLEEP_GUARD<\/key>\s*<string>off<\/string>/);
+});
+
+test('dispose releases, cancels the retry and blocks re-arming by later sync()', () => {
+  const { spawn, calls } = fakeSpawn();
+  const timers = [];
+  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn, setTimer: (fn) => { const t = { fn }; timers.push(t); return t; }, clearTimer: (t) => { t.cleared = true; } });
+  g.sync(1);
+  calls[0].child.emit('exit', 0, null); // lost mid-job: retry scheduled
+  assert.equal(g.retryPending, true);
+  g.dispose();
+  assert.equal(g.retryPending, false);
+  assert.equal(timers[0].cleared, true);
+  g.sync(3);
+  timers[0].fn();
+  assert.equal(calls.length, 1);
+  assert.equal(g.held, false);
+});
+
+test('dispose kills a held assertion and removes the exit listener', () => {
+  const { spawn, calls } = fakeSpawn();
+  const before = process.listenerCount('exit');
+  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn });
+  g.sync(1);
+  assert.equal(process.listenerCount('exit'), before + 1);
+  g.dispose();
+  assert.equal(calls[0].child.killed, true);
+  assert.equal(process.listenerCount('exit'), before);
+  g.sync(1);
+  assert.equal(calls.length, 1);
 });

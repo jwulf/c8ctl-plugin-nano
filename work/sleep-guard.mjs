@@ -8,6 +8,9 @@
 // No-op on every other platform. `NANO_SLEEP_GUARD=off` disables it.
 import { spawn as nodeSpawn } from 'node:child_process';
 
+// Absolute path: a LaunchAgent's PATH may not include /usr/bin.
+export const CAFFEINATE_PATH = '/usr/bin/caffeinate';
+
 export const SLEEP_GUARD_RETRY_BASE_MS = 5_000;
 export const SLEEP_GUARD_RETRY_MAX_MS = 300_000;
 
@@ -28,19 +31,20 @@ export function createSleepGuard({
   let active = 0;
   let retryTimer = null;
   let failures = 0;
+  let disposed = false;
   const cancelRetry = () => { if (retryTimer) { clearTimer(retryTimer); retryTimer = null; } };
   const scheduleRetry = () => {
-    if (active <= 0 || retryTimer || child) return;
+    if (disposed || active <= 0 || retryTimer || child) return;
     const delay = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(failures, 16));
     failures += 1;
     log(`[sleep-guard] caffeinate gone while ${active} job(s) in flight; retrying in ${delay}ms`);
-    retryTimer = setTimer(() => { retryTimer = null; if (active > 0 && !child) take(); }, delay);
+    retryTimer = setTimer(() => { retryTimer = null; if (!disposed && active > 0 && !child) take(); }, delay);
     retryTimer?.unref?.();
   };
   const lost = (c) => { if (child !== c) return; child = null; scheduleRetry(); };
   const take = () => {
     try {
-      const c = spawn('caffeinate', ['-i', '-w', String(pid)], { stdio: 'ignore', detached: false });
+      const c = spawn(CAFFEINATE_PATH, ['-i', '-w', String(pid)], { stdio: 'ignore', detached: false });
       c.on?.('error', (e) => { log(`[sleep-guard] caffeinate failed: ${e?.message ?? e}`); lost(c); });
       c.on?.('exit', () => lost(c));
       c.unref?.();
@@ -66,7 +70,7 @@ export function createSleepGuard({
     enabled,
     /** Reconcile with the number of jobs currently in flight. */
     sync(activeCount) {
-      if (!enabled) return;
+      if (!enabled || disposed) return;
       active = activeCount;
       if (activeCount > 0 && !child && !retryTimer) take();
       else if (activeCount <= 0) release('idle');
@@ -76,6 +80,12 @@ export function createSleepGuard({
       release(reason);
       if (exitHook) { process.removeListener('exit', exitHook); exitHook = null; }
     },
+    /** Release for good: no later sync() can re-take the assertion. */
+    dispose(reason = 'worker exit') {
+      disposed = true;
+      this.release(reason);
+    },
+    get disposed() { return disposed; },
     get held() { return child !== null; },
     get retryPending() { return retryTimer !== null; },
   };

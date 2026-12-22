@@ -3808,6 +3808,8 @@ export async function workAgent(req, flags, ctx) {
         }
       },
       onExit: () => {
+        // #735: drop the sleep assertion and any pending retry; late sync() calls cannot re-arm it.
+        try { sleepGuard.dispose('worker exit'); } catch { /* best effort */ }
         process.removeListener('SIGINT', onSigint);
         process.removeListener('SIGTERM', onSigterm);
         // #631: cancel queued/in-flight container stats (incl. other workers' shared

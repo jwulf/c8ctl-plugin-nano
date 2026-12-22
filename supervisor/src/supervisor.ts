@@ -157,7 +157,7 @@ export interface Supervisor {
    * between a drop and the next reconnect is a harmless no-op, and an endpoint that
    * predates the transcript lane degrades to a no-op.
    */
-  transcript(instance: string, jobKey: string, chunk: Uint8Array): Effect.Effect<void>;
+  transcript(instance: string, jobKey: string, chunk: Uint8Array, processInstanceKey?: string): Effect.Effect<void>;
   /**
    * The presence sink (issue #173). Exposed so the plugin can emit an explicit
    * `deregister` on graceful worker shutdown (the projection otherwise only drops

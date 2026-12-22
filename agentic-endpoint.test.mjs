@@ -112,6 +112,25 @@ test('transcript rides the bulk lane as a relay produce, isolated per {instance,
   assert.notEqual(frames[0].payload.stream, frames[1].payload.stream);
 });
 
+test('issue #730: transcript stamps processInstanceKey on the relay produce frame when known', async () => {
+  const fake = makeFakeTransportFactory();
+  const connect = await createRawEmitConnect({ url: URL, transportFactory: fake.factory });
+  const client = connect();
+  fake.last().fireOpen();
+
+  client.transcript('worker-a', 'job-1', new TextEncoder().encode('hello'), '2251799813685249');
+  client.transcript('worker-a', 'job-1', new TextEncoder().encode('again'));
+  client.register('worker-a', {});
+
+  const frames = fake.last().sentFrames;
+  assert.equal(frames[0].payload.op, 'produce');
+  assert.equal(frames[0].payload.chunk, 'hello');
+  assert.equal(frames[0].payload.processInstanceKey, '2251799813685249');
+  assert.equal(frames[0].payload.stream, composeStreamId('worker-a', 'job-1'));
+  assert.equal('processInstanceKey' in frames[1].payload, false, 'absent when unknown');
+  assert.equal('processInstanceKey' in frames[2].payload, false, 'never stamped on other frames');
+});
+
 test('a send before open is dropped (the emit client buffers state; the next resync replays it), never thrown', async () => {
   const fake = makeFakeTransportFactory();
   const connect = await createRawEmitConnect({ url: URL, transportFactory: fake.factory });

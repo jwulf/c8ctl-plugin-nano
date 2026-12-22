@@ -39,6 +39,7 @@ import {
   AgenticEmitClient,
   parseStreamId,
   decodeFrame,
+  encodeFrame,
   loadAgenticClient,
 } from './agentic.mjs';
 import { buildAgenticUrl } from './work-channel.mjs';
@@ -63,7 +64,34 @@ const textEncoder = new TextEncoder();
  * @param {{ warn?: Function, debug?: Function }} log
  * @returns {import('@nanobpm/agentic/emit').EmitSocket}
  */
-function makeEmitSocket(url, transportFactory, getSteerRoute, log) {
+/**
+ * Issue #730: stamp the job's `processInstanceKey` on an outbound relay
+ * `produce` frame. The emit client builds the frame itself and has no field for
+ * it, so the adapter rewrites the encoded bytes on the way out. Any other frame,
+ * or a frame that does not decode, is returned unchanged.
+ *
+ * @param {Uint8Array} bytes one encoded outbound frame
+ * @param {string|null|undefined} processInstanceKey
+ * @returns {Uint8Array}
+ */
+export function stampProduceFrame(bytes, processInstanceKey) {
+  if (processInstanceKey == null || String(processInstanceKey) === '') return bytes;
+  let frame;
+  try {
+    frame = decodeFrame(bytes);
+  } catch {
+    return bytes;
+  }
+  const payload = frame?.payload;
+  if (frame?.family !== 'relay' || !payload || typeof payload !== 'object' || payload.op !== 'produce') return bytes;
+  try {
+    return encodeFrame({ ...frame, payload: { ...payload, processInstanceKey: String(processInstanceKey) } });
+  } catch {
+    return bytes;
+  }
+}
+
+function makeEmitSocket(url, transportFactory, getSteerRoute, log, getProduceStamp = () => null) {
   let onMessageCb = () => {};
   let onOpenCb = () => {};
   let onCloseCb = () => {};
@@ -130,7 +158,7 @@ function makeEmitSocket(url, transportFactory, getSteerRoute, log) {
       // producing noisy onError logs. The emit client replays presence + active
       // claims on the next open anyway, so a dropped pre-open frame is not lost.
       if (!opened || closed) return;
-      transport.send(bytes);
+      transport.send(stampProduceFrame(bytes, getProduceStamp()));
     },
     close() {
       try {
@@ -170,6 +198,10 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
   // reconnects (each fresh EmitSocket reads it, so steer survives a flap without
   // a per-reconnect re-install).
   const steerHolder = { route: null };
+  // Issue #730: the processInstanceKey of the transcript chunk being emitted. The
+  // emit client sends synchronously inside `client.transcript`, so it is set just
+  // around that call and read by the socket's send.
+  const produceStamp = { pik: null };
 
   let firstOpenFired = false;
   let permanentlyClosed = false;
@@ -213,7 +245,7 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
   };
 
   const client = new AgenticEmitClient({
-    connect: () => makeEmitSocket(channelUrl, transportFactory, () => steerHolder.route, log),
+    connect: () => makeEmitSocket(channelUrl, transportFactory, () => steerHolder.route, log, () => produceStamp.pik),
     peerAdvertisement,
     schedule,
     onOpen() {
@@ -273,10 +305,15 @@ function buildRawEmitClient({ channelUrl, transportFactory, peerAdvertisement, l
     release(instance, jobKey) {
       client.release(instance, jobKey);
     },
-    transcript(instance, jobKey, chunk) {
+    transcript(instance, jobKey, chunk, processInstanceKey) {
       // The transcript convention: stream = String(jobKey); the client composes
       // the injective per-instance stream id via composeStreamId.
-      client.transcript({ instance, stream: String(jobKey) }, textDecoder.decode(chunk));
+      produceStamp.pik = processInstanceKey == null || String(processInstanceKey) === '' ? null : String(processInstanceKey);
+      try {
+        client.transcript({ instance, stream: String(jobKey) }, textDecoder.decode(chunk));
+      } finally {
+        produceStamp.pik = null;
+      }
     },
     onSteer(route) {
       steerHolder.route = route;

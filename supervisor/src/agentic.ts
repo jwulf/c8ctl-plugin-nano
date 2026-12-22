@@ -53,7 +53,7 @@ export interface OwnershipFrames {
   /** Emitted at dispatch, held for the agent child's whole life. Drives cockpit `jobKeys`. */
   claim(instance: string, jobKey: string): Effect.Effect<void, SupervisorError>;
   /** Data plane — carries explicit identity (no `conn.id` derivation). Drill-in only. */
-  transcript(instance: string, jobKey: string, chunk: Uint8Array): Effect.Effect<void, SupervisorError>;
+  transcript(instance: string, jobKey: string, chunk: Uint8Array, processInstanceKey?: string): Effect.Effect<void, SupervisorError>;
   /** Emitted on agent-child exit (success/fail/lapse). A late/duplicate release is a no-op. */
   release(instance: string, jobKey: string): Effect.Effect<void, SupervisorError>;
   /**

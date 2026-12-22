@@ -142,30 +142,37 @@ test('dispose kills a held assertion and removes the exit listener', () => {
   assert.equal(calls.length, 1);
 });
 
-// #736 review: an un-awaited settlement (still pending after the runner's finally)
-// must keep the assertion held until it settles, and a rejection must pass through
-// unchanged (no await-induced detour into settleRunError).
-test('trackSettlements counts pending settlements until they settle', async () => {
-  const { trackSettlements } = await import('./sleep-guard.mjs');
-  let n = 0; let rejectFail; let resolveComplete;
-  const s = trackSettlements({
-    fail: () => new Promise((_, rej) => { rejectFail = rej; }),
-    complete: () => new Promise((res) => { resolveComplete = res; }),
-  }, (d) => { n += d; });
-  const f = s.fail({ retries: 1 });
-  const c = s.complete({});
-  assert.equal(n, 2);
-  resolveComplete('ok');
-  assert.equal(await c, 'ok');
+// #736 review: the count follows the WHOLE runner activation (retries inside it
+// never drop it) and is released exactly once on settle or abort.
+test('trackActivation holds until the runner promise settles, passing rejections through', async () => {
+  const { trackActivation } = await import('./sleep-guard.mjs');
+  let n = 0; let rej;
+  const p = trackActivation(new Promise((_, r) => { rej = r; }), new AbortController().signal, (d) => { n += d; });
   assert.equal(n, 1);
-  const boom = new Error('boom');
-  rejectFail(boom);
-  await assert.rejects(f, (e) => e === boom);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(n, 1);
+  const boom = new Error('boom'); rej(boom);
+  await assert.rejects(p, (e) => e === boom);
   assert.equal(n, 0);
 });
 
-test('work-command wraps the job settler with trackSettlements', async () => {
+test('trackActivation releases on abort, exactly once', async () => {
+  const { trackActivation } = await import('./sleep-guard.mjs');
+  let n = 0; let res; const ac = new AbortController();
+  const p = trackActivation(new Promise((r) => { res = r; }), ac.signal, (d) => { n += d; });
+  assert.equal(n, 1);
+  ac.abort();
+  assert.equal(n, 0);
+  res('late');
+  assert.equal(await p, 'late');
+  assert.equal(n, 0);
+  const pre = new AbortController(); pre.abort();
+  await trackActivation(Promise.resolve(1), pre.signal, (d) => { n += d; });
+  assert.equal(n, 0);
+});
+
+test('work-command tracks the whole runner activation', async () => {
   const { readFile } = await import('node:fs/promises');
   const src = await readFile(new URL('./work-command.mjs', import.meta.url), 'utf8');
-  assert.match(src, /const settleJob = trackSettle\(/);
+  assert.match(src, /run: \(job, abortSignal\) => holdActivation\(runActivation\(job, abortSignal\), abortSignal\)/);
 });

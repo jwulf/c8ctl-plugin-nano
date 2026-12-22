@@ -92,18 +92,24 @@ export function createSleepGuard({
 }
 
 /**
- * #735 review: wrap a settler so each settlement promise still pending after the
- * runner returned is counted (onDelta(+1) when started, onDelta(-1) once it settles
- * either way). The returned promise is the original, so rejections keep their path.
+ * #735 review: hold one count for a whole runner activation. onDelta(+1) now, and
+ * onDelta(-1) exactly once when `promise` settles (either way) or `signal` aborts
+ * (lock lost / force stop: the job is no longer ours, so a pending settlement must
+ * not keep the host awake). Retries inside the activation (e.g. a provisioning
+ * failure report) never drop the count between attempts. Returns `promise`
+ * unchanged so rejections keep their path.
  */
-export function trackSettlements(settler, onDelta) {
-  const wrap = (fn) => (...args) => {
-    const p = fn(...args);
-    if (!p || typeof p.then !== 'function') return p;
-    onDelta(1);
-    const done = () => onDelta(-1);
-    p.then(done, done);
-    return p;
+export function trackActivation(promise, signal, onDelta) {
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    if (signal) signal.removeEventListener('abort', release);
+    onDelta(-1);
   };
-  return { ...settler, complete: wrap(settler.complete.bind(settler)), fail: wrap(settler.fail.bind(settler)) };
+  onDelta(1);
+  if (signal?.aborted) release();
+  else if (signal) signal.addEventListener('abort', release, { once: true });
+  Promise.resolve(promise).then(release, release);
+  return promise;
 }

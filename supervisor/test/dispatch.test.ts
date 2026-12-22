@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Duration, Effect, Fiber } from "effect";
+import { Clock, Duration, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 import { defaultDispatchConfig, dispatch, recordExternalRenewal, isLeaseLostError, leaseLostReason, isPermanentRenewalError, isTerminalRenewalError } from "../src/dispatch.ts";
 import { makeRegistry } from "../src/registry.ts";
@@ -676,9 +676,15 @@ const runScenario = (opts: {
   runMs: number;
   advance: (step: (ms: number) => Effect.Effect<void>) => Effect.Effect<void>;
   finalAttemptOutcome?: "ok" | "lost" | "transient";
+  // Called when the final attempt starts (e.g. to record a fence-check renewal mid-attempt).
+  onFinalAttempt?: () => Effect.Effect<void>;
+  // Wall-clock skew added to what the dispatcher observes, WITHOUT firing scheduled sleepers
+  // (TestClock.adjust runs due sleepers at their scheduled times): simulates a frozen process waking.
+  skew?: { ms: number };
 }) =>
   Effect.gen(function* () {
     const logs: string[] = [];
+    const okTimes: number[] = [];
     let calls = 0;
     let finalArmed = false;
     let finished = false;
@@ -688,11 +694,14 @@ const runScenario = (opts: {
         Effect.suspend(() => {
           calls += 1;
           return Effect.flatMap(Effect.clockWith((c) => c.currentTimeMillis), (now) => {
-            const m = finalArmed && opts.finalAttemptOutcome ? opts.finalAttemptOutcome : calls === 1 ? "ok" : opts.mode(calls, now);
-            if (m === "ok") return Effect.void;
+            const isFinal = finalArmed && opts.finalAttemptOutcome;
+            const m = isFinal ? opts.finalAttemptOutcome! : calls === 1 ? "ok" : opts.mode(calls, now);
+            const pre = isFinal && opts.onFinalAttempt ? opts.onFinalAttempt() : Effect.void;
+            finalArmed = false;
+            if (m === "ok") { okTimes.push(now); return pre; }
             if (m === "hang") return Effect.never as never;
-            if (m === "lost") return failing("extendLock J1: HTTP 404 from u — job not found");
-            return failing("extendLock J1: HTTP 503 from u — engine unavailable");
+            if (m === "lost") return Effect.andThen(pre, failing("extendLock J1: HTTP 404 from u — job not found"));
+            return Effect.andThen(pre, failing("extendLock J1: HTTP 503 from u — engine unavailable"));
           });
         }),
     });
@@ -707,16 +716,27 @@ const runScenario = (opts: {
     const reg = yield* makeRegistry();
     yield* reg.add("w1", ["a"], 1);
     const worker = yield* reg.claim("a");
+    const base = yield* Clock.Clock;
+    const skew = opts.skew ?? { ms: 0 };
+    const skewed: Clock.Clock = {
+      currentTimeMillisUnsafe: () => base.currentTimeMillisUnsafe() + skew.ms,
+      currentTimeMillis: Effect.sync(() => base.currentTimeMillisUnsafe() + skew.ms),
+      currentTimeNanosUnsafe: () => base.currentTimeNanosUnsafe() + BigInt(skew.ms) * 1_000_000n,
+      currentTimeNanos: Effect.sync(() => base.currentTimeNanosUnsafe() + BigInt(skew.ms) * 1_000_000n),
+      monotonicTimeNanosUnsafe: () => base.monotonicTimeNanosUnsafe(),
+      monotonicTimeNanos: base.monotonicTimeNanos,
+      sleep: (d) => base.sleep(d),
+    };
     const fiber = yield* Effect.forkChild(
       dispatch(
         { engine, runner, registry: reg, logger, config: opts.config ?? defaultDispatchConfig },
         job("J1", "a", "lease-J1"),
         worker!,
-      ),
+      ).pipe(Effect.provideService(Clock.Clock, skewed)),
     );
     yield* opts.advance((ms) => TestClock.adjust(Duration.millis(ms)));
     const outcome = yield* Fiber.join(fiber);
-    return { outcome, finished, logs, calls };
+    return { outcome, finished, logs, calls, okTimes };
   }).pipe(Effect.provide(TestClock.layer()));
 
 const stepBy = (total: number, step = 1_000) => (adj: (ms: number) => Effect.Effect<void>) =>
@@ -767,16 +787,44 @@ for (const [final, expectLost] of [["ok", false], ["lost", true], ["transient", 
   });
 }
 
+test("#734: a fence-check renewal landing during a failed final attempt keeps the job (no lapse)", async () => {
+  const r = await Effect.runPromise(runScenario({
+    mode: () => "transient",
+    config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 },
+    finalAttemptOutcome: "transient",
+    onFinalAttempt: () => recordExternalRenewal("J1", "lease-J1"),
+    runMs: 400_000,
+    advance: stepBy(420_000),
+  }));
+  assert.ok(r.logs.some((l) => l.includes("renewed out of band")), r.logs.join("\n"));
+  assert.equal(r.outcome.reason, undefined, "not lock-lost");
+  assert.equal(r.finished, true);
+});
+
 for (const [mode, expectLost] of [["ok", false], ["lost", true]] as const) {
   test(`#734: a process frozen past the window then woken — extend ${mode === "ok" ? "succeeds → continue" : "404 → abort"}`, async () => {
+    const skew = { ms: 0 };
+    const WAKE = 1_000_000;
     const r = await Effect.runPromise(runScenario({
-      mode: () => mode,
+      // Healthy until the wake; then the engine answers `mode`.
+      mode: (_c, now) => (now >= WAKE ? mode : "ok"),
       config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 },
-      runMs: 2_000_000,
-      // One jump far past the window: the first heartbeat only fires on "wake".
-      advance: (adj) => Effect.gen(function* () { yield* adj(1_000_000); yield* stepBy(1_100_000, 10_000)(adj); }),
+      runMs: 400_000,
+      skew,
+      // Renew normally to t=61s, then "sleep": the observed wall clock jumps past the window
+      // without any heartbeat firing in between; the next scheduled beat is the first post-wake extend.
+      advance: (adj) => Effect.gen(function* () {
+        yield* stepBy(61_000)(adj);
+        skew.ms = WAKE;
+        yield* stepBy(400_000, 10_000)(adj);
+      }),
     }));
     assert.equal(r.outcome.reason, expectLost ? "lock-lost" : undefined);
     assert.equal(r.finished, !expectLost);
+    if (!expectLost) {
+      const firstWake = r.okTimes.find((t) => t >= WAKE)!;
+      const lastBefore = Math.max(...r.okTimes.filter((t) => t < WAKE));
+      assert.ok(firstWake - lastBefore > 300_000, `first post-wake extend ${firstWake - lastBefore}ms after the last success`);
+    }
   });
 }

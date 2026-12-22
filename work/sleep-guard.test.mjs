@@ -44,13 +44,57 @@ test('released on shutdown and after an aborted job', () => {
   assert.equal(g.held, false);
 });
 
-test('a caffeinate that exits on its own is re-taken next time', () => {
+function fakeTimers() {
+  const timers = [];
+  return {
+    timers,
+    setTimer: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimer: (t) => { t.cleared = true; },
+  };
+}
+
+test('a caffeinate that exits mid-job is retried with backoff', () => {
   const { spawn, calls } = fakeSpawn();
-  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn });
+  const ft = fakeTimers();
+  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn, ...ft, retryBaseMs: 10 });
   g.sync(1);
   calls[0].child.emit('exit', 0);
-  g.sync(1);
+  assert.equal(g.held, false);
+  assert.equal(ft.timers.length, 1);
+  assert.equal(ft.timers[0].ms, 10);
+  ft.timers[0].fn();
   assert.equal(calls.length, 2);
+  assert.equal(g.held, true);
+  calls[1].child.emit('exit', 0);
+  assert.equal(ft.timers[1].ms, 20);
+  g.sync(0); // idle cancels the pending retry
+  assert.equal(ft.timers[1].cleared, true);
+  assert.equal(g.retryPending, false);
+  g.release();
+});
+
+test('shutdown cancels a pending retry', () => {
+  const { spawn, calls } = fakeSpawn();
+  const ft = fakeTimers();
+  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn, ...ft });
+  g.sync(1);
+  calls[0].child.emit('exit', 0);
+  g.release();
+  assert.equal(ft.timers[0].cleared, true);
+});
+
+test('a child with no pid (failed to start) is not logged as taken and is retried', () => {
+  const ft = fakeTimers();
+  const logs = [];
+  let n = 0;
+  const spawn = () => { n += 1; const c = new EventEmitter(); c.pid = undefined; c.kill = () => {}; return c; };
+  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn, ...ft, log: (m) => logs.push(m) });
+  g.sync(1);
+  assert.equal(g.held, false);
+  assert.ok(!logs.some((l) => /taken/.test(l)));
+  assert.equal(ft.timers.length, 1);
+  g.sync(1); // no duplicate spawn while a retry is pending
+  assert.equal(n, 1);
   g.release();
 });
 
@@ -59,4 +103,12 @@ test('no-op on Linux and when disabled', () => {
   createSleepGuard({ platform: 'linux', env: {}, spawn }).sync(3);
   createSleepGuard({ platform: 'darwin', env: { NANO_SLEEP_GUARD: 'off' }, spawn }).sync(3);
   assert.equal(calls.length, 0);
+});
+
+test('NANO_SLEEP_GUARD reaches the LaunchAgent plist (#735)', async () => {
+  const { supervisorServiceEnv } = await import('../supervisor/js/lifecycle.mjs');
+  const { buildLaunchAgentPlist } = await import('../supervisor/js/service.mjs');
+  const env = supervisorServiceEnv({ PATH: '/bin', NANO_SLEEP_GUARD: 'off' });
+  assert.equal(env.NANO_SLEEP_GUARD, 'off');
+  assert.match(buildLaunchAgentPlist({ label: 'l', exec: 'node', entry: 'e', env, stdoutPath: '/o', stderrPath: '/e' }), /<key>NANO_SLEEP_GUARD<\/key>\s*<string>off<\/string>/);
 });

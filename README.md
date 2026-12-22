@@ -1477,8 +1477,11 @@ On macOS a worker holds a power assertion (`caffeinate -i -w <worker pid>`) whil
 least one job is in flight, and releases it when the worker goes idle or exits (the
 assertion also dies with the worker through `-w`). This stops idle sleep from
 pausing the worker so it can keep renewing its job locks. Taking and releasing it
-is logged (`[sleep-guard] …`). Set `NANO_SLEEP_GUARD=off` to disable it. Nothing
-happens on Linux or Windows.
+is logged (`[sleep-guard] …`). If `caffeinate` exits or fails to start while jobs
+are still running, it is retried with backoff. Set `NANO_SLEEP_GUARD=off` to disable
+it; for a supervisor service, export it when running `nano supervisor install`
+(an already-installed service must be reinstalled to pick it up). Nothing happens
+on Linux or Windows.
 
 **Caveat:** `-i` only prevents idle sleep. Closing the lid (clamshell sleep) or a
 manual sleep still sleeps the Mac and interrupts running jobs.

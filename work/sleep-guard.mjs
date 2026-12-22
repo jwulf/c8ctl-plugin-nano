@@ -3,33 +3,59 @@
 // the worker from renewing its job locks. Released when the worker goes idle or
 // shuts down; `-w` makes caffeinate exit with the worker if it dies first.
 // `-i` prevents idle sleep only: closing the lid (clamshell sleep) still sleeps.
+// If caffeinate exits or fails while jobs are still in flight, it is re-taken
+// after a backoff (cancelled when the worker goes idle or shuts down).
 // No-op on every other platform. `NANO_SLEEP_GUARD=off` disables it.
 import { spawn as nodeSpawn } from 'node:child_process';
+
+export const SLEEP_GUARD_RETRY_BASE_MS = 5_000;
+export const SLEEP_GUARD_RETRY_MAX_MS = 300_000;
 
 export function createSleepGuard({
   platform = process.platform,
   env = process.env,
   pid = process.pid,
   spawn = nodeSpawn,
-  log = () => {},
+  log = (/** @type {string} */ _msg) => {},
+  setTimer = setTimeout,
+  clearTimer = clearTimeout,
+  retryBaseMs = SLEEP_GUARD_RETRY_BASE_MS,
+  retryMaxMs = SLEEP_GUARD_RETRY_MAX_MS,
 } = {}) {
   const enabled = platform === 'darwin' && String(env.NANO_SLEEP_GUARD ?? '').toLowerCase() !== 'off';
   let child = null;
   let exitHook = null;
+  let active = 0;
+  let retryTimer = null;
+  let failures = 0;
+  const cancelRetry = () => { if (retryTimer) { clearTimer(retryTimer); retryTimer = null; } };
+  const scheduleRetry = () => {
+    if (active <= 0 || retryTimer || child) return;
+    const delay = Math.min(retryMaxMs, retryBaseMs * 2 ** Math.min(failures, 16));
+    failures += 1;
+    log(`[sleep-guard] caffeinate gone while ${active} job(s) in flight; retrying in ${delay}ms`);
+    retryTimer = setTimer(() => { retryTimer = null; if (active > 0 && !child) take(); }, delay);
+    retryTimer?.unref?.();
+  };
+  const lost = (c) => { if (child !== c) return; child = null; scheduleRetry(); };
   const take = () => {
     try {
       const c = spawn('caffeinate', ['-i', '-w', String(pid)], { stdio: 'ignore', detached: false });
-      c.on?.('error', (e) => { log(`[sleep-guard] caffeinate failed: ${e?.message ?? e}`); if (child === c) child = null; });
-      c.on?.('exit', () => { if (child === c) child = null; });
+      c.on?.('error', (e) => { log(`[sleep-guard] caffeinate failed: ${e?.message ?? e}`); lost(c); });
+      c.on?.('exit', () => lost(c));
       c.unref?.();
+      if (c.pid == null) { scheduleRetry(); return; } // failed to start; 'error' follows asynchronously
       child = c;
       if (!exitHook) { exitHook = () => release('worker exit'); process.once('exit', exitHook); }
-      log(`[sleep-guard] idle-sleep assertion taken (caffeinate pid ${c.pid ?? '?'})`);
+      log(`[sleep-guard] idle-sleep assertion taken (caffeinate pid ${c.pid})`);
     } catch (e) {
       log(`[sleep-guard] could not start caffeinate: ${e?.message ?? e}`);
+      scheduleRetry();
     }
   };
   const release = (reason = 'idle') => {
+    cancelRetry();
+    failures = 0;
     if (!child) return;
     const c = child;
     child = null;
@@ -41,13 +67,16 @@ export function createSleepGuard({
     /** Reconcile with the number of jobs currently in flight. */
     sync(activeCount) {
       if (!enabled) return;
-      if (activeCount > 0 && !child) take();
-      else if (activeCount <= 0 && child) release('idle');
+      active = activeCount;
+      if (activeCount > 0 && !child && !retryTimer) take();
+      else if (activeCount <= 0) release('idle');
     },
     release(reason = 'shutdown') {
+      active = 0;
       release(reason);
       if (exitHook) { process.removeListener('exit', exitHook); exitHook = null; }
     },
     get held() { return child !== null; },
+    get retryPending() { return retryTimer !== null; },
   };
 }

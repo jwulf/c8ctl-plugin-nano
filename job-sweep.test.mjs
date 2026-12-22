@@ -31,20 +31,51 @@ async function waitFor(fn, ms = 5000) {
 const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'nano-sweep-')));
 
 // A harness that ignores SIGTERM, starts a setsid (detached) grandchild that
-// sleeps, and a nohup background sleep; writes all pids to pids.json.
+// sleeps, and a nohup background sleep; writes all pids to pids.json. Each
+// descendant pid is also appended to pids.log the moment it is spawned, so
+// teardown finds it even when startup fails or stalls before pids.json.
+// Every fixture has a hard lifetime (issue #732): it exits after FIXTURE_LIFETIME_MS
+// or as soon as the test process (NANO_SWEEP_TEST_PID) is gone, so a failed or
+// timed-out test can never leave it running.
+const FIXTURE_LIFETIME_MS = 60_000;
+const FIXTURE_SLEEP_S = 60;
+const LIFETIME = `setTimeout(()=>process.exit(0),${FIXTURE_LIFETIME_MS});setInterval(()=>{try{process.kill(Number(process.env.NANO_SWEEP_TEST_PID),0)}catch(e){if(e.code==="ESRCH")process.exit(0)}},1000);`;
 const HARNESS = `
 const { spawn, execSync } = require('node:child_process');
 const fs = require('node:fs');
 process.on('SIGTERM', () => {});
-const g = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{}); setInterval(()=>{},1000)'], { detached: true, stdio: 'ignore' });
+${LIFETIME}
+const g = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{});' + ${JSON.stringify(LIFETIME)}], { detached: true, stdio: 'ignore' });
 g.unref();
-const n = execSync('nohup sleep 300 >/dev/null 2>&1 & echo $!', { shell: '/bin/sh' }).toString().trim();
+fs.appendFileSync('pids.log', g.pid + '\\n');
+const n = execSync('nohup sleep ${FIXTURE_SLEEP_S} >/dev/null 2>&1 & echo $! | tee -a pids.log', { shell: '/bin/sh' }).toString().trim();
 fs.writeFileSync('pids.json', JSON.stringify({ harness: process.pid, setsid: g.pid, nohup: Number(n) }));
-setInterval(() => {}, 1000);
 `;
+const fixtureEnv = (extra = {}) => ({ ...process.env, NANO_SWEEP_TEST_PID: String(process.pid), ...extra });
+
+// Cleanup on every outcome (issue #732): SIGKILL every fixture pid (and those
+// listed in <ws>/pids.json, <ws>/pids.log and <root>/orphan.pid), then remove the temp root.
+function cleanupOnExit(t, root, ws) {
+  const pids = new Set();
+  t.after(() => {
+    const files = [ws && join(ws, 'pids.json'), ws && join(ws, 'pids.log'), join(root, 'orphan.pid')].filter(Boolean);
+    for (const file of files) {
+      try {
+        const txt = readFileSync(file, 'utf8');
+        const vals = file.endsWith('.json') ? Object.values(JSON.parse(txt)) : txt.split(/\s+/);
+        for (const v of vals) if (Number(v) > 0) pids.add(Number(v));
+      } catch { /* not written */ }
+    }
+    for (const pid of pids) {
+      try { process.kill(pid, 'SIGKILL'); } catch (e) { if (e.code !== 'ESRCH' && e.code !== 'EPERM') throw e; }
+    }
+    rmSync(root, { recursive: true, force: true });
+  });
+  return (child) => { if (child?.pid) pids.add(child.pid); return child; };
+}
 
 function startHarness(dir, runId) {
-  const child = spawn(process.execPath, ['-e', HARNESS], { cwd: dir, detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv(runId) } });
+  const child = spawn(process.execPath, ['-e', HARNESS], { cwd: dir, detached: true, stdio: 'ignore', env: fixtureEnv(jobRunEnv(runId)) });
   return child;
 }
 
@@ -79,21 +110,22 @@ test('killTree never sends SIGKILL to a harness that exited on SIGTERM', { skip:
   rmSync(dir, { recursive: true, force: true });
 });
 
-test('end-of-job sweep kills setsid, nohup and SIGTERM-ignoring processes; outsiders untouched', { skip: !supported, timeout: 30000 }, async () => {
+test('end-of-job sweep kills setsid, nohup and SIGTERM-ignoring processes; outsiders untouched', { skip: !supported, timeout: 30000 }, async (t) => {
   const root = tmp();
   const ws = join(root, 'run-abc');
+  const track = cleanupOnExit(t, root, ws);
   const sibling = join(root, 'run-abc-sibling');
   mkdirSync(ws); mkdirSync(sibling);
   const runId = 'run-1234';
-  const harness = startHarness(ws, runId);
+  const harness = track(startHarness(ws, runId));
   assert.ok(await waitFor(() => existsSync(join(ws, 'pids.json'))), 'harness started');
   await sleep(200);
   const pids = JSON.parse(readFileSync(join(ws, 'pids.json'), 'utf8'));
   // Outsiders: a similar tag, and a cwd sharing the workspace path prefix (orphaned, untagged).
-  const outTag = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: `${runId}0` } });
-  const outCwd = spawn('sleep', ['300'], { cwd: sibling, detached: true, stdio: 'ignore' });
+  const outTag = track(spawn('sleep', [String(FIXTURE_SLEEP_S)], { detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: `${runId}0` } }));
+  const outCwd = track(spawn('sleep', [String(FIXTURE_SLEEP_S)], { cwd: sibling, detached: true, stdio: 'ignore' }));
   // An untagged orphan working INSIDE the workspace: matched by cwd.
-  spawn('/bin/sh', ['-c', '(sleep 300 &) ; exit 0'], { cwd: ws, detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: '' } });
+  track(spawn('/bin/sh', ['-c', `(sleep ${FIXTURE_SLEEP_S} & echo $! > ../orphan.pid) ; exit 0`], { cwd: ws, detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: '' } }));
   await sleep(300);
 
   const started = Date.now();
@@ -112,25 +144,24 @@ test('end-of-job sweep kills setsid, nohup and SIGTERM-ignoring processes; outsi
   assert.ok(alive(outTag.pid), 'similar tag untouched');
   assert.ok(alive(outCwd.pid), 'prefix-sharing cwd untouched');
   assert.ok(alive(process.pid));
-  outTag.kill('SIGKILL'); outCwd.kill('SIGKILL');
-  rmSync(root, { recursive: true, force: true });
 });
 
-test('cancel (killTree) + sweep kill setsid, nohup and SIGTERM-ignoring processes; outsiders untouched', { skip: !supported, timeout: 30000 }, async () => {
+test('cancel (killTree) + sweep kill setsid, nohup and SIGTERM-ignoring processes; outsiders untouched', { skip: !supported, timeout: 30000 }, async (t) => {
   const root = tmp();
   const ws = join(root, 'run-abc');
+  const track = cleanupOnExit(t, root, ws);
   const sibling = join(root, 'run-abc-sibling');
   mkdirSync(ws); mkdirSync(sibling);
   const runId = 'run-1234';
-  const harness = startHarness(ws, runId);
+  const harness = track(startHarness(ws, runId));
   assert.ok(await waitFor(() => existsSync(join(ws, 'pids.json'))), 'harness started');
   await sleep(200);
   const pids = JSON.parse(readFileSync(join(ws, 'pids.json'), 'utf8'));
   // Outsiders: a similar tag, and a cwd sharing the workspace path prefix (orphaned, untagged).
-  const outTag = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: `${runId}0` } });
-  const outCwd = spawn('sleep', ['300'], { cwd: sibling, detached: true, stdio: 'ignore' });
+  const outTag = track(spawn('sleep', [String(FIXTURE_SLEEP_S)], { detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: `${runId}0` } }));
+  const outCwd = track(spawn('sleep', [String(FIXTURE_SLEEP_S)], { cwd: sibling, detached: true, stdio: 'ignore' }));
   // An untagged orphan working INSIDE the workspace: matched by cwd.
-  spawn('/bin/sh', ['-c', '(sleep 300 &) ; exit 0'], { cwd: ws, detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: '' } });
+  track(spawn('/bin/sh', ['-c', `(sleep ${FIXTURE_SLEEP_S} & echo $! > ../orphan.pid) ; exit 0`], { cwd: ws, detached: true, stdio: 'ignore', env: { ...process.env, [JOB_RUN_ENV]: '' } }));
   await sleep(300);
 
   const started = Date.now();
@@ -142,32 +173,29 @@ test('cancel (killTree) + sweep kill setsid, nohup and SIGTERM-ignoring processe
   assert.ok(Date.now() - started < 500 * 3 + 3000, 'within the grace period plus a margin');
   const killed = sweep.killed.map((k) => k.pid);
   assert.ok(killed.includes(pids.setsid), 'setsid grandchild reported');
-      assert.ok(sweep.forced >= 1, 'the SIGTERM-ignoring grandchild needed SIGKILL');
+  assert.ok(sweep.forced >= 1, 'the SIGTERM-ignoring grandchild needed SIGKILL');
   assert.match(describeSweep(sweep, 'job 1:'), /process sweep killed/);
   assert.ok(alive(outTag.pid), 'similar tag untouched');
   assert.ok(alive(outCwd.pid), 'prefix-sharing cwd untouched');
   assert.ok(alive(process.pid));
-  outTag.kill('SIGKILL'); outCwd.kill('SIGKILL');
-  rmSync(root, { recursive: true, force: true });
 });
 
-test('startup sweep kills a tagged leftover whose worker is gone', { skip: !supported, timeout: 30000 }, async () => {
+test('startup sweep kills a tagged leftover whose worker is gone', { skip: !supported, timeout: 30000 }, async (t) => {
   const dead = spawn(process.execPath, ['-e', '0']);
   await new Promise((r) => dead.on('exit', r));
   const root = tmp();
+  const track = cleanupOnExit(t, root);
   // An existing run dir under root: on macOS (flattened ps -E env) the tag
   // needs a cwd inside the run workspaces to corroborate it.
   const runDir = join(root, 'w', 'run-old');
   mkdirSync(runDir, { recursive: true });
-  const left = spawn('sleep', ['300'], { cwd: runDir, detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('old-run', dead.pid) } });
-  const keep = spawn('sleep', ['300'], { detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('other-live-run', process.pid) } });
+  const left = track(spawn('sleep', [String(FIXTURE_SLEEP_S)], { cwd: runDir, detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('old-run', dead.pid) } }));
+  const keep = track(spawn('sleep', [String(FIXTURE_SLEEP_S)], { detached: true, stdio: 'ignore', env: { ...process.env, ...jobRunEnv('other-live-run', process.pid) } }));
   await sleep(300);
   const r = await sweepStaleJobProcesses({ runsRoot: root, activeRunIds: new Set(['other-live-run']), graceMs: 500 });
   assert.ok(await waitFor(() => !alive(left.pid), 3000), 'leftover killed');
   assert.ok(r.killed.some((k) => k.pid === left.pid));
   assert.ok(alive(keep.pid), 'an active run is kept');
-  keep.kill('SIGKILL');
-  rmSync(root, { recursive: true, force: true });
 });
 
 test('selection is exact: tag and path-prefix collisions do not match', () => {

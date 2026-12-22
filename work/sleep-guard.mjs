@@ -90,3 +90,20 @@ export function createSleepGuard({
     get retryPending() { return retryTimer !== null; },
   };
 }
+
+/**
+ * #735 review: wrap a settler so each settlement promise still pending after the
+ * runner returned is counted (onDelta(+1) when started, onDelta(-1) once it settles
+ * either way). The returned promise is the original, so rejections keep their path.
+ */
+export function trackSettlements(settler, onDelta) {
+  const wrap = (fn) => (...args) => {
+    const p = fn(...args);
+    if (!p || typeof p.then !== 'function') return p;
+    onDelta(1);
+    const done = () => onDelta(-1);
+    p.then(done, done);
+    return p;
+  };
+  return { ...settler, complete: wrap(settler.complete.bind(settler)), fail: wrap(settler.fail.bind(settler)) };
+}

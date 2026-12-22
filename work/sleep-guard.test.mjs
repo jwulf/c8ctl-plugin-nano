@@ -142,12 +142,30 @@ test('dispose kills a held assertion and removes the exit listener', () => {
   assert.equal(calls.length, 1);
 });
 
-// #736 review: the runner's finally (recordJobEnd -> sleepGuard.sync) must run only
-// after the engine settles. A bare `return settleJob.x(...)` inside the try returns
-// the promise unawaited, so the finally (and the assertion release) runs first.
-test('work-command never returns an un-awaited settleJob call', async () => {
+// #736 review: an un-awaited settlement (still pending after the runner's finally)
+// must keep the assertion held until it settles, and a rejection must pass through
+// unchanged (no await-induced detour into settleRunError).
+test('trackSettlements counts pending settlements until they settle', async () => {
+  const { trackSettlements } = await import('./sleep-guard.mjs');
+  let n = 0; let rejectFail; let resolveComplete;
+  const s = trackSettlements({
+    fail: () => new Promise((_, rej) => { rejectFail = rej; }),
+    complete: () => new Promise((res) => { resolveComplete = res; }),
+  }, (d) => { n += d; });
+  const f = s.fail({ retries: 1 });
+  const c = s.complete({});
+  assert.equal(n, 2);
+  resolveComplete('ok');
+  assert.equal(await c, 'ok');
+  assert.equal(n, 1);
+  const boom = new Error('boom');
+  rejectFail(boom);
+  await assert.rejects(f, (e) => e === boom);
+  assert.equal(n, 0);
+});
+
+test('work-command wraps the job settler with trackSettlements', async () => {
   const { readFile } = await import('node:fs/promises');
   const src = await readFile(new URL('./work-command.mjs', import.meta.url), 'utf8');
-  const bare = src.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /return\s+settleJob\./.test(l));
-  assert.deepEqual(bare, []);
+  assert.match(src, /const settleJob = trackSettle\(/);
 });

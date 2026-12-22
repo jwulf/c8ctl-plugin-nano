@@ -75,7 +75,7 @@ import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worke
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
-import { createSleepGuard } from './sleep-guard.mjs';
+import { createSleepGuard, trackSettlements } from './sleep-guard.mjs';
 import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
 const GH_USAGE_DRAIN_MS = 5_000;
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
@@ -922,6 +922,11 @@ export async function workAgent(req, flags, ctx) {
   const activeJobs = new Map(); // jobKey -> { type, since (ms epoch) }
   // #735: macOS idle-sleep assertion while any job is in flight.
   const sleepGuard = createSleepGuard({ log: (m) => logger.info(m) });
+  // #735 review: settlements still in flight after the runner returned (an un-awaited
+  // `return settleJob.fail(...)` / failProvisioningJob) keep the assertion held until
+  // they settle, without changing which error path a rejected settlement takes.
+  let settlesInFlight = 0;
+  const trackSettle = (settler) => trackSettlements(settler, (d) => { settlesInFlight += d; sleepGuard.sync(activeJobs.size + settlesInFlight); });
   // #351: live WIP checkpointers of in-flight agent jobs, so a force abort
   // (SIGTERM — e.g. host shutdown) can push a checkpoint BEFORE it interrupts
   // the harness instead of only inside the post-abort recovery budget.
@@ -1220,7 +1225,7 @@ export async function workAgent(req, flags, ctx) {
     // Bound the guard map here too: writeActivity no-ops for a standalone worker
     // (no activity file), so the activation recorder must prune it unconditionally.
     pruneLastActivation();
-    sleepGuard.sync(activeJobs.size);
+    sleepGuard.sync(activeJobs.size + settlesInFlight);
     writeActivity();
   };
   const recordJobEnd = (job) => {
@@ -1233,7 +1238,7 @@ export async function workAgent(req, flags, ctx) {
     const cur = activeJobs.get(String(job.jobKey));
     if (cur && cur.leaseToken !== job.leaseToken) return;
     activeJobs.delete(String(job.jobKey));
-    sleepGuard.sync(activeJobs.size);
+    sleepGuard.sync(activeJobs.size + settlesInFlight);
     writeActivity();
   };
   // #254: record a job whose fenced settle FAILED as settlement-pending so
@@ -1568,7 +1573,7 @@ export async function workAgent(req, flags, ctx) {
       // is still unwinding, so a map lookup could fence the completion with the
       // WRONG (newer) token and clobber the new activation — the very lease bypass
       // this fence exists to prevent. `job.leaseToken` in the closure cannot drift.
-      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(withWorkerRuntime(composeFencedSettleJob(settle, job, recordSettlementPending), runtimeInfo, { masker: jobMasker }), jobMasker);
+      const jobMasker = createJobSecretMasker(); const settleJob = trackSettle(maskSettleJob(withWorkerRuntime(composeFencedSettleJob(settle, job, recordSettlementPending), runtimeInfo, { masker: jobMasker }), jobMasker));
       const jobLogger = maskLogger(logger, jobMasker); // #509: job-scoped logs (broker audit, decide runner, …) masked with resolved secrets
       try { const logger = jobLogger; // eslint-disable-line no-shadow
         logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)} ${runtimeTag()}`);
@@ -1599,7 +1604,7 @@ export async function workAgent(req, flags, ctx) {
             const retries = Math.max(1, Number(job.retries) || 1);
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
             logger.warn(`[${jobType}] job ${job.jobKey} shed — low disk on ${tmpBudget.path} (${freeMb}MB free, floor ${Math.round(minFreeBytes / 1_048_576)}MB); not taking work until space is freed; retries left ${retries}`);
-            return await settleJob.fail({ errorMessage: `host temp space exhausted: ${tmpBudget.path} has only ${freeMb}MB free`, retries, retryBackOff: 30_000 });
+            return settleJob.fail({ errorMessage: `host temp space exhausted: ${tmpBudget.path} has only ${freeMb}MB free`, retries, retryBackOff: 30_000 });
           }
         }
         {
@@ -1610,7 +1615,7 @@ export async function workAgent(req, flags, ctx) {
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
             const freeMb = Math.round(mem.free / 1_048_576);
             logger.warn(`[${jobType}] job ${job.jobKey} shed — agent memory pool has ${freeMb}MB free (floor ${Math.round(mem.floor / 1_048_576)}MB); retries left ${retries}`);
-            return await settleJob.fail({ errorMessage: `agent memory pool exhausted: ${freeMb}MB free`, retries, retryBackOff: 30_000 });
+            return settleJob.fail({ errorMessage: `agent memory pool exhausted: ${freeMb}MB free`, retries, retryBackOff: 30_000 });
           }
         }
         if (isContainer) {
@@ -1625,7 +1630,7 @@ export async function workAgent(req, flags, ctx) {
             // retryable provisioning failure that races the force-stop yield.
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
             logger.warn(`[${jobType}] job ${job.jobKey} shed — low disk (${freeMb}MB free); retries left ${retries}`);
-            return await settleJob.fail({ errorMessage: `disk budget exceeded (only ${freeMb}MB free)`, retries, retryBackOff: 30_000 });
+            return settleJob.fail({ errorMessage: `disk budget exceeded (only ${freeMb}MB free)`, retries, retryBackOff: 30_000 });
           }
         }
 
@@ -1747,7 +1752,7 @@ export async function workAgent(req, flags, ctx) {
             if (decideDir) { removeRunTree(decideDir, { root: decideDir }); liveRunDirs.delete(decideDir); }
             const retries = Math.max(1, Number(job.retries) || 1);
             logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
-            return await settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+            return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
           }
           const decideHostDir = hostC8ctlDataDir();
           const decideHostBefore = fingerprintC8ctlState(decideHostDir);
@@ -1812,8 +1817,8 @@ export async function workAgent(req, flags, ctx) {
           }
           // #560: an abort that landed during the sweep/cleanup still wins — never settle.
           if (settlement.kind === 'aborted' || abortSignal?.aborted) return;
-          if (settlement.kind === 'complete') return await settleJob.complete(settlement.variables);
-          return await settleJob.fail(settlement.fail);
+          if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
+          return settleJob.fail(settlement.fail);
         }
 
         const runId = randomUUID();
@@ -2389,7 +2394,7 @@ export async function workAgent(req, flags, ctx) {
               // Fail closed: never hand the harness the host's real c8ctl state.
               const retries = Math.max(1, Number(job.retries) || 1);
               logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
-              return await settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+              return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
             }
             if (jobC8ctlEnv.C8CTL_DATA_DIR) hostC8ctlDir = hostC8ctlDataDir();
             if (hostC8ctlDir) hostC8ctlBefore = fingerprintC8ctlState(hostC8ctlDir);

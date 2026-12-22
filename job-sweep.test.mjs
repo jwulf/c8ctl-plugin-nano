@@ -31,7 +31,9 @@ async function waitFor(fn, ms = 5000) {
 const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'nano-sweep-')));
 
 // A harness that ignores SIGTERM, starts a setsid (detached) grandchild that
-// sleeps, and a nohup background sleep; writes all pids to pids.json.
+// sleeps, and a nohup background sleep; writes all pids to pids.json. Each
+// descendant pid is also appended to pids.log the moment it is spawned, so
+// teardown finds it even when startup fails or stalls before pids.json.
 // Every fixture has a hard lifetime (issue #732): it exits after FIXTURE_LIFETIME_MS
 // or as soon as the test process (NANO_SWEEP_TEST_PID) is gone, so a failed or
 // timed-out test can never leave it running.
@@ -45,21 +47,22 @@ process.on('SIGTERM', () => {});
 ${LIFETIME}
 const g = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>{});' + ${JSON.stringify(LIFETIME)}], { detached: true, stdio: 'ignore' });
 g.unref();
-const n = execSync('nohup sleep ${FIXTURE_SLEEP_S} >/dev/null 2>&1 & echo $!', { shell: '/bin/sh' }).toString().trim();
+fs.appendFileSync('pids.log', g.pid + '\\n');
+const n = execSync('nohup sleep ${FIXTURE_SLEEP_S} >/dev/null 2>&1 & echo $! | tee -a pids.log', { shell: '/bin/sh' }).toString().trim();
 fs.writeFileSync('pids.json', JSON.stringify({ harness: process.pid, setsid: g.pid, nohup: Number(n) }));
 `;
 const fixtureEnv = (extra = {}) => ({ ...process.env, NANO_SWEEP_TEST_PID: String(process.pid), ...extra });
 
 // Cleanup on every outcome (issue #732): SIGKILL every fixture pid (and those
-// listed in <ws>/pids.json and <root>/orphan.pid), then remove the temp root.
+// listed in <ws>/pids.json, <ws>/pids.log and <root>/orphan.pid), then remove the temp root.
 function cleanupOnExit(t, root, ws) {
   const pids = new Set();
   t.after(() => {
-    const files = [ws && join(ws, 'pids.json'), join(root, 'orphan.pid')].filter(Boolean);
+    const files = [ws && join(ws, 'pids.json'), ws && join(ws, 'pids.log'), join(root, 'orphan.pid')].filter(Boolean);
     for (const file of files) {
       try {
         const txt = readFileSync(file, 'utf8');
-        const vals = file.endsWith('.json') ? Object.values(JSON.parse(txt)) : [txt.trim()];
+        const vals = file.endsWith('.json') ? Object.values(JSON.parse(txt)) : txt.split(/\s+/);
         for (const v of vals) if (Number(v) > 0) pids.add(Number(v));
       } catch { /* not written */ }
     }

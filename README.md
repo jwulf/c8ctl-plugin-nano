@@ -2819,8 +2819,9 @@ Two caches keep the worker fleet from hammering the engine's unindexed reads:
 
 ### Agent memory isolation
 
-Host jobs run nano-coder with their own memory store, `<stateHome>/agent-memory/memory`, instead of the
-operator's interactive one, so operator notes are never recalled into fleet jobs and agents never write
-into it. The worker derives `<stateHome>/agent-memory/nano-coder-config-<hash>.toml` (content-addressed, so workers with different source configs never overwrite each other) from your nano-coder config
-with `memory_dir` overridden and sets `NANO_CODER_CONFIG` to it. To share the operator store anyway, set
-`agentMemory: "shared"` in config.json or `NANO_AGENT_MEMORY=shared`.
+Host jobs run nano-coder with their own memory store, `<stateHome>/agent-memory/memory` (created owner-only),
+instead of the operator's interactive one, so operator notes are never recalled into fleet jobs and agents never
+write into it. The worker sets `NANO_CODER_MEMORY_DIR` to that directory; a value set in the profile or setup env
+wins. Isolation needs a nano-coder release that supports `NANO_CODER_MEMORY_DIR`
+(https://github.com/nanobpm/nano-coder/issues/609); older versions ignore it and keep using the operator store.
+To share the operator store anyway, set `agentMemory: "shared"` in config.json or `NANO_AGENT_MEMORY=shared`.

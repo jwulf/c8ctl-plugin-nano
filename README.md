@@ -2831,3 +2831,12 @@ Two caches keep the worker fleet from hammering the engine's unindexed reads:
 | `NANO_DEFINITION_SEARCH_TTL_MS` | `300000` (5 min) | `--auto` job-type discovery and the supervisor reconcile cache the `process-definitions/search` key list per engine for this long; every worker and reconcile in one process shares one search per TTL, and a deployment is picked up within one TTL. Definition XML is fetched only for keys not seen before. `0` disables the cache. The reconcile interval still drives local fleet reconciliation. |
 | `NANO_AGENT_RESUME_HISTORY` | (unset) | `full` restores the full oldest-first resume history drain (see "Resume read budget"). |
 | `NANO_ENGINE_READ_STATS_MS` | `300000` (5 min) | How often a worker logs its engine reads per route, e.g. `[engine-reads] POST /v2/process-definitions/search=1 (0.2/min), process-definitions/search:cached=9 (1.8/min)`. Routes ending in `:cached` count reads a cache answered. `0` disables the log. |
+
+### Agent memory isolation
+
+Host jobs run nano-coder with their own memory store, `<stateHome>/agent-memory/memory` (created owner-only),
+instead of the operator's interactive one, so operator notes are never recalled into fleet jobs and agents never
+write into it. The worker sets `NANO_CODER_MEMORY_DIR` to that directory; a value set in the profile or setup env
+wins. Isolation needs a nano-coder release that supports `NANO_CODER_MEMORY_DIR`
+(https://github.com/nanobpm/nano-coder/issues/609); older versions ignore it and keep using the operator store.
+To share the operator store anyway, set `agentMemory: "shared"` in config.json or `NANO_AGENT_MEMORY=shared`.

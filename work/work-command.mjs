@@ -75,6 +75,7 @@ import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worke
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
+import { createSleepGuard } from './sleep-guard.mjs';
 import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
 const GH_USAGE_DRAIN_MS = 5_000;
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
@@ -919,6 +920,8 @@ export async function workAgent(req, flags, ctx) {
     parentWatchdog = installParentDeathWatchdog({ parentPid: Number.isInteger(daemonPid) ? daemonPid : undefined });
   }
   const activeJobs = new Map(); // jobKey -> { type, since (ms epoch) }
+  // #735: macOS idle-sleep assertion while any job is in flight.
+  const sleepGuard = createSleepGuard({ log: (m) => logger.info(m) });
   // #351: live WIP checkpointers of in-flight agent jobs, so a force abort
   // (SIGTERM — e.g. host shutdown) can push a checkpoint BEFORE it interrupts
   // the harness instead of only inside the post-abort recovery budget.
@@ -1217,6 +1220,7 @@ export async function workAgent(req, flags, ctx) {
     // Bound the guard map here too: writeActivity no-ops for a standalone worker
     // (no activity file), so the activation recorder must prune it unconditionally.
     pruneLastActivation();
+    sleepGuard.sync(activeJobs.size);
     writeActivity();
   };
   const recordJobEnd = (job) => {
@@ -1229,6 +1233,7 @@ export async function workAgent(req, flags, ctx) {
     const cur = activeJobs.get(String(job.jobKey));
     if (cur && cur.leaseToken !== job.leaseToken) return;
     activeJobs.delete(String(job.jobKey));
+    sleepGuard.sync(activeJobs.size);
     writeActivity();
   };
   // #254: record a job whose fenced settle FAILED as settlement-pending so

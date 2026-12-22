@@ -1471,6 +1471,18 @@ directly and both sweeps are skipped; jobs run as before.
 > are frozen so the [nano-ide element-template pack](https://github.com/jwulf/nano-ide/issues/37)
 > can be built against this contract.
 
+### macOS: no idle sleep while a job runs
+
+On macOS a worker holds a power assertion (`caffeinate -i -w <worker pid>`) while at
+least one job is in flight, and releases it when the worker goes idle or exits (the
+assertion also dies with the worker through `-w`). This stops idle sleep from
+pausing the worker so it can keep renewing its job locks. Taking and releasing it
+is logged (`[sleep-guard] …`). Set `NANO_SLEEP_GUARD=off` to disable it. Nothing
+happens on Linux or Windows.
+
+**Caveat:** `-i` only prevents idle sleep. Closing the lid (clamshell sleep) or a
+manual sleep still sleeps the Mac and interrupts running jobs.
+
 ## Agent memory limits
 
 An agent run (the harness and everything it starts) gets a memory limit, so one runaway test

@@ -395,9 +395,10 @@ test("HUNG extend mid-run: a wedged extend that never resolves is bounded by ext
         ),
       );
 
-      // Each hung beat burns interval (60s wait) + timeout (60s hang) = 120s. Two
-      // such beats reach the window at t=240s → interrupt one beat before expiry.
-      yield* TestClock.adjust(Duration.millis(240_000));
+      // Issue #734: each hung attempt burns its 60s timeout, retries back off
+      // 5s/10s/20s, and a final attempt runs before the lapse is declared — all
+      // within ~320s of start.
+      yield* TestClock.adjust(Duration.millis(400_000));
       const outcome = yield* Fiber.join(fiber);
 
       assert.deepEqual(runner.ran, ["J1"], "agent started");
@@ -449,8 +450,9 @@ test("persistent TRANSIENT outage mid-run: retries a while, then interrupts once
         ),
       );
 
-      // Advance a full window of continuous failure (5 × 60s beats).
-      yield* TestClock.adjust(Duration.millis(300_000));
+      // Advance a full window of continuous failure, in small steps so each
+      // fast-retry backoff sleep fires at its own time.
+      for (let i = 0; i < 60; i++) yield* TestClock.adjust(Duration.millis(5_000));
       const outcome = yield* Fiber.join(fiber);
 
       assert.deepEqual(runner.ran, ["J1"], "agent started");
@@ -664,3 +666,117 @@ test("#320 fence: a confirmed out-of-band (fence-check) renewal prevents a false
     }).pipe(Effect.provide(TestClock.layer())),
   );
 });
+
+// ---- Issue #734: longer grace, fast retry, and the engine decides a lapse ----
+
+type Mode = (call: number, now: number) => "ok" | "transient" | "hang" | "lost";
+const runScenario = (opts: {
+  mode: Mode;
+  config?: { recoveryWindowMs: number; extendIntervalMs: number };
+  runMs: number;
+  advance: (step: (ms: number) => Effect.Effect<void>) => Effect.Effect<void>;
+  finalAttemptOutcome?: "ok" | "lost" | "transient";
+}) =>
+  Effect.gen(function* () {
+    const logs: string[] = [];
+    let calls = 0;
+    let finalArmed = false;
+    let finished = false;
+    const engine = makeEngine({
+      activate: () => Effect.succeed([]),
+      extend: () =>
+        Effect.suspend(() => {
+          calls += 1;
+          return Effect.flatMap(Effect.clockWith((c) => c.currentTimeMillis), (now) => {
+            const m = finalArmed && opts.finalAttemptOutcome ? opts.finalAttemptOutcome : calls === 1 ? "ok" : opts.mode(calls, now);
+            if (m === "ok") return Effect.void;
+            if (m === "hang") return Effect.never as never;
+            if (m === "lost") return failing("extendLock J1: HTTP 404 from u — job not found");
+            return failing("extendLock J1: HTTP 503 from u — engine unavailable");
+          });
+        }),
+    });
+    const logger = {
+      info: (m: string) => { logs.push(m); },
+      warn: (m: string) => { logs.push(m); if (m.includes("final attempt")) finalArmed = true; },
+    };
+    const runner = {
+      run: (_j: { jobKey: string }) =>
+        Effect.sleep(Duration.millis(opts.runMs)).pipe(Effect.tap(() => Effect.sync(() => { finished = true; }))),
+    };
+    const reg = yield* makeRegistry();
+    yield* reg.add("w1", ["a"], 1);
+    const worker = yield* reg.claim("a");
+    const fiber = yield* Effect.forkChild(
+      dispatch(
+        { engine, runner, registry: reg, logger, config: opts.config ?? defaultDispatchConfig },
+        job("J1", "a", "lease-J1"),
+        worker!,
+      ),
+    );
+    yield* opts.advance((ms) => TestClock.adjust(Duration.millis(ms)));
+    const outcome = yield* Fiber.join(fiber);
+    return { outcome, finished, logs, calls };
+  }).pipe(Effect.provide(TestClock.layer()));
+
+const stepBy = (total: number, step = 1_000) => (adj: (ms: number) => Effect.Effect<void>) =>
+  Effect.gen(function* () { for (let t = 0; t < total; t += step) yield* adj(step); });
+
+test("#734 defaults: 15-minute recovery window, 60s refresh", () => {
+  assert.equal(defaultDispatchConfig.recoveryWindowMs, 900_000);
+  assert.equal(defaultDispatchConfig.extendIntervalMs, 60_000);
+});
+
+for (const kind of ["transient", "hang"] as const) {
+  test(`#734: an engine whose extends ${kind === "hang" ? "hang" : "fail"} for 4 minutes and then recover keeps the job`, async () => {
+    const r = await Effect.runPromise(runScenario({
+      // Fails from the first heartbeat (t=60s) until t=300s, then recovers.
+      mode: (_c, now) => (now < 300_000 ? kind : "ok"),
+      runMs: 600_000,
+      advance: stepBy(620_000),
+    }));
+    assert.equal(r.outcome.reason, undefined, "not lock-lost");
+    assert.equal(r.finished, true, "the agent ran to completion");
+    assert.ok(r.logs.some((l) => /heartbeat extend recovered after \d+ms, \d+ attempts/.test(l)), r.logs.join("\n"));
+  });
+}
+
+test("#734: a lease-lost 404 still aborts immediately (no retries)", async () => {
+  const r = await Effect.runPromise(runScenario({
+    mode: () => "lost",
+    runMs: 600_000,
+    advance: stepBy(61_000),
+  }));
+  assert.equal(r.outcome.reason, "lock-lost");
+  assert.equal(r.finished, false);
+  assert.equal(r.calls, 2, "winner + one heartbeat, no retry after a terminal error");
+});
+
+for (const [final, expectLost] of [["ok", false], ["lost", true], ["transient", true]] as const) {
+  test(`#734: final attempt before declaring a lapse — ${final} → ${expectLost ? "abort" : "continue"}`, async () => {
+    const r = await Effect.runPromise(runScenario({
+      mode: () => "transient",
+      config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 },
+      finalAttemptOutcome: final,
+      runMs: 400_000,
+      advance: stepBy(420_000),
+    }));
+    assert.ok(r.logs.some((l) => l.includes("final attempt")), "the final attempt ran");
+    assert.equal(r.outcome.reason, expectLost ? "lock-lost" : undefined);
+    assert.equal(r.finished, !expectLost);
+  });
+}
+
+for (const [mode, expectLost] of [["ok", false], ["lost", true]] as const) {
+  test(`#734: a process frozen past the window then woken — extend ${mode === "ok" ? "succeeds → continue" : "404 → abort"}`, async () => {
+    const r = await Effect.runPromise(runScenario({
+      mode: () => mode,
+      config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 },
+      runMs: 2_000_000,
+      // One jump far past the window: the first heartbeat only fires on "wake".
+      advance: (adj) => Effect.gen(function* () { yield* adj(1_000_000); yield* stepBy(1_100_000, 10_000)(adj); }),
+    }));
+    assert.equal(r.outcome.reason, expectLost ? "lock-lost" : undefined);
+    assert.equal(r.finished, !expectLost);
+  });
+}

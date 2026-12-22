@@ -770,9 +770,19 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 > **Self-managing activation lock (no hardcoded job timeout).** An agent job's
 > duration is unpredictable, so the worker does **not** ask you to pick a fixed
 > timeout up front. It keeps the broker's job-activation lock a bounded
-> `--recovery-window` (default `300000`ms) ahead of *now*, refreshing it every
-> ~1/3 of that window for as long as the harness is alive **and** producing
-> output. Consequences:
+> `--recovery-window` (default `900000`ms, 15 minutes) ahead of *now*, refreshing
+> it every ~1/3 of that window or every 60s, whichever is smaller, for as long as
+> the harness is alive **and** producing output. Consequences:
+> - **Short engine stalls don't kill the job.** Each extend attempt times out
+>   after 15s; after a failed or timed-out extend the worker retries quickly
+>   (5s, 10s, 20s, then every 30s) instead of waiting a full interval. When no
+>   extend has succeeded for (nearly) the whole window, the worker makes **one
+>   final attempt** and lets the engine decide: if it succeeds (same lease) the
+>   run carries on — this also covers a process that was frozen past the window
+>   (e.g. a laptop that slept) — and only a terminal renewal error (lease lost /
+>   404, or a permanent 4xx) or a failed final attempt ends the run. A lease-lost
+>   error at any point still ends the run immediately. Each recovered stall is
+>   logged as `heartbeat extend recovered after Nms, M attempts`.
 > - **Long jobs never lose their lock.** A run that takes hours keeps going — the
 >   lock is continuously extended, so the broker never re-activates the job while
 >   you're still working on it (which would start a second agent and get the stale

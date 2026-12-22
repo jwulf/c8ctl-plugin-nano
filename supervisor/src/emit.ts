@@ -51,7 +51,11 @@ export interface RawEmitClient {
   /** Job-ownership close (release family, code 9). Only called when negotiated. */
   release(instance: string, jobKey: string): void;
   /** Transcript data chunk (relay `produce`, bulk lane), keyed by explicit instance. */
-  transcript(instance: string, jobKey: string, chunk: Uint8Array): void;
+  /**
+   * `processInstanceKey` (issue #730), when known, is stamped on the relay
+   * `produce` frame so the app can scope the stream without a jobs lookup.
+   */
+  transcript(instance: string, jobKey: string, chunk: Uint8Array, processInstanceKey?: string): void;
   /**
    * Install the inbound steer router. The callback is plain and fire-and-forget;
    * the adapter forks the Effect-returning route so an inbound frame never blocks
@@ -181,7 +185,8 @@ export const makeAgenticEndpoint = (connect: RawEmitConnect): AgenticEndpoint =>
         register: (instance, capability) => wrap(() => raw.register(instance, capability)),
         heartbeat: (instance) => wrap(() => raw.heartbeat(instance)),
         deregister: (instance, reason) => wrap(() => raw.deregister(instance, reason)),
-        transcript: (instance, jobKey, chunk) => wrap(() => raw.transcript(instance, jobKey, chunk)),
+        transcript: (instance, jobKey, chunk, processInstanceKey) =>
+          wrap(() => raw.transcript(instance, jobKey, chunk, processInstanceKey)),
         // Additive negotiation: omit claim/release/onSteer entirely when the far
         // end can't decode them, so the supervisor degrades to a no-op (never a
         // protocol error) exactly as it does for a pre-#158 endpoint.

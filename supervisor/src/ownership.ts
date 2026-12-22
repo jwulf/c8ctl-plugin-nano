@@ -169,7 +169,7 @@ export interface OwnershipContext {
   readonly ownership: OwnershipRegistry;
   register(instance: string, capability: AgenticCapability): Effect.Effect<void>;
   claim(instance: string, jobKey: string): Effect.Effect<void>;
-  transcript(instance: string, jobKey: string, chunk: Uint8Array): Effect.Effect<void>;
+  transcript(instance: string, jobKey: string, chunk: Uint8Array, processInstanceKey?: string): Effect.Effect<void>;
   release(instance: string, jobKey: string): Effect.Effect<void>;
 }
 
@@ -195,8 +195,8 @@ export const makeOwnershipContext = (
       ownership.claim(instance, jobKey).pipe(
         Effect.flatMap(() => onHandle((h) => h.claim?.(instance, jobKey), "claim")),
       ),
-    transcript: (instance, jobKey, chunk) =>
-      onHandle((h) => h.transcript?.(instance, jobKey, chunk), "transcript"),
+    transcript: (instance, jobKey, chunk, processInstanceKey) =>
+      onHandle((h) => h.transcript?.(instance, jobKey, chunk, processInstanceKey), "transcript"),
     release: (instance, jobKey) =>
       ownership.release(instance, jobKey).pipe(
         Effect.flatMap(() => onHandle((h) => h.release?.(instance, jobKey), "release")),

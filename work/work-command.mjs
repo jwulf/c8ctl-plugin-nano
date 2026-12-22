@@ -3611,7 +3611,7 @@ export async function workAgent(req, flags, ctx) {
             publish: (text) => {
               // Fire-and-forget over the live handle; a frame between a drop and
               // the next reconnect is a harmless no-op (best-effort semantics).
-              try { SupervisorEffect.runSync(supervisor.transcript(agenticInstance, String(jobKey), agenticEncoder.encode(text))); } catch { /* best effort */ }
+              try { SupervisorEffect.runSync(supervisor.transcript(agenticInstance, String(jobKey), agenticEncoder.encode(text), extra.processInstanceKey != null ? String(extra.processInstanceKey) : undefined)); } catch { /* best effort */ }
             },
             subscribeSteer: (onChunk) => {
               // The router keys sinks by instance, not jobKey, so it hands every

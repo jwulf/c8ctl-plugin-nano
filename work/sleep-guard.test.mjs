@@ -141,3 +141,13 @@ test('dispose kills a held assertion and removes the exit listener', () => {
   g.sync(1);
   assert.equal(calls.length, 1);
 });
+
+// #736 review: the runner's finally (recordJobEnd -> sleepGuard.sync) must run only
+// after the engine settles. A bare `return settleJob.x(...)` inside the try returns
+// the promise unawaited, so the finally (and the assertion release) runs first.
+test('work-command never returns an un-awaited settleJob call', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('./work-command.mjs', import.meta.url), 'utf8');
+  const bare = src.split('\n').map((l, i) => [i + 1, l]).filter(([, l]) => /return\s+settleJob\./.test(l));
+  assert.deepEqual(bare, []);
+});

@@ -1480,7 +1480,9 @@ pausing the worker so it can keep renewing its job locks. Taking and releasing i
 is logged (`[sleep-guard] …`). If `caffeinate` exits or fails to start while jobs
 are still running, it is retried with backoff. Set `NANO_SLEEP_GUARD=off` to disable
 it; for a supervisor service, export it when running `nano supervisor install`
-(an already-installed service must be reinstalled to pick it up). Nothing happens
+(an already-installed service must be reinstalled to pick it up; wait for active jobs
+to finish first, because the installer stops the running supervisor and a drain that
+does not finish in time interrupts them). Nothing happens
 on Linux or Windows.
 
 **Caveat:** `-i` only prevents idle sleep. Closing the lid (clamshell sleep) or a

@@ -354,7 +354,7 @@ export async function workAgent(req, flags, ctx) {
   // within one window. Liveness is enforced by `idle-timeout` (max silence before
   // the harness is killed as wedged), so the lock is held only while the agent is
   // alive AND producing output.
-  const recoveryWindowMs = intFlag(flags?.['recovery-window'], 5 * 60_000);
+  const recoveryWindowMs = intFlag(flags?.['recovery-window'], 15 * 60_000);
   const idleTimeoutMs = intFlag(flags?.['idle-timeout'], 5 * 60_000);
   // `--job-timeout` is now an OPTIONAL absolute hard cap on total harness runtime
   // (0/absent = unlimited), for operators who still want a ceiling regardless of
@@ -368,8 +368,9 @@ export async function workAgent(req, flags, ctx) {
   // Refresh interval: ~1/3 of the window so we always renew comfortably before it
   // lapses, floored at 5s (avoid hammering the gateway) and capped strictly below
   // the window so even a tiny recovery window still renews before it expires.
+  // Issue #734: capped at 60s so a long (15-minute) window still refreshes often.
   const lockExtendIntervalMs = Math.min(
-    Math.max(5_000, Math.floor(recoveryWindowMs / 3)),
+    Math.max(5_000, Math.min(60_000, Math.floor(recoveryWindowMs / 3))),
     // Strict upper bound: always renew before the window lapses. `* 0.75` (never
     // floored back up above the window) keeps the interval < recoveryWindowMs even
     // for a tiny window, so the lock can't lapse between beats.

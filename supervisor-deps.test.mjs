@@ -82,10 +82,10 @@ test("createSupervisorDeps: composes runnable deps and drives one dispatch cycle
   }
 
   assert.deepEqual(ran, ["job-1"], "the composed JobRunner ran the activated job");
-  // The winner's lock was extended to the recovery window (300_000ms default)
+  // The winner's lock was extended to the recovery window (900_000ms default)
   // via the composed EngineClient over the v2 REST client.
   assert.ok(fetchImpl.extended.length >= 1, "the lock was extended over the v2 REST client");
-  assert.equal(fetchImpl.extended[0].timeout, 300_000);
+  assert.equal(fetchImpl.extended[0].timeout, 900_000);
   assert.match(fetchImpl.extended[0].url, /\/v2\/jobs\/job-1$/);
 });
 

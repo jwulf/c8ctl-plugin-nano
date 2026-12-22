@@ -169,10 +169,21 @@ export interface DispatchConfig {
    * failed beat that counts toward the recovery window.
    */
   readonly extendTimeoutMs?: number;
+  /**
+   * Backoff (ms) between retries after a FAILED or timed-out heartbeat extend
+   * (issue #734). The last entry repeats; each delay is capped at
+   * `extendIntervalMs`. Defaults to {@link DEFAULT_RETRY_BACKOFF_MS}.
+   */
+  readonly retryBackoffMs?: ReadonlyArray<number>;
 }
 
+/** Fast retry after a failed extend: 5s, 10s, 20s, then every 30s (issue #734). */
+export const DEFAULT_RETRY_BACKOFF_MS: ReadonlyArray<number> = [5_000, 10_000, 20_000, 30_000];
+/** Default per-attempt extend timeout: well under the refresh interval (issue #734). */
+export const DEFAULT_EXTEND_TIMEOUT_MS = 15_000;
+
 export const defaultDispatchConfig: DispatchConfig = {
-  recoveryWindowMs: 300_000,
+  recoveryWindowMs: 900_000,
   extendIntervalMs: 60_000,
 };
 
@@ -220,7 +231,15 @@ export const dispatch = (
     // A single extend must never AWAIT unboundedly — a hung SDK/HTTP call would
     // otherwise stall both the winner extend (wedging the claimed slot forever) and
     // each heartbeat beat (freezing renewal). Bound every extend by this deadline.
-    const extendTimeoutMs = Math.max(1, config.extendTimeoutMs ?? config.extendIntervalMs);
+    const extendTimeoutMs = Math.max(
+      1,
+      config.extendTimeoutMs ?? Math.min(DEFAULT_EXTEND_TIMEOUT_MS, config.extendIntervalMs),
+    );
+    const backoff = config.retryBackoffMs && config.retryBackoffMs.length > 0
+      ? config.retryBackoffMs
+      : DEFAULT_RETRY_BACKOFF_MS;
+    const retryDelayMs = (attempt: number): number =>
+      Math.max(1, Math.min(config.extendIntervalMs, backoff[Math.min(attempt, backoff.length - 1)]!));
 
     // (a) Extend the winner FIRST. A failure (or a blown deadline) here means the
     // short lock likely lapsed and the job was reclaimed — or the extend path is
@@ -278,46 +297,88 @@ export const dispatch = (
       // still fully deterministic.
       const lastOkAtRef = yield* Ref.make(yield* Clock.currentTimeMillis);
       const extKey = renewalKey(job.jobKey, job.leaseToken);
-      const retryUnlessLapsed = (reason: string) =>
-        Effect.all([Clock.currentTimeMillis, Ref.get(lastOkAtRef)]).pipe(
-          Effect.flatMap(([now, ownOkAt]) => {
-            const lastOkAt = Math.max(ownOkAt, externalRenewals.get(extKey) ?? 0);
-            const sinceOk = now - lastOkAt;
-            // If the NEXT beat would land at/after the window, the lock is (about
-            // to be) lapsed — give up now, a beat BEFORE expiry, rather than run
-            // the agent on unlocked.
-            return sinceOk + config.extendIntervalMs >= config.recoveryWindowMs
-              ? notifyLeaseLost("lease-lost: lapsed").pipe(Effect.andThen(Effect.fail(
-                  new SupervisorError(
-                    `job ${job.jobKey}: lock lapsed — no successful extend in ${sinceOk}ms (recovery window ${config.recoveryWindowMs}ms); last error: ${reason}`,
-                  ),
-                )))
-              : Effect.sync(() =>
-                  logger.warn(
-                    `[${job.type}] job ${job.jobKey}: heartbeat extend failed (transient, retrying) — ${reason}`,
-                  ),
-                );
-          }),
-        );
-      const beatOnce = Effect.sleep(Duration.millis(config.extendIntervalMs)).pipe(
-        Effect.flatMap(() =>
-          engine.extendLock(job.jobKey, config.recoveryWindowMs, job.leaseToken).pipe(
-            // Bound each extend: a hung call is interrupted at its deadline and
-            // surfaces a `TimeoutException` on the error channel, which the
-            // `Effect.catch` below routes through `retryUnlessLapsed` — so a stall
-            // burns toward the recovery window instead of freezing the heartbeat.
-            Effect.timeout(Duration.millis(extendTimeoutMs)),
-            Effect.flatMap(() => Clock.currentTimeMillis),
-            Effect.flatMap((now) => Ref.set(lastOkAtRef, now)),
-            Effect.catch((err: SupervisorError | { message?: string }) =>
-              err instanceof SupervisorError && isTerminalRenewalError(err)
-                ? notifyLeaseLost(leaseLostReason(err)).pipe(Effect.andThen(Effect.fail(err)))
-                : retryUnlessLapsed(err?.message ?? String(err)),
-            ),
-            Effect.catchDefect((defect) => retryUnlessLapsed(defectText(defect))),
+      // Issue #734: one renewal round. Try the extend; on a TRANSIENT failure retry
+      // quickly with a short backoff (not a full interval). When the elapsed-time
+      // check says the lock has (about to have) lapsed, make ONE more attempt and
+      // let the engine decide: success (same leaseToken) carries on, a terminal
+      // error or another failure ends the run. A process frozen past the window
+      // (a sleeping laptop) therefore keeps its work when the broker has not
+      // re-activated the job.
+      type Attempt = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+      const attemptExtend: Effect.Effect<Attempt, SupervisorError> = Effect.suspend(() =>
+        engine.extendLock(job.jobKey, config.recoveryWindowMs, job.leaseToken).pipe(
+          // Bound each extend: a hung call surfaces a `TimeoutException`, i.e. a
+          // transient failure, instead of freezing the heartbeat.
+          Effect.timeout(Duration.millis(extendTimeoutMs)),
+          Effect.flatMap(() => Clock.currentTimeMillis),
+          Effect.flatMap((now) => Ref.set(lastOkAtRef, now)),
+          Effect.as<Attempt>({ ok: true }),
+          Effect.catch((err: SupervisorError | { message?: string }) =>
+            err instanceof SupervisorError && isTerminalRenewalError(err)
+              ? notifyLeaseLost(leaseLostReason(err)).pipe(Effect.andThen(Effect.fail(err)))
+              : Effect.succeed<Attempt>({ ok: false, reason: err?.message ?? String(err) }),
           ),
-        ),
+          Effect.catchDefect((defect) => Effect.succeed<Attempt>({ ok: false, reason: defectText(defect) })),
+        ));
+      const sinceLastOk = Effect.all([Clock.currentTimeMillis, Ref.get(lastOkAtRef)]).pipe(
+        Effect.map(([now, ownOkAt]) => now - Math.max(ownOkAt, externalRenewals.get(extKey) ?? 0)),
       );
+      const renew = Effect.gen(function* () {
+        const roundStart = yield* Clock.currentTimeMillis;
+        let failures = 0;
+        for (;;) {
+          const res = yield* attemptExtend;
+          if (res.ok) {
+            if (failures > 0) {
+              const took = (yield* Clock.currentTimeMillis) - roundStart;
+              logger.info(
+                `[${job.type}] job ${job.jobKey}: heartbeat extend recovered after ${took}ms, ${failures + 1} attempts`,
+              );
+            }
+            return;
+          }
+          failures += 1;
+          const sinceOk = yield* sinceLastOk;
+          const delay = retryDelayMs(failures - 1);
+          if (sinceOk + delay >= config.recoveryWindowMs) {
+            // Lapsed by our clock: one final attempt — the engine decides.
+            logger.warn(
+              `[${job.type}] job ${job.jobKey}: no successful extend in ${sinceOk}ms — final attempt before declaring the lock lapsed (last error: ${res.reason})`,
+            );
+            const last = yield* attemptExtend;
+            if (last.ok) {
+              const took = (yield* Clock.currentTimeMillis) - roundStart;
+              logger.info(
+                `[${job.type}] job ${job.jobKey}: heartbeat extend recovered after ${took}ms, ${failures + 1} attempts`,
+              );
+              return;
+            }
+            const finalSinceOk = yield* sinceLastOk;
+            const retryDelay = retryDelayMs(failures);
+            if (finalSinceOk + retryDelay < config.recoveryWindowMs) {
+              // A fence-check renewed the lease while the final attempt was in
+              // flight: the window is fresh again, so keep retrying, not lapse.
+              logger.warn(
+                `[${job.type}] job ${job.jobKey}: final attempt failed but the lease was renewed out of band ${finalSinceOk}ms ago — retrying (last error: ${last.reason})`,
+              );
+              failures += 1; // the failed final attempt counts toward the recovery log
+              yield* Effect.sleep(Duration.millis(retryDelay));
+              continue;
+            }
+            yield* notifyLeaseLost("lease-lost: lapsed");
+            return yield* Effect.fail(
+              new SupervisorError(
+                `job ${job.jobKey}: lock lapsed — no successful extend in ${finalSinceOk}ms (recovery window ${config.recoveryWindowMs}ms); last error: ${last.reason}`,
+              ),
+            );
+          }
+          logger.warn(
+            `[${job.type}] job ${job.jobKey}: heartbeat extend failed (transient, retrying in ${delay}ms) — ${res.reason}`,
+          );
+          yield* Effect.sleep(Duration.millis(delay));
+        }
+      });
+      const beatOnce = Effect.sleep(Duration.millis(config.extendIntervalMs)).pipe(Effect.flatMap(() => renew));
       const heartbeatUntilLost = Effect.acquireUseRelease(
         Effect.sync(() => { externalRenewals.set(extKey, 0); }),
         () => Effect.forever(beatOnce),

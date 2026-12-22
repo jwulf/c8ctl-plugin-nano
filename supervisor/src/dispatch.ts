@@ -354,13 +354,15 @@ export const dispatch = (
               return;
             }
             const finalSinceOk = yield* sinceLastOk;
-            if (finalSinceOk + retryDelayMs(failures) < config.recoveryWindowMs) {
+            const retryDelay = retryDelayMs(failures);
+            if (finalSinceOk + retryDelay < config.recoveryWindowMs) {
               // A fence-check renewed the lease while the final attempt was in
               // flight: the window is fresh again, so keep retrying, not lapse.
               logger.warn(
                 `[${job.type}] job ${job.jobKey}: final attempt failed but the lease was renewed out of band ${finalSinceOk}ms ago — retrying (last error: ${last.reason})`,
               );
-              yield* Effect.sleep(Duration.millis(retryDelayMs(failures)));
+              failures += 1; // the failed final attempt counts toward the recovery log
+              yield* Effect.sleep(Duration.millis(retryDelay));
               continue;
             }
             yield* notifyLeaseLost("lease-lost: lapsed");

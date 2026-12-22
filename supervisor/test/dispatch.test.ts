@@ -801,6 +801,25 @@ test("#734: a fence-check renewal landing during a failed final attempt keeps th
   assert.equal(r.finished, true);
 });
 
+test("#734: a failed final attempt rescued by an out-of-band renewal is counted in the recovery log", async () => {
+  let rescued = false;
+  const r = await Effect.runPromise(runScenario({
+    mode: () => (rescued ? "ok" : "transient"),
+    config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 },
+    finalAttemptOutcome: "transient",
+    onFinalAttempt: () => recordExternalRenewal("J1", "lease-J1").pipe(Effect.tap(() => Effect.sync(() => { rescued = true; }))),
+    runMs: 400_000,
+    advance: stepBy(420_000),
+  }));
+  const retries = r.logs.filter((l) => l.includes("heartbeat extend failed (transient")).length;
+  const finals = r.logs.filter((l) => l.includes("final attempt before declaring")).length;
+  const rec = r.logs.map((l) => /recovered after \d+ms, (\d+) attempts/.exec(l)).find(Boolean);
+  assert.ok(rec, r.logs.join("\n"));
+  // every failed attempt (retries + the failed final, which each follow a failure) + the success
+  assert.equal(Number(rec[1]), retries + 2 * finals + 1, r.logs.join("\n"));
+  assert.equal(r.outcome.reason, undefined);
+});
+
 for (const [mode, expectLost] of [["ok", false], ["lost", true]] as const) {
   test(`#734: a process frozen past the window then woken — extend ${mode === "ok" ? "succeeds → continue" : "404 → abort"}`, async () => {
     const skew = { ms: 0 };

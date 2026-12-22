@@ -75,6 +75,7 @@ import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worke
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
+import { createSleepGuard, trackActivation } from './sleep-guard.mjs';
 import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
 const GH_USAGE_DRAIN_MS = 5_000;
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
@@ -920,6 +921,13 @@ export async function workAgent(req, flags, ctx) {
     parentWatchdog = installParentDeathWatchdog({ parentPid: Number.isInteger(daemonPid) ? daemonPid : undefined });
   }
   const activeJobs = new Map(); // jobKey -> { type, since (ms epoch) }
+  // #735: macOS idle-sleep assertion while any job is in flight.
+  const sleepGuard = createSleepGuard({ log: (m) => logger.info(m) });
+  // #735 review: one count per runner activation, held for the WHOLE runner promise
+  // (incl. an un-awaited settlement it returns and retries inside it) and released
+  // exactly once when it settles or its abortSignal fires (lock lost / force stop).
+  let activationsHeld = 0;
+  const holdActivation = (promise, signal) => trackActivation(promise, signal, (d) => { activationsHeld += d; sleepGuard.sync(activationsHeld); });
   // #351: live WIP checkpointers of in-flight agent jobs, so a force abort
   // (SIGTERM — e.g. host shutdown) can push a checkpoint BEFORE it interrupts
   // the harness instead of only inside the post-abort recovery budget.
@@ -1538,7 +1546,9 @@ export async function workAgent(req, flags, ctx) {
       fences.leaseLost(job, reason);
       logger.warn(`[${job.type}] job ${job.jobKey}: lease fence written (${reason})`);
     },
-    run: async (job, abortSignal) => {
+    run: (job, abortSignal) => holdActivation(() => runActivation(job, abortSignal), abortSignal),
+  };
+  async function runActivation(job, abortSignal) {
       const jobType = job.type;
       // #256 review: mark THIS activation's settle in flight BEFORE recordJobStart,
       // so its identity guard is already PROTECTED (present in settleInFlightByKey)
@@ -1564,7 +1574,7 @@ export async function workAgent(req, flags, ctx) {
       // is still unwinding, so a map lookup could fence the completion with the
       // WRONG (newer) token and clobber the new activation — the very lease bypass
       // this fence exists to prevent. `job.leaseToken` in the closure cannot drift.
-      const jobMasker = createJobSecretMasker(); const settleJob = maskSettleJob(withWorkerRuntime(composeFencedSettleJob(settle, job, recordSettlementPending), runtimeInfo, { masker: jobMasker }), jobMasker);
+      const jobMasker = createJobSecretMasker(); const settleJob = (maskSettleJob(withWorkerRuntime(composeFencedSettleJob(settle, job, recordSettlementPending), runtimeInfo, { masker: jobMasker }), jobMasker));
       const jobLogger = maskLogger(logger, jobMasker); // #509: job-scoped logs (broker audit, decide runner, …) masked with resolved secrets
       try { const logger = jobLogger; // eslint-disable-line no-shadow
         logger.info(`[${jobType}] job ${job.jobKey} (instance ${job.processInstanceKey ?? '-'}) → ${buildAgentCommandLine(profile.command, effectiveArgs)} ${runtimeTag()}`);
@@ -3457,8 +3467,7 @@ export async function workAgent(req, flags, ctx) {
         clearSettleInFlight(settleMark);
         recordJobEnd(job);
       }
-    },
-  };
+  }
 
   // Compose the runtime deps over the plugin's real edges (issue #156 seam) and
   // register THIS worker (capacity 1) into the shared registry. In --auto the
@@ -3806,6 +3815,8 @@ export async function workAgent(req, flags, ctx) {
       onExit: () => {
         process.removeListener('SIGINT', onSigint);
         process.removeListener('SIGTERM', onSigterm);
+        // #735: drop the sleep assertion and any pending retry; late sync() calls cannot re-arm it.
+        try { sleepGuard.dispose('worker exit'); } catch { /* best effort */ }
         // #631: cancel queued/in-flight container stats (incl. other workers' shared
         // registrations) so they cannot outlive the worker or delay its exit.
         try { memoryLimiter.stop(); } catch { /* best effort */ }

@@ -1545,7 +1545,7 @@ export async function workAgent(req, flags, ctx) {
       fences.leaseLost(job, reason);
       logger.warn(`[${job.type}] job ${job.jobKey}: lease fence written (${reason})`);
     },
-    run: (job, abortSignal) => holdActivation(runActivation(job, abortSignal), abortSignal),
+    run: (job, abortSignal) => holdActivation(() => runActivation(job, abortSignal), abortSignal),
   };
   async function runActivation(job, abortSignal) {
       const jobType = job.type;

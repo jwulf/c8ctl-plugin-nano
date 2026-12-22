@@ -97,9 +97,10 @@ export function createSleepGuard({
  * (lock lost / force stop: the job is no longer ours, so a pending settlement must
  * not keep the host awake). Retries inside the activation (e.g. a provisioning
  * failure report) never drop the count between attempts. Returns `promise`
- * unchanged so rejections keep their path.
+ * unchanged so rejections keep their path. `start` may be the promise or a
+ * function returning it; a function runs after the count is taken.
  */
-export function trackActivation(promise, signal, onDelta) {
+export function trackActivation(start, signal, onDelta) {
   let released = false;
   const release = () => {
     if (released) return;
@@ -110,6 +111,10 @@ export function trackActivation(promise, signal, onDelta) {
   onDelta(1);
   if (signal?.aborted) release();
   else if (signal) signal.addEventListener('abort', release, { once: true });
+  // `start` may be a function so the count is held BEFORE the runner's synchronous
+  // setup runs (#735 review); a synchronous throw becomes a rejection and releases.
+  let promise;
+  try { promise = typeof start === 'function' ? start() : start; } catch (err) { promise = Promise.reject(err); }
   Promise.resolve(promise).then(release, release);
   return promise;
 }

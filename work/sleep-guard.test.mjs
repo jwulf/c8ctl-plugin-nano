@@ -174,5 +174,16 @@ test('trackActivation releases on abort, exactly once', async () => {
 test('work-command tracks the whole runner activation', async () => {
   const { readFile } = await import('node:fs/promises');
   const src = await readFile(new URL('./work-command.mjs', import.meta.url), 'utf8');
-  assert.match(src, /run: \(job, abortSignal\) => holdActivation\(runActivation\(job, abortSignal\), abortSignal\)/);
+  assert.match(src, /run: \(job, abortSignal\) => holdActivation\(\(\) => runActivation\(job, abortSignal\), abortSignal\)/);
+});
+
+test('trackActivation takes the count before a callback runner starts, and releases on a sync throw', async () => {
+  const { trackActivation } = await import('./sleep-guard.mjs');
+  let n = 0; let seen = -1;
+  const v = await trackActivation(() => { seen = n; return Promise.resolve(7); }, new AbortController().signal, (d) => { n += d; });
+  assert.equal(seen, 1); assert.equal(v, 7); assert.equal(n, 0);
+  const boom = new Error('sync');
+  await assert.rejects(trackActivation(() => { throw boom; }, null, (d) => { n += d; }), (e) => e === boom);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(n, 0);
 });

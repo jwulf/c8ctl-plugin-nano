@@ -88,6 +88,10 @@ batches (nano-workforce #1824 contract; fixture copy in `test-support/fixtures/h
 `/app/api/agentic/host-memory` with `x-hook-secret` = the agentic ingest secret. Worker RSS is one `ps`
 table per tick, distinct pids across trees (`sumWorkerTrees`); unreadable metrics are `null`, never 0.
 Bounded buffer + backoff; 401/403/404/405/410 pause an hour. Advisory: no admission/enforcement.
+Per-host key (issue #726): `x-host-key` from `<stateHome>/host-memory.key` (`hostMemory.keyFile` /
+`NANO_HOST_MEMORY_KEY_FILE`, else inline `hostMemory.key`; never an env value), re-read every tick and on
+`reload`; no key → nothing sent; 401 → buffered until a different key loads. `stripHostKeyEnv` keeps it
+out of worker envs; a key file inside the agent runs root is refused.
 Tests: `supervisor/js/host-memory.test.mjs`.
 
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)

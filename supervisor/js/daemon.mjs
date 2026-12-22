@@ -12,7 +12,7 @@ import { credentialIsolationStatus, fleetCredentialIsolation, staleAdoptedWorker
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
 import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
 import { pluginPackage, readConfig } from '../../lib/config.mjs';
-import { createHostMemoryReporter, resolveHostMemoryConfig } from './host-memory.mjs';
+import { createHostMemoryReporter, resolveHostMemoryConfig, stripHostKeyEnv } from './host-memory.mjs';
 import { SUPERVISOR_HANDOFF_RETIRE_WAIT_MS, awaitPidExit, isPidAlive } from '../../lib/process.mjs';
 import { readHires, readHiresStrict } from '../../lib/hires.mjs';
 import { SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, decodeFrames, encodeFrame, readSupervisorState, runningSupervisor, stateFromStatus, supervisorRequest, writeSupervisorState } from '../../lib/supervisor-client.mjs';
@@ -448,6 +448,8 @@ export async function runSupervisorDaemon() {
     // file-backed secrets OUT of the env keeps rotation live while explicit
     // process.env values (plist/launchd/systemd) still take precedence.
     const childEnv = { ...process.env, NANO_SUPERVISOR_ACTIVITY_FILE: activityFile, NANO_SUPERVISOR_DAEMON_PID: String(process.pid) };
+    // #726: the host-memory key (and its file path) belongs to the daemon only — never to workers/agents.
+    stripHostKeyEnv(childEnv);
     const upgradeSuccessorPid = Number(process.env.NANO_SUPERVISOR_UPGRADE_PID ?? '', 10);
     if (Number.isInteger(upgradeSuccessorPid) && upgradeSuccessorPid > 0) childEnv.NANO_SUPERVISOR_UPGRADE_PID = String(upgradeSuccessorPid);
     // #459: on the ringed path the child's stdout/stderr are pipes whose read
@@ -1684,6 +1686,7 @@ export async function runSupervisorDaemon() {
           break;
         }
         case 'reload': {
+          try { hostMemory?.reloadKey(); } catch { /* best effort (#726: pick up a rotated host key) */ }
           // Hot code adoption: rolling graceful drain+respawn so worker children
           // re-read the updated plugin from disk with zero fleet downtime.
           // Accepts a single `target` token (id|profile|all) or a `targets`

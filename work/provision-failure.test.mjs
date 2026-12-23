@@ -59,3 +59,11 @@ test('#751: clone cap budgets the lease remaining after the last heartbeat', () 
   assert.equal(guaranteedLeaseMs(5000, 0), 5000);
   assert.equal(guaranteedLeaseMs(undefined, 3750), undefined);
 });
+
+import { test as t706 } from 'node:test';
+import assert706 from 'node:assert/strict';
+import { leaseCappedClone as lcc, guaranteedLeaseMs as glm } from './provision-failure.mjs';
+t706('a short per-task window is not reduced by the worker heartbeat interval', () => {
+  const r = lcc({ repository: { cloneTimeoutMs: 600000 } }, 0, glm(900000, 60000), 30000);
+  assert706.equal(r.timeoutMs, 12000);
+});

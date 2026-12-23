@@ -2073,7 +2073,7 @@ export async function workAgent(req, flags, ctx) {
             mkdirSync(workerNsDir, { recursive: true });
             runDir = mkdtempSync(join(workerNsDir, 'run-'));
             liveRunDirs.add(runDir);
-            const cappedClone = leaseCappedClone(envelope, cloneTimeoutMs, guaranteedLeaseMs(recoveryWindowMs, lockExtendIntervalMs), guaranteedLeaseMs(effectiveRecoveryWindowMs, lockExtendIntervalMs));
+            const cappedClone = leaseCappedClone(envelope, cloneTimeoutMs, guaranteedLeaseMs(recoveryWindowMs, lockExtendIntervalMs), effectiveRecoveryWindowMs); // the heartbeat cadence renews only the worker-level lease; the per-task window is capped as-is
             provisioned = provisionRepo({ envelope: cappedClone.envelope, token: repoToken, runDir, runId, timeoutMs: cappedClone.timeoutMs, logger, corr: aiCorr, abortSignal, credentialSource: repoCredentialSource });
             // #293: provisioning's clone auth-retry may have ROTATED the token
             // (adopting the fresh gh token into the workspace's askpass env).

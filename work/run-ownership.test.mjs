@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildRunOwnership, pushCreatedBranch, scanRunCommits } from './run-ownership.mjs';
+import { buildRunOwnership, pushCreatedBranch, readFetchHeadShas, scanRunCommits } from './run-ownership.mjs';
 import { buildResultEnvelope } from './agent-payload.mjs';
 
 test('pushCreatedBranch reads the server [new branch] line', () => {
@@ -124,4 +124,46 @@ test('scanRunCommits re-reads a timeout function before each git command', () =>
     scanRunCommits(runGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat', timeoutMs: () => left });
     assert.deepEqual(seen, [1000, 600]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('scanRunCommits keeps excluding tips imported by an earlier fetch after FETCH_HEAD is rewritten', () => {
+  const { dir, g, start, tips } = fhRepo();
+  try {
+    // A second fetch replaced FETCH_HEAD: only the supervisor-recorded tips remember the first import.
+    execFileSync('sh', ['-c', 'rm -f .git/FETCH_HEAD'], { cwd: dir });
+    const lost = scanRunCommits(realGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat' });
+    assert.ok(tips.some((t) => lost.includes(t)), 'precondition: without the record the import leaks');
+    const got = scanRunCommits(realGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat', importedTips: new Set([...tips, 'not-a-sha']) });
+    for (const t of tips) assert.ok(!got.includes(t), 'recorded tip excluded');
+    assert.ok(got.includes(g('rev-parse', 'HEAD')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('readFetchHeadShas fails closed (without blocking) on a FIFO or symlink FETCH_HEAD', { skip: process.platform === 'win32' }, () => {
+  const { dir, start } = fhRepo();
+  try {
+    for (const make of ['rm -f .git/FETCH_HEAD && mkfifo .git/FETCH_HEAD', 'rm -f .git/FETCH_HEAD && ln -s HEAD .git/FETCH_HEAD']) {
+      execFileSync('sh', ['-c', make], { cwd: dir });
+      assert.equal(readFetchHeadShas(realGit, { workspaceDir: dir }), null);
+      assert.equal(scanRunCommits(realGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat' }), null);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('publishFetchResult reports every fetched tip to the supervisor hook', async () => {
+  const { mkdtempSync, writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { tmpdir } = await import('node:os');
+  const { publishFetchResult } = await import('../lib/fetch-head-isolation.mjs');
+  const privDir = mkdtempSync(join(tmpdir(), 'fh-priv-')); const gitDir = mkdtempSync(join(tmpdir(), 'fh-git-'));
+  try {
+    const a = 'a'.repeat(40), b = 'b'.repeat(40);
+    writeFileSync(join(privDir, 'FETCH_HEAD'), `${a}\t\tbranch 'x' of r\n${b}\tnot-for-merge\tbranch 'y' of r\n`);
+    const seen = [];
+    publishFetchResult({ privDir, gitDir }, { status: 0 }, null, (s) => seen.push(...s));
+    assert.deepEqual(seen, [a, b]);
+    const none = [];
+    publishFetchResult({ privDir, gitDir }, { status: 1 }, null, (s) => none.push(...s));
+    assert.deepEqual(none, []);
+  } finally { rmSync(privDir, { recursive: true, force: true }); rmSync(gitDir, { recursive: true, force: true }); }
 });

@@ -20,13 +20,15 @@
 // It fails closed: an unreadable scan, a push the agent already made itself (the
 // server then reports nothing new), or a forced update all give `ownsBranch: false`.
 
-import { readFileSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 
 export const RUN_OWNERSHIP_VERSION = 1;
 
 // Commits on `ref` that are new in this run. Returns null when the scan fails.
-export function scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref, timeoutMs }) {
+// `importedTips`: every tip a brokered fetch imported during the run, recorded by the supervisor
+// outside the workspace, so a later fetch rewriting FETCH_HEAD cannot drop an earlier exclusion.
+export function scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref, timeoutMs, importedTips = [] }) {
   if (!ref) return null;
   // `timeoutMs` may be a function returning the remaining budget: it is re-read before EACH git
   // command so a slow first command cannot let the second overrun the caller's deadline.
@@ -37,7 +39,7 @@ export function scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref, ti
   const short = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
   const fetchHeads = readFetchHeadShas(runGit, { workspaceDir, gitEnv, timeoutMs: budget() });
   if (fetchHeads === null) return null; // a failed probe is a scan error, never "no FETCH_HEAD"
-  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), ...fetchHeads, '--remotes', '--tags', '--glob=refs/nano/*', `--exclude=${short}`, '--branches'];
+  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), ...new Set([...fetchHeads, ...validTips(importedTips)]), '--remotes', '--tags', '--glob=refs/nano/*', `--exclude=${short}`, '--branches'];
   const r = runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: budget() });
   if (!r || r.status !== 0) return null;
   return String(r.stdout || '').trim().split('\n').filter(Boolean);
@@ -49,8 +51,15 @@ export function readFetchHeadShas(runGit, { workspaceDir, gitEnv, timeoutMs }) {
   if (!p || p.status !== 0) return null;
   const rel = String(p.stdout || '').trim();
   if (!rel) return null;
+  // Non-blocking, no-follow open and a regular-file check: a FIFO (or device) planted at FETCH_HEAD
+  // must not block the worker outside every git timeout. Only ENOENT means "no entries".
   let text;
-  try { text = readFileSync(isAbsolute(rel) ? rel : join(workspaceDir || '.', rel), 'utf8'); } catch (e) { return e && e.code === 'ENOENT' ? [] : null; }
+  let fd;
+  try {
+    fd = openSync(isAbsolute(rel) ? rel : join(workspaceDir || '.', rel), constants.O_RDONLY | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0));
+    if (!fstatSync(fd).isFile()) return null;
+    text = readFileSync(fd, 'utf8');
+  } catch (e) { return e && e.code === 'ENOENT' ? [] : null; } finally { if (fd !== undefined) try { closeSync(fd); } catch { /* ignore */ } }
   const shas = [];
   for (const line of text.split('\n')) {
     if (!line.trim()) continue;
@@ -59,6 +68,10 @@ export function readFetchHeadShas(runGit, { workspaceDir, gitEnv, timeoutMs }) {
     shas.push(m[1]);
   }
   return [...new Set(shas)];
+}
+
+function validTips(tips) {
+  return [...(tips || [])].filter((s) => typeof s === 'string' && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(s));
 }
 
 // True when the push output names `branch` as a branch the server created.

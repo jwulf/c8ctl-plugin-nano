@@ -16,7 +16,9 @@
 
 import { readFileSync, readdirSync, copyFileSync, existsSync, lstatSync, mkdirSync, accessSync, constants as fsConstants } from 'node:fs';
 import { homedir } from 'node:os';
-import { join, delimiter } from 'node:path';
+import { join as posixJoin, delimiter, win32 as pathWin32 } from 'node:path';
+
+const join = posixJoin;
 import { runCommand } from './toolchain-provision.mjs';
 
 /** Does `dir` hold an Alire crate (a regular, non-symlink `alire.toml`)? */
@@ -60,47 +62,145 @@ export function alrOnPath(env = process.env) {
   return false;
 }
 
-/** The host's Alire settings dir (ALIRE_SETTINGS_DIR, else ~/.config/alire). */
-export function hostAlireSettingsDir(env = process.env, home = homedir()) {
+/** Path join for the target platform (win32 → backslashes regardless of the worker OS). */
+function joinFor(platform) { return platform === 'win32' ? pathWin32.join : posixJoin; }
+
+/**
+ * The host's Alire settings dir (ALIRE_SETTINGS_DIR, else ~/.config/alire). Alire uses
+ * `<home>/.config/alire` on every OS (Windows: %USERPROFILE%\.config\alire); XDG_CONFIG_HOME is
+ * honoured only off Windows.
+ */
+export function hostAlireSettingsDir(env = process.env, home = homedir(), platform = process.platform) {
   const v = typeof env.ALIRE_SETTINGS_DIR === 'string' ? env.ALIRE_SETTINGS_DIR.trim() : '';
-  return v || join(env.XDG_CONFIG_HOME?.trim() || join(home, '.config'), 'alire');
+  if (v) return v;
+  const j = joinFor(platform);
+  const xdg = platform === 'win32' ? '' : (env.XDG_CONFIG_HOME?.trim() || '');
+  return j(xdg || j(home, '.config'), 'alire');
 }
+
+/**
+ * Parse a TOML key (`a.b`, `"a.b".c`, `'x-y' . z`, escapes in basic strings) into its segments
+ * (pure). Returns null when the text is not exactly one key.
+ */
+export function parseTomlKey(src) {
+  const s = String(src ?? '');
+  const segs = [];
+  let i = 0;
+  const ws = () => { while (i < s.length && (s[i] === ' ' || s[i] === '\t')) i++; };
+  for (;;) {
+    ws();
+    if (s[i] === '"') {
+      let out = ''; i++;
+      for (;;) {
+        if (i >= s.length) return null;
+        const c = s[i++];
+        if (c === '"') break;
+        if (c !== '\\') { out += c; continue; }
+        const e = s[i++];
+        const simple = { b: '\b', t: '\t', n: '\n', f: '\f', r: '\r', '"': '"', '\\': '\\' };
+        if (e in simple) out += simple[e];
+        else if (e === 'u' || e === 'U') {
+          const n = e === 'u' ? 4 : 8; const hex = s.slice(i, i + n);
+          if (!/^[0-9A-Fa-f]+$/.test(hex) || hex.length !== n) return null;
+          try { out += String.fromCodePoint(parseInt(hex, 16)); } catch { return null; }
+          i += n;
+        } else return null;
+      }
+      segs.push(out);
+    } else if (s[i] === "'") {
+      const end = s.indexOf("'", i + 1);
+      if (end < 0) return null;
+      segs.push(s.slice(i + 1, end)); i = end + 1;
+    } else {
+      const m = /^[A-Za-z0-9_-]+/.exec(s.slice(i));
+      if (!m) return null;
+      segs.push(m[0]); i += m[0].length;
+    }
+    ws();
+    if (i >= s.length) return segs;
+    if (s[i] !== '.') return null;
+    i++;
+  }
+}
+
+/** Split a line at the first `=` outside quotes; null when there is none. */
+function splitAssignment(line) {
+  let q = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") q = c;
+    else if (c === '=') return line.slice(0, i);
+    else if (c === '#') return null;
+  }
+  return null;
+}
+
+/** Strip a trailing `# comment` (outside quotes) from a header line. */
+function headerKey(line) {
+  const m = /^\s*(\[\[?)(.*)$/.exec(line);
+  if (!m) return null;
+  const close = m[1] === '[[' ? ']]' : ']';
+  let q = null; const body = m[2];
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (q) { if (c === '\\' && q === '"') i++; else if (c === q) q = null; continue; }
+    if (c === '"' || c === "'") q = c;
+    else if (body.startsWith(close, i)) return parseTomlKey(body.slice(0, i));
+  }
+  return null;
+}
+
+/**
+ * Every key path a TOML text defines (pure): `{ path, header }` per table header and per
+ * assignment (table prefix + key), with quoted/escaped segments decoded. Values (incl. inline
+ * tables) are not descended into.
+ */
+export function tomlKeyPaths(text) {
+  const out = [];
+  if (typeof text !== 'string') return out;
+  let table = [];
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (line.startsWith('[')) {
+      const k = headerKey(line);
+      if (k) { table = k; out.push({ path: k, header: true }); }
+      continue;
+    }
+    const lhs = splitAssignment(line);
+    const k = lhs == null ? null : parseTomlKey(lhs.trim());
+    if (k) out.push({ path: [...table, ...k], header: false });
+  }
+  return out;
+}
+
+const startsWithPath = (path, prefix) => prefix.every((p, i) => path[i] === p);
 
 /**
  * The host's default toolchain store, to pin in the per-job settings (pure). ALIRE_SETTINGS_DIR
  * relocates the cache (and with it `<cache>/toolchains`) unless `cache.dir` / `toolchain.dir` are
  * set, so a copied selection would otherwise point at an empty disposable store. Returns null
- * when the host settings already set either key (the copy carries it over).
+ * when the host settings already set either key (the copy carries it over). Windows keeps the
+ * store under %LOCALAPPDATA%\alire (else <home>\AppData\Local\alire).
  */
-export function hostToolchainDir(settingsText, env = process.env, home = homedir()) {
+export function hostToolchainDir(settingsText, env = process.env, home = homedir(), platform = process.platform) {
   const t = typeof settingsText === 'string' ? settingsText : '';
-  if (/^\s*(cache\.dir|toolchain\.dir)\s*=/m.test(t)) return null;
-  if (/^\s*\[\s*(cache|toolchain)\s*\]\s*$[\s\S]*?^\s*dir\s*=/m.test(t)) {
-    // A `dir =` key inside a [cache]/[toolchain] table (before the next header).
-    for (const m of t.matchAll(/^\s*\[\s*(cache|toolchain)\s*\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/gm)) if (/^\s*dir\s*=/m.test(m[2])) return null;
-  }
-  // Alire puts the cache under a NON-default settings dir (alire-cache.adb), else the XDG store.
-  const settings = hostAlireSettingsDir(env, home);
-  const defaultSettings = hostAlireSettingsDir({ ...env, ALIRE_SETTINGS_DIR: '' }, home);
-  if (settings !== defaultSettings) return join(settings, 'cache', 'toolchains');
-  return join(env.XDG_DATA_HOME?.trim() || join(home, '.local', 'share'), 'alire', 'toolchains');
+  if (settingsSetKey(t, 'cache.dir') || settingsSetKey(t, 'toolchain.dir')) return null;
+  const j = joinFor(platform);
+  // Alire puts the cache under a NON-default settings dir (alire-cache.adb), else the default store.
+  const settings = hostAlireSettingsDir(env, home, platform);
+  const defaultSettings = hostAlireSettingsDir({ ...env, ALIRE_SETTINGS_DIR: '' }, home, platform);
+  if (settings !== defaultSettings) return j(settings, 'cache', 'toolchains');
+  if (platform === 'win32') return j(env.LOCALAPPDATA?.trim() || j(home, 'AppData', 'Local'), 'alire', 'toolchains');
+  return j(env.XDG_DATA_HOME?.trim() || j(home, '.local', 'share'), 'alire', 'toolchains');
 }
 
-/** Does an Alire settings text set `key` (dotted `a.b = ` or `[a]` table `b = `)? (pure) */
+/** Does an Alire settings text set `key` in any TOML spelling (dotted, quoted, table)? (pure) */
 export function settingsSetKey(text, key) {
   if (typeof text !== 'string') return false;
-  const esc = (x) => x.replace(/[.]/g, '\\.');
-  if (new RegExp(`^\\s*["']?${esc(key)}["']?\\s*=`, 'm').test(text)) return true;
-  const i = key.lastIndexOf('.');
-  if (i < 0) return false;
-  const table = key.slice(0, i); const leaf = key.slice(i + 1);
-  for (const m of text.matchAll(/^\s*\[\s*([^\]\n]+?)\s*\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/gm)) {
-    const t = m[1].replace(/["']/g, '');
-    if (t === table && new RegExp(`^\\s*["']?${esc(leaf)}["']?\\s*=`, 'm').test(m[2])) return true;
-    // `[dependencies]` + `shared.x`-style deeper prefixes: `[a]` with `b.c =`.
-    if (key.startsWith(`${t}.`) && new RegExp(`^\\s*${esc(key.slice(t.length + 1))}\\s*=`, 'm').test(m[2])) return true;
-  }
-  return false;
+  const want = String(key).split('.');
+  return tomlKeyPaths(text).some((k) => !k.header && k.path.length >= want.length && startsWithPath(k.path, want));
 }
 
 /**
@@ -222,13 +322,9 @@ export function alireActionsAllowed(env = process.env) {
   return String(env.NANO_ALIRE_ACTIONS ?? '').toLowerCase() === 'on';
 }
 
-/** Does an Alire settings.toml select a toolchain (`toolchain.use.*` / `[toolchain.use]`)? */
+/** Does an Alire settings.toml select a toolchain (`toolchain.use.<tool>` in any TOML spelling, incl. quoted tool names with dots/dashes)? */
 export function settingsSelectToolchain(text) {
-  if (typeof text !== 'string') return false;
-  if (/^\s*\[\s*toolchain\.use\s*\]/m.test(text) || /^\s*toolchain\.use\.[\w-]+\s*=/m.test(text)) return true;
-  // `[toolchain]` table with a `use.<x> = ...` key before the next table header.
-  const m = /^\s*\[\s*toolchain\s*\]\s*$([\s\S]*?)(?=^\s*\[|(?![\s\S]))/m.exec(text);
-  return !!m && /^\s*use\.[\w-]+\s*=/m.test(m[1]);
+  return tomlKeyPaths(text).some((k) => startsWithPath(k.path, ['toolchain', 'use']) && (k.header ? k.path.length >= 2 : k.path.length >= 3));
 }
 
 /** Off switch: NANO_ALIRE_PROVISION=off. */

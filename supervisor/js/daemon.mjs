@@ -1451,7 +1451,13 @@ export async function runSupervisorDaemon() {
       armSuccessorWatch(successorPid);
       // Wait for any ALREADY-ADMITTED mutation (e.g. a restart mid-respawn) to
       // settle before snapshotting, so the successor adopts its replacement.
-      try { await opQueue; } catch { /* mutation already logged */ } try { await cpuBalancer.suspend(); } catch { /* #511: drain CPU affinity work before quiescing */ }
+      // #342: log what the quiesce actually waited on, so a handoff that misses
+      // the successor's budget names its blocker in the daemon log.
+      const tq = Date.now();
+      try { await opQueue; } catch { /* mutation already logged */ }
+      const tOps = Date.now();
+      try { await cpuBalancer.suspend(); } catch { /* #511: drain CPU affinity work before quiescing */ }
+      dlog(`daemon upgrade: quiesce waited ${tOps - tq}ms for admitted mutations and ${Date.now() - tOps}ms for the CPU affinity pass`);
       if (!upgrading) { try { cpuBalancer.resume(); } catch { /* ignore */ } return; } // rolled back while draining
       if (liveRetiringIds().length > 0) {
         rollbackFromUpgrade(successorPid, 'old-code children are still draining after a reload');

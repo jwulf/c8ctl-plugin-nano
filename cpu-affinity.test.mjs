@@ -367,3 +367,23 @@ test('docker endpoint resolution: named contexts and DOCKER_HOST + DOCKER_CONTEX
   assert.equal(ep({ DOCKER_CONTEXT: 'localctx', DOCKER_HOST: 'unix:///var/run/docker.sock' }), 'local');
   assert.equal(ep({ DOCKER_CONTEXT: 'default', DOCKER_HOST: 'tcp://example.com:2376' }), 'unknown');
 });
+
+test('suspend aborts a pass mid-tree instead of re-pinning a whole busy tree (#342)', async () => {
+  let calls = 0;
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const pids = Array.from({ length: 50 }, (_, i) => 1000 + i);
+  const setAffinity = makeSetAffinity({
+    tree: () => pids, concurrency: 1, startTime: () => null, actual: () => null,
+    run: async () => { calls += 1; if (calls === 1) await gate; return true; },
+  });
+  const w = { id: 'a', pid: 1000 };
+  const b = createCpuAffinityBalancer({ workers: () => [w], enabled: true, cpuIds: () => eight, settings: () => ({ reserve: 0, overrides: {} }), setAffinity, intervalMs: 0 });
+  const pass = b.rebalance();
+  await new Promise((r) => setImmediate(r));
+  const suspended = b.suspend();
+  release();
+  await suspended; await pass;
+  assert.equal(calls, 1, 'no taskset runs after suspend');
+  assert.equal(w.cpus, undefined, 'an aborted pass records nothing');
+});

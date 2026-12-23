@@ -2046,3 +2046,10 @@ test('workforce start threads ctx so an explicit --profile override is pinned (#
   assert.match(src, /await workforceStartCmd\(req, flags, manifestName, ctx\)/);
   assert.match(src, /args: withConnectionProfileArg\(d\.args, ctx\)/);
 });
+
+test('#342 default quiesce budget covers one admitted worker force-stop plus slack', async () => {
+  const p = await import('./lib/paths.mjs');
+  if (process.env.NANO_SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS) return;
+  assert.ok(p.SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS >= p.WORKER_FORCE_STOP_BACKSTOP_MS + p.SUPERVISOR_UPGRADE_QUIESCE_SLACK_MS);
+  assert.ok(p.SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS >= 30_000);
+});

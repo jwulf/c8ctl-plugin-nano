@@ -89,10 +89,10 @@ test('selectEngineTransport: auto uses Falcon when offered with leases', async (
 test('selectEngineTransport: auto falls back to REST (REST-only engine, blocked WebSocket, no lease, old SDK)', async () => {
   const rest = fakeRest();
   for (const camunda of [
-    {}, // host SDK without openJobStream
-    { openJobStream: async () => ({ transport: 'unavailable', unavailableReason: 'no falcon endpoint', close() {} }) },
-    { openJobStream: async () => { throw new Error('WebSocket blocked'); } },
-    { openJobStream: async () => fakeStream({ leaseSupported: false }).stream },
+    sdkFake({}), // host SDK without openJobStream
+    sdkFake({ openJobStream: async () => ({ transport: 'unavailable', unavailableReason: 'no falcon endpoint', close() {} }) }),
+    sdkFake({ openJobStream: async () => { throw new Error('WebSocket blocked'); } }),
+    sdkFake({ openJobStream: async () => fakeStream({ leaseSupported: false }).stream }),
   ]) {
     const sel = await selectEngineTransport({ mode: 'auto', camunda, rest });
     assert.equal(sel.transport, 'rest');
@@ -229,9 +229,9 @@ test('supervisor race: S never exceeded per round, every job delivered once (fal
 });
 
 test('status: the transport is on the activity marker and in the ENGINE cell', () => {
-  const p = buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [], engine: 'http://localhost:8080', transport: 'falcon' });
+  const p = buildActivityPayload(/** @type {any} */ ({ pid: 1, updatedAt: 1, jobs: [], engine: 'http://localhost:8080', transport: 'falcon' }));
   assert.equal(p.transport, 'falcon');
-  assert.equal(buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [], transport: 'bogus' }).transport, null);
+  assert.equal(buildActivityPayload(/** @type {any} */ ({ pid: 1, updatedAt: 1, jobs: [], transport: 'bogus' })).transport, null);
   const w = { state: 'running', activity: { state: 'idle', jobs: [] }, engine: 'http://localhost:8080', transport: 'falcon' };
   assert.equal(supervisorEngineCell(w), 'localhost:8080 [falcon]');
   assert.equal(supervisorEngineCell({ ...w, transport: 'rest' }), 'localhost:8080 [rest]');
@@ -254,13 +254,13 @@ test('outcome-unknown settle errors keep the classification and suppress the fal
       assert.equal(isOutcomeUnknown(new Error('wrapped', { cause: err })), true);
       let failed = 0;
       const logger = { warn() {}, error() {} };
-      await settleRunError({ err: new Error('wrapped', { cause: err }), settleJob: { fail: async () => { failed++; } }, profileName: 'p', jobType: 't', jobKey: '7', retries: 1, logger });
+      await settleRunError({ err: new Error('wrapped', { cause: err }), settleJob: { fail: async () => { failed++; } }, profileName: 'p', jobType: 't', jobKey: '7', retries: 1, logger, abortSignal: undefined });
       assert.equal(failed, 0);
     }
   }
   // A known rejection still gets the fallback fail.
   let failed = 0;
-  await settleRunError({ err: new Error('boom'), settleJob: { fail: async () => { failed++; } }, profileName: 'p', jobType: 't', jobKey: '7', retries: 1, logger: { warn() {}, error() {} } });
+  await settleRunError({ err: new Error('boom'), settleJob: { fail: async () => { failed++; } }, profileName: 'p', jobType: 't', jobKey: '7', retries: 1, abortSignal: undefined, logger: { warn() {}, error() {} } });
   assert.equal(failed, 1);
 });
 
@@ -361,7 +361,7 @@ test('minimum c8ctl for Falcon matches package.json c8ctl.minVersion', () => {
 
 test('selectEngineTransport: no lease names the c8ctl upgrade on an old host c8ctl, the engine otherwise (issue #696)', async () => {
   const rest = fakeRest();
-  const noLease = { openJobStream: async () => fakeStream({ leaseSupported: false }).stream };
+  const noLease = sdkFake({ openJobStream: async () => fakeStream({ leaseSupported: false }).stream });
   const old = await selectEngineTransport({ mode: 'auto', camunda: noLease, rest, hostC8ctlVersion: '4.8.0-alpha.117' });
   assert.equal(old.transport, 'rest');
   assert.equal(old.reason, "the host c8ctl SDK can't detect leased activation on Nano; upgrade c8ctl to >= 4.8.0-alpha.118");
@@ -413,7 +413,7 @@ test('a stalled stream (no frame, ping unanswered) fails activate and is reopene
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: async () => { reopened++; return f2.stream; } });
   assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), []); // fresh: no probe
   t = 1000;
-  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /stalled.*reopened/.test(e.message));
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (/** @type {any} */ e) => e.falconStalled && /stalled.*reopened/.test(e.message));
   assert.equal(reopened, 1);
   assert.equal(f.stream.closed, true);
   f2.push('a', 1);
@@ -452,7 +452,7 @@ test('a stream reopened after close() is closed, not adopted', async () => {
   f.stream.ping = () => new Promise(() => {});
   const f2 = fakeStream();
   let t = 0;
-  let release;
+  /** @type {any} */ let release;
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, now: () => t, reopen: () => new Promise((r) => { release = () => r(f2.stream); }) });
   await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
   t = 1000;
@@ -460,7 +460,7 @@ test('a stream reopened after close() is closed, not adopted', async () => {
   while (!release) await new Promise((r) => setTimeout(r, 1));
   c.close();
   release();
-  await assert.rejects(p, (e) => e.falconStalled && !/reopened/.test(e.message));
+  await assert.rejects(p, (/** @type {any} */ e) => e.falconStalled && !/reopened/.test(e.message));
   assert.equal(f2.stream.closed, true);
 });
 
@@ -472,7 +472,7 @@ test('a closed stream that rejects subscribe() is reopened before setup', async 
     const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, reopen: async () => { reopened++; return f2.stream; } });
     f.stream.isOpen = false;
     f.stream.subscribe = () => { throw new Error('stream closed'); };
-    await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /reopened/.test(e.message));
+    await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (/** @type {any} */ e) => e.falconStalled && /reopened/.test(e.message));
     assert.equal(reopened, 1, which);
     f2.push('a', 1);
     assert.equal((await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 })).length, 1, which);
@@ -486,7 +486,7 @@ test('a subscription grant() that throws on a closed stream triggers reopen (not
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, reopen: async () => { reopened++; return f2.stream; } });
   const origSub = f.stream.subscribe.bind(f.stream);
   f.stream.subscribe = (o) => { const sub = origSub(o); sub.grant = () => { f.stream.closed = true; throw new Error('stream closed'); }; return sub; };
-  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled);
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (/** @type {any} */ e) => e.falconStalled);
   assert.equal(reopened, 1);
 });
 
@@ -537,7 +537,7 @@ test('a stream without ping() (SDK JobStream: isOpen only) is refreshed once fra
   // a refresh that cannot reopen is reported as a stall
   t = 5000;
   fail = true;
-  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (e) => e.falconStalled && /no ping; refresh failed/.test(e.message));
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), (/** @type {any} */ e) => e.falconStalled && /no ping; refresh failed/.test(e.message));
 });
 
 test('replacing the stream drops cached settlers: in-flight jobs settle over REST', async () => {
@@ -569,13 +569,13 @@ test('repeated stalls count a streak, back off reopens and reset on a frame', as
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 5, reopenBackoffMs: 1000, persistentStalls: 3, now: () => t, reopen: async () => { reopened++; cur = mk(); return cur.stream; } });
   const act = (ms = 5) => c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: ms });
   t = 1000;
-  await assert.rejects(act(), (e) => e.falconStallStreak === 1 && !e.falconStallPersistent && /reopened/.test(e.message));
+  await assert.rejects(act(), (/** @type {any} */ e) => e.falconStallStreak === 1 && !e.falconStallPersistent && /reopened/.test(e.message));
   assert.equal(reopened, 1);
   t = 1200; // stalled again, inside the 1s backoff: no reopen
-  await assert.rejects(act(), (e) => e.falconStallStreak === 2 && /backing off/.test(e.message) && /2 stalls in a row/.test(e.message));
+  await assert.rejects(act(), (/** @type {any} */ e) => e.falconStallStreak === 2 && /backing off/.test(e.message) && /2 stalls in a row/.test(e.message));
   assert.equal(reopened, 1);
   t = 3000; // past backoff (1000 * 2^1)
-  await assert.rejects(act(), (e) => e.falconStallStreak === 3 && e.falconStallPersistent && /persistent/.test(e.message) && /reopened/.test(e.message));
+  await assert.rejects(act(), (/** @type {any} */ e) => e.falconStallStreak === 3 && e.falconStallPersistent && /persistent/.test(e.message) && /reopened/.test(e.message));
   assert.equal(reopened, 2);
   assert.equal(c.streamHealth().persistent, true);
   cur.push('a', 1);
@@ -586,7 +586,7 @@ test('repeated stalls count a streak, back off reopens and reset on a frame', as
 
 test('a slow but live ping (answered after the timeout) widens the ping timeout', async () => {
   const f = fakeStream();
-  let resolvePing;
+  /** @type {any} */ let resolvePing;
   f.stream.ping = () => new Promise((r) => { resolvePing = r; });
   let t = 0;
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, maxPingTimeoutMs: 500, now: () => t, reopen: async () => { const n = fakeStream(); n.stream.ping = async () => {}; return n.stream; } });
@@ -606,7 +606,7 @@ test('a healthy SDK frame (non-job traffic) between stalls resets the streak', a
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 5, reopenBackoffMs: 1000, now: () => t, reopen: async () => null });
   const act = () => c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
   t = 1000;
-  await assert.rejects(act(), (e) => e.falconStallStreak === 1);
+  await assert.rejects(act(), (/** @type {any} */ e) => e.falconStallStreak === 1);
   f.stream.lastFrameAt = 1500; // heartbeat frame from the SDK
   t = 1550;
   assert.deepEqual(await act(), []);
@@ -616,7 +616,7 @@ test('a healthy SDK frame (non-job traffic) between stalls resets the streak', a
 
 test('a late pong on the still-current stream marks it healthy; a cancelled ping widens the timeout', async () => {
   const f = fakeStream();
-  let resolvePing;
+  /** @type {any} */ let resolvePing;
   f.stream.ping = () => new Promise((r) => { resolvePing = r; });
   let t = 0;
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, maxPingTimeoutMs: 500, now: () => t, reopen: async () => null });
@@ -630,7 +630,7 @@ test('a late pong on the still-current stream marks it healthy; a cancelled ping
   c.close?.();
 
   const g = fakeStream();
-  let rejectPing;
+  /** @type {any} */ let rejectPing;
   g.stream.ping = () => new Promise((_, rej) => { rejectPing = rej; });
   const origClose = g.stream.close.bind(g.stream);
   g.stream.close = () => { origClose(); rejectPing(new Error('closed')); };

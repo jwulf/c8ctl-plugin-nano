@@ -14,7 +14,7 @@ import { installDaemonStdioDetach } from '../worker-stdio.mjs';
 import { parsePrCreateAttempt } from '../recovered-pr.mjs';
 import { sessionAcp as agenticSessionAcp } from '../agentic.mjs';
 import { createAgentInstanceProducer, isExternalAgentJob } from '../agent-instance.mjs';
-import { resolveEffectiveEnvelope } from '../agent-resume.mjs';
+import { isPriorInstanceKnown, resolveEffectiveEnvelope } from '../agent-resume.mjs';
 import { brokerGhEnv, brokerSetupBlocked, brokerTokenStripNames, buildGhScope, ghBrokerEnabled, brokerPushEnv, gitPushBrokerEnabled, installGhShim, installGitShim, startGhBroker, withGhBrokerNote } from '../gh-broker.mjs';
 import { c8ctlTamperMessage, checkC8ctlTamper, fingerprintC8ctlState, hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync } from '../c8ctl-isolation.mjs';
 import { createSecretPreflight, requiredPreflightSecrets, secretPreflightEnabled } from '../secret-preflight.mjs';
@@ -2019,7 +2019,7 @@ export async function workAgent(req, flags, ctx) {
           // like NANO_AGENT_INSTANCE=off (review round 4).
           const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
           const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
-          const priorInstanceKnown = agentInstanceProducer?.adopted === true;
+          const priorInstanceKnown = isPriorInstanceKnown(agentInstanceProducer);
           const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, priorInstanceKnown, containerMode: isContainer, logger });
           if (resumed.statusUnknown) {
             // Issue #250: an ADOPTED (409) instance whose status could not be read may

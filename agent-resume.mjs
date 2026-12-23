@@ -1377,3 +1377,14 @@ export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
   }
   return { envelope, resumed: false, historyCount: 0 };
 }
+
+/**
+ * Issue #250: true when THIS activation learned that an AgentInstance already exists for
+ * the element — it ADOPTED one on a 409, or got a 409 create conflict whose instance key
+ * could not be parsed (`permanentlyRejected === 409`). Either way the prior run may have
+ * finished, so an unreadable status must shed rather than cold-run.
+ * @param {{adopted?: boolean, permanentlyRejected?: number|null}|null|undefined} producer
+ */
+export function isPriorInstanceKnown(producer) {
+  return producer?.adopted === true || Number(producer?.permanentlyRejected) === 409;
+}

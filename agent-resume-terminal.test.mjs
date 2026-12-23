@@ -136,7 +136,7 @@ test('workAgent statusUnknown branch sheds retryably before any spawn', async ()
   const block = src.slice(start, src.indexOf('if (resumed.terminal) {', start));
   assert.match(block, /return await failProvisioningJob\(settleJob, \{ errorMessage: msg, retries, retryBackOff/);
   assert.doesNotMatch(block, /runAgentJob\(/);
-  assert.match(src.slice(src.indexOf('const priorInstanceKnown'), start), /agentInstanceProducer\?\.adopted === true/);
+  assert.match(src.slice(src.indexOf('const priorInstanceKnown'), start), /isPriorInstanceKnown\(agentInstanceProducer\)/);
 });
 
 test('readPriorTranscript: a known nonterminal status survives a history-fetch failure (no lookupFailed)', async () => {
@@ -169,4 +169,14 @@ test('readPriorTranscript: a shared (multi-element) IDLE status survives a histo
   const out = await resolveEffectiveEnvelope({ envelope, job, camunda, env: {}, priorInstanceKnown: true });
   assert.ok(!out.statusUnknown, 'a read shared IDLE must not be reported unknown');
   assert.ok(!out.terminal);
+});
+
+test('isPriorInstanceKnown: an adopt or an unparsed 409 conflict is a known prior instance (#250)', async () => {
+  const { isPriorInstanceKnown } = await import('./agent-resume.mjs');
+  assert.equal(isPriorInstanceKnown({ adopted: true, permanentlyRejected: null }), true);
+  assert.equal(isPriorInstanceKnown({ adopted: false, permanentlyRejected: 409 }), true);
+  assert.equal(isPriorInstanceKnown({ adopted: false, permanentlyRejected: 404 }), false);
+  assert.equal(isPriorInstanceKnown({ adopted: false, permanentlyRejected: 400 }), false);
+  assert.equal(isPriorInstanceKnown({ adopted: false, permanentlyRejected: null }), false);
+  assert.equal(isPriorInstanceKnown(null), false);
 });

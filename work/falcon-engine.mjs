@@ -63,6 +63,11 @@ export function createFalconEngineClient({
   // `stallMs` is probed (`stream.ping()` when the SDK has it); a dead or unanswering stream
   // is reported as an activation error (feeding engine-health) and reopened via `reopen()`.
   stallMs = 60_000, pingTimeoutMs = 5_000, reopen = null,
+  // Issue #680: consecutive stalls back off the reopen (base * 2^(streak-1), capped) and are
+  // reported as persistent from `persistentStalls` on; a ping answered after its timeout
+  // raises the effective ping timeout (capped at `maxPingTimeoutMs`) so a slow but live
+  // stream is not closed again.
+  reopenBackoffMs = 1_000, maxReopenBackoffMs = 60_000, persistentStalls = 3, maxPingTimeoutMs = 60_000,
   logger = null, now = Date.now,
 } = {}) {
   if (!stream || typeof stream.subscribe !== 'function') throw new TypeError('createFalconEngineClient: `stream` must be a job stream');
@@ -88,10 +93,42 @@ export function createFalconEngineClient({
   let closed = false;
   const log = (msg) => { try { (logger ?? console).warn?.(msg); } catch { /* best effort */ } };
   let lastFrame = now();
-  const frameAge = () => {
-    const raw = stream.lastFrameAt;
+  let stallStreak = 0;
+  let lastReopenAt = -Infinity;
+  let effPingTimeoutMs = pingTimeoutMs;
+  const healthy = () => { stallStreak = 0; };
+  const reopenAllowed = () => {
+    if (stallStreak < 1) return true;
+    const wait = Math.min(maxReopenBackoffMs, reopenBackoffMs * 2 ** (stallStreak - 1));
+    return now() - lastReopenAt >= wait;
+  };
+  const stallError = (msg) => {
+    stallStreak += 1;
+    const persistent = stallStreak >= persistentStalls;
+    const err = new Error(`${msg}${stallStreak > 1 ? ` [${stallStreak} stalls in a row${persistent ? '; persistent' : ''}]` : ''}`);
+    err.falconStalled = true;
+    err.falconStallStreak = stallStreak;
+    err.falconStallPersistent = persistent;
+    log(`[falcon] ${err.message}`);
+    return err;
+  };
+  const sdkFrameAt = (s) => {
+    const raw = s?.lastFrameAt;
     const t = raw instanceof Date ? raw.getTime() : Number(raw);
-    return now() - (Number.isFinite(t) && t > lastFrame ? t : lastFrame);
+    return Number.isFinite(t) ? t : -Infinity;
+  };
+  // Newest SDK frame timestamp already accounted for; a newer one is real traffic and resets the
+  // stall streak (our synthetic `lastFrame` after a reopen never counts as traffic).
+  let seenSdkFrame = sdkFrameAt(stream);
+  const observeFrames = () => {
+    const t = sdkFrameAt(stream);
+    if (t > seenSdkFrame) { seenSdkFrame = t; healthy(); }
+  };
+  const adopt = (next) => { stream = next; seenSdkFrame = sdkFrameAt(next); lastFrame = now(); };
+  const frameAge = () => {
+    observeFrames();
+    const t = sdkFrameAt(stream);
+    return now() - (t > lastFrame ? t : lastFrame);
   };
 
   /** Unsubscribe a type and drop its buffered jobs (their locks lapse; the engine re-delivers). */
@@ -137,14 +174,38 @@ export function createFalconEngineClient({
     if (!dead && typeof stream.ping === 'function') {
       const probeStart = now();
       let timer;
+      let timedOut = false;
+      const ping = Promise.resolve().then(() => stream.ping());
       try {
         await Promise.race([
-          Promise.resolve().then(() => stream.ping()),
-          new Promise((_, rej) => { timer = setTimeout(() => rej(new Error('ping timeout')), pingTimeoutMs); }),
+          ping,
+          new Promise((_, rej) => { timer = setTimeout(() => { timedOut = true; rej(new Error('ping timeout')); }, effPingTimeoutMs); }),
         ]);
         lastFrame = now();
+        healthy();
         return;
       } catch { /* stalled */ } finally { clearTimeout(timer); }
+      if (timedOut) {
+        const widen = (next, why) => {
+          next = Math.min(maxPingTimeoutMs, next);
+          if (next > effPingTimeoutMs) {
+            effPingTimeoutMs = next;
+            log(`[falcon] ${why}; ping timeout raised to ${next}ms`);
+          }
+        };
+        // A late answer proves the stream was slow, not dead: widen the ping timeout and, when
+        // it is still the current stream, record the confirmed liveness.
+        ping.then(() => {
+          const rtt = now() - probeStart;
+          widen(Math.max(effPingTimeoutMs * 2, rtt * 2), `ping answered after ${rtt}ms (timeout was exceeded)`);
+          if (stream === probed && !closed) { lastFrame = now(); healthy(); }
+        }, () => {
+          // Cancelled because recovery closed the probed stream before it could answer: the
+          // stream may only have been slow, so widen (bounded) rather than let a replacement
+          // with the same latency time out forever.
+          if (stream !== probed) widen(effPingTimeoutMs * 2, 'ping cancelled by stream reopen before answering');
+        });
+      }
       // A frame that arrived while the ping was pending proves the stream is alive: never
       // drop every subscription for a ping that merely lost the race.
       const stillDead = stream.closed === true || stream.isOpen === false;
@@ -156,28 +217,31 @@ export function createFalconEngineClient({
       // Never refresh while jobs are buffered (that would drop activations in hand).
       if ([...types.values()].some((e) => e.buffer.length > 0)) return;
       if (typeof reopen !== 'function' || closed) return;
+      if (!reopenAllowed()) {
+        throw stallError(`activate: Falcon stream stalled (no frame for ${Math.round(frameAge() / 1000)}s, no ping; refresh backing off)`);
+      }
       let next = null;
+      lastReopenAt = now();
       try { next = await reopen(); } catch { next = null; }
       if (next && typeof next.subscribe === 'function' && !closed && stream === probed) {
         for (const type of [...types.keys()]) dropType(type, 'stream refreshed');
         // Jobs still running settle over REST (lease-fenced), never via the closed stream.
         pushed.clear();
         try { stream.close(); } catch { /* ignore */ }
-        stream = next;
-        lastFrame = now();
+        adopt(next);
         log(`[falcon] stream idle for ${Math.round(stallMs / 1000)}s without ping support; refreshed`);
         return;
       }
       if (next && typeof next.close === 'function' && next !== stream) { try { next.close(); } catch { /* ignore */ } }
       if (closed || stream !== probed) return;
-      const err = new Error(`activate: Falcon stream stalled (no frame for ${Math.round(frameAge() / 1000)}s, no ping; refresh failed)`);
-      err.falconStalled = true;
-      log(`[falcon] ${err.message}`);
-      throw err;
+      throw stallError(`activate: Falcon stream stalled (no frame for ${Math.round(frameAge() / 1000)}s, no ping; refresh failed)`);
     }
     const age = Math.round(frameAge() / 1000);
     let reopened = false;
-    if (typeof reopen === 'function' && !closed) {
+    let backingOff = false;
+    if (typeof reopen === 'function' && !closed && !reopenAllowed()) backingOff = true;
+    else if (typeof reopen === 'function' && !closed) {
+      lastReopenAt = now();
       try {
         const next = await reopen();
         if (next && typeof next.subscribe === 'function' && (closed || stream !== probed)) {
@@ -186,17 +250,14 @@ export function createFalconEngineClient({
         } else if (next && typeof next.subscribe === 'function') {
           for (const type of [...types.keys()]) dropType(type, 'stream reopened');
           pushed.clear();
-          try { stream.close(); } catch { /* ignore */ }
-          stream = next;
-          lastFrame = now();
+          const old = stream;
+          adopt(next);
+          try { old.close(); } catch { /* ignore */ }
           reopened = true;
         }
       } catch { /* report below */ }
     }
-    const err = new Error(`activate: Falcon stream stalled (no frame for ${age}s${dead ? ', socket closed' : ', ping unanswered'})${reopened ? '; reopened' : ''}`);
-    err.falconStalled = true;
-    log(`[falcon] ${err.message}`);
-    throw err;
+    throw stallError(`activate: Falcon stream stalled (no frame for ${age}s${dead ? ', socket closed' : ', ping unanswered'})${reopened ? '; reopened' : ''}${backingOff ? '; reopen backing off' : ''}`);
   };
 
   const entryFor = (type, lockMs) => {
@@ -204,7 +265,7 @@ export function createFalconEngineClient({
     if (e && !e.sub.closed) return e;
     const buffer = e ? e.buffer : [];
     const waiters = e ? e.waiters : new Set();
-    const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); buffer.push({ job, at: Date.now() }); for (const w of [...waiters]) w(); } };
+    const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); healthy(); buffer.push({ job, at: Date.now() }); for (const w of [...waiters]) w(); } };
     if (worker) opts.worker = worker;
     if (Number.isFinite(lockMs) && lockMs > 0) opts.timeout = lockMs;
     e = { sub: stream.subscribe(opts), buffer, waiters, lockMs: Number(lockMs) };
@@ -228,6 +289,8 @@ export function createFalconEngineClient({
 
   const client = {
     transport: 'falcon',
+    /** Issue #680: stream recovery state (consecutive stalls, effective ping timeout). */
+    streamHealth: () => ({ stallStreak, persistent: stallStreak >= persistentStalls, pingTimeoutMs: effPingTimeoutMs }),
     async activate(req, signal) {
       if (closed) throw new Error('activate: Falcon stream closed');
       const max = Math.max(1, Math.trunc(Number(req.maxJobsToActivate) || 1));

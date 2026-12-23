@@ -16,9 +16,7 @@
 
 import { readFileSync, readdirSync, copyFileSync, existsSync, lstatSync, mkdirSync, accessSync, constants as fsConstants } from 'node:fs';
 import { homedir } from 'node:os';
-import { join as posixJoin, delimiter, win32 as pathWin32 } from 'node:path';
-
-const join = posixJoin;
+import { join, delimiter, posix as pathPosix, win32 as pathWin32 } from 'node:path';
 import { runCommand } from './toolchain-provision.mjs';
 
 /** Does `dir` hold an Alire crate (a regular, non-symlink `alire.toml`)? */
@@ -63,7 +61,7 @@ export function alrOnPath(env = process.env) {
 }
 
 /** Path join for the target platform (win32 → backslashes regardless of the worker OS). */
-function joinFor(platform) { return platform === 'win32' ? pathWin32.join : posixJoin; }
+function joinFor(platform) { return platform === 'win32' ? pathWin32.join : pathPosix.join; }
 
 /**
  * The host's Alire settings dir (ALIRE_SETTINGS_DIR, else the OS default): off Windows

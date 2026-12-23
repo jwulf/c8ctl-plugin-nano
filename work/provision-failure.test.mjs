@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs, capCloneTimeoutToLease, leaseCappedClone } from './provision-failure.mjs';
+import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs, capCloneTimeoutToLease, leaseCappedClone, guaranteedLeaseMs } from './provision-failure.mjs';
 
 test('#706: clone timeout resolution — envelope > flag > scoped default', () => {
   assert.equal(resolveCloneTimeoutMs({ cloneTimeoutMs: 5000, filter: 'blob:none' }, 9000), 5000);
@@ -46,4 +46,16 @@ test('lease cap binds the timeout git gets: envelope override and the shortest l
   assert.equal(b.envelope.repository.cloneTimeoutMs, undefined);
   // a shorter per-task window wins too
   assert.equal(leaseCappedClone({ repository: { url: 'u' } }, 600_000, 900_000, 100_000).timeoutMs, 40_000);
+});
+
+test('#751: clone cap budgets the lease remaining after the last heartbeat', () => {
+  // 5s window, beats every 3750ms: only 1250ms is guaranteed left at any point.
+  assert.equal(guaranteedLeaseMs(5000, 3750), 1250);
+  const t = leaseCappedClone({ repository: { url: 'u' } }, 600_000, guaranteedLeaseMs(5000, 3750)).timeoutMs;
+  assert.equal(t, 500);
+  // setup reached provisioning at 3500ms: two clone attempts still end before 5000ms
+  assert.ok(3500 + 2 * t < 5000);
+  assert.equal(guaranteedLeaseMs(1000, 5000), 1); // stays positive
+  assert.equal(guaranteedLeaseMs(5000, 0), 5000);
+  assert.equal(guaranteedLeaseMs(undefined, 3750), undefined);
 });

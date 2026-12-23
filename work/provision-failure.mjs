@@ -55,6 +55,17 @@ export function capCloneTimeoutToLease(timeoutMs, leaseMs) {
 // `repository.cloneTimeoutMs` over its `timeoutMs` argument, so cap BOTH, and cap
 // against the shortest lease in play — the worker-level recovery window the
 // dispatcher activates with and any per-task override (Copilot review on #751).
+// Setup before provisioning (awaited AgentInstance/resume reads) can consume the
+// lease since the last heartbeat, so budget against the lease GUARANTEED to remain:
+// the last beat may have fired up to one extend interval ago (Copilot review on
+// #751; the same rule finalization applies).
+export function guaranteedLeaseMs(leaseMs, extendIntervalMs) {
+  const lease = Number(leaseMs);
+  if (!(lease > 0)) return leaseMs;
+  const interval = Number(extendIntervalMs);
+  return interval > 0 ? Math.max(1, lease - interval) : lease;
+}
+
 export function leaseCappedClone(envelope, flagTimeoutMs, ...leasesMs) {
   const leases = leasesMs.map(Number).filter((n) => n > 0);
   const lease = leases.length ? Math.min(...leases) : undefined;

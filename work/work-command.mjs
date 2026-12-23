@@ -57,6 +57,7 @@ import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './worker-lifecycle.mjs';
 import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
+import { secretFilesExposureWarning, supervisorSecretFiles } from '../lib/supervisor-secret-files.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
 import { resolveWorkerTransport } from './falcon-engine.mjs';
 import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegistry, normalizeAgenticMessage, resolveAgenticConfig } from './agentic.mjs';
@@ -780,6 +781,12 @@ export async function workAgent(req, flags, ctx) {
     if (ptWarn) logger.warn(`  ${ptWarn}`);
     else if (deriveProviderTimeoutSecs(idleTimeoutMs) != null && !(PROVIDER_TIMEOUT_ENV in profileEnv)) logger.info(`  harness provider timeout: ${PROVIDER_TIMEOUT_ENV}=${deriveProviderTimeoutSecs(idleTimeoutMs)}s (derived from idle budget ${idleTimeoutMs}ms)`);
   }
+  try {
+    // #729: say once at start when this host-mode harness can read supervisor secret files.
+    const files = supervisorSecretFiles({ config: readConfig(), secretsFiles: [secretResolver?.filePath].filter(Boolean) });
+    const w = secretFilesExposureWarning({ harness: String(profile.command || '').split(/[\\/]/).pop(), sandbox, files });
+    if (w) logger.warn(`  ${w}`);
+  } catch { /* advisory only */ }
   if (autoMode) {
     logger.info(`  enrolment: --auto (zero-config engine read${autoScope ? `, scope "${autoScope}"` : ', all agent job types'}) — no capability gate; serves any deployed ${roleProtocol === 'decide' ? 'decision task (io.nanobpm.agentTask.protocol=decide)' : 'agent job except decision tasks'} on this engine.`);
   }

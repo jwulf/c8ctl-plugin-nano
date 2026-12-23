@@ -596,3 +596,47 @@ test('a slow but live ping (answered after the timeout) widens the ping timeout'
   assert.equal(c.streamHealth().pingTimeoutMs, 500);
   c.close?.();
 });
+
+test('a healthy SDK frame (non-job traffic) between stalls resets the streak', async () => {
+  const f = fakeStream();
+  f.stream.ping = () => new Promise(() => {});
+  let t = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 5, reopenBackoffMs: 1000, now: () => t, reopen: async () => null });
+  const act = () => c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  t = 1000;
+  await assert.rejects(act(), (e) => e.falconStallStreak === 1);
+  f.stream.lastFrameAt = 1500; // heartbeat frame from the SDK
+  t = 1550;
+  assert.deepEqual(await act(), []);
+  assert.equal(c.streamHealth().stallStreak, 0);
+  c.close?.();
+});
+
+test('a late pong on the still-current stream marks it healthy; a cancelled ping widens the timeout', async () => {
+  const f = fakeStream();
+  let resolvePing;
+  f.stream.ping = () => new Promise((r) => { resolvePing = r; });
+  let t = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, maxPingTimeoutMs: 500, now: () => t, reopen: async () => null });
+  t = 1000;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /ping unanswered/);
+  assert.equal(c.streamHealth().stallStreak, 1);
+  t = 1020;
+  resolvePing();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(c.streamHealth().stallStreak, 0);
+  c.close?.();
+
+  const g = fakeStream();
+  let rejectPing;
+  g.stream.ping = () => new Promise((_, rej) => { rejectPing = rej; });
+  const origClose = g.stream.close.bind(g.stream);
+  g.stream.close = () => { origClose(); rejectPing(new Error('closed')); };
+  t = 0;
+  const d = createFalconEngineClient({ stream: g.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, maxPingTimeoutMs: 500, now: () => t, reopen: async () => fakeStream().stream });
+  t = 1000;
+  await assert.rejects(d.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /reopened/);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(d.streamHealth().pingTimeoutMs, 20);
+  d.close?.();
+});

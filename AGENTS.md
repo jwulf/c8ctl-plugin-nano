@@ -215,6 +215,14 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the old `origin/<branch>` when needed and records `adoptedStray`. Anything else keeps the refuse-and-preserve
   path. Host jobs also get a "Stay on your work branch" prompt note (`withWorkBranchNote`).
   Tests: `work/adopt-rebase.test.mjs`.
+- **Per-run ownership marker (issue #549, `work/run-ownership.mjs`).** `finalizeGit` adds `runOwnership`
+  to the git result (forwarded in `io.nanobpm.agentResult`): `{ version, runId, branch, startSha, headSha,
+  runCommits, scanError, pushed, branchCreatedByPush, headOwned, ownsBranch }`. `runCommits` is the work
+  branch `--not startSha --remotes`, scanned before the supervisor's push, so commits of a pre-existing
+  branch the agent fetched are excluded; `branchCreatedByPush` is the server's `[new branch]` line for
+  the supervisor's own push. `ownsBranch` (all branch commits are run commits, head included, branch
+  created by this push) fails closed, e.g. when the agent pushed the branch itself.
+  Tests: `work/run-ownership.test.mjs`.
 - **Per-job TMPDIR + temp-space shed (issue #336).** Every HOST job's harness gets
   `TMPDIR`/`TMP`/`TEMP` (`jobTmpEnv`) pointing at a private dir inside its run dir
   (`jobTmpDirFor`: `<clone>/.git/nano-tmp` — inside the sandbox-writable workspace

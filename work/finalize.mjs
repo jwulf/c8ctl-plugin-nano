@@ -14,6 +14,7 @@ import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { isGitAuthFailure } from './git-identity.mjs';
 import { commitMessagesOf, ownBranchCommitsOf, openRecoveredPr, postAgentAttribution, reconcileAgentPr } from './agent-pr.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
+import { buildRunOwnership, pushCreatedBranch, scanRunCommits } from './run-ownership.mjs';
 import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
 import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
@@ -383,7 +384,7 @@ export function isolatedHostFetch(git, args, { cwd, env, timeoutMs }) {
 /**
  * @param {Record<string, any>} [opts]
  */
-export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [] }) {
+export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [], runId = null }) {
   // Issue #684: pin repo-controlled program config for every host git call below.
   gitEnv = hostGitEnv(gitEnv || process.env);
   // Issue #684: a remote helper on origin runs a program no pack override stops — never contact it.
@@ -856,6 +857,12 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         log.warn?.(`finalizeGit${cs}: could not install the secret-scan coverage guard (${e?.message || e}) — refusing the push`);
       }
     }
+    // #549: snapshot the run's own commits BEFORE the push moves origin/<branch>.
+    const ownBranchRef = `refs/heads/${workingBranch}`;
+    const ownTip = runGit(['rev-parse', '--verify', '--quiet', ownBranchRef], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+    const ownTipSha = ownTip.status === 0 ? ((ownTip.stdout || '').trim() || null) : null;
+    const ownRunCommits = ownTipSha ? scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref: ownBranchRef, timeoutMs: netTimeoutMs() }) : null;
+    const ownBranchCommitsSnapshot = [...branchCommits];
     let pushOutcome;
     try {
       pushOutcome = remoteRefusal
@@ -882,6 +889,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     token = pushOutcome.token;
     const pushFailureToken = pushOutcome.pushFailureToken;
     const pushFailureTimeout = pushOutcome.pushFailureTimeout;
+    out.runOwnership = buildRunOwnership({ runId, branch: workingBranch, startSha, headSha: ownTipSha, branchCommits: ownBranchCommitsSnapshot, runCommits: ownRunCommits, pushed: push.status === 0, branchCreatedByPush: pushCreatedBranch(push, workingBranch) });
     if (push.status === 0) out.pushed = true;
     else {
       // A nonzero `git push` does NOT prove the ref was not updated: a timeout or

@@ -3035,6 +3035,7 @@ export async function workAgent(req, flags, ctx) {
                 secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
+                runId, // #549: names the run in the ownership marker
                 startSha: provisioned.startSha,
                 workingBranch: provisioned.workingBranch,
                 baseBranch: provisioned.baseBranch,

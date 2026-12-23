@@ -827,13 +827,15 @@ export async function runSupervisorDaemon() {
     } else if (hmConf.reason !== 'no ingest URL configured') dlog(`host memory telemetry off: ${hmConf.reason}`);
   } catch (err) { dlog(`host memory telemetry not started: ${err?.message || err}`); hostMemory = null; }
   // #725: `supervisor reload` adopts a changed hostMemory config (enable, disable, new URL/host/cadence, key).
-  const reloadHostMemory = async () => {
+  // #725 review: serialized through the mutation queue so two concurrent reloads can never both
+  // replace the same reporter and leave an untracked one sampling.
+  const reloadHostMemory = () => serializeOp(async () => {
     if (handedOver || shuttingDown) return;
     let conf;
     try { conf = resolveHostMemoryConfig(readConfig().hostMemory); } catch (err) { dlog(`host memory telemetry reload: ${err?.message || err}`); return; }
     const next = await reconcileHostMemoryReporter({ current: hostMemory ? { reporter: hostMemory, conf: hostMemoryConf } : null, conf, create: createHostMemory, logger: { warn: dlog } });
     hostMemory = next?.reporter ?? null; hostMemoryConf = next?.conf ?? null;
-  };
+  });
   const stopHostMemory = async () => { const h = hostMemory; hostMemory = null; hostMemoryConf = null; if (h) { try { await h.stop({ deadlineMs: 3_000 }); } catch { /* best effort */ } } };
 
   // #340 review: live old-code children of a worker (surge reload).
@@ -2075,7 +2077,9 @@ export async function runSupervisorDaemon() {
     // and any write now would clobber it with the exiting predecessor's state.
     handedOver = true;
     quiesceSnapshotIds = null;
-    void stopHostMemory(); // #720: the successor samples now
+    // #725 review: keep the bounded (3s) telemetry stop's promise and exit only after it settles,
+    // so the final flush / discard-count log is not cut off by process.exit().
+    const hostMemoryStopped = stopHostMemory().catch(() => {}); // #720: the successor samples now
     if (monitorTimer) { try { clearInterval(monitorTimer); } catch { /* ignore */ } monitorTimer = null; }
     if (quiesceKeepalive) { try { clearInterval(quiesceKeepalive); } catch { /* ignore */ } quiesceKeepalive = null; }
     if (successorWatchTimer) { try { clearInterval(successorWatchTimer); } catch { /* ignore */ } successorWatchTimer = null; }
@@ -2098,10 +2102,10 @@ export async function runSupervisorDaemon() {
           dlog(`daemon upgrade: the stop could not be forwarded over the socket — signalling successor pid ${successorPid}`);
           try { process.kill(successorPid, 'SIGTERM'); } catch { /* already gone */ }
         }
-      }).finally(() => process.exit(handoverExitCode()));
+      }).finally(() => hostMemoryStopped.finally(() => process.exit(handoverExitCode())));
       return;
     }
-    process.exit(handoverExitCode());
+    hostMemoryStopped.finally(() => process.exit(handoverExitCode()));
   });
   dlog(`supervisor daemon up (pid ${process.pid}) — control ${socketPath}`);
 

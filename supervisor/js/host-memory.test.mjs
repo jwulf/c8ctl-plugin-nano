@@ -406,6 +406,16 @@ test('#725 handover: stop flushes buffered samples despite a transient backoff, 
   assert.ok(r.logs.some((l) => /discarded 1 unsent sample/.test(l)), 'loss is reported');
 });
 
+test('#725 review: a transient failure after an expired refusal cooldown is a backoff, flushed at stop', async () => {
+  const h = harness({ responses: [{ status: 403 }, { status: 503 }] });
+  await h.rep.tick();
+  h.advance(61 * 60_000); await h.rep.tick();
+  assert.equal(h.calls.length, 2, 'retried after the cooldown and hit a 503');
+  await h.rep.stop({ deadlineMs: 1000 });
+  assert.equal(h.calls.length, 3, 'stop overrides the transient backoff (stale refusal flag cleared)');
+  assert.equal(h.rep.stats().dropped, 0);
+});
+
 test('#725 reload: enables a reporter that was off, restarts on a changed config, stops when disabled', async () => {
   const made = [];
   const create = (conf) => { const r = { conf, started: 0, stopped: 0, keys: 0, start() { this.started++; }, async stop() { this.stopped++; }, reloadKey() { this.keys++; } }; made.push(r); return r; };

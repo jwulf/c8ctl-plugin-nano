@@ -435,7 +435,7 @@ export function createHostMemoryReporter({
       } else {
         buffer.unshift(...batch);
         while (buffer.length > bufferMax) { buffer.shift(); stats.dropped++; }
-        failures++; stats.failures++;
+        failures++; stats.failures++; refusedPause = false; // #725 review: this pause is a transient backoff
         if (status) stats.lastError = `HTTP ${status}`;
         pausedUntil = now() + Math.min(backoffMaxMs, config.intervalMs * 2 ** Math.min(failures - 1, 10));
       }

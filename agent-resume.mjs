@@ -1272,7 +1272,7 @@ function isExternalAgentJob(job) {
  *        sandbox (no host clone/push provisioning) — forces transcript-only recovery.
  * @param {object}  [opts.env]              Environment for the kill-switch check.
  * @param {object}  [opts.logger]           Output-mode-aware logger.
- * @param {(opts: object) => Promise<{text: string, historyCount: number, turns?: object[], plan?: object|null} | null>} [opts.readPrior] Injected read seam (test hook).
+ * @param {(opts: object) => Promise<{text: string, historyCount: number, turns?: object[], plan?: object|null, terminal?: boolean, status?: string, agentInstanceKey?: string|null} | null>} [opts.readPrior] Injected read seam (test hook).
  * @param {boolean} [opts.planDisabled]   The `NANO_AGENT_PLAN=off` gate: ignore a recorded plan.
  * @returns {Promise<{envelope: object, resumed: boolean, historyCount: number, plan?: object, terminal?: {status: string, agentInstanceKey: string|null}}>}
  *   `terminal` (issue #250) is set when the prior AgentInstance already finished

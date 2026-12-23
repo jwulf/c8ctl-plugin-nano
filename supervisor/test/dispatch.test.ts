@@ -871,7 +871,7 @@ test("#742: completing a job while a beat is due → no extend after settle, no 
         // still in flight when the heartbeat beat comes due.
         run: (j: { jobKey: string }) =>
           Effect.sleep(Duration.millis(59_000)).pipe(
-            Effect.flatMap(() => Effect.sync(() => markJobSettling(j.jobKey))),
+            Effect.flatMap(() => Effect.sync(() => markJobSettling(j.jobKey, "lease"))),
             Effect.flatMap(() => Effect.sleep(Duration.millis(5_000))),
           ),
         onLeaseLost: (_j: { jobKey: string }, reason: string) => fences.push(reason),
@@ -893,7 +893,7 @@ test("#742: completing a job while a beat is due → no extend after settle, no 
       assert.equal(extendCalls, 1, "no extend once settling started");
       assert.deepEqual(fences, []);
       assert.deepEqual(warns.filter((w) => /lock lost|cancelled/.test(w)), []);
-      assert.equal(isJobSettling("J742"), false, "settling state cleared after dispatch");
+      assert.equal(isJobSettling("J742", "lease"), false, "settling state cleared after dispatch");
     }).pipe(Effect.provide(TestClock.layer())),
   );
 });
@@ -909,7 +909,7 @@ test("#742: an extend NOT_FOUND racing a settle is ignored", async () => {
           extendCalls += 1;
           if (extendCalls === 1) return Effect.void;
           // The complete lands while this extend is in flight.
-          markJobSettling(jobKey);
+          markJobSettling(jobKey, "lease");
           return failing("SDK updateJob failed: NOT_FOUND | Job not found");
         },
       });
@@ -993,4 +993,69 @@ test("#742: renewalEndKind classification", () => {
   assert.equal(renewalEndKind(new SupervisorError("x: Job 5 is not activated")), "superseded");
   assert.equal(renewalEndKind(new SupervisorError("x: HTTP 401 from u")), "unrenewable");
   assert.equal(leaseLostReason(new SupervisorError("SDK updateJob failed: NOT_FOUND | Job not found")), "job-gone");
+});
+
+test("#742: a late settle from a stale activation does not disable the replacement's heartbeat", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      let extendCalls = 0;
+      const engine = makeEngine({ activate: () => Effect.succeed([]), extend: () => { extendCalls += 1; return Effect.void; } });
+      const runner = {
+        run: (j: { jobKey: string }) =>
+          Effect.sleep(Duration.millis(10_000)).pipe(
+            // The interrupted, superseded runner (old lease) settles late.
+            Effect.flatMap(() => Effect.sync(() => markJobSettling(j.jobKey, "old-lease"))),
+            Effect.flatMap(() => Effect.sleep(Duration.millis(125_000))),
+          ),
+        onLeaseLost: () => {},
+      };
+      const { logger } = captureLogger();
+      const reg = yield* makeRegistry();
+      yield* reg.add("w1", ["a"], 1);
+      const worker = yield* reg.claim("a");
+      const fiber = yield* Effect.forkChild(
+        dispatch(
+          { engine, runner, registry: reg, logger, config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 } },
+          job("J742s", "a", "lease"),
+          worker!,
+        ),
+      );
+      yield* TestClock.adjust(Duration.millis(140_000));
+      yield* Fiber.join(fiber);
+      assert.equal(isJobSettling("J742s", "old-lease"), false);
+      assert.equal(extendCalls, 3, "winner extend + two heartbeat extends still happen");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
+test("#742: a settle that never resolves releases the dispatch without lock loss or fence", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fences: string[] = [];
+      const engine = makeEngine({ activate: () => Effect.succeed([]), extend: () => Effect.void });
+      const runner = {
+        run: (j: { jobKey: string }) =>
+          Effect.sync(() => markJobSettling(j.jobKey, "lease")).pipe(Effect.flatMap(() => Effect.never)),
+        onLeaseLost: (_j: { jobKey: string }, reason: string) => fences.push(reason),
+      };
+      const { warns, logger } = captureLogger();
+      const reg = yield* makeRegistry();
+      yield* reg.add("w1", ["a"], 1);
+      const worker = yield* reg.claim("a");
+      const fiber = yield* Effect.forkChild(
+        dispatch(
+          { engine, runner, registry: reg, logger, config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000, settleTimeoutMs: 120_000 } },
+          job("J742t", "a", "lease"),
+          worker!,
+        ),
+      );
+      yield* TestClock.adjust(Duration.millis(200_000));
+      const outcome = yield* Fiber.join(fiber);
+      assert.equal(outcome.reason, undefined);
+      assert.deepEqual(fences, []);
+      assert.ok(warns.some((w) => /settlement outcome unknown/.test(w)));
+      assert.deepEqual(warns.filter((w) => /lock lost/.test(w)), []);
+      assert.equal(isJobSettling("J742t", "lease"), false);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
 });

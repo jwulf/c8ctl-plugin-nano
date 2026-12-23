@@ -153,18 +153,23 @@ export const recordExternalRenewal = (jobKey: string, leaseToken?: string): Effe
     })),
   );
 
-// Issue #742: jobs whose runner has STARTED settling (complete/fail called) —
-// keyed by jobKey, only while the job is being dispatched. Once a job is settling,
-// the heartbeat stops renewing and ignores any extend failure: the engine
-// answering NOT_FOUND for a job we just completed is not a lost lock.
+// Issue #742: activations whose runner has STARTED settling (complete/fail called) —
+// keyed by jobKey + leaseToken (like `externalRenewals`), only while that activation
+// is being dispatched. A late settle from an interrupted, superseded activation of
+// the same job therefore never touches the replacement's heartbeat. Once settling,
+// the heartbeat stops renewing and ignores extend failures — bounded by
+// `settleTimeoutMs` (a settle that never resolves releases the dispatch with an
+// outcome-unknown warning, never a lock loss or a fence).
 const dispatchingJobs = new Map<string, number>();
 const settlingJobs = new Set<string>();
-/** Mark `jobKey` as settling (call BEFORE complete/fail). No-op unless dispatched. */
-export const markJobSettling = (jobKey: string): void => {
-  if (dispatchingJobs.has(jobKey)) settlingJobs.add(jobKey);
+/** Mark an activation as settling (call BEFORE complete/fail). No-op unless dispatched. */
+export const markJobSettling = (jobKey: string, leaseToken?: string): void => {
+  const k = renewalKey(jobKey, leaseToken);
+  if (dispatchingJobs.has(k)) settlingJobs.add(k);
 };
-/** Is `jobKey` currently settling? (exported for tests/diagnostics) */
-export const isJobSettling = (jobKey: string): boolean => settlingJobs.has(jobKey);
+/** Is the activation currently settling? (exported for tests/diagnostics) */
+export const isJobSettling = (jobKey: string, leaseToken?: string): boolean =>
+  settlingJobs.has(renewalKey(jobKey, leaseToken));
 
 /**
  * Issue #742: why a heartbeat ended the run, for stable, greppable log lines:
@@ -173,9 +178,11 @@ export const isJobSettling = (jobKey: string): boolean => settlingJobs.has(jobKe
  *   - `superseded`  — the lease is held by someone else (409 / INVALID_STATE /
  *                     lease mismatch / not activated);
  *   - `lapsed`      — no successful extend within the recovery window;
- *   - `unrenewable` — renewal permanently impossible (400/401/403/422).
+ *   - `unrenewable` — renewal permanently impossible (400/401/403/422);
+ *   - `settle-timeout` — the runner's complete/fail never resolved within
+ *                     `settleTimeoutMs`: outcome unknown, NOT a lock loss.
  */
-export type RenewalEndKind = "cancelled" | "superseded" | "lapsed" | "unrenewable";
+export type RenewalEndKind = "cancelled" | "superseded" | "lapsed" | "unrenewable" | "settle-timeout";
 
 const NOT_FOUND_RE = /\bNOT_FOUND\b|\bnot found\b|\bno job with key\b/i;
 
@@ -201,6 +208,9 @@ export class RenewalEnded extends SupervisorError {
 /** The stable log line for a heartbeat-ended run (issue #742). */
 export const renewalEndLogLine = (type: string, jobKey: string, err: SupervisorError): string => {
   const kind = renewalEndKind(err);
+  if (kind === "settle-timeout") {
+    return `[${type}] job ${jobKey}: settlement outcome unknown — complete/fail did not resolve in time; slot released (not a lock loss) — ${err.message}`;
+  }
   if (kind === "cancelled") {
     return `[${type}] job ${jobKey}: job cancelled by the engine (no longer exists) — agent stopped; slot released — ${err.message}`;
   }
@@ -229,6 +239,12 @@ export interface DispatchConfig {
    * `extendIntervalMs`. Defaults to {@link DEFAULT_RETRY_BACKOFF_MS}.
    */
   readonly retryBackoffMs?: ReadonlyArray<number>;
+  /**
+   * Issue #742: how long a started settlement (complete/fail) may stay unresolved
+   * before the dispatch is released with an outcome-unknown warning (ms).
+   * Defaults to {@link DispatchConfig.recoveryWindowMs}.
+   */
+  readonly settleTimeoutMs?: number;
 }
 
 /** Fast retry after a failed extend: 5s, 10s, 20s, then every 30s (issue #734). */
@@ -361,9 +377,26 @@ export const dispatch = (
       type Attempt = { readonly ok: true } | { readonly ok: false; readonly reason: string };
       // Issue #742: once the runner has started settling the job, never extend
       // again and never report a failure — the job is finished, not lost.
-      const settled: Effect.Effect<Attempt> = Effect.succeed<Attempt>({ ok: true });
+      const settleKey = renewalKey(job.jobKey, job.leaseToken);
+      const isSettling = () => settlingJobs.has(settleKey);
+      const settleTimeoutMs = config.settleTimeoutMs ?? config.recoveryWindowMs;
+      let settlingSince: number | undefined;
+      // A settle that never resolves must not hold the slot forever: once it has
+      // been pending for settleTimeoutMs, end the heartbeat with `settle-timeout`
+      // (released without notifyLeaseLost / fence).
+      const settled: Effect.Effect<Attempt, SupervisorError> = Clock.currentTimeMillis.pipe(
+        Effect.flatMap((now) => {
+          settlingSince ??= now;
+          return now - settlingSince >= settleTimeoutMs
+            ? Effect.fail<SupervisorError>(new RenewalEnded(
+                "settle-timeout",
+                `job ${job.jobKey}: settlement pending for ${now - settlingSince}ms (limit ${settleTimeoutMs}ms)`,
+              ))
+            : Effect.succeed<Attempt>({ ok: true });
+        }),
+      );
       const attemptExtend: Effect.Effect<Attempt, SupervisorError> = Effect.suspend(() =>
-        settlingJobs.has(job.jobKey) ? settled : engine.extendLock(job.jobKey, config.recoveryWindowMs, job.leaseToken).pipe(
+        isSettling() ? settled : engine.extendLock(job.jobKey, config.recoveryWindowMs, job.leaseToken).pipe(
           // Bound each extend: a hung call surfaces a `TimeoutException`, i.e. a
           // transient failure, instead of freezing the heartbeat.
           Effect.timeout(Duration.millis(extendTimeoutMs)),
@@ -371,7 +404,7 @@ export const dispatch = (
           Effect.flatMap((now) => Ref.set(lastOkAtRef, now)),
           Effect.as<Attempt>({ ok: true }),
           Effect.catch((err: SupervisorError | { message?: string }) =>
-            settlingJobs.has(job.jobKey)
+            isSettling()
               ? settled
               : err instanceof SupervisorError && isTerminalRenewalError(err)
               ? notifyLeaseLost(leaseLostReason(err)).pipe(Effect.andThen(Effect.fail(err)))
@@ -424,7 +457,7 @@ export const dispatch = (
               yield* Effect.sleep(Duration.millis(retryDelay));
               continue;
             }
-            if (settlingJobs.has(job.jobKey)) return;
+            if (isSettling()) return;
             yield* notifyLeaseLost("lease-lost: lapsed");
             return yield* Effect.fail(
               new RenewalEnded(
@@ -446,12 +479,12 @@ export const dispatch = (
         () => Effect.sync(() => { externalRenewals.delete(extKey); }),
       );
       const trackDispatching = <A, E>(eff: Effect.Effect<A, E>) => Effect.acquireUseRelease(
-        Effect.sync(() => { dispatchingJobs.set(job.jobKey, (dispatchingJobs.get(job.jobKey) ?? 0) + 1); }),
+        Effect.sync(() => { dispatchingJobs.set(settleKey, (dispatchingJobs.get(settleKey) ?? 0) + 1); }),
         () => eff,
         () => Effect.sync(() => {
-          const n = (dispatchingJobs.get(job.jobKey) ?? 1) - 1;
-          if (n > 0) dispatchingJobs.set(job.jobKey, n);
-          else { dispatchingJobs.delete(job.jobKey); settlingJobs.delete(job.jobKey); }
+          const n = (dispatchingJobs.get(settleKey) ?? 1) - 1;
+          if (n > 0) dispatchingJobs.set(settleKey, n);
+          else { dispatchingJobs.delete(settleKey); settlingJobs.delete(settleKey); }
         }),
       );
 
@@ -477,7 +510,8 @@ export const dispatch = (
         Effect.catch((err: SupervisorError) =>
           Effect.sync(() => {
             logger.warn(renewalEndLogLine(job.type, job.jobKey, err));
-            return true;
+            // A settle timeout is an unknown outcome, not a lost lock.
+            return !(err instanceof RenewalEnded && err.kind === "settle-timeout");
           }),
         ),
       );

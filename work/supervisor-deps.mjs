@@ -136,8 +136,8 @@ export async function createSupervisorDeps(opts = {}) {
   const settle = {
     // Issue #742: mark the job settling BEFORE the call, so a heartbeat beat due
     // now neither extends nor reports the engine's NOT_FOUND as a lost lock.
-    complete: (jobKey, variables, leaseToken) => { rt.markJobSettling?.(jobKey); return rt.Effect.runPromise(engine.complete(jobKey, variables, leaseToken)); },
-    fail: (jobKey, opts2) => { rt.markJobSettling?.(jobKey); return rt.Effect.runPromise(engine.fail(jobKey, opts2)); },
+    complete: (jobKey, variables, leaseToken) => { rt.markJobSettling?.(jobKey, leaseToken); return rt.Effect.runPromise(engine.complete(jobKey, variables, leaseToken)); },
+    fail: (jobKey, opts2) => { rt.markJobSettling?.(jobKey, opts2?.leaseToken); return rt.Effect.runPromise(engine.fail(jobKey, opts2)); },
   };
 
   // Issue #320: a FRESH, lease-fenced ownership check for `fence-check` — the same

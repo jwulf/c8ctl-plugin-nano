@@ -3,8 +3,12 @@
     "target": "ES2022",
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
-    "lib": ["ES2023"],
-    "types": ["node"],
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "node"
+    ],
     "allowJs": true,
     "checkJs": false,
     "strict": false,
@@ -24,6 +28,18 @@
     "work/linked-prompt-typed.test.mjs",
     "work/recovery-pointer.test.mjs",
     "supervisor-engine-sdk-preference.test.mjs",
-    "test-support/sdk-fake.mjs"
+    "test-support/sdk-fake.mjs",
+    "supervisor-engine.test.mjs",
+    "agent-instance.test.mjs",
+    "engine-happy-eyeballs.test.mjs",
+    "agentic-runtime-integration.test.mjs",
+    "engine-health.test.mjs",
+    "secret-preflight.test.mjs",
+    "falcon-engine.test.mjs",
+    "engine-auth.test.mjs",
+    "agent-hotpath-flip.test.mjs",
+    "agent-resume-wiring.test.mjs",
+    "nano-fence.test.mjs",
+    "agent-resume.test.mjs"
   ]
 }

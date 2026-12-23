@@ -433,6 +433,11 @@ export function engineReadRouteOf(input, init) {
 // Per-call box recording the last HTTP status seen by the reader's fetch (issue #466).
 const readerStatusScope = new AsyncLocalStorage();
 
+/**
+ * @param {any} restConfig
+ * @param {{ camunda?: any, authHeaders?: Record<string, string>, fetchImpl?: any,
+ *   signal?: AbortSignal, xmlCacheRoot?: string, env?: NodeJS.ProcessEnv }} [opts]
+ */
 export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal, xmlCacheRoot, env = process.env } = {}) {
   const { demand } = await import('../agentic.mjs');
   const base = String(restConfig?.baseUrl || DEFAULT_NANO_URL).replace(/\/+$/, '');

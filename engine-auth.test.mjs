@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Basic-auth stub coverage for every hand-rolled engine REST call path
  * (issue #315).
@@ -30,6 +31,7 @@ import {
   resolveLinkedPromptSource,
   withEngineAuthFetch,
 } from "./c8ctl-plugin.js";
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 const BASIC_USER = "engine-user";
 const BASIC_PASS = "s3cr3t-pass!";
@@ -131,20 +133,19 @@ function makeBasicAuthEngineStub() {
     }
     return { ok: false, status: 404, statusText: "Not Found", json: async () => ({}), text: async () => "Not Found" };
   };
-  fetchImpl.requests = requests;
-  return fetchImpl;
+  return /** @type {typeof fetch & { requests: any[] }} */ (/** @type {any} */ (Object.assign(fetchImpl, { requests })));
 }
 
 function makeBasicAuthCamunda(baseUrl = "https://engine.example.com") {
   let calls = 0;
-  return {
+  return sdkFake({
     get calls() { return calls; },
     getConfig: () => ({ restAddress: `${baseUrl}/v2` }),
     getAuthHeaders: async () => {
       calls += 1;
       return { Authorization: EXPECTED_BASIC_HEADER };
     },
-  };
+  });
 }
 
 test("defaultC8RestReader + resolveAutoJobTypes authenticate with basic-auth camunda.getAuthHeaders() (#315)", async () => {
@@ -157,7 +158,7 @@ test("defaultC8RestReader + resolveAutoJobTypes authenticate with basic-auth cam
       restConfig: { baseUrl: "https://engine.example.com" },
       fetchImpl: stub,
     }),
-    (err) => {
+    (/** @type {any} */ err) => {
       assert.match(err.message, /401 Unauthorized/);
       assert.equal(isEngineAuthError(err), true);
       return true;
@@ -266,9 +267,9 @@ test("withEngineAuthFetch re-resolves rotating auth headers per call and dedupli
     seen.push(init.headers);
     return { ok: true, status: 200 };
   };
-  const camunda = {
+  const camunda = sdkFake({
     getAuthHeaders: async () => ({ Authorization: `Bearer rot-${++n}` }),
-  };
+  });
   const authed = withEngineAuthFetch(baseFetch, { camunda });
 
   await authed("https://engine.example.com/v2/test", { headers: { authorization: "Bearer stale", "content-type": "application/json" } });
@@ -317,8 +318,8 @@ test("createEngineAuthResolver forwards implicit SDK credentials only same-origi
   // explicit destination credentials still apply cross-origin
   assert.deepEqual(await createEngineAuthResolver({ camunda, token: "T", targetUrl: "https://evil.example.com" })(), { Authorization: "Bearer T" });
   // fail closed without a readable restAddress
-  assert.equal(createEngineAuthResolver({ camunda: { getAuthHeaders: async () => ({ A: "b" }) }, targetUrl: "http://x" }), undefined);
-  assert.equal(createEngineAuthResolver({ camunda: { getConfig: () => { throw new Error("x"); }, getAuthHeaders: async () => ({ A: "b" }) }, targetUrl: "http://x" }), undefined);
+  assert.equal(createEngineAuthResolver({ camunda: sdkFake({ getAuthHeaders: async () => ({ A: "b" }) }), targetUrl: "http://x" }), undefined);
+  assert.equal(createEngineAuthResolver({ camunda: sdkFake({ getConfig: () => { throw new Error("x"); }, getAuthHeaders: async () => ({ A: "b" }) }), targetUrl: "http://x" }), undefined);
 });
 
 test("withEngineAuthFetch preserves tuple-array HeadersInit (PR #316 review)", async () => {
@@ -335,9 +336,9 @@ test("withEngineAuthFetch races a stalled auth resolution against the caller abo
   // must not keep the wrapped fetch pending past the caller's own abort: the
   // request proceeds WITHOUT auth headers once the signal fires, so a
   // time-boxed caller like hub discovery still honours its fetchTimeoutMs.
-  let authResolve;
+  /** @type {any} */ let authResolve;
   const stalledAuth = new Promise((resolve) => { authResolve = resolve; });
-  const camunda = { getAuthHeaders: () => stalledAuth };
+  const camunda = sdkFake({ getAuthHeaders: () => stalledAuth });
   const seen = [];
   const baseFetch = async (_u, init) => { seen.push(init && init.headers); return { ok: true, status: 200 }; };
   const authed = withEngineAuthFetch(baseFetch, { camunda });

@@ -1,3 +1,4 @@
+// @ts-check
 // Tests for the engine-native AgentInstance / AgentHistory producer (issue #194).
 //
 // Deterministic, dependency-injected: a fake SDK client records every
@@ -26,6 +27,7 @@ import {
   isPermanentCreateStatus,
   parseAssociatedInstanceKey,
 } from './agent-instance.mjs';
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 // A logger that records every line per level so observability assertions (#229)
 // can inspect exactly what the producer emitted.
@@ -65,7 +67,7 @@ function fakeClient({
       }
     }
   };
-  return {
+  return sdkFake({
     calls,
     createAgentInstance: async (req) => {
       calls.create.push(req);
@@ -85,7 +87,7 @@ function fakeClient({
       // override this to return an EMPTY createdHistory.
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
 }
 
 const EXTERNAL_JOB = {
@@ -634,7 +636,7 @@ test('the producer is inert for a non-external job (no SDK calls)', async () => 
 
 test('the producer is inert when the SDK client lacks the AgentInstance methods', async () => {
   const p = createAgentInstanceProducer({
-    camunda: { activateJobs() {} },
+    camunda: sdkFake({ activateJobs() {} }),
     job: EXTERNAL_JOB,
     profile: PROFILE,
     envelope: ENVELOPE,
@@ -662,14 +664,14 @@ test('ingest before activate mints nothing and appends nothing', async () => {
 
 test('appended turns preserve ACP arrival order even though ingest is non-blocking', async () => {
   const order = [];
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async () => ({ agentInstanceKey: 'AGENT-1' }),
     updateAgentInstance: async (req) => {
-      if (Array.isArray(req.history)) order.push(req.history[0].content[0]?.text ?? req.history[0].role);
+      if (Array.isArray(req.history)) order.push(/** @type {any} */ (req.history[0].content[0])?.text ?? req.history[0].role);
       await new Promise((r) => setTimeout(r, 1));
     },
-  };
+  });
   const p = makeProducer(client);
   await p.activate();
   p.ingest({ sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'one' } });
@@ -770,7 +772,7 @@ test('complete()\'s last-chance create is bounded — a hung createAgentInstance
   // forever — complete() must still resolve, bounded by finalizeTimeoutMs.
   const warnings = [];
   let createCall = 0;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -782,7 +784,7 @@ test('complete()\'s last-chance create is bounded — a hung createAgentInstance
       client.calls.update.push(req);
       return { createdHistory: [] };
     },
-  };
+  });
   const p = makeProducer(client, {
     finalizeTimeoutMs: 20,
     logger: { info() {}, warn: (m) => warnings.push(m), debug() {} },
@@ -814,7 +816,7 @@ test('activate() is bounded — a hung create cannot block the harness, and the 
   // wedged behind the stuck request. A subsequent attempt that succeeds mints normally.
   let createCall = 0;
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -826,7 +828,7 @@ test('activate() is bounded — a hung create cannot block the harness, and the 
       client.calls.update.push(req);
       return { createdHistory: [] };
     },
-  };
+  });
   const p = createAgentInstanceProducer({
     camunda: client,
     job: EXTERNAL_JOB,
@@ -859,9 +861,9 @@ test('a create that succeeds late for a RETIRED/finalized attempt is dropped —
   // last-chance create is deferred past complete()'s bound, then released.
   const warnings = [];
   let createCall = 0;
-  let releaseSecond = null;
+  /** @type {any} */ let releaseSecond = null;
   const secondSettled = new Promise((resolve) => { releaseSecond = resolve; });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -874,7 +876,7 @@ test('a create that succeeds late for a RETIRED/finalized attempt is dropped —
       client.calls.update.push(req);
       return { createdHistory: [] };
     },
-  };
+  });
   const p = makeProducer(client, {
     finalizeTimeoutMs: 20,
     logger: { info() {}, warn: (m) => warnings.push(m), debug() {} },
@@ -923,7 +925,7 @@ test('create backoff is anchored on when the attempt settles, not when it starts
   // window trigger another request immediately, defeating the exponential pacing and
   // risking a retry storm during an outage.
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -934,7 +936,7 @@ test('create backoff is anchored on when the attempt settles, not when it starts
       client.calls.update.push(req);
       return { createdHistory: [] };
     },
-  };
+  });
   const p = createAgentInstanceProducer({
     camunda: client,
     job: EXTERNAL_JOB,
@@ -969,7 +971,7 @@ test('a hung HOT-PATH create is bounded and retired so it cannot wedge every lat
   // ingest respects the backoff instead of firing a fresh request immediately.
   let createCall = 0;
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -979,7 +981,7 @@ test('a hung HOT-PATH create is bounded and retired so it cannot wedge every lat
       return Promise.resolve({ agentInstanceKey: 'AGENT-HOT' });
     },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const timer = makeManualTimer();
   const p = createAgentInstanceProducer({
     camunda: client, job: EXTERNAL_JOB, profile: PROFILE, envelope: ENVELOPE,
@@ -1020,7 +1022,7 @@ test('a hung final IDLE update is bounded so it cannot hold the lease and block 
   // updateAgentInstance must be BOUNDED (finalizeTimeoutMs) — otherwise it holds the
   // lease until expiry and stalls settlement during an AgentInstance outage.
   const warnings = [];
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'AGENT-T' }; },
     updateAgentInstance: (req) => {
@@ -1028,7 +1030,7 @@ test('a hung final IDLE update is bounded so it cannot hold the lease and block 
       if (req.status === 'IDLE') return new Promise(() => {}); // the final IDLE update hangs forever
       return Promise.resolve({ createdHistory: [] });
     },
-  };
+  });
   const p = makeProducer(client, {
     finalizeTimeoutMs: 20,
     logger: { info() {}, warn: (m) => warnings.push(m), debug() {} },
@@ -1050,7 +1052,7 @@ test('drainBounded returns true when the queue settles and false (bounded out) o
   // return within the bound, reporting whether the queue actually drained.
   const timer = makeManualTimer();
   let hangUpdate = false;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'AGENT-D' }; },
     updateAgentInstance: (req) => {
@@ -1058,7 +1060,7 @@ test('drainBounded returns true when the queue settles and false (bounded out) o
       if (hangUpdate) return new Promise(() => {}); // hang forever
       return Promise.resolve({ createdHistory: [{ historyItemId: 'h1' }] });
     },
-  };
+  });
   const p = makeProducer(client, { finalizeTimeoutMs: 20, setTimer: timer });
   await p.activate();
   // A normal append drains fully within the bound.
@@ -1082,10 +1084,10 @@ test('a retired create attempt that FAILS late is reported quietly, not as a mis
   const warnings = [];
   const debugs = [];
   let createCall = 0;
-  let rejectFirst = null;
+  /** @type {any} */ let rejectFirst = null;
   const firstSettled = new Promise((_resolve, reject) => { rejectFirst = () => reject(new Error('late stale lease')); });
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -1094,7 +1096,7 @@ test('a retired create attempt that FAILS late is reported quietly, not as a mis
       return Promise.resolve({ agentInstanceKey: 'AGENT-R' });
     },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const p = createAgentInstanceProducer({
     camunda: client, job: EXTERNAL_JOB, profile: PROFILE, envelope: ENVELOPE,
     logger: { info() {}, warn: (m) => warnings.push(m), debug: (m) => debugs.push(m) },
@@ -1126,7 +1128,7 @@ test('a create that resolves with a BLANK/whitespace agentInstanceKey stays retr
   const warnings = [];
   let createCall = 0;
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -1135,7 +1137,7 @@ test('a create that resolves with a BLANK/whitespace agentInstanceKey stays retr
       return { agentInstanceKey: 'AGENT-OK' };
     },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const p = createAgentInstanceProducer({
     camunda: client, job: EXTERNAL_JOB, profile: PROFILE, envelope: ENVELOPE,
     logger: { info() {}, warn: (m) => warnings.push(m), debug() {} },
@@ -1163,10 +1165,10 @@ test('a keyless create result that arrives late for a retired attempt is dropped
   const warnings = [];
   const debugs = [];
   let createCall = 0;
-  let resolveFirst = null;
+  /** @type {any} */ let resolveFirst = null;
   const firstSettled = new Promise((resolve) => { resolveFirst = () => resolve({}); }); // resolves keyless, late
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -1175,7 +1177,7 @@ test('a keyless create result that arrives late for a retired attempt is dropped
       return Promise.resolve({ agentInstanceKey: 'AGENT-K' });
     },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const p = createAgentInstanceProducer({
     camunda: client, job: EXTERNAL_JOB, profile: PROFILE, envelope: ENVELOPE,
     logger: { info() {}, warn: (m) => warnings.push(m), debug: (m) => debugs.push(m) },
@@ -1205,10 +1207,10 @@ test('a retired attempt\'s late settle does not overwrite a newer attempt\'s bac
   // anchor would be pushed forward to the old request's completion time, postponing the
   // next retry. doCreate's finally must only record while its generation is current.
   let createCall = 0;
-  let rejectFirst = null;
+  /** @type {any} */ let rejectFirst = null;
   const firstSettled = new Promise((_resolve, reject) => { rejectFirst = () => reject(new Error('late stale lease')); });
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -1218,7 +1220,7 @@ test('a retired attempt\'s late settle does not overwrite a newer attempt\'s bac
       return Promise.resolve({ agentInstanceKey: 'AGENT-Z' });  // attempt 3 mints
     },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const timer = makeManualTimer();
   const p = createAgentInstanceProducer({
     camunda: client, job: EXTERNAL_JOB, profile: PROFILE, envelope: ENVELOPE,
@@ -1253,7 +1255,7 @@ test('a hung history append is bounded so complete()\'s queue drain cannot stall
   // (finalizeTimeoutMs) or the drain — and job settlement — blocks until lease expiry.
   let signalCompletedA;
   const completedSeenA = new Promise((r) => { signalCompletedA = r; });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'AGENT-A' }; },
     updateAgentInstance: (req) => {
@@ -1261,7 +1263,7 @@ test('a hung history append is bounded so complete()\'s queue drain cannot stall
       if (req.status === 'IDLE') { signalCompletedA(); return Promise.resolve({ createdHistory: [] }); }
       return new Promise(() => {}); // history appends hang forever
     },
-  };
+  });
   const p = makeProducer(client, { finalizeTimeoutMs: 20 });
   await p.activate();
   assert.equal(p.active, true);
@@ -1291,10 +1293,10 @@ test('retiring a hung create emits a loud (warn-once) timeout diagnostic and cap
   const warnings = [];
   const logger = { info() {}, warn: (m) => warnings.push(m), debug() {} };
   let createCall = 0;
-  let rejectFirst = null;
+  /** @type {any} */ let rejectFirst = null;
   const firstHung = new Promise((_resolve, reject) => { rejectFirst = () => reject(new Error('late transport error')); });
   let t = Date.parse('2026-02-03T04:05:06.000Z');
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -1303,7 +1305,7 @@ test('retiring a hung create emits a loud (warn-once) timeout diagnostic and cap
       return Promise.resolve({ agentInstanceKey: 'AGENT-CAP' }); // a later retry mints
     },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const p = createAgentInstanceProducer({
     camunda: client, job: EXTERNAL_JOB, profile: PROFILE, envelope: ENVELOPE,
     logger, now: () => t, finalizeTimeoutMs: 20, maxInFlightCreates: 1,
@@ -1344,11 +1346,11 @@ test('a hung FINAL last-chance create is retired with the no-further-retry diagn
   // create will be attempted (mirroring doCreate's `final` failure clause).
   const msgs = [];
   const logger = { info() {}, warn: (m) => msgs.push(m), debug: (m) => msgs.push(m) };
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => { client.calls.create.push(req); return new Promise(() => {}); }, // every create hangs
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   // Default maxInFlightCreates (3) leaves room for the final attempt to start.
   const p = makeProducer(client, { logger, finalizeTimeoutMs: 20 });
   await p.activate();               // hot-path attempt 1 hangs → retired (promises a retry)
@@ -1377,7 +1379,7 @@ test('complete()\'s FINAL last-chance create BYPASSES the maxInFlightCreates cap
   const warnings = [];
   const logger = { info() {}, warn: (m) => warnings.push(m), debug() {} };
   let createCall = 0;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -1386,7 +1388,7 @@ test('complete()\'s FINAL last-chance create BYPASSES the maxInFlightCreates cap
       return Promise.resolve({ agentInstanceKey: 'AGENT-FINAL' }); // recovered engine: final attempt mints
     },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const p = makeProducer(client, { logger, finalizeTimeoutMs: 20, maxInFlightCreates: 1 });
   await p.activate();               // attempt 1 hangs → retired, but its POST is still in flight (count = 1 = cap)
   assert.equal(client.calls.create.length, 1, 'one (hung, still in-flight) attempt after activate');
@@ -1407,7 +1409,7 @@ test('complete()\'s FINAL last-chance create BYPASSES the maxInFlightCreates cap
 test('complete() bounds the AGGREGATE append drain and SERIALIZES the final IDLE behind pending appends — it neither waits for every hung append serially nor races the final update ahead of them (issue #230, #274)', async () => {
   let signalCompletedDR;
   const completedSeenDR = new Promise((r) => { signalCompletedDR = r; });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'AGENT-DR' }; },
     updateAgentInstance: (req) => {
@@ -1415,7 +1417,7 @@ test('complete() bounds the AGGREGATE append drain and SERIALIZES the final IDLE
       if (req.status === 'IDLE') { signalCompletedDR(); return Promise.resolve({ createdHistory: [] }); }
       return new Promise(() => {}); // every history append hangs forever (bounded per-call)
     },
-  };
+  });
   const p = makeProducer(client, { finalizeTimeoutMs: 20 });
   await p.activate();
   for (let i = 0; i < 6; i += 1) {
@@ -1446,11 +1448,11 @@ test('a FINALIZED producer is inert to late ACP frames — nothing appended afte
   // spawnCaptureAcp can invoke onAcpUpdate (timeout/abort cleanup) after finish()
   // resolved, i.e. after complete() finalized the producer. A late frame must be
   // dropped, not appended after the terminal update nor buffered after finalization.
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'AGENT-F' }; },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const p = makeProducer(client, { finalizeTimeoutMs: 1000 });
   await p.activate();
   await p.complete(true);
@@ -1521,10 +1523,10 @@ test('the pre-mint replay buffer is bounded — overflow drops the newest, keepi
   // Now let the create succeed and complete; only the first two buffered turns survive.
   const client2 = client;
   // Swap create to succeed for the final attempt.
-  client2.createAgentInstance = async (req) => {
+  Object.assign(client2, sdkFake({ createAgentInstance: async (req) => {
     client2.calls.create.push(req);
     return { agentInstanceKey: 'AGENT-1' };
-  };
+  } }));
   await p.complete(true);
   const texts = client2.calls.update
     .filter((u) => Array.isArray(u.history))
@@ -1566,7 +1568,7 @@ test('complete() does not falsely report status→IDLE when the final status upd
     debug() {},
   };
   let failUpdates = true;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -1577,7 +1579,7 @@ test('complete() does not falsely report status→IDLE when the final status upd
       if (failUpdates) throw new Error('HTTP 409: non-terminal');
       return {};
     },
-  };
+  });
   const p = makeProducer(client, { logger });
   await p.activate();
   await p.complete(true);
@@ -1607,7 +1609,7 @@ test('complete() stops retrying a PERMANENT (422) status rejection immediately (
     warn: (m) => lines.warn.push(m),
     debug() {},
   };
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -1620,7 +1622,7 @@ test('complete() stops retrying a PERMANENT (422) status rejection immediately (
       }
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   const p = makeProducer(client, { logger });
   await p.activate();
   await p.complete(true);
@@ -1643,7 +1645,7 @@ test('complete() still retries a TRANSIENT (5xx) status rejection (issue #275, #
     warn: (m) => lines.warn.push(m),
     debug() {},
   };
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -1654,7 +1656,7 @@ test('complete() still retries a TRANSIENT (5xx) status rejection (issue #275, #
       if (req.status === 'IDLE') throw Object.assign(new Error('Server Error'), { statusCode: 500 });
       return { createdHistory: [] };
     },
-  };
+  });
   const p = makeProducer(client, { logger });
   await p.activate();
   await p.complete(true);
@@ -1955,11 +1957,11 @@ test('the post-mint append backlog is bounded — overflow drops the newest turn
     warn: (m) => lines.warn.push(m),
     debug: (m) => lines.debug.push(m),
   };
-  let openGate;
+  /** @type {any} */ let openGate;
   const gate = new Promise((resolve) => {
     openGate = resolve;
   });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -1971,7 +1973,7 @@ test('the post-mint append backlog is bounded — overflow drops the newest turn
       await gate;
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   const p = makeProducer(client, { logger, maxPendingAppends: 2 });
   await p.activate();
   assert.equal(p.active, true);
@@ -2007,11 +2009,11 @@ test('the post-mint append backlog is bounded by BYTES too — a large turn over
     warn: (m) => lines.warn.push(m),
     debug: (m) => lines.debug.push(m),
   };
-  let openGate;
+  /** @type {any} */ let openGate;
   const gate = new Promise((resolve) => {
     openGate = resolve;
   });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -2022,7 +2024,7 @@ test('the post-mint append backlog is bounded by BYTES too — a large turn over
       await gate; // hang so the backlog cannot drain
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   // Roomy count cap (100) but a tiny byte cap (2 KB): the byte cap must be the binding
   // constraint. Each tool_call carries a ~1.5 KB title payload.
   const big = 'x'.repeat(1500);
@@ -2136,7 +2138,7 @@ test('the first per-turn append failure is warn, and repeats are debug (issue #2
     debug: (m) => lines.debug.push(m),
   };
   const appendError = Object.assign(new Error('Not Found'), { statusCode: 404, body: 'no such instance' });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -2146,7 +2148,7 @@ test('the first per-turn append failure is warn, and repeats are debug (issue #2
       client.calls.update.push(req);
       throw appendError;
     },
-  };
+  });
   const p = makeProducer(client, { logger });
   await p.activate();
   assert.equal(p.active, true, 'the instance minted (create succeeded)');
@@ -2274,10 +2276,10 @@ test('describeSdkError caps an oversized response body so it cannot flood the lo
 test('describeSdkError walks a bounded cause chain to surface a wrapped status + body (#289)', () => {
   // A wrapped 409 "already associated" (the adopt path): status + body live only on
   // the cause, the outer error is a bare wrapper.
-  const inner409 = new Error('element instance 247794 is already associated with agent instance 247990');
+  const inner409 = /** @type {any} */ (new Error('element instance 247794 is already associated with agent instance 247990'));
   inner409.status = 409;
   inner409.body = { detail: 'already associated with agent instance 247990' };
-  const outer409 = new Error('createAgentInstance failed');
+  const outer409 = /** @type {any} */ (new Error('createAgentInstance failed'));
   outer409.cause = inner409;
   const d409 = describeSdkError(outer409);
   assert.equal(d409.status, 409, 'a cause-wrapped 409 surfaces its status');
@@ -2287,9 +2289,9 @@ test('describeSdkError walks a bounded cause chain to surface a wrapped status +
   assert.equal(isPermanentCreateStatus(d409.status), true, 'a wrapped 409 classifies permanent');
 
   // A wrapped 404 "element instance is not active" (the permanent-stop path).
-  const inner404 = new Error('element instance is not active');
+  const inner404 = /** @type {any} */ (new Error('element instance is not active'));
   inner404.response = { status: 404, data: 'element instance 247794 is not active' };
-  const outer404 = new Error('createAgentInstance failed');
+  const outer404 = /** @type {any} */ (new Error('createAgentInstance failed'));
   outer404.cause = inner404;
   const d404 = describeSdkError(outer404);
   assert.equal(d404.status, 404, 'a cause-wrapped 404 surfaces its status');
@@ -2306,8 +2308,8 @@ test('describeSdkError walks a bounded cause chain to surface a wrapped status +
 
 test('describeSdkError prefers the outer status but falls back to the cause body (#289)', () => {
   // Status on the outer error, body only on the cause: both are surfaced.
-  const inner = new Error('engine detail'); inner.body = 'element instance is not active';
-  const outer = new Error('createAgentInstance failed'); outer.statusCode = 404; outer.cause = inner;
+  const inner = /** @type {any} */ (new Error('engine detail')); inner.body = 'element instance is not active';
+  const outer = /** @type {any} */ (new Error('createAgentInstance failed')); outer.statusCode = 404; outer.cause = inner;
   const d = describeSdkError(outer);
   assert.equal(d.status, 404, 'the outer status is read');
   assert.equal(d.body, 'element instance is not active', 'the cause body is surfaced');
@@ -2330,10 +2332,10 @@ test('describeSdkError folds newlines and caps the message so a multiline error 
 
 test('activate() rejection logs HTTP status + body + correlation + lease tail at warn (#229)', async () => {
   const client = fakeClient();
-  client.createAgentInstance = async (req) => {
+  Object.assign(client, sdkFake({ createAgentInstance: async (req) => {
     client.calls.create.push(req);
     throw { status: 400, body: { detail: 'jobLease fenced' }, message: 'Bad Request' };
-  };
+  } }));
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   const ok = await p.activate();
@@ -2352,12 +2354,12 @@ test('activate() rejection logs HTTP status + body + correlation + lease tail at
 
 test('activate() rejection collapses a multiline error body/message to one log line (#229)', async () => {
   const client = fakeClient();
-  client.createAgentInstance = async (req) => {
+  Object.assign(client, sdkFake({ createAgentInstance: async (req) => {
     client.calls.create.push(req);
     // A pretty-printed / multiline engine error must NOT split the correlation
     // record across several worker-log lines (diagnostic dilution + log spoofing).
     throw { status: 500, body: 'line1\nline2\r\nline3', message: 'boom\ninjected: fake log line' };
-  };
+  } }));
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   const ok = await p.activate();
@@ -2384,11 +2386,11 @@ test('complete() logs a turn counter separating the 0-turns husk from a healthy 
 
 test('complete(true) whose status→IDLE update is REJECTED reports the failed transition, not IDLE (#229, #274)', async () => {
   const client = fakeClient();
-  client.updateAgentInstance = async (req) => {
+  Object.assign(client, sdkFake({ updateAgentInstance: async (req) => {
     client.calls.update.push(req);
     if (req.status === 'IDLE') throw { status: 409, message: 'lease expired' };
     return { createdHistory: Array.isArray(req.history) ? req.history : [] };
-  };
+  } }));
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   await p.activate();
@@ -2421,10 +2423,10 @@ test('complete() counts only ENGINE-created history — a deduplicated append do
   // reflect what the engine actually appended, not the attempt — otherwise a
   // deduplicated no-op would masquerade as a healthy turn.
   const client = fakeClient();
-  client.updateAgentInstance = async (req) => {
+  Object.assign(client, sdkFake({ updateAgentInstance: async (req) => {
     client.calls.update.push(req);
     return { createdHistory: [] }; // engine deduped: nothing new created
-  };
+  } }));
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   await p.activate();
@@ -2438,10 +2440,10 @@ test('complete() falls back to +1 per append when the response omits createdHist
   // An older engine (or a fake) that omits createdHistory must not zero the
   // counter — a genuine append is counted via the +1 fallback.
   const client = fakeClient();
-  client.updateAgentInstance = async (req) => {
+  Object.assign(client, sdkFake({ updateAgentInstance: async (req) => {
     client.calls.update.push(req);
     return {}; // no createdHistory field at all
-  };
+  } }));
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   await p.activate();
@@ -2455,11 +2457,11 @@ test('first per-turn append failure is elevated to warn, repeats stay debug (#22
   const client = fakeClient();
   await (async () => {})();
   let calls = 0;
-  client.updateAgentInstance = async (req) => {
+  Object.assign(client, sdkFake({ updateAgentInstance: async (req) => {
     client.calls.update.push(req);
     calls += 1;
     throw { status: 404, message: 'gone' };
-  };
+  } }));
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   await p.activate();
@@ -2484,9 +2486,9 @@ test('#222 discard() makes a retry-pending producer inert — no final create at
   // (`active === false`) producer.
   const warnings = [];
   let createCall = 0;
-  let releaseCreate = null;
+  /** @type {any} */ let releaseCreate = null;
   const createSettled = new Promise((resolve) => { releaseCreate = resolve; });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: (req) => {
       client.calls.create.push(req);
@@ -2498,7 +2500,7 @@ test('#222 discard() makes a retry-pending producer inert — no final create at
       client.calls.update.push(req);
       return { createdHistory: [] };
     },
-  };
+  });
   const p = makeProducer(client, {
     finalizeTimeoutMs: 20,
     logger: { info() {}, warn: (m) => warnings.push(m), debug() {} },
@@ -2529,7 +2531,7 @@ test('#222 discard() on an ACTIVE producer drains queued appends without a COMPL
   // For a producer that DID mint, discard() flushes already-queued appends (best
   // effort) so they are not lost, but — the run being abandoned, not completed — it
   // must not send a terminal COMPLETED status update.
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -2539,7 +2541,7 @@ test('#222 discard() on an ACTIVE producer drains queued appends without a COMPL
       client.calls.update.push(req);
       return { createdHistory: [] };
     },
-  };
+  });
   const p = makeProducer(client, { finalizeTimeoutMs: 50 });
   await p.activate();
   assert.equal(p.active, true, 'minted');
@@ -2724,9 +2726,9 @@ test('a plan dropped for a full append backlog does not poison the dedup marker 
   // of the SAME plan must still be recorded — not silently skipped as a duplicate of a
   // turn that was never persisted.
   let updateCalls = 0;
-  let releaseFirst;
+  /** @type {any} */ let releaseFirst;
   const firstGate = new Promise((resolve) => { releaseFirst = resolve; });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'A' }; },
     updateAgentInstance: async (req) => {
@@ -2735,7 +2737,7 @@ test('a plan dropped for a full append backlog does not poison the dedup marker 
       if (updateCalls === 1) await firstGate; // first append hangs, occupying the only slot
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   const p = makeProducer(client, { maxPendingAppends: 1 });
   await p.activate();
 
@@ -2765,7 +2767,7 @@ test('a plan append that REJECTS does not advance the dedup marker (records on r
   // append settles SUCCESSFULLY: a rejected (or timed-out) plan append leaves no history
   // turn, so a later resend of the SAME plan must still be recorded, not skipped.
   let updateCalls = 0;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'A' }; },
     updateAgentInstance: async (req) => {
@@ -2774,7 +2776,7 @@ test('a plan append that REJECTS does not advance the dedup marker (records on r
       if (updateCalls === 1) throw new Error('boom: transient AgentInstance outage');
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   const p = makeProducer(client);
   await p.activate();
 
@@ -2798,10 +2800,10 @@ test('a plan resent while its first append is still in-flight does not enqueue a
   // Advancing the dedup marker only on a settled-successful append opens a window where a
   // resend could race the in-flight append and double-record it. An `inFlightPlanId`
   // guard prevents a duplicate enqueue while the first append is still settling.
-  let release;
+  /** @type {any} */ let release;
   const gate = new Promise((resolve) => { release = resolve; });
   let updateCalls = 0;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); return { agentInstanceKey: 'A' }; },
     updateAgentInstance: async (req) => {
@@ -2810,7 +2812,7 @@ test('a plan resent while its first append is still in-flight does not enqueue a
       if (updateCalls === 1) await gate; // first plan append hangs (in-flight)
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   const p = makeProducer(client);
   await p.activate();
 
@@ -2897,7 +2899,7 @@ test('#289: a 409 "already associated" ADOPTS the existing instance instead of r
     body: 'element instance EIK-7 is already associated with agent instance 999777',
   });
   let createCalls = 0;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       createCalls += 1;
@@ -2908,7 +2910,7 @@ test('#289: a 409 "already associated" ADOPTS the existing instance instead of r
       client.calls.update.push(req);
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   const active = await p.activate();
@@ -2929,7 +2931,7 @@ test('#289: adoption replays the pre-mint buffer against the adopted instance', 
     body: 'already associated with agent instance 555',
   });
   let firstCall = true;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       client.calls.create.push(req);
@@ -2942,7 +2944,7 @@ test('#289: adoption replays the pre-mint buffer against the adopted instance', 
       client.calls.update.push(req);
       return { createdHistory: Array.isArray(req.history) ? req.history : [] };
     },
-  };
+  });
   // A mutable clock so the hot-path retry clears the exponential-backoff window.
   let clock = Date.parse('2026-02-03T04:05:06.000Z');
   const p = makeProducer(client, { logger: nullLogger, now: () => clock });
@@ -2967,7 +2969,7 @@ test('#289: a permanent 4xx create rejection (404) STOPS retrying and disables t
     body: 'element instance EIK-7 is not active',
   });
   let createCalls = 0;
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => {
       createCalls += 1;
@@ -2978,7 +2980,7 @@ test('#289: a permanent 4xx create rejection (404) STOPS retrying and disables t
       client.calls.update.push(req);
       return { createdHistory: [] };
     },
-  };
+  });
   const logger = recordingLogger();
   const p = makeProducer(client, { logger });
   const active = await p.activate();
@@ -2996,7 +2998,7 @@ test('#289: a permanent 4xx create rejection (404) STOPS retrying and disables t
 test('#289: unavailableReason reports which precondition failed', () => {
   // Missing SDK create/update.
   const noCreate = createAgentInstanceProducer({
-    camunda: { updateAgentInstance() {} },
+    camunda: sdkFake({ updateAgentInstance() {} }),
     job: EXTERNAL_JOB,
     profile: PROFILE,
     envelope: ENVELOPE,
@@ -3031,11 +3033,11 @@ test('#289 review: a permanent create rejection reports permanentlyRejected (sta
     statusCode: 404,
     body: 'element instance EIK-7 is not active',
   });
-  const client = {
+  const client = sdkFake({
     calls: { create: [], update: [] },
     createAgentInstance: async (req) => { client.calls.create.push(req); throw err404; },
     updateAgentInstance: async (req) => { client.calls.update.push(req); return { createdHistory: [] }; },
-  };
+  });
   const p = makeProducer(client, { logger: recordingLogger() });
   // Before activation nothing was rejected.
   assert.equal(p.permanentlyRejected, null, 'no rejection before activate()');
@@ -3058,7 +3060,7 @@ test('#289 review: permanentlyRejected is null for a usable producer and for an 
   // A construction-time precondition failure (missing SDK) is reported via
   // unavailableReason, NOT permanentlyRejected — the two are distinct signals.
   const noCreate = createAgentInstanceProducer({
-    camunda: { updateAgentInstance() {} },
+    camunda: sdkFake({ updateAgentInstance() {} }),
     job: EXTERNAL_JOB,
     profile: PROFILE,
     envelope: ENVELOPE,

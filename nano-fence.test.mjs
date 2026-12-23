@@ -1,3 +1,4 @@
+// @ts-check
 // Issue #320: NANO_FENCE + fence-check.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -8,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { createFenceRegistry, runFenceCheck, writeFence, readFence, FENCE_READ_MAX, FENCE_CHECK_SCRIPT, installFenceCheckCopy } from "./nano-fence.mjs";
 import { createSupervisorDeps } from "./c8ctl-plugin.js";
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 const BASIC = `Basic ${Buffer.from("u:p").toString("base64")}`;
 const job = { jobKey: "J1", type: "agent:code", leaseToken: "lease-1" };
@@ -33,7 +35,7 @@ async function setup(patchStatus) {
   const composed = await createSupervisorDeps({
     runner: { run: async () => {} },
     restConfig: { baseUrl: "https://engine.example.com" },
-    camunda: { getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
+    camunda: sdkFake({ getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) }),
     worker: "w",
     workers: [{ id: "w", types: [], capacity: 1 }],
     fetchImpl: stub.fetchImpl,
@@ -172,7 +174,7 @@ test("a hung engine renewal is bounded and cancelled (unknown, request aborted)"
   const composed = await createSupervisorDeps({
     runner: { run: async () => {} },
     restConfig: { baseUrl: "https://engine.example.com" },
-    camunda: { getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
+    camunda: sdkFake({ getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) }),
     worker: "w",
     workers: [{ id: "w", types: [], capacity: 1 }],
     fetchImpl,
@@ -268,7 +270,7 @@ test("an idle fence-check client is dropped and cannot pin the worker", async ()
 // unbounded concurrent engine calls (memory) nor saturate the worker event loop.
 test("concurrent fence-checks for one token share a single engine call (dedup)", async () => {
   let calls = 0;
-  let release;
+  /** @type {any} */ let release;
   const gate = new Promise((r) => { release = r; });
   const fences = createFenceRegistry({
     check: async () => { calls += 1; await gate; return { state: "held" }; },
@@ -363,7 +365,7 @@ test("#320 readFence: FIFO, symlink, directory fail closed without blocking; lar
 
 test("#320 fence socket: extra requests on one connection are not handled", async () => {
   let calls = 0;
-  let release;
+  /** @type {any} */ let release;
   const gate = new Promise((r) => { release = r; });
   const reg = createFenceRegistry({ check: async () => { calls++; await gate; return { state: "held" }; } });
   const { token } = await reg.register({ jobKey: "1" }, join(tmpdir(), `nf-${Date.now()}-${Math.random()}`));
@@ -461,7 +463,7 @@ test("#530: the workspace fence-check copy runs under the nano-coder sandbox (no
   const clone = mkdtempSync(join(tmpdir(), "nano-fence-sb-"));
   spawnSync("git", ["init", "-q", clone]);
   const env = withWorkspaceFenceCheck({ NANO_FENCE: join(clone, "fence"), NANO_FENCE_CHECK: FENCE_CHECK_SCRIPT }, clone);
-  const childEnv = { ...process.env, NANO_FENCE: env.NANO_FENCE, NANO_FENCE_CHECK: env.NANO_FENCE_CHECK };
+  const childEnv = /** @type {any} */ ({ ...process.env, NANO_FENCE: env.NANO_FENCE, NANO_FENCE_CHECK: env.NANO_FENCE_CHECK });
   delete childEnv.NANO_FENCE_SOCKET; delete childEnv.NANO_FENCE_TOKEN;
   const r = spawnSync(process.execPath, [env.NANO_FENCE_CHECK], { cwd: clone, env: childEnv, encoding: "utf8" });
   assert.equal(r.status, 75, `stderr: ${r.stderr}`);
@@ -474,7 +476,7 @@ test("#530: e2e — fence-check readable from a real `nano-coder --sandbox works
   spawnSync("git", ["init", "-q", clone]);
   const env = withWorkspaceFenceCheck({ NANO_FENCE: join(clone, "fence"), NANO_FENCE_CHECK: FENCE_CHECK_SCRIPT }, clone);
   const prompt = 'Run this exact shell command and nothing else: node "$NANO_FENCE_CHECK"; echo "FENCE_EXIT=$?". Then reply with its output verbatim.';
-  const childEnv = { ...process.env, NANO_FENCE: env.NANO_FENCE, NANO_FENCE_CHECK: env.NANO_FENCE_CHECK };
+  const childEnv = /** @type {any} */ ({ ...process.env, NANO_FENCE: env.NANO_FENCE, NANO_FENCE_CHECK: env.NANO_FENCE_CHECK });
   delete childEnv.NANO_FENCE_SOCKET; delete childEnv.NANO_FENCE_TOKEN;
   const r = spawnSync("nano-coder", ["--sandbox", "workspace", "--yolo", "--no-session", "-p", prompt], { cwd: clone, env: childEnv, encoding: "utf8", timeout: 300_000 });
   assert.match(`${r.stdout}${r.stderr}`, /nano-coder: sandbox workspace/);

@@ -54,6 +54,10 @@ export function resolveWorkerTransport({ flags, profile, env = process.env } = {
  * Wrap a Falcon {@link JobStream} into the raw engine surface `createRawEngineClient` exposes.
  * `rest` is the REST client used for `extendLock` and as the settle fallback for a job this
  * stream did not deliver.
+ * @param {{ stream?: any, rest?: any, worker?: string, withLease?: boolean, maxPushed?: number,
+ *   typeIdleMs?: number, stallMs?: number, pingTimeoutMs?: number, reopen?: (() => any) | null,
+ *   reopenBackoffMs?: number, maxReopenBackoffMs?: number, persistentStalls?: number,
+ *   maxPingTimeoutMs?: number, logger?: any, now?: () => number }} [opts]
  */
 export function createFalconEngineClient({
   stream, rest, worker, withLease = true, maxPushed = 1024,
@@ -450,6 +454,9 @@ export const MIN_C8CTL_FOR_FALCON = '4.8.0-alpha.118';
  * actually in use (`rest` or `falcon`). `auto` falls back to REST (with a reason) when the
  * host SDK has no `openJobStream`, the engine offers no Falcon endpoint, the WebSocket cannot
  * connect, or the server does not support leased activation; `falcon` throws instead.
+ * @param {{ mode?: string, camunda?: Partial<import('../types/c8ctl-sdk.ts').CamundaClient> | null,
+ *   rest?: any, worker?: string, connectTimeoutMs?: number, hostC8ctlVersion?: string,
+ *   logger?: any }} [opts]
  */
 export async function selectEngineTransport({ mode = 'auto', camunda, rest, worker, connectTimeoutMs, hostC8ctlVersion, logger } = {}) {
   if (mode === 'rest') return { client: rest, transport: 'rest', reason: 'transport rest requested' };

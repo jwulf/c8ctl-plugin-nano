@@ -783,6 +783,17 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 >   404, or a permanent 4xx) or a failed final attempt ends the run. A lease-lost
 >   error at any point still ends the run immediately. Each recovered stall is
 >   logged as `heartbeat extend recovered after Nms, M attempts`.
+>   - **Why a run was stopped** (issue #742) is logged with one of three stable
+>     prefixes, so each can be counted with `grep`:
+>     - `lock lost: lapsed` — no extend succeeded within the recovery window;
+>     - `lock lost: superseded` — the engine rejected the lease (409 /
+>       `INVALID_STATE … requires the current lease`): another activation owns it;
+>     - `job cancelled by the engine (no longer exists) — agent stopped` — an
+>       extend got NOT_FOUND for a job not completed locally (an interrupting
+>       boundary event or a cancelled process).
+>     (`lock lost: unrenewable` marks a permanent 400/401/403 renewal error.) A job
+>     the worker itself is completing or failing never logs any of these: the
+>     heartbeat stops before `complete`/`fail` and ignores a late NOT_FOUND.
 > - **Long jobs never lose their lock.** A run that takes hours keeps going — the
 >   lock is continuously extended, so the broker never re-activates the job while
 >   you're still working on it (which would start a second agent and get the stale

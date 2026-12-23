@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Clock, Duration, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import { defaultDispatchConfig, dispatch, recordExternalRenewal, isLeaseLostError, leaseLostReason, isPermanentRenewalError, isTerminalRenewalError } from "../src/dispatch.ts";
+import { defaultDispatchConfig, dispatch, markJobSettling, isJobSettling, renewalEndKind, recordExternalRenewal, isLeaseLostError, leaseLostReason, isPermanentRenewalError, isTerminalRenewalError } from "../src/dispatch.ts";
 import { makeRegistry } from "../src/registry.ts";
 import { noopLogger, SupervisorError } from "../src/ports.ts";
 import { failing, job, makeEngine, makeRunner } from "./fakes.ts";
@@ -847,3 +847,215 @@ for (const [mode, expectLost] of [["ok", false], ["lost", true]] as const) {
     }
   });
 }
+
+// ---- Issue #742: completed / engine-cancelled jobs are not "lock lost" ----
+const captureLogger = () => {
+  const warns: string[] = [];
+  return { warns, logger: { info: () => {}, debug: () => {}, warn: (m: string) => { warns.push(m); } } };
+};
+
+test("#742: completing a job while a beat is due → no extend after settle, no lock loss, no fence", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      let extendCalls = 0;
+      const fences: string[] = [];
+      const engine = makeEngine({
+        activate: () => Effect.succeed([]),
+        extend: () => {
+          extendCalls += 1;
+          return extendCalls === 1 ? Effect.void : failing("SDK updateJob failed: NOT_FOUND | Job not found — No job with key 1");
+        },
+      });
+      const runner = {
+        // The agent finishes, the runner starts settling, and the complete call is
+        // still in flight when the heartbeat beat comes due.
+        run: (j: { jobKey: string }) =>
+          Effect.sleep(Duration.millis(59_000)).pipe(
+            Effect.flatMap(() => Effect.sync(() => markJobSettling(j.jobKey, "lease"))),
+            Effect.flatMap(() => Effect.sleep(Duration.millis(5_000))),
+          ),
+        onLeaseLost: (_j: { jobKey: string }, reason: string) => fences.push(reason),
+      };
+      const { warns, logger } = captureLogger();
+      const reg = yield* makeRegistry();
+      yield* reg.add("w1", ["a"], 1);
+      const worker = yield* reg.claim("a");
+      const fiber = yield* Effect.forkChild(
+        dispatch(
+          { engine, runner, registry: reg, logger, config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 } },
+          job("J742", "a", "lease"),
+          worker!,
+        ),
+      );
+      yield* TestClock.adjust(Duration.millis(70_000));
+      const outcome = yield* Fiber.join(fiber);
+      assert.equal(outcome.reason, undefined);
+      assert.equal(extendCalls, 1, "no extend once settling started");
+      assert.deepEqual(fences, []);
+      assert.deepEqual(warns.filter((w) => /lock lost|cancelled/.test(w)), []);
+      assert.equal(isJobSettling("J742", "lease"), false, "settling state cleared after dispatch");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
+test("#742: an extend NOT_FOUND racing a settle is ignored", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      let extendCalls = 0;
+      const fences: string[] = [];
+      const engine = makeEngine({
+        activate: () => Effect.succeed([]),
+        extend: (jobKey: string) => {
+          extendCalls += 1;
+          if (extendCalls === 1) return Effect.void;
+          // The complete lands while this extend is in flight.
+          markJobSettling(jobKey, "lease");
+          return failing("SDK updateJob failed: NOT_FOUND | Job not found");
+        },
+      });
+      const runner = {
+        run: (_j: { jobKey: string }) => Effect.sleep(Duration.millis(65_000)),
+        onLeaseLost: (_j: { jobKey: string }, reason: string) => fences.push(reason),
+      };
+      const { warns, logger } = captureLogger();
+      const reg = yield* makeRegistry();
+      yield* reg.add("w1", ["a"], 1);
+      const worker = yield* reg.claim("a");
+      const fiber = yield* Effect.forkChild(
+        dispatch(
+          { engine, runner, registry: reg, logger, config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 } },
+          job("J742b", "a", "lease"),
+          worker!,
+        ),
+      );
+      yield* TestClock.adjust(Duration.millis(70_000));
+      const outcome = yield* Fiber.join(fiber);
+      assert.equal(outcome.reason, undefined);
+      assert.equal(extendCalls, 2);
+      assert.deepEqual(fences, []);
+      assert.deepEqual(warns.filter((w) => /lock lost|cancelled/.test(w)), []);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
+const runToTerminal = (extendErr: () => Effect.Effect<never, SupervisorError>, cfg = { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 }) =>
+  Effect.gen(function* () {
+    let extendCalls = 0;
+    let interrupted = false;
+    const engine = makeEngine({
+      activate: () => Effect.succeed([]),
+      extend: () => {
+        extendCalls += 1;
+        return extendCalls === 1 ? Effect.void : extendErr();
+      },
+    });
+    const runner = {
+      run: (_j: { jobKey: string }) =>
+        Effect.sleep(Duration.millis(10_000_000)).pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true; }))),
+    };
+    const { warns, logger } = captureLogger();
+    const reg = yield* makeRegistry();
+    yield* reg.add("w1", ["a"], 1);
+    const worker = yield* reg.claim("a");
+    const fiber = yield* Effect.forkChild(
+      dispatch({ engine, runner, registry: reg, logger, config: cfg }, job("J9", "a", "lease"), worker!),
+    );
+    yield* TestClock.adjust(Duration.millis(cfg.recoveryWindowMs + 120_000));
+    const outcome = yield* Fiber.join(fiber);
+    return { outcome, interrupted, warns };
+  }).pipe(Effect.provide(TestClock.layer()));
+
+test("#742: an extend NOT_FOUND for a running job stops the agent and logs 'job cancelled'", async () => {
+  const r = await Effect.runPromise(runToTerminal(() => failing("SDK updateJob failed: NOT_FOUND | Job not found — No job with key 9")));
+  assert.equal(r.interrupted, true);
+  assert.equal(r.outcome.reason, "lock-lost");
+  assert.ok(r.warns.some((w) => w.includes("job J9: job cancelled by the engine (no longer exists) — agent stopped")), r.warns.join("\n"));
+  assert.ok(!r.warns.some((w) => /lock lost/.test(w)));
+});
+
+test("#742: an INVALID_STATE lease mismatch logs 'lock lost: superseded'", async () => {
+  const r = await Effect.runPromise(runToTerminal(() =>
+    Effect.fail(new SupervisorError("SDK updateJob failed: INVALID_STATE | Command requires the current lease", { status: 409 }))));
+  assert.equal(r.interrupted, true);
+  assert.ok(r.warns.some((w) => w.includes("job J9: lock lost: superseded")), r.warns.join("\n"));
+});
+
+test("#742: a lapse logs 'lock lost: lapsed'", async () => {
+  const r = await Effect.runPromise(runToTerminal(() => failing("HTTP 503 from u")));
+  assert.equal(r.interrupted, true);
+  assert.ok(r.warns.some((w) => w.includes("job J9: lock lost: lapsed")), r.warns.join("\n"));
+});
+
+test("#742: renewalEndKind classification", () => {
+  assert.equal(renewalEndKind(new SupervisorError("x: HTTP 404 from u")), "cancelled");
+  assert.equal(renewalEndKind(new SupervisorError("SDK updateJob failed: NOT_FOUND | Job not found")), "cancelled");
+  assert.equal(renewalEndKind(new SupervisorError("x: HTTP 409 from u")), "superseded");
+  assert.equal(renewalEndKind(new SupervisorError("x: Job 5 is not activated")), "superseded");
+  assert.equal(renewalEndKind(new SupervisorError("x: HTTP 401 from u")), "unrenewable");
+  assert.equal(leaseLostReason(new SupervisorError("SDK updateJob failed: NOT_FOUND | Job not found")), "job-gone");
+});
+
+test("#742: a late settle from a stale activation does not disable the replacement's heartbeat", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      let extendCalls = 0;
+      const engine = makeEngine({ activate: () => Effect.succeed([]), extend: () => { extendCalls += 1; return Effect.void; } });
+      const runner = {
+        run: (j: { jobKey: string }) =>
+          Effect.sleep(Duration.millis(10_000)).pipe(
+            // The interrupted, superseded runner (old lease) settles late.
+            Effect.flatMap(() => Effect.sync(() => markJobSettling(j.jobKey, "old-lease"))),
+            Effect.flatMap(() => Effect.sleep(Duration.millis(125_000))),
+          ),
+        onLeaseLost: () => {},
+      };
+      const { logger } = captureLogger();
+      const reg = yield* makeRegistry();
+      yield* reg.add("w1", ["a"], 1);
+      const worker = yield* reg.claim("a");
+      const fiber = yield* Effect.forkChild(
+        dispatch(
+          { engine, runner, registry: reg, logger, config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000 } },
+          job("J742s", "a", "lease"),
+          worker!,
+        ),
+      );
+      yield* TestClock.adjust(Duration.millis(140_000));
+      yield* Fiber.join(fiber);
+      assert.equal(isJobSettling("J742s", "old-lease"), false);
+      assert.equal(extendCalls, 3, "winner extend + two heartbeat extends still happen");
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});
+
+test("#742: a settle that never resolves releases the dispatch without lock loss or fence", async () => {
+  await Effect.runPromise(
+    Effect.gen(function* () {
+      const fences: string[] = [];
+      const engine = makeEngine({ activate: () => Effect.succeed([]), extend: () => Effect.void });
+      const runner = {
+        run: (j: { jobKey: string }) =>
+          Effect.sync(() => markJobSettling(j.jobKey, "lease")).pipe(Effect.flatMap(() => Effect.never)),
+        onLeaseLost: (_j: { jobKey: string }, reason: string) => fences.push(reason),
+      };
+      const { warns, logger } = captureLogger();
+      const reg = yield* makeRegistry();
+      yield* reg.add("w1", ["a"], 1);
+      const worker = yield* reg.claim("a");
+      const fiber = yield* Effect.forkChild(
+        dispatch(
+          { engine, runner, registry: reg, logger, config: { recoveryWindowMs: 300_000, extendIntervalMs: 60_000, settleTimeoutMs: 120_000 } },
+          job("J742t", "a", "lease"),
+          worker!,
+        ),
+      );
+      yield* TestClock.adjust(Duration.millis(200_000));
+      const outcome = yield* Fiber.join(fiber);
+      assert.equal(outcome.reason, undefined);
+      assert.deepEqual(fences, []);
+      assert.ok(warns.some((w) => /settlement outcome unknown/.test(w)));
+      assert.deepEqual(warns.filter((w) => /lock lost/.test(w)), []);
+      assert.equal(isJobSettling("J742t", "lease"), false);
+    }).pipe(Effect.provide(TestClock.layer())),
+  );
+});

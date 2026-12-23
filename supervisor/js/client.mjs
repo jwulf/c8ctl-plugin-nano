@@ -5,7 +5,8 @@ import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:f
 import { platform as osPlatform } from 'node:os';
 import { createInterface as createReadline } from 'node:readline';
 import { FORCE_STOP_DAEMON_GRACE_MS, WORKER_FORCE_STOP_BACKSTOP_MS, getLogger } from '../../lib/paths.mjs';
-import { getSupervisorLogDir, getSupervisorSocketPath, parseReloadSurge, supervisorUpgradeCliWaitBudgetMs } from '../../lib/supervisor-state.mjs';
+import { getSupervisorLogDir, getSupervisorSocketPath, getSupervisorUpgradeProgressFile, parseReloadSurge, supervisorUpgradeCliWaitBudgetMs } from '../../lib/supervisor-state.mjs';
+import { clearQuiesceProgress, createQuiesceDeadline, readQuiesceProgress, trackQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
 import { pluginPackage } from '../../lib/config.mjs';
 import { isPidAlive } from '../../lib/process.mjs';
 import { formatDuration } from '../../lib/format.mjs';
@@ -535,9 +536,14 @@ export async function runSupervisorUpgrade({ logger, detached: isDetached = null
   const onSigint = () => { sigint = true; };
   if (!isDetached) process.on('SIGINT', onSigint);
   const detachedNow = () => sigint || (isDetached ? !!isDetached() : false);
-  const deadline = Date.now() + supervisorUpgradeCliWaitBudgetMs();
+  // #342 review: re-arm on the successor's recorded quiesce progress, so a
+  // sequence of admitted busy-worker stops longer than one budget still waits.
+  const progressFile = getSupervisorUpgradeProgressFile();
+  const deadline = createQuiesceDeadline({ budgetMs: supervisorUpgradeCliWaitBudgetMs() });
+  let lastProgressAt = Date.now();
   try {
     for (;;) {
+      lastProgressAt = trackQuiesceProgress(deadline, readQuiesceProgress(progressFile), successorPid, lastProgressAt);
       if (detachedNow()) {
         logger.info('Detached — the daemon upgrade completes in the background. Rerun `nano supervisor status` to confirm.');
         return 'detached';
@@ -556,7 +562,7 @@ export async function runSupervisorUpgrade({ logger, detached: isDetached = null
         logger.info(`Supervisor daemon upgraded${fromVersion || toVersion ? ` (${fromVersion ?? '?'} → ${toVersion ?? '?'})` : ''} — successor pid ${successorPid} owns the fleet; no worker was stopped.`);
         return 'upgraded';
       }
-      if (Date.now() >= deadline) {
+      if (deadline.expired()) {
         if (!successorServing) logger.warn(`The successor daemon (pid ${successorPid}) did not take the control socket in time — the old daemon (pid ${oldPid}) may still own the fleet. Check \`nano supervisor status\` and ${logFile}.`);
         else logger.warn(`The old daemon (pid ${oldPid}) has not exited yet — the watchdog handoff is still completing. Check \`nano supervisor status\` in a moment.`);
         return 'error';
@@ -565,6 +571,7 @@ export async function runSupervisorUpgrade({ logger, detached: isDetached = null
     }
   } finally {
     try { process.removeListener('SIGINT', onSigint); } catch { /* ignore */ }
+    clearQuiesceProgress(progressFile);
   }
 }
 

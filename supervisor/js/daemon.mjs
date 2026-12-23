@@ -9,8 +9,9 @@ import { createLogRing, resolveLogMaxBytes } from '../../supervisor-log-ring.mjs
 import { WORKER_LOG_FILE_ENV } from '../../worker-stdio.mjs';
 import { createCpuAffinityBalancer, pinnedSpawnCommand } from '../../lib/cpu-affinity.mjs';
 import { credentialIsolationStatus, fleetCredentialIsolation, staleAdoptedWorkerIds } from '../../gh-broker.mjs';
+import { createQuiesceDeadline, writeQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
-import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
+import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, getSupervisorUpgradeProgressFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
 import { pluginPackage, readConfig } from '../../lib/config.mjs';
 import { SUPERVISOR_SECRET_FILES_ENV, encodeSecretFiles, supervisorSecretFiles } from '../../lib/supervisor-secret-files.mjs';
 import { createHostMemoryReporter, reconcileHostMemoryReporter, resolveHostMemoryConfig, stripHostKeyEnv } from './host-memory.mjs';
@@ -120,7 +121,9 @@ export async function runSupervisorDaemon() {
     for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, bootStopHandler);
   }
   if (upgradeMode) {
-    const t0 = Date.now();
+    // #342 review: progress-based — every admitted stop the predecessor
+    // finishes re-arms a full budget (see lib/quiesce-deadline.mjs).
+    const quiesceDeadline = createQuiesceDeadline({ budgetMs: SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS });
     dlogBoot(`upgrade mode: waiting for the current daemon to quiesce (pid from ${getSupervisorStateFile()})`);
     for (;;) {
       const st = readSupervisorState();
@@ -142,14 +145,21 @@ export async function runSupervisorDaemon() {
         // can take ~28s to stop its worker), and the predecessor closes its
         // listener as soon as it latches — so a retry could never reach it.
         // Keep THIS connection open for the remaining quiesce budget.
-        const remainingMs = SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS - (Date.now() - t0);
-        prep = await supervisorRequest({ op: 'prepare-upgrade', pid: process.pid }, { socketPath, timeoutMs: 750, responseTimeoutMs: Math.max(SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, remainingMs) });
+        const remainingMs = quiesceDeadline.remainingMs();
+        const onFrame = (frame) => {
+          if (!frame || frame.type !== 'quiesce-progress') return undefined;
+          quiesceDeadline.progress();
+          writeQuiesceProgress(getSupervisorUpgradeProgressFile(), { successorPid: process.pid });
+          dlogBoot(`upgrade mode: predecessor pid ${st.pid} finished admitted work (${frame.pendingOps ?? '?'} mutation(s) still queued) — deadline re-armed`);
+          return Math.max(SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, quiesceDeadline.remainingMs());
+        };
+        prep = await supervisorRequest({ op: 'prepare-upgrade', pid: process.pid }, { socketPath, timeoutMs: 750, responseTimeoutMs: Math.max(SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, remainingMs), onFrame });
       } catch { /* socket briefly unreachable — retry until the deadline */ }
       if (prep && prep.ok) {
         // #338 review: honour the quiesce budget even when the ack arrives
         // late — exiting here (before binding) makes the predecessor roll back.
-        if (Date.now() - t0 > SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS) {
-          dlogBoot(`upgrade mode: predecessor pid ${st.pid} quiesced only after the ${SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS}ms budget — exiting so it rolls back`);
+        if (quiesceDeadline.expired()) {
+          dlogBoot(`upgrade mode: predecessor pid ${st.pid} quiesced only after the ${SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS}ms no-progress budget — exiting so it rolls back`);
           process.exit(1);
         }
         break; // quiesced — the accept loop is closed
@@ -170,8 +180,8 @@ export async function runSupervisorDaemon() {
         dlogBoot(`upgrade mode: predecessor pid ${st.pid} is bound to a different successor — exiting so the bound successor completes the handoff`);
         process.exit(1);
       }
-      if (Date.now() - t0 > SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS) {
-        dlogBoot(`upgrade mode: predecessor pid ${st.pid} did not quiesce within ${SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS}ms — leaving it in place`);
+      if (quiesceDeadline.expired()) {
+        dlogBoot(`upgrade mode: predecessor pid ${st.pid} made no quiesce progress within ${SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS}ms — leaving it in place`);
         process.exit(1);
       }
       await new Promise((r) => setTimeout(r, 150));
@@ -273,9 +283,19 @@ export async function runSupervisorDaemon() {
   // interleave, or two clients racing the same worker could each spawn an
   // untracked child. Every mutation runs to completion before the next starts.
   let opQueue = Promise.resolve();
+  // #342 review: admitted work still queued, and the listeners a quiescing
+  // prepare-upgrade streams progress to (each finished stop/mutation re-arms
+  // the successor's deadline, so a multi-worker restart is not cut off).
+  let pendingOps = 0;
+  const quiesceProgressListeners = new Set();
+  const noteAdmittedProgress = () => {
+    if (!upgrading) return;
+    for (const fn of quiesceProgressListeners) { try { fn(); } catch { /* best effort */ } }
+  };
   const serializeOp = (fn) => {
+    pendingOps++;
     const run = opQueue.then(fn, fn);
-    opQueue = run.then(() => {}, () => {});
+    opQueue = run.then(() => {}, () => {}).then(() => { pendingOps--; noteAdmittedProgress(); });
     return run;
   };
 
@@ -1462,7 +1482,13 @@ export async function runSupervisorDaemon() {
       armSuccessorWatch(successorPid);
       // Wait for any ALREADY-ADMITTED mutation (e.g. a restart mid-respawn) to
       // settle before snapshotting, so the successor adopts its replacement.
-      try { await opQueue; } catch { /* mutation already logged */ } try { await cpuBalancer.suspend(); } catch { /* #511: drain CPU affinity work before quiescing */ }
+      // #342: log what the quiesce actually waited on, so a handoff that misses
+      // the successor's budget names its blocker in the daemon log.
+      const tq = Date.now();
+      try { await opQueue; } catch { /* mutation already logged */ }
+      const tOps = Date.now();
+      try { await cpuBalancer.suspend(); } catch { /* #511: drain CPU affinity work before quiescing */ }
+      dlog(`daemon upgrade: quiesce waited ${tOps - tq}ms for admitted mutations and ${Date.now() - tOps}ms for the CPU affinity pass`);
       if (!upgrading) { try { cpuBalancer.resume(); } catch { /* ignore */ } return; } // rolled back while draining
       if (liveRetiringIds().length > 0) {
         rollbackFromUpgrade(successorPid, 'old-code children are still draining after a reload');
@@ -1634,14 +1660,18 @@ export async function runSupervisorDaemon() {
               break;
             }
           }
+          const onProgress = () => { try { sock.write(encodeFrame({ ok: true, type: 'quiesce-progress', pendingOps, final: false })); } catch { /* ignore */ } };
+          quiesceProgressListeners.add(onProgress);
           try {
             await quiesceForUpgrade(Number(req.pid) || null, typeof req.version === 'string' ? req.version : null);
           } catch (err) {
+            quiesceProgressListeners.delete(onProgress);
             if (err && err.code === 'UPGRADE_BOUND') { sock.write(encodeFrame({ ok: false, error: err.message, final: true })); break; }
             if (err && err.code === 'UPGRADE_RETIRING_BUSY') { sock.write(encodeFrame({ ok: false, code: err.code, error: err.message, final: true })); break; }
             if (err && err.code === 'UPGRADE_SNAPSHOT_FAILED') { sock.write(encodeFrame({ ok: false, code: err.code, error: err.message, final: true })); break; }
             throw err;
           }
+          quiesceProgressListeners.delete(onProgress);
           // Report quiesced only AFTER the mutation queue has drained and the
           // snapshot persisted — the successor binds+adopts off this ack.
           sock.write(encodeFrame({ ok: true, type: 'prepare-upgrade', quiesced: true, final: true }));
@@ -1685,7 +1715,7 @@ export async function runSupervisorDaemon() {
             // can't hit a re-added different-profile worker or unrelated ones.
             const r = resolveRemoveTargets(req, workers, resolveTargets);
             if (r.error) return r;
-            for (const id of r.ids) await removeWorker(id, { force: removeForce });
+            for (const id of r.ids) { await removeWorker(id, { force: removeForce }); noteAdmittedProgress(); }
             return r;
           });
           if (removed.error) { sock.write(encodeFrame({ ok: false, error: removed.error, final: true })); break; }
@@ -1697,7 +1727,7 @@ export async function runSupervisorDaemon() {
           if (upgrading) { sock.write(encodeFrame({ ok: false, error: 'supervisor daemon upgrade in progress — retry against the successor in a moment', final: true })); break; }
           const restarted = await serializeOp(async () => {
             const ids = resolveTargets(req.target);
-            for (const id of ids) await restartWorker(id);
+            for (const id of ids) { await restartWorker(id); noteAdmittedProgress(); }
             return ids;
           });
           sock.write(encodeFrame({ ok: true, type: 'restarted', restarted, final: true }));

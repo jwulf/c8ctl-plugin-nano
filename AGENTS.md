@@ -1358,3 +1358,13 @@ real parameter types, loose returns; `pendingCancelable` for a never-settling Ca
 test files using it (`work/linked-prompt-typed.test.mjs`, `work/recovery-pointer.test.mjs`,
 `supervisor-engine-sdk-preference.test.mjs`) are `// @ts-check` and listed in `tsconfig.worker.json`,
 so a fake cannot accept a call shape the real SDK rejects. New SDK fakes follow the same pattern.
+
+## Serving-nothing workers and supervisor add/remove/start (issue #333, `work/serving-nothing.mjs`)
+
+A non-`--auto` worker checks (at start, then every 5 min, best effort) whether any job type it polls is a
+deployed agent job type. When none is, it logs `SERVING NOTHING` and publishes `servingNothing` on its
+activity marker; `supervisor status` shows `serving-nothing (…)` in the JOB cell instead of `idle`.
+`supervisor add --instances N` sends N add requests (`addSupervisorInstances`), recovering a dropped
+`--instances` from argv. add/remove wait `SUPERVISOR_MUTATION_TIMEOUT_MS` (covers the worker force-stop
+backstop). `supervisor start` with no restored workers says why and how to re-add them.
+Tests: `work/serving-nothing.test.mjs`.

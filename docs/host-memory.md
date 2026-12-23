@@ -103,18 +103,24 @@ once the new key is loaded.
 - 401: see [Host key](#host-key-issue-726).
 - 403/404/405/410 (secret not accepted, or an older Workforce without the route) log one line and
   pause sending for an hour — no retry storm.
-- Other 4xx drop the batch. Nothing here can block, fail or slow a worker; teardown stops the timer
-  and makes one flush attempt bounded to 3 s. During a daemon upgrade the old daemon stops sampling
-  at handover.
+- Other 4xx drop the batch. Nothing here can block, fail or slow a worker.
+- Teardown and daemon handover (issue #725): the timer stops and one flush attempt is made, bounded
+  to 3 s. That attempt ignores a transient backoff (network/5xx) but honours a refusal cooldown
+  (401/403/404/405/410). Any samples still unsent are discarded with one log line giving the count
+  (the data is display-only). During a daemon upgrade the old daemon stops sampling at handover and
+  the successor starts with an empty buffer.
 
 ## Rollout and rollback
 
 1. Deploy the Workforce side (nano-workforce #1824) first; confirm the host is enrolled and install
    its host key (see above).
-2. On one worker host set `hostMemory.url` (or `NANO_HOST_MEMORY_URL`) and restart the supervisor
-   (`supervisor reload` or the service). The daemon log shows
-   `host memory telemetry: sampling every 60s as host '<host>'`.
+2. On one worker host set `hostMemory.url` in config.json and run `supervisor reload` (issue #725:
+   reload re-reads `hostMemory` and starts, restarts or stops the producer). The daemon log shows
+   `host memory telemetry: sampling every 60s as host '<host>' (enabled on reload)`. An
+   environment variable (`NANO_HOST_MEMORY_URL`, …) is read from the daemon's own environment, so a
+   change there needs a supervisor restart instead.
 3. Check Velocity → Capacity → Host memory, then roll out to the remaining hosts.
 
-Rollback: remove the URL or set `NANO_HOST_MEMORY=off` and restart the supervisor. Nothing else
+Rollback: remove the URL (or set `"enabled": false`) and run `supervisor reload`, or set
+`NANO_HOST_MEMORY=off` and restart the supervisor. Nothing else
 depends on it; buffered samples are discarded.

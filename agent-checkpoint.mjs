@@ -32,9 +32,9 @@
 // ASYNC here (not spawnSync) so a slow push never blocks the ACP event loop.
 
 import { spawn } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { accessSync, constants as fsConstants, existsSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, isAbsolute, join } from 'node:path';
 
 export const CHECKPOINT_REF_PREFIX = 'refs/nano/wip/';
 export const CHECKPOINT_BASE_TRAILER = 'Nano-Checkpoint-Base';
@@ -551,10 +551,42 @@ const CRED_SUPPRESS = ['-c', 'credential.helper='];
 // of spawning. This lets a bounded background job (e.g. the GC sweep) be TORN DOWN
 // deterministically rather than abandoned to keep running git against a workspace
 // the caller is about to reap.
-export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.gitTimeoutMs, killGraceMs = DEFAULTS.gitKillGraceMs, signal } = {}) {
+// Issue #743: the message a runner reports (and the checkpoint paths log) when the
+// workspace it runs in no longer exists. Node reports a missing spawn `cwd` as
+// `spawn git ENOENT`, which reads like a missing git binary; say what happened.
+export const WORKSPACE_GONE_MESSAGE = 'workspace already removed — nothing to checkpoint';
+export const isWorkspaceGone = (r) => !!(r && r.workspaceGone);
+
+// Issue #743: resolve the ABSOLUTE git binary from the worker's own PATH (the same
+// git the rest of the worker runs), so a job env with a stripped/rewritten PATH, or
+// a per-job shim dir that was already reaped, cannot turn into `spawn git ENOENT`.
+// Cached per PATH value; falls back to a bare `git` when nothing resolves.
+const gitPathCache = new Map();
+export function resolveWorkerGit(basePath = process.env.PATH || '') {
+  if (gitPathCache.has(basePath)) return gitPathCache.get(basePath);
+  let found = 'git';
+  const names = process.platform === 'win32' ? ['git.exe', 'git.cmd', 'git'] : ['git'];
+  outer: for (const d of String(basePath).split(delimiter)) {
+    if (!d || !isAbsolute(d)) continue;
+    for (const n of names) {
+      const p = join(d, n);
+      try { accessSync(p, fsConstants.X_OK); if (statSync(p).isFile()) { found = p; break outer; } } catch { /* next */ }
+    }
+  }
+  gitPathCache.set(basePath, found);
+  return found;
+}
+
+export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.gitTimeoutMs, killGraceMs = DEFAULTS.gitKillGraceMs, signal, gitPath = undefined, logger = null } = {}) {
+  const gitBin = gitPath || resolveWorkerGit();
   return (args, opts = {}) => new Promise((resolve) => {
     if (signal?.aborted) {
       resolve({ status: null, stdout: '', stderr: '[aborted]' });
+      return;
+    }
+    // Issue #743: a removed workspace is reported plainly, never as `spawn git ENOENT`.
+    if (cwd && !existsSync(cwd)) {
+      resolve({ status: null, stdout: '', stderr: `${WORKSPACE_GONE_MESSAGE} (cwd ${cwd} does not exist)`, workspaceGone: true });
       return;
     }
     let child;
@@ -564,7 +596,7 @@ export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.g
       // it spawned) via a negative pid — a transport that ignores git's own SIGTERM
       // would otherwise keep the stdio pipes open so `close` never fires, stranding
       // the runner past `gitTimeoutMs`.
-      child = spawn('git', [...CRED_SUPPRESS, ...args], {
+      child = spawn(gitBin, [...CRED_SUPPRESS, ...args], {
         cwd,
         env: { ...env, ...(opts.env || {}) },
         stdio: ['pipe', 'pipe', 'pipe'],
@@ -604,14 +636,26 @@ export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.g
     signal?.addEventListener?.('abort', onAbort, { once: true });
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
-    child.on('error', (err) => { stderr += String(err?.message || err); });
+    let workspaceGone = false;
+    child.on('error', (err) => {
+      if (err?.code === 'ENOENT') {
+        // Issue #743: Node reports a missing cwd as ENOENT for the command. Log the
+        // cwd and whether it exists so the cause is visible.
+        const cwdExists = cwd ? existsSync(cwd) : true;
+        if (!cwdExists) { workspaceGone = true; stderr += `${WORKSPACE_GONE_MESSAGE} (cwd ${cwd} was removed)`; return; }
+        stderr += `${String(err?.message || err)} (git ${gitBin}; cwd ${cwd || process.cwd()} exists)`;
+        logger?.warn?.(`git spawn failed: ${err.message} — git ${gitBin}, cwd ${cwd || process.cwd()} exists`);
+        return;
+      }
+      stderr += String(err?.message || err);
+    });
     child.on('close', (code) => {
       clearTimeout(timer);
       if (killTimer) clearTimeout(killTimer);
       signal?.removeEventListener?.('abort', onAbort);
       // An aborted op never reports success, even if the child won the race and
       // exited 0 before the SIGTERM landed.
-      resolve({ status: aborted ? null : code, stdout, stderr });
+      resolve({ status: aborted ? null : code, stdout, stderr, ...(workspaceGone ? { workspaceGone: true } : {}) });
     });
     // An `AbortSignal` does NOT replay an abort that already fired: one that lands in
     // the window between the fast-path guard at entry and `addEventListener` above is
@@ -636,6 +680,7 @@ const errText = (r) => redactUrlUserinfo((r?.stderr || r?.stdout || '').trim()).
 // Returns { sha, tree, head, excluded } or { skipped: reason }.
 export async function snapshotWorktree({ git, baseSha = '', baseRefName = '', runId = '', lastTree = null, maxFileBytes = DEFAULTS.maxFileBytes, secretValues = [], message = 'nano: WIP checkpoint' }) {
   const head = await git(['rev-parse', '--verify', '-q', 'HEAD']);
+  if (isWorkspaceGone(head)) return { skipped: WORKSPACE_GONE_MESSAGE, workspaceGone: true };
   // An UNBORN HEAD (a fresh clone of an empty repo, or before the agent's first
   // commit) has no HEAD commit, yet provisioning treats such a clone as pushable —
   // so pre-first-commit WIP is checkpoint-ELIGIBLE and must not be silently dropped.
@@ -659,6 +704,7 @@ export async function snapshotWorktree({ git, baseSha = '', baseRefName = '', ru
     const emptyTree = out(await git(['hash-object', '-t', 'tree', '--stdin'], { input: '' })) || '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
     const baseRef = unborn ? emptyTree : 'HEAD';
     let r = await git(['read-tree', baseRef], { env });
+    if (isWorkspaceGone(r)) return { skipped: WORKSPACE_GONE_MESSAGE, workspaceGone: true };
     if (!ok(r)) return { skipped: `read-tree failed: ${errText(r)}` };
     r = await git(['add', '-A'], { env });
     if (!ok(r)) return { skipped: `add failed: ${errText(r)}` };
@@ -1163,6 +1209,7 @@ export function createCheckpointer({ checkpoint, minIntervalMs = DEFAULTS.minInt
         } else {
           stats.skipped++;
           if (res?.disabled) logger?.warn?.(`WIP checkpoints stopped for this job — ${res.disabled}`);
+          else if (res?.workspaceGone) logger?.warn?.(`WIP checkpoint (${reason}): ${WORKSPACE_GONE_MESSAGE}`);
           else if (res?.skipped && !/^(unchanged|clean|disabled: )/.test(res.skipped)) logger?.warn?.(`WIP checkpoint (${reason}) skipped — ${res.skipped}`);
         }
         return res;

@@ -44,11 +44,12 @@ import { killAllProcessGroupsSync, killGraceFor, resolveKillGraceMs, resolveLive
 import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
-import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
+import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolvePollEngineRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
 import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
+import { checkoutProblem, provisioningFailureMessage, leaseCappedClone, guaranteedLeaseMs } from './provision-failure.mjs';
 import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
 import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
 import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, primedGhAuthTokenValue } from './gh-auth.mjs';
@@ -65,6 +66,7 @@ import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegi
 import { checkSetupAbort, enableEngineHappyEyeballs, isLikelyLocalNetworkTccBlock, localNetworkTccHint, preferIpv4Resolution } from './engine-network.mjs';
 import { detectEmptyAgentJob, detectProtocolMismatch, pickAgentResult, resolveAgentResultWithNudge } from './agent-result-resolve.mjs';
 import { resolveAutoJobTypes } from './auto-job-types.mjs';
+import { createServingNothingChecker } from './serving-nothing.mjs';
 import { composeFencedSettleJob, createSupervisorDeps } from './supervisor-deps.mjs';
 import { resolveLinkedPrompt, resolveLinkedPromptBase, resolveLinkedPromptSource } from './linked-prompt.mjs';
 import { checkWorkerSecrets, credentialValuesFor, resolveJobSecrets } from './job-secrets.mjs';
@@ -77,7 +79,7 @@ import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worke
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
-import { createSleepGuard, trackActivation } from './sleep-guard.mjs';
+import { SLEEP_GUARD_LINGER_MS, createSleepGuard, trackActivation } from './sleep-guard.mjs';
 import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
 const GH_USAGE_DRAIN_MS = 5_000;
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
@@ -428,7 +430,8 @@ export async function workAgent(req, flags, ctx) {
     : 1_073_741_824; // 1 GiB default floor
 
   // Git provisioning knobs (increment 2a — host harness with a repository).
-  const cloneTimeoutMs = intFlag(flags?.['clone-timeout'], 120_000);
+  // #706: unset → resolveCloneTimeoutMs picks a per-repo default (longer for scoped clones).
+  const cloneTimeoutMs = flags?.['clone-timeout'] != null ? intFlag(flags['clone-timeout'], 0) : 0;
   const keepRuns = coerceBool(flags?.['keep-runs'], false);
   // --stream: tee each agent job's live stdout/stderr to this console (spy/debug),
   // in addition to the existing byte-capped capture used for the result envelope.
@@ -933,7 +936,7 @@ export async function workAgent(req, flags, ctx) {
   }
   const activeJobs = new Map(); // jobKey -> { type, since (ms epoch) }
   // #735: macOS idle-sleep assertion while any job is in flight.
-  const sleepGuard = createSleepGuard({ log: (m) => logger.info(m) });
+  const sleepGuard = createSleepGuard({ log: (m) => logger.info(m), lingerMs: SLEEP_GUARD_LINGER_MS });
   // #735 review: one count per runner activation, held for the WHOLE runner promise
   // (incl. an un-awaited settlement it returns and retries inside it) and released
   // exactly once when it settles or its abortSignal fires (lock lost / force stop).
@@ -1105,6 +1108,8 @@ export async function workAgent(req, flags, ctx) {
   });
   // #502: while auth-rejected, a c8ctl profile change drains this worker so the
   // supervisor restarts it with the new credential (work/auth-restart.mjs).
+  /** @type {ReturnType<typeof createServingNothingChecker> | null} */
+  let servingChecker = null; // #333: non-auto worker polling no deployed agent job type
   const engineHealthTick = () => {
     engineHealth.check();
     authRestart.tick(engineHealth);
@@ -1114,6 +1119,7 @@ export async function workAgent(req, flags, ctx) {
   // Shutdown (drain or teardown): stop the timer, drop late outcomes, kill a running hook.
   const stopEngineHealth = () => {
     engineHealthStopped = true;
+    try { servingChecker?.stop(); } catch { /* best effort */ }
     clearInterval(engineHealthTimer);
     try { engineHealth.dispose(); } catch { /* best effort */ }
     try { engineUnreachableHook?.dispose(); } catch { /* best effort */ }
@@ -1188,7 +1194,7 @@ export async function workAgent(req, flags, ctx) {
     // #293: publish the cached gh token's identity (fingerprint/scopes/age —
     // never the value) so `supervisor status` can answer "is this worker holding
     // a stale token?" in one line.
-    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport });
+    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport, servingNothing: servingChecker ? servingChecker.state() : null });
     const tmp = `${activityFile}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(activityFile), { recursive: true });
@@ -1202,6 +1208,27 @@ export async function workAgent(req, flags, ctx) {
   // Late-bind the SIGUSR1 (reload-credentials) handler's republish hook now that
   // writeActivity exists (#293).
   writeActivityRef = writeActivity;
+  // #333: a non-`--auto` worker whose matrix matches NO deployed agent job type
+  // idles forever while the real jobs queue. Detect it (best effort, periodic),
+  // log it loudly, and publish it on the activity marker for `supervisor status`.
+  if (!autoMode) {
+    // Read from the engine this worker POLLS, not an auxiliary-read override.
+    const servingRestConfig = resolvePollEngineRestConfig(restConfig, workerEngine);
+    servingChecker = createServingNothingChecker({
+      // includeOptOuts: autoSubscribe=false tasks are served by explicit subscriptions.
+      // A partial read (failed fetch / deadline) is UNKNOWN, never proof of absence.
+      readDeployed: async () => {
+        let partial = false;
+        const types = await resolveAutoJobTypes({ restConfig: servingRestConfig, camunda, scope: null, protocol: roleProtocol, xmlCacheRoot: defaultXmlCacheRoot(), includeOptOuts: true, onPartial: () => { partial = true; } });
+        return partial ? null : types;
+      },
+      getJobTypes: () => jobTypes,
+      onChange: () => writeActivity(),
+      logger,
+      profile: name,
+    });
+    servingChecker.check().catch(() => {});
+  }
   // The single-owner supervisor's agentic plane (issue #173): ONE multiplexed
   // host connection carries presence/steer/ownership/transcript for EVERY
   // supervised agent, retiring the per-`work`-process `createWorkChannel` fan-out
@@ -2082,7 +2109,8 @@ export async function workAgent(req, flags, ctx) {
             mkdirSync(workerNsDir, { recursive: true });
             runDir = mkdtempSync(join(workerNsDir, 'run-'));
             liveRunDirs.add(runDir);
-            provisioned = provisionRepo({ envelope, token: repoToken, runDir, runId, timeoutMs: cloneTimeoutMs, logger, corr: aiCorr, abortSignal, credentialSource: repoCredentialSource });
+            const cappedClone = leaseCappedClone(envelope, cloneTimeoutMs, guaranteedLeaseMs(recoveryWindowMs, lockExtendIntervalMs), effectiveRecoveryWindowMs); // the heartbeat cadence renews only the worker-level lease; the per-task window is capped as-is
+            provisioned = provisionRepo({ envelope: cappedClone.envelope, token: repoToken, runDir, runId, timeoutMs: cappedClone.timeoutMs, logger, corr: aiCorr, abortSignal, credentialSource: repoCredentialSource });
             // #293: provisioning's clone auth-retry may have ROTATED the token
             // (adopting the fresh gh token into the workspace's askpass env).
             // Adopt that effective credential for the rest of the job —
@@ -2102,6 +2130,9 @@ export async function workAgent(req, flags, ctx) {
             if (provisioned.baseFetchError) {
               logger.warn(`[${jobType}] job ${job.jobKey} base fetch failed (${aiCorr}) — ${oneLineLog(provisioned.baseFetchError)}; base...head diffs may be unavailable`);
             }
+            // #706: never start the agent without a checkout.
+            const missingCheckout = checkoutProblem(provisioned.workspaceDir, { exists: existsSync });
+            if (missingCheckout) throw new ProvisionError(missingCheckout);
             cwd = provisioned.workspaceDir;
             extraEnv = {
               AGENT_WORKSPACE: provisioned.workspaceDir,
@@ -2133,7 +2164,7 @@ export async function workAgent(req, flags, ctx) {
             // yield. The throwaway clone is the only residue, and it is reaped.
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) { await discardAgentInstanceProducer(); return; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
-            const msg = err instanceof ProvisionError ? err.message : `provisioning error: ${err.message}`;
+            const msg = provisioningFailureMessage(err instanceof ProvisionError ? err.message : `provisioning error: ${err.message}`);
             // #229: include the correlation keys — a clone/checkout failure occurs
             // before provisionRepo reaches either branch-decision log, so this is the
             // ONLY git-provisioning signal and must be joinable to the other channels.
@@ -3713,6 +3744,8 @@ export async function workAgent(req, flags, ctx) {
         if (draining) return; // teardown began while we were reading — don't write
         if (mySeq !== reloadSeq) return; // superseded during the async read — skip
         await SupervisorEffect.runPromise(workerRegistry.setTypes(agenticInstance, desired));
+        jobTypes = desired; // #333: the serving-nothing checker reads the live set
+        servingChecker?.check().catch(() => {});
         logger.info(`Profile "${name}" changed — now servicing ${desired.length} job type(s): ${desired.join('  ')}`);
       }).catch((err) => logger.warn(`profile reload failed: ${err?.message || err}`));
     });

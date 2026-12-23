@@ -66,16 +66,20 @@ export function alrOnPath(env = process.env) {
 function joinFor(platform) { return platform === 'win32' ? pathWin32.join : posixJoin; }
 
 /**
- * The host's Alire settings dir (ALIRE_SETTINGS_DIR, else ~/.config/alire). Alire uses
- * `<home>/.config/alire` on every OS (Windows: %USERPROFILE%\.config\alire); XDG_CONFIG_HOME is
- * honoured only off Windows.
+ * The host's Alire settings dir (ALIRE_SETTINGS_DIR, else the OS default): off Windows
+ * `$XDG_CONFIG_HOME/alire` (else ~/.config/alire); on Windows %LOCALAPPDATA%\alire\settings
+ * (else <home>\AppData\Local\alire\settings), as alire-platforms-folders__windows.adb does.
  */
 export function hostAlireSettingsDir(env = process.env, home = homedir(), platform = process.platform) {
   const v = typeof env.ALIRE_SETTINGS_DIR === 'string' ? env.ALIRE_SETTINGS_DIR.trim() : '';
   if (v) return v;
   const j = joinFor(platform);
-  const xdg = platform === 'win32' ? '' : (env.XDG_CONFIG_HOME?.trim() || '');
-  return j(xdg || j(home, '.config'), 'alire');
+  if (platform === 'win32') return j(windowsLocalAppData(env, home), 'alire', 'settings');
+  return j(env.XDG_CONFIG_HOME?.trim() || j(home, '.config'), 'alire');
+}
+
+function windowsLocalAppData(env, home) {
+  return env.LOCALAPPDATA?.trim() || pathWin32.join(home, 'AppData', 'Local');
 }
 
 /**
@@ -160,7 +164,12 @@ export function tomlKeyPaths(text) {
   const out = [];
   if (typeof text !== 'string') return out;
   let table = [];
+  let inMulti = null; // the open multiline delimiter (""" or ''')
   for (const raw of text.split(/\r?\n/)) {
+    if (inMulti) {
+      if (multilineCloses(raw, inMulti)) inMulti = null;
+      continue;
+    }
     const line = raw.trim();
     if (!line || line.startsWith('#')) continue;
     if (line.startsWith('[')) {
@@ -171,8 +180,27 @@ export function tomlKeyPaths(text) {
     const lhs = splitAssignment(line);
     const k = lhs == null ? null : parseTomlKey(lhs.trim());
     if (k) out.push({ path: [...table, ...k], header: false });
+    if (lhs != null) inMulti = opensMultiline(line.slice(line.indexOf('=', lhs.length) + 1));
   }
   return out;
+}
+
+/** Does a value start a multiline string left open on this line? Returns its delimiter or null. */
+function opensMultiline(value) {
+  const v = value.trimStart();
+  for (const d of ['"""', "'''"]) {
+    if (v.startsWith(d)) return multilineCloses(v.slice(3), d) ? null : d;
+  }
+  return null;
+}
+
+/** Does `text` contain the closing delimiter of a multiline string (unescaped for basic)? */
+function multilineCloses(text, d) {
+  for (let i = 0; i < text.length; i++) {
+    if (d === '"""' && text[i] === '\\') { i++; continue; }
+    if (text.startsWith(d, i)) return true;
+  }
+  return false;
 }
 
 const startsWithPath = (path, prefix) => prefix.every((p, i) => path[i] === p);
@@ -182,7 +210,7 @@ const startsWithPath = (path, prefix) => prefix.every((p, i) => path[i] === p);
  * relocates the cache (and with it `<cache>/toolchains`) unless `cache.dir` / `toolchain.dir` are
  * set, so a copied selection would otherwise point at an empty disposable store. Returns null
  * when the host settings already set either key (the copy carries it over). Windows keeps the
- * store under %LOCALAPPDATA%\alire (else <home>\AppData\Local\alire).
+ * store under %LOCALAPPDATA%\alire\cache (else <home>\AppData\Local\alire\cache).
  */
 export function hostToolchainDir(settingsText, env = process.env, home = homedir(), platform = process.platform) {
   const t = typeof settingsText === 'string' ? settingsText : '';
@@ -192,15 +220,20 @@ export function hostToolchainDir(settingsText, env = process.env, home = homedir
   const settings = hostAlireSettingsDir(env, home, platform);
   const defaultSettings = hostAlireSettingsDir({ ...env, ALIRE_SETTINGS_DIR: '' }, home, platform);
   if (settings !== defaultSettings) return j(settings, 'cache', 'toolchains');
-  if (platform === 'win32') return j(env.LOCALAPPDATA?.trim() || j(home, 'AppData', 'Local'), 'alire', 'toolchains');
+  if (platform === 'win32') return j(windowsLocalAppData(env, home), 'alire', 'cache', 'toolchains');
   return j(env.XDG_DATA_HOME?.trim() || j(home, '.local', 'share'), 'alire', 'toolchains');
 }
 
 /** Does an Alire settings text set `key` in any TOML spelling (dotted, quoted, table)? (pure) */
 export function settingsSetKey(text, key) {
   if (typeof text !== 'string') return false;
-  const want = String(key).split('.');
-  return tomlKeyPaths(text).some((k) => !k.header && k.path.length >= want.length && startsWithPath(k.path, want));
+  // Alire (CLIC) joins decoded segments with dots, so `"cache.dir"` names `cache.dir`.
+  const want = String(key);
+  return tomlKeyPaths(text).some((k) => {
+    if (k.header) return false;
+    const flat = k.path.join('.');
+    return flat === want || flat.startsWith(`${want}.`);
+  });
 }
 
 /**

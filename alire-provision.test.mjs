@@ -246,11 +246,12 @@ test('#618: devShmAvailable is logged once per process, with the userns restrict
   assert.equal(usernsRestricted({ platform: 'darwin' }), null);
 });
 
-test('#550: Windows defaults use %USERPROFILE%\\.config and %LOCALAPPDATA% with backslashes', async () => {
+test('#550: Windows defaults use %LOCALAPPDATA%\\alire\\{settings,cache} with backslashes', async () => {
   const { hostAlireSettingsDir: h, hostToolchainDir: t } = await import('./alire-provision.mjs');
-  assert.equal(h({ XDG_CONFIG_HOME: '/x' }, 'C:\\Users\\u', 'win32'), 'C:\\Users\\u\\.config\\alire');
-  assert.equal(t('', { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }, 'C:\\Users\\u', 'win32'), 'C:\\Users\\u\\AppData\\Local\\alire\\toolchains');
-  assert.equal(t('', {}, 'C:\\Users\\u', 'win32'), 'C:\\Users\\u\\AppData\\Local\\alire\\toolchains');
+  assert.equal(h({ XDG_CONFIG_HOME: '/x' }, 'C:\\Users\\u', 'win32'), 'C:\\Users\\u\\AppData\\Local\\alire\\settings');
+  assert.equal(h({ LOCALAPPDATA: 'E:\\L' }, 'C:\\Users\\u', 'win32'), 'E:\\L\\alire\\settings');
+  assert.equal(t('', { LOCALAPPDATA: 'C:\\Users\\u\\AppData\\Local' }, 'C:\\Users\\u', 'win32'), 'C:\\Users\\u\\AppData\\Local\\alire\\cache\\toolchains');
+  assert.equal(t('', {}, 'C:\\Users\\u', 'win32'), 'C:\\Users\\u\\AppData\\Local\\alire\\cache\\toolchains');
   assert.equal(t('', { ALIRE_SETTINGS_DIR: 'D:\\s' }, 'C:\\Users\\u', 'win32'), 'D:\\s\\cache\\toolchains');
   assert.equal(t('', { XDG_DATA_HOME: '/d' }, '/h', 'linux'), '/d/alire/toolchains');
 });
@@ -266,7 +267,14 @@ test('#550: quoted/escaped TOML keys and tool names with dots or dashes', async 
   assert.equal(settingsSelectToolchain('"toolchain"."use"."gprbuild-x" = "x"\n'), true);
   assert.equal(settingsSelectToolchain('[toolchain]\nexternal."gnat.x" = 1\n'), false);
   assert.equal(settingsSetKey('"cache".dir = "/c"\n', 'cache.dir'), true);
-  assert.equal(settingsSetKey('"\\u0063ache.dir" = 1\n', 'cache.dir'), false);
+  assert.equal(settingsSetKey('"\\u0063ache.dir" = 1\n', 'cache.dir'), true);
+  assert.equal(settingsSetKey('"cache.dir" = 1\n', 'cache.dir'), true);
+  assert.equal(settingsSetKey('["cache.dir"]\nx = 1\n', 'cache.dir'), true);
+  assert.equal(settingsSetKey('a = """\n[editor]\n"""\ncache.dir = "/c"\n', 'cache.dir'), true);
+  assert.equal(settingsSetKey("a = '''\n[editor]\n'''\ncache.dir = \"/c\"\n", 'cache.dir'), true);
+  assert.equal(settingsSetKey('a = """x\ncache.dir = 1\n"""\n', 'cache.dir'), false);
+  assert.equal(settingsSetKey('a = """one"""\ncache.dir = 1\n', 'cache.dir'), true);
+  assert.equal(t('a = """\n[editor]\n"""\ncache.dir = "/c"\n', {}, '/h', 'linux'), null);
   assert.equal(settingsSetKey('["\\u0063ache"]\ndir = 1\n', 'cache.dir'), true);
   assert.equal(settingsSetKey('[dependencies]\nshared = false\n', 'dependencies.shared'), true);
   assert.equal(settingsSetKey('x = "cache.dir = 1"\n', 'cache.dir'), false);

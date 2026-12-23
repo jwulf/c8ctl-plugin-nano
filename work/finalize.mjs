@@ -384,7 +384,7 @@ export function isolatedHostFetch(git, args, { cwd, env, timeoutMs }) {
 /**
  * @param {Record<string, any>} [opts]
  */
-export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [], runId = null }) {
+export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [], runId = null, provenanceUnverified = false }) {
   // Issue #684: pin repo-controlled program config for every host git call below.
   gitEnv = hostGitEnv(gitEnv || process.env);
   // Issue #684: a remote helper on origin runs a program no pack override stops — never contact it.
@@ -870,10 +870,10 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         : finPushEnv === null
         ? { push: { status: 1, stdout: '', stderr: 'git (nano): push refused — could not install the secret-scan coverage guard\n', refused: 'could not install the secret-scan coverage guard' }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 }
         : runPushSync(pushWithAuthRecovery({
-          pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `refs/heads/${workingBranch}:refs/heads/${workingBranch}`], // --no-follow-tags: tag objects are never scanned (#439)
+          pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `${ownTipSha || `refs/heads/${workingBranch}`}:refs/heads/${workingBranch}`], // #549: push the exact tip the ownership scan read; --no-follow-tags: tag objects are never scanned (#439)
           workspaceDir, gitEnv: finPushEnv, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`,
           hydrateRemote: 'origin', hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: Math.min(5000, netTimeoutMs()) }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
-          prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
+          prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', ownTipSha || `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
         }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
     } finally {
       if (finGuardDir) try { rmSync(finGuardDir, { recursive: true, force: true }); } catch { /* best effort */ }
@@ -889,7 +889,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     token = pushOutcome.token;
     const pushFailureToken = pushOutcome.pushFailureToken;
     const pushFailureTimeout = pushOutcome.pushFailureTimeout;
-    out.runOwnership = buildRunOwnership({ runId, branch: workingBranch, startSha, headSha: ownTipSha, branchCommits: ownBranchCommitsSnapshot, runCommits: ownRunCommits, pushed: push.status === 0, branchCreatedByPush: pushCreatedBranch(push, workingBranch) });
+    out.runOwnership = buildRunOwnership({ runId, branch: workingBranch, startSha, headSha: ownTipSha, branchCommits: ownBranchCommitsSnapshot, runCommits: ownRunCommits, pushed: push.status === 0, branchCreatedByPush: pushCreatedBranch(push, workingBranch), provenanceUnverified });
     if (push.status === 0) out.pushed = true;
     else {
       // A nonzero `git push` does NOT prove the ref was not updated: a timeout or

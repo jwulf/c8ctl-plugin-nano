@@ -14,6 +14,9 @@
 // - `ownsBranch`: both of the above hold, the push succeeded, and every commit on
 //   the pushed branch since the start commit is a run commit.
 //
+// - `provenanceUnverified`: the workspace was seeded from a WIP checkpoint, whose commits
+//   have no per-run provenance, so ownership is never claimed.
+//
 // It fails closed: an unreadable scan, a push the agent already made itself (the
 // server then reports nothing new), or a forced update all give `ownsBranch: false`.
 
@@ -22,7 +25,13 @@ export const RUN_OWNERSHIP_VERSION = 1;
 // Commits on `ref` that are new in this run. Returns null when the scan fails.
 export function scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref, timeoutMs }) {
   if (!ref) return null;
-  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), '--remotes'];
+  // Exclude every other history the workspace holds, not only remote-tracking refs: other local
+  // branches, tags, nano's own refs (checkpoints) and FETCH_HEAD can all carry commits that
+  // existed before this run (e.g. a single-branch clone fetching an existing branch).
+  const short = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
+  const fh = runGit(['rev-parse', '--verify', '--quiet', 'FETCH_HEAD^{commit}'], { cwd: workspaceDir, env: gitEnv, timeoutMs });
+  const fetchHead = fh && fh.status === 0 ? String(fh.stdout || '').trim() : '';
+  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), ...(fetchHead ? [fetchHead] : []), '--remotes', '--tags', '--glob=refs/nano/*', `--exclude=${short}`, '--branches'];
   const r = runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs });
   if (!r || r.status !== 0) return null;
   return String(r.stdout || '').trim().split('\n').filter(Boolean);
@@ -36,13 +45,13 @@ export function pushCreatedBranch(push, branch) {
 }
 
 // Pure: assemble the marker.
-export function buildRunOwnership({ runId = null, branch = null, startSha = null, headSha = null, branchCommits = [], runCommits = null, pushed = false, branchCreatedByPush = false }) {
+export function buildRunOwnership({ runId = null, branch = null, startSha = null, headSha = null, branchCommits = [], runCommits = null, pushed = false, branchCreatedByPush = false, provenanceUnverified = false }) {
   const scanned = Array.isArray(runCommits);
   const runSet = new Set(scanned ? runCommits : []);
   const all = [...new Set(branchCommits || [])];
   const allOwned = scanned && all.length > 0 && all.every((c) => runSet.has(c));
   const headOwned = !!headSha && runSet.has(headSha);
-  const ownsBranch = !!(pushed && branchCreatedByPush && allOwned && headOwned);
+  const ownsBranch = !!(!provenanceUnverified && pushed && branchCreatedByPush && allOwned && headOwned);
   return {
     version: RUN_OWNERSHIP_VERSION,
     runId,
@@ -54,6 +63,7 @@ export function buildRunOwnership({ runId = null, branch = null, startSha = null
     pushed: !!pushed,
     branchCreatedByPush: !!branchCreatedByPush,
     headOwned,
+    provenanceUnverified: !!provenanceUnverified,
     ownsBranch,
   };
 }

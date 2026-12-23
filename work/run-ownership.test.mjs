@@ -24,7 +24,33 @@ test('buildRunOwnership fails closed', () => {
   const s = buildRunOwnership({ ...base, runCommits: null });
   assert.equal(s.ownsBranch, false); assert.equal(s.scanError, true);
   assert.equal(buildRunOwnership({ ...base, branchCommits: [] }).ownsBranch, false);
+  const r = buildRunOwnership({ ...base, provenanceUnverified: true });
+  assert.equal(r.ownsBranch, false, 'checkpoint-restored commits'); assert.equal(r.provenanceUnverified, true);
 });
+
+for (const [name, importRef] of [['FETCH_HEAD', null], ['a local branch', 'refs/heads/other'], ['a nano checkpoint ref', 'refs/nano/wip/7'], ['a tag', 'refs/tags/t']]) {
+  test(`scanRunCommits excludes pre-existing commits imported via ${name}`, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'own-'));
+    try {
+      const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+      const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', env }).trim();
+      g('init', '-q', '-b', 'main');
+      g('commit', '-q', '--allow-empty', '-m', 'base');
+      const start = g('rev-parse', 'HEAD');
+      g('commit', '-q', '--allow-empty', '-m', 'imported');
+      const old = g('rev-parse', 'HEAD');
+      g('reset', '-q', '--hard', start);
+      if (importRef) g('update-ref', importRef, old);
+      else execFileSync('sh', ['-c', `printf '%s\\t\\tbranch x\\n' ${old} > .git/FETCH_HEAD`], { cwd: dir });
+      g('checkout', '-q', '-b', 'feat');
+      g('merge', '-q', '--ff-only', old);
+      g('commit', '-q', '--allow-empty', '-m', 'mine');
+      const mine = g('rev-parse', 'HEAD');
+      const runGit = (args, o) => { try { return { status: 0, stdout: execFileSync('git', args, { cwd: o.cwd, encoding: 'utf8' }) }; } catch { return { status: 1, stdout: '' }; } };
+      assert.deepEqual(scanRunCommits(runGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat' }), [mine]);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+}
 
 test('scanRunCommits excludes commits fetched from an existing remote branch', () => {
   const dir = mkdtempSync(join(tmpdir(), 'own-'));

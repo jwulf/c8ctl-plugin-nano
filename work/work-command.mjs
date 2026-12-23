@@ -3036,6 +3036,7 @@ export async function workAgent(req, flags, ctx) {
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 runId, // #549: names the run in the ownership marker
+                provenanceUnverified: !!(checkpointing?.restored || checkpointing?.delivered), // #549: checkpoint commits carry no run provenance
                 startSha: provisioned.startSha,
                 workingBranch: provisioned.workingBranch,
                 baseBranch: provisioned.baseBranch,

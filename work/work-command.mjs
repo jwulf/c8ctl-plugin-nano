@@ -30,6 +30,7 @@ import { formatHostSdkInfo, pluginDir, probeHostSdkInfo } from '../lib/runtime.m
 import { FORCE_STOP_RECOVERY_MS, PRE_ABORT_CHECKPOINT_MS, SUPERVISOR_DRAIN_SIGNAL, agentRunsRoot, agentRunsWhitespaceWarning, enableWorkerLogTimestamps, getLogger, getStateHome, syncWorkerLogTimestamps, workerLogTimestamps } from '../lib/paths.mjs';
 import { getConfigFile, pluginPackage, readConfig } from '../lib/config.mjs';
 import { testConcurrencyEnv } from '../lib/test-concurrency.mjs';
+import { agentEngineEnv } from '../lib/engine-isolation.mjs';
 import { agentMemoryEnv } from '../lib/agent-memory.mjs';
 import { createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
 import { derivePollTimeoutMs } from '../lib/args.mjs';
@@ -1784,7 +1785,7 @@ export async function workAgent(req, flags, ctx) {
             activationCredValues,
             env: {
               ...providerTimeoutEnv(effectiveIdleTimeoutMs),
-              ...testConcurrencyEnv(readConfig().testConcurrency), // #681: decide runs are host-only
+              ...testConcurrencyEnv(readConfig().testConcurrency), ...agentEngineEnv(readConfig().agentEngine), // #681, #444: decide runs are host-only
               ...agentMemoryEnv({ stateHome: getStateHome(), configValue: readConfig().agentMemory }), // #717
               ...normalizeEnvMap(profileEnv),
               ...normalizeEnvMap(envelope?.setup?.env),
@@ -2590,7 +2591,7 @@ export async function workAgent(req, flags, ctx) {
             cwd,
             extraEnv,
             fenceEnv,
-            tmpEnv: { ...(isContainer ? {} : testConcurrencyEnv(readConfig().testConcurrency)), ...(isContainer ? {} : agentMemoryEnv({ stateHome: getStateHome(), configValue: readConfig().agentMemory, onError: (e) => getLogger().warn?.(`[agent-memory] isolation skipped: ${e?.message ?? e}`) })), ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
+            tmpEnv: { ...(isContainer ? {} : testConcurrencyEnv(readConfig().testConcurrency)), ...(isContainer ? {} : agentEngineEnv(readConfig().agentEngine)), ...(isContainer ? {} : agentMemoryEnv({ stateHome: getStateHome(), configValue: readConfig().agentMemory, onError: (e) => getLogger().warn?.(`[agent-memory] isolation skipped: ${e?.message ?? e}`) })), ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
             lockedEnv: { ...(isContainer ? {} : jobRunEnv(runId)), ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is

@@ -382,8 +382,10 @@ export function createHostMemoryReporter({
     return sample;
   };
 
+  let inFlight = null; let finalized = false;
   const flush = () => {
     if (posting) return posting;
+    if (finalized) return Promise.resolve();
     refreshKey();
     if (!config.url || !fetchImpl || buffer.length === 0 || now() < pausedUntil) return Promise.resolve();
     if (!hostKey) { while (buffer.length > bufferMax) { buffer.shift(); stats.dropped++; } return Promise.resolve(); } // certain to be refused
@@ -392,6 +394,7 @@ export function createHostMemoryReporter({
     const batch = buffer.splice(0, batchMax);
     if (!batch.length) return Promise.resolve();
     const key = hostKey;
+    inFlight = batch;
     posting = (async () => {
       let status = 0;
       try {
@@ -440,7 +443,11 @@ export function createHostMemoryReporter({
         pausedUntil = now() + Math.min(backoffMaxMs, config.intervalMs * 2 ** Math.min(failures - 1, 10));
       }
       while (buffer.length > bufferMax) { buffer.shift(); stats.dropped++; }
-    })().finally(() => { posting = null; });
+    })().finally(() => {
+      posting = null; inFlight = null;
+      // #725 review: stop() already counted this batch as discarded; a late settle must not requeue it.
+      if (finalized && buffer.length) buffer.length = 0;
+    });
     return posting;
   };
 
@@ -487,10 +494,13 @@ export function createHostMemoryReporter({
       } catch { /* best effort */ }
       clearTimeout(t);
       stopCtl.abort();
-      if (buffer.length) {
-        stats.dropped += buffer.length;
-        logger.warn?.(`[host-memory] stopping: discarded ${buffer.length} unsent sample(s) (display-only telemetry)`);
-        buffer.length = 0;
+      finalized = true;
+      // #725 review: a POST still in flight at the deadline holds its batch outside `buffer`; count it too.
+      const lost = buffer.length + (inFlight ? inFlight.length : 0);
+      buffer.length = 0;
+      if (lost) {
+        stats.dropped += lost;
+        logger.warn?.(`[host-memory] stopping: discarded ${lost} unsent sample(s) (display-only telemetry)`);
       }
     },
     stats: () => ({ ...stats, buffered: buffer.length, pausedUntil, lastSampleMs }),

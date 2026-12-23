@@ -2069,7 +2069,8 @@ export async function runSupervisorDaemon() {
   // unless `upgrading` is latched. Unlike `shutdown`, this path never signals
   // the workers and never clears the state file — the successor owns both now.
   process.on('SIGUSR1', () => {
-    if (!upgrading) return;
+    // #725 review: a repeated SIGUSR1 after the handover must not cut the bounded telemetry flush short.
+    if (!upgrading || handedOver) return;
     dlog(`daemon upgrade: successor confirmed ownership — old daemon (pid ${process.pid}) exiting; workers keep serving`);
     upgradeInfo = upgradeInfo ? { ...upgradeInfo, state: 'handed-over' } : upgradeInfo;
     // #309 review: NO persist here. The quiesce snapshot was this daemon's last

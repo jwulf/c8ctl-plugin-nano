@@ -241,6 +241,27 @@ test('reporter teardown: stop clears the timer, flushes bounded, never throws, s
   assert.equal(hung.stats().samples, before, 'no samples after stop');
 });
 
+test('reporter stop: a POST in flight at the deadline is counted as discarded and never requeued', async () => {
+  const warns = [];
+  let rejectLate;
+  const rep = createHostMemoryReporter({
+    config: { url: 'https://example.com/x', secret: 's', host: 'h', intervalMs: 60_000, key: 'k' },
+    // ignores the abort: settles only when the test says so (after stop returned)
+    fetchImpl: () => new Promise((_r, rej) => { rejectLate = rej; }),
+    readMetrics: async () => ({}), readTable: async () => null,
+    setTimer: () => 7, clearTimer: () => {},
+    logger: { warn: (m) => warns.push(m), debug() {} },
+  });
+  void rep.tick();
+  await new Promise((r) => setTimeout(r, 10));
+  await rep.stop({ deadlineMs: 20 });
+  assert.equal(rep.stats().dropped, 1);
+  assert.ok(warns.some((m) => /discarded 1 unsent/.test(m)));
+  rejectLate(new Error('late'));
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(rep.stats().buffered, 0, 'late failure did not requeue into the stopped reporter');
+});
+
 test('overhead: a tick on a large process table stays cheap', async () => {
   const table = [row(1, 0, 1)];
   for (let i = 2; i < 20_000; i++) table.push(row(i, i % 50 === 0 ? 1 : i - 1, 1, i));

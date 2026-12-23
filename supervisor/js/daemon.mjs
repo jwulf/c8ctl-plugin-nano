@@ -448,12 +448,15 @@ export async function runSupervisorDaemon() {
     // back to the secrets file and re-reads it on every resolve, so leaving
     // file-backed secrets OUT of the env keeps rotation live while explicit
     // process.env values (plist/launchd/systemd) still take precedence.
+    // #729: resolve the secret-file inventory from the daemon's own env (the key-file override lives
+    // only here; it is stripped from childEnv) and hand it to the worker on a worker-only variable it
+    // deletes at start.
+    let secretFilesInventory = null;
+    try { secretFilesInventory = encodeSecretFiles(supervisorSecretFiles({ config: readConfig(), env: process.env })); } catch { /* advisory only */ }
     const childEnv = { ...process.env, NANO_SUPERVISOR_ACTIVITY_FILE: activityFile, NANO_SUPERVISOR_DAEMON_PID: String(process.pid) };
     // #726: the host-memory key (and its file path) belongs to the daemon only — never to workers/agents.
-    // #729: resolve the secret-file inventory BEFORE stripping (the key-file override lives only
-    // here) and hand it to the worker on a worker-only variable it deletes at start.
-    try { childEnv[SUPERVISOR_SECRET_FILES_ENV] = encodeSecretFiles(supervisorSecretFiles({ config: readConfig(), env: process.env })); } catch { delete childEnv[SUPERVISOR_SECRET_FILES_ENV]; }
     stripHostKeyEnv(childEnv);
+    if (secretFilesInventory) childEnv[SUPERVISOR_SECRET_FILES_ENV] = secretFilesInventory;
     const upgradeSuccessorPid = Number(process.env.NANO_SUPERVISOR_UPGRADE_PID ?? '', 10);
     if (Number.isInteger(upgradeSuccessorPid) && upgradeSuccessorPid > 0) childEnv.NANO_SUPERVISOR_UPGRADE_PID = String(upgradeSuccessorPid);
     // #459: on the ringed path the child's stdout/stderr are pipes whose read

@@ -133,6 +133,25 @@ function printLaunchdQos(logger, pid) {
  */
 export const SUPERVISOR_MUTATION_TIMEOUT_MS = Math.max(15_000, WORKER_FORCE_STOP_BACKSTOP_MS + 30_000);
 
+/**
+ * #333: the daemon removes matching workers SEQUENTIALLY, each up to its stop
+ * backstop, so the response budget scales with the number of target workers.
+ */
+export function removeResponseTimeoutMs(count) {
+  const n = Number.isInteger(count) && count > 1 ? count : 1;
+  return Math.max(15_000, n * WORKER_FORCE_STOP_BACKSTOP_MS + 30_000);
+}
+
+/** #333: how many live workers a remove `target` (id | profile | all) matches. */
+export function countRemoveTargets(target, workers) {
+  const list = Array.isArray(workers) ? workers.filter(Boolean) : [];
+  const t = String(target || '').trim();
+  if (t === 'all' || t === '*') return list.length;
+  const byId = list.filter((w) => w.id === t);
+  if (byId.length) return byId.length;
+  return list.filter((w) => w.profile === t).length;
+}
+
 /** #333: last `--instances N` / `--instances=N` in a raw argv, or undefined. */
 export function instancesFromArgv(argv) {
   // Return the RAW last value so the caller's parseInstancesCount rejects an
@@ -256,9 +275,11 @@ export async function supervisorRemoveCmd(req, flags) {
   if (!await liveSupervisor()) { logger.error('Supervisor is not running.'); process.exit(1); }
   const request = buildRemoveRequest(target, flags);
   let res;
+  // #333: each target worker can take the whole stop backstop, sequentially.
+  let targets = 1;
+  try { const snap = await fetchSupervisorWorkers(); targets = countRemoveTargets(target, snap?.workers); } catch { /* fall back to one */ }
   try {
-    // #333: a force-remove can take the whole worker stop backstop; wait for it.
-    res = await supervisorRequest(request, { responseTimeoutMs: SUPERVISOR_MUTATION_TIMEOUT_MS });
+    res = await supervisorRequest(request, { responseTimeoutMs: removeResponseTimeoutMs(targets) });
   } catch (err) {
     logger.warn(`No reply from the supervisor yet (${err?.message || err}); the removal may still complete — check \`c8ctl nano supervisor status\`.`);
     process.exit(1);

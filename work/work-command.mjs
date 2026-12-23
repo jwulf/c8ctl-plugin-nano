@@ -44,7 +44,7 @@ import { killAllProcessGroupsSync, killGraceFor, resolveKillGraceMs, resolveLive
 import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
-import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
+import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolvePollEngineRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
 import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
@@ -1210,12 +1210,14 @@ export async function workAgent(req, flags, ctx) {
   // idles forever while the real jobs queue. Detect it (best effort, periodic),
   // log it loudly, and publish it on the activity marker for `supervisor status`.
   if (!autoMode) {
+    // Read from the engine this worker POLLS, not an auxiliary-read override.
+    const servingRestConfig = resolvePollEngineRestConfig(restConfig, workerEngine);
     servingChecker = createServingNothingChecker({
       // includeOptOuts: autoSubscribe=false tasks are served by explicit subscriptions.
       // A partial read (failed fetch / deadline) is UNKNOWN, never proof of absence.
       readDeployed: async () => {
         let partial = false;
-        const types = await resolveAutoJobTypes({ restConfig, camunda, scope: null, protocol: roleProtocol, xmlCacheRoot: defaultXmlCacheRoot(), includeOptOuts: true, onPartial: () => { partial = true; } });
+        const types = await resolveAutoJobTypes({ restConfig: servingRestConfig, camunda, scope: null, protocol: roleProtocol, xmlCacheRoot: defaultXmlCacheRoot(), includeOptOuts: true, onPartial: () => { partial = true; } });
         return partial ? null : types;
       },
       getJobTypes: () => jobTypes,

@@ -34,7 +34,7 @@ export function servingNothingWarning(state, { profile } = {}) {
 /**
  * Best-effort checker. `readDeployed()` resolves the deployed agent job types
  * (throws on failure). `getJobTypes()` returns the polled set. Calls
- * `onChange(state|null)` when the state flips and logs the warning once per
+ * `onChange(state|null)` when the state flips or its details change and logs the warning once per
  * flip into serving-nothing. Returns `{ check, state, stop }`.
  * @param {{ readDeployed: () => Promise<string[]>, getJobTypes: () => string[], onChange?: (s: any) => void, logger?: any, profile?: string, intervalMs?: number, setIntervalFn?: any, clearIntervalFn?: any }} opts
  */
@@ -55,6 +55,10 @@ export function createServingNothingChecker({ readDeployed, getJobTypes, onChang
       if (Boolean(was) !== Boolean(next)) {
         if (next) logger.warn(`  ${servingNothingWarning(next, { profile })}`);
         else if (was) logger.info('  serving check: this worker now polls a deployed agent job type.');
+        try { onChange(next); } catch { /* advisory */ }
+      } else if (next && JSON.stringify(was) !== JSON.stringify(next)) {
+        // Details changed (e.g. `nano assign` swapped one unmatched type for
+        // another): republish without re-logging the boolean transition.
         try { onChange(next); } catch { /* advisory */ }
       }
       return current;

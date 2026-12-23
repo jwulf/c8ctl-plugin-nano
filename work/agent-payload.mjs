@@ -134,6 +134,8 @@ export function buildResultEnvelope(result, { sandbox, image, git, result: agent
     // scanError). Thread `scanError` through so the two are distinguishable; a plain
     // rejected push carries `pushError`, not `scanError`.
     if (git.scanError) env.scanError = git.scanError;
+    // #549: supervisor-verified per-run ownership of the pushed branch.
+    if (git.runOwnership) env.runOwnership = git.runOwnership;
     // Forward the branch-mismatch detail too (thread 6530): for a branch-mismatch
     // refusal the README/finalizeGit contract lists `branchMismatch` as part of the
     // envelope, and it is the only field carrying the expected-vs-actual ref a

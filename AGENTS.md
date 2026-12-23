@@ -240,9 +240,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `off`/`0` disables), layered under profile/setup env so an operator override wins. Tests:
   `lib/test-concurrency.test.mjs`.
 - **Engine isolation (issue #444, `lib/engine-isolation.mjs`).** Every HOST job (and decide run) gets
-  `CAMUNDA_BASE_URL`/`CAMUNDA_REST_ADDRESS`/`ZEEBE_REST_ADDRESS`/`CAMUNDA_CLUSTER_URL` pointed at a disposable
+  `CAMUNDA_BASE_URL`/`CAMUNDA_REST_ADDRESS`/`ZEEBE_REST_ADDRESS`/`CAMUNDA_CLUSTER_URL`/`NANO_REST_URL`/`NANO_BASE_URL` pointed at a disposable
   engine (config.json `agentEngine.url` / `NANO_AGENT_ENGINE_URL`, e.g. a `nano start --in-memory` on another port)
-  or, by default, at a closed loopback address, and engine credential vars blanked, so integration tests can't
+  or, by default, at a closed loopback address, and engine credential vars (incl. `NANO_REST_TOKEN`/`NANOBPM_API_TOKEN`) blanked, so integration tests can't
   deploy into the host's production engine. Layered under profile/setup env (a job meant to reach an engine sets
   it explicitly). Opt out with `agentEngine: "host"` or `NANO_AGENT_ENGINE=host` (env wins). Tests:
   `lib/engine-isolation.test.mjs`.

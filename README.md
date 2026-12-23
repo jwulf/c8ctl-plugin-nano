@@ -915,6 +915,13 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 > prior one existed), the read is skipped entirely. `NANO_AGENT_RESUME_HISTORY=full`
 > restores the full drain; `NANO_AGENT_RESUME=off` still disables resume.
 >
+> **Finished instances are not re-run (issue #250).** When the prior AgentInstance is
+> already terminal (`IDLE` — our producer's success marker — or `COMPLETED`/`TERMINATED`/
+> `CANCELED`), the run finished and only its job settlement was lost. The worker then does
+> NOT spawn the harness: it fails the job with retries 0 (an incident naming the instance)
+> so an operator reconciles it, instead of repeating the run's side effects.
+> `NANO_AGENT_RESUME_TERMINAL=rerun` restores the old re-run.
+>
 > **Bash accounting.** When ACP reports `_meta.resources` v1, the corresponding
 > `TOOL_RESULT` history item ends with an `OBJECT` whose `object.kind` is
 > `nano.toolResources.v1`. For each instance, page through committed history,

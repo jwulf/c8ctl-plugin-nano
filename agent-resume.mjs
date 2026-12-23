@@ -900,7 +900,36 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
       }
     }
   }
-  return turns;
+  return withInstanceStatus(turns, match);
+}
+
+// Issue #250: AgentInstance statuses that mean the prior run already FINISHED. Our
+// producer writes `IDLE` only after a SUCCESSFUL run (right before the job is
+// settled — issue #274: the engine owns `COMPLETED`), and the engine moves the
+// instance to `COMPLETED`/`TERMINATED`/`CANCELED` itself. Reactivating such an
+// instance means the job SETTLEMENT was lost, not the work: re-running the harness
+// would repeat the very side effects resume exists to prevent.
+export const TERMINAL_AGENT_INSTANCE_STATUSES = new Set(['IDLE', 'COMPLETED', 'TERMINATED', 'CANCELED', 'CANCELLED']);
+
+/** Is `status` (an AgentInstance status) terminal for resume purposes (issue #250)? */
+export function isTerminalAgentInstanceStatus(status) {
+  return isNonBlank(status) && TERMINAL_AGENT_INSTANCE_STATUSES.has(String(status).trim().toUpperCase());
+}
+
+// Attach the matched instance's status/key to the returned turns WITHOUT mutating a
+// cached array (the history cache may hand back the same reference).
+function withInstanceStatus(turns, match) {
+  const out = Array.isArray(turns) ? [...turns] : [];
+  const status = match?.status ?? match?.state;
+  if (isNonBlank(status)) out.instanceStatus = String(status);
+  const aik = match?.agentInstanceKey ?? match?.key;
+  if (isNonBlank(aik)) out.agentInstanceKey = String(aik);
+  return out;
+}
+
+/** `NANO_AGENT_RESUME_TERMINAL=rerun` restores the pre-#250 behaviour (re-run a finished instance). */
+export function isTerminalRerunEnabled(env = process.env) {
+  return String(env?.NANO_AGENT_RESUME_TERMINAL || '').trim().toLowerCase() === 'rerun';
 }
 
 /**
@@ -956,6 +985,11 @@ export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
   } catch (err) {
     logger?.debug?.(`agent resume: prior-transcript read failed (eik ${elementInstanceKey}) — ${String(err?.message || err)}`);
     return null;
+  }
+  // Issue #250: a TERMINAL prior instance has no remaining work. Report it (even with
+  // no work turns) so the caller reconciles the job instead of re-running the agent.
+  if (Array.isArray(turns) && isTerminalAgentInstanceStatus(turns.instanceStatus) && !isTerminalRerunEnabled(env)) {
+    return { terminal: true, status: String(turns.instanceStatus).trim().toUpperCase(), agentInstanceKey: turns.agentInstanceKey ?? null, turns, historyCount: turns.length, text: '', plan: null };
   }
   if (!Array.isArray(turns) || !hasResumableTranscript(turns)) return null;
   const text = renderHistoryTurns(turns, { capChars });
@@ -1216,7 +1250,9 @@ function isExternalAgentJob(job) {
  * @param {object}  [opts.logger]           Output-mode-aware logger.
  * @param {typeof readPriorTranscript} [opts.readPrior] Injected read seam (test hook).
  * @param {boolean} [opts.planDisabled]   The `NANO_AGENT_PLAN=off` gate: ignore a recorded plan.
- * @returns {Promise<{envelope: object, resumed: boolean, historyCount: number, plan?: object}>}
+ * @returns {Promise<{envelope: object, resumed: boolean, historyCount: number, plan?: object, terminal?: {status: string, agentInstanceKey: string|null}}>}
+ *   `terminal` (issue #250) is set when the prior AgentInstance already finished
+ *   (`isTerminalAgentInstanceStatus`): the caller must NOT run the harness.
  *   `plan` (only when resumed with a recorded plan) is the prior plan in the shape an
  *   ACP agent advertising `agentCapabilities._meta.planSeed` accepts as `session/new`
  *   `_meta.plan`: the agent's own full plan when it sent one, else `{ entries }`.
@@ -1241,7 +1277,11 @@ export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
     return { envelope, resumed: false, historyCount: 0 };
   }
   try {
-    const prior = await readPrior({ camunda, job, logger, planDisabled });
+    const prior = await readPrior({ camunda, job, logger, planDisabled, env });
+    if (prior?.terminal) {
+      // Issue #250: never seed a FINISHED instance into another run.
+      return { envelope, resumed: false, historyCount: prior.historyCount || 0, terminal: { status: prior.status, agentInstanceKey: prior.agentInstanceKey ?? null } };
+    }
     if (prior) {
       const recorded = planDisabled ? null : prior.plan || null;
       const planText = recorded ? renderPlan(recorded) : '';

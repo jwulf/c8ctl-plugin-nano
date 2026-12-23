@@ -1982,6 +1982,18 @@ export async function workAgent(req, flags, ctx) {
           const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
           const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
           const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, containerMode: isContainer, logger });
+          if (resumed.terminal) {
+            // Issue #250: the prior AgentInstance already FINISHED (the run succeeded and
+            // its job settlement was lost). Re-running the agent would repeat its side
+            // effects, and its result variables are not recoverable here, so raise an
+            // incident (retries 0) for an operator to reconcile instead of spawning.
+            await discardAgentInstanceProducer();
+            if (isContainer) liveRunIds.delete(runId);
+            if (abortSignal?.aborted) return;
+            const msg = `agent already finished: AgentInstance ${resumed.terminal.agentInstanceKey ?? '?'} is ${resumed.terminal.status} — the previous run completed but its job settlement was lost; not re-running the agent (it would repeat side effects). Reconcile the job manually (complete it with the run's result, or set NANO_AGENT_RESUME_TERMINAL=rerun and retry to run it again).`;
+            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
+            return settleJob.fail({ errorMessage: msg, retries: 0 });
+          }
           effectiveEnvelope = resumed.envelope;
           resumePlan = resumed.plan ?? null;
           if (resumed.resumed) {

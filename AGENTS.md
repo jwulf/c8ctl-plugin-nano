@@ -239,6 +239,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `TEST_CONCURRENCY` (default 2; config.json `testConcurrency` or `NANO_TEST_CONCURRENCY`, env wins,
   `off`/`0` disables), layered under profile/setup env so an operator override wins. Tests:
   `lib/test-concurrency.test.mjs`.
+- **Engine isolation (issue #444, `lib/engine-isolation.mjs`).** Every HOST job (and decide run) gets
+  `CAMUNDA_BASE_URL`/`CAMUNDA_REST_ADDRESS`/`ZEEBE_REST_ADDRESS`/`CAMUNDA_CLUSTER_URL` pointed at a disposable
+  engine (config.json `agentEngine.url` / `NANO_AGENT_ENGINE_URL`, e.g. a `nano start --in-memory` on another port)
+  or, by default, at a closed loopback address, and engine credential vars blanked, so integration tests can't
+  deploy into the host's production engine. Layered under profile/setup env (a job meant to reach an engine sets
+  it explicitly). Opt out with `agentEngine: "host"` or `NANO_AGENT_ENGINE=host` (env wins). Tests:
+  `lib/engine-isolation.test.mjs`.
 - **Agent memory isolation (issue #717, `lib/agent-memory.mjs`).** Every HOST job (and decide run) gets
   `NANO_CODER_MEMORY_DIR=<stateHome>/agent-memory/memory` (created owner-only, 0700), so fleet jobs never recall or
   write the operator's interactive memory store. Isolation needs a nano-coder release that reads this variable

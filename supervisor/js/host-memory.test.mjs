@@ -262,6 +262,23 @@ test('reporter stop: a POST in flight at the deadline is counted as discarded an
   assert.equal(rep.stats().buffered, 0, 'late failure did not requeue into the stopped reporter');
 });
 
+test('reporter stop: a delivered batch whose response body is still being read is not counted as lost', async () => {
+  const warns = [];
+  const rep = createHostMemoryReporter({
+    config: { url: 'https://example.com/x', secret: 's', host: 'h', intervalMs: 60_000, key: 'k' },
+    fetchImpl: async () => ({ ok: true, status: 200, json: () => new Promise(() => {}) }),
+    readMetrics: async () => ({}), readTable: async () => null,
+    setTimer: () => 7, clearTimer: () => {},
+    logger: { warn: (m) => warns.push(m), debug() {} },
+  });
+  void rep.tick();
+  await new Promise((r) => setTimeout(r, 10));
+  await rep.stop({ deadlineMs: 20 });
+  assert.equal(rep.stats().sent, 1);
+  assert.equal(rep.stats().dropped, 0);
+  assert.ok(!warns.some((m) => /discarded/.test(m)));
+});
+
 test('overhead: a tick on a large process table stays cheap', async () => {
   const table = [row(1, 0, 1)];
   for (let i = 2; i < 20_000; i++) table.push(row(i, i % 50 === 0 ? 1 : i - 1, 1, i));

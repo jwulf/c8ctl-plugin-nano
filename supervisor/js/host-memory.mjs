@@ -409,6 +409,7 @@ export function createHostMemoryReporter({
         status = res.status;
         if (res.ok) {
           stats.sent += batch.length; failures = 0; refusedPause = false;
+          inFlight = null; // #725 review: delivered; a stop() during the body read must not count it lost
           const body = await res.json().catch(() => null);
           if (body?.rejected?.length) logger.debug?.(`[host-memory] Workforce rejected ${body.rejected.length} sample(s): ${String(body.rejected[0]?.error ?? '').slice(0, 200)}`);
           return;

@@ -15,7 +15,12 @@
 //   the pushed branch since the start commit is a run commit.
 //
 // - `provenanceUnverified`: the workspace was seeded from a WIP checkpoint, whose commits
-//   have no per-run provenance, so ownership is never claimed.
+//   have no per-run provenance, or a brokered fetch succeeded but its tips could not all be read
+//   from the private FETCH_HEAD (missing, unreadable, --no-write-fetch-head, --dry-run), so
+//   ownership is never claimed.
+//
+// Limit: history imported OUTSIDE the brokered fetch (e.g. objects copied into the store and
+// referenced only by the work branch, with every other ref deleted) is not detected.
 //
 // It fails closed: an unreadable scan, a push the agent already made itself (the
 // server then reports nothing new), or a forced update all give `ownsBranch: false`.
@@ -39,7 +44,12 @@ export function scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref, ti
   const short = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
   const fetchHeads = readFetchHeadShas(runGit, { workspaceDir, gitEnv, timeoutMs: budget() });
   if (fetchHeads === null) return null; // a failed probe is a scan error, never "no FETCH_HEAD"
-  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), ...new Set([...fetchHeads, ...validTips(importedTips)]), '--remotes', '--tags', '--glob=refs/nano/*', `--exclude=${short}`, '--branches'];
+  // Every ref except the scanned branch itself (`--exclude=<full ref>` then `--all`): custom
+  // namespaces such as `refs/imported/*` are excluded too. `--all` also adds HEAD, which points at
+  // the scanned branch at finalization and would exclude every commit, so HEAD is excluded as well
+  // (any other branch HEAD could name is still excluded through `--all`).
+  const full = ref.startsWith('refs/') ? ref : `refs/heads/${short}`;
+  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), ...new Set([...fetchHeads, ...validTips(importedTips)]), `--exclude=${full}`, '--exclude=HEAD', '--all'];
   const r = runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: budget() });
   if (!r || r.status !== 0) return null;
   return String(r.stdout || '').trim().split('\n').filter(Boolean);

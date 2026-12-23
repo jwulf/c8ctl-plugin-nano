@@ -167,3 +167,82 @@ test('publishFetchResult reports every fetched tip to the supervisor hook', asyn
     assert.deepEqual(none, []);
   } finally { rmSync(privDir, { recursive: true, force: true }); rmSync(gitDir, { recursive: true, force: true }); }
 });
+
+test('#549 R9033: history fetched into a custom ref with --no-write-fetch-head is excluded and marks provenance unverified', async () => {
+  const { prepareIsolatedFetch, publishFetchResult, cleanupIsolatedFetch } = await import('../lib/fetch-head-isolation.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'own-imp-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+  const up = join(root, 'up'); const ws = join(root, 'ws');
+  const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', env }).trim();
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', up], { env });
+    g(up, 'commit', '-q', '--allow-empty', '-m', 'base');
+    g(up, 'checkout', '-q', '-b', 'other'); g(up, 'commit', '-q', '--allow-empty', '-m', 'foreign');
+    const foreign = g(up, 'rev-parse', 'HEAD'); g(up, 'checkout', '-q', 'main');
+    execFileSync('git', ['clone', '-q', '--single-branch', '-b', 'main', up, ws], { env });
+    const start = g(ws, 'rev-parse', 'HEAD');
+    g(ws, 'checkout', '-q', '-b', 'feat');
+    // The brokered fetch path: a private FETCH_HEAD, the agent's args unchanged.
+    const fetchArgs = ['--no-write-fetch-head', 'origin', 'other:refs/imported/x'];
+    const prep = prepareIsolatedFetch((a) => realGit(a, { cwd: ws }), fetchArgs, { workTree: ws });
+    assert.ok(prep.privDir, prep.refuse);
+    let complete = null; const tips = new Set();
+    try {
+      execFileSync('git', ['fetch', '-q', ...fetchArgs], { cwd: ws, env: { ...env, ...prep.env } });
+      publishFetchResult(prep, { status: 0 }, () => {}, (shas, c) => { for (const s of shas) tips.add(s); complete = c; }, fetchArgs);
+    } finally { cleanupIsolatedFetch(prep); }
+    assert.equal(complete, false, 'a --no-write-fetch-head fetch reports incomplete tips');
+    assert.ok(!tips.has(foreign));
+    g(ws, 'merge', '-q', '--no-edit', 'refs/imported/x');
+    g(ws, 'commit', '-q', '--allow-empty', '-m', 'mine');
+    const mine = g(ws, 'rev-parse', 'HEAD');
+    // While the custom ref exists, the scan excludes it (every ref but the branch itself).
+    const withRef = scanRunCommits(realGit, { workspaceDir: ws, startSha: start, ref: 'refs/heads/feat', importedTips: tips });
+    assert.ok(withRef.includes(mine)); assert.ok(!withRef.includes(foreign), 'custom ref excluded');
+    // Deleting the custom ref hides the import from the scan, so the flag must withhold ownership.
+    g(ws, 'update-ref', '-d', 'refs/imported/x');
+    const branchCommits = g(ws, 'rev-list', 'feat', '--not', start).split('\n');
+    const runCommits = scanRunCommits(realGit, { workspaceDir: ws, startSha: start, ref: 'refs/heads/feat', importedTips: tips });
+    const own = buildRunOwnership({ branch: 'feat', startSha: start, headSha: mine, branchCommits, runCommits, pushed: true, branchCreatedByPush: true, provenanceUnverified: complete === false });
+    assert.equal(own.ownsBranch, false); assert.equal(own.provenanceUnverified, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#549 R9033: an ordinary new branch checked out at HEAD still owns its branch', () => {
+  const root = mkdtempSync(join(tmpdir(), 'own-new-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+  const g = (...a) => execFileSync('git', a, { cwd: root, encoding: 'utf8', env }).trim();
+  try {
+    g('init', '-q', '-b', 'main'); g('commit', '-q', '--allow-empty', '-m', 'base');
+    const start = g('rev-parse', 'HEAD');
+    g('checkout', '-q', '-b', 'feat'); g('commit', '-q', '--allow-empty', '-m', 'mine');
+    const mine = g('rev-parse', 'HEAD');
+    const runCommits = scanRunCommits(realGit, { workspaceDir: root, startSha: start, ref: 'refs/heads/feat' });
+    assert.deepEqual(runCommits, [mine], 'HEAD (on the scanned branch) does not exclude it');
+    const own = buildRunOwnership({ branch: 'feat', startSha: start, headSha: mine, branchCommits: [mine], runCommits, pushed: true, branchCreatedByPush: true });
+    assert.equal(own.ownsBranch, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#549 R9033: publishFetchResult reports completeness of fetched tips', async () => {
+  const { mkdtempSync: mk, writeFileSync } = await import('node:fs');
+  const { publishFetchResult } = await import('../lib/fetch-head-isolation.mjs');
+  const a = 'a'.repeat(40);
+  const cases = [
+    [`${a}\t\tbranch x\n`, ['origin'], true],
+    [`${a}\t\tbranch x\n`, ['--dry-run', 'origin'], false],
+    [`${a}\t\tbranch x\n`, ['--no-write-fetch-head', 'origin'], false],
+    [`${a}\t\tbranch x\n`, ['--no-write-fetch-head', '--write-fetch-head', 'origin'], true],
+    [`${a}\t\tbranch x\ngarbage\n`, ['origin'], false],
+    [null, ['origin'], false],
+  ];
+  for (const [text, args, want] of cases) {
+    const privDir = mk(join(tmpdir(), 'fh-p-')); const gitDir = mk(join(tmpdir(), 'fh-g-'));
+    try {
+      if (text != null) writeFileSync(join(privDir, 'FETCH_HEAD'), text);
+      let got = null;
+      publishFetchResult({ privDir, gitDir }, { status: 0 }, () => {}, (_s, c) => { got = c; }, args);
+      assert.equal(got, want, JSON.stringify(args));
+    } finally { rmSync(privDir, { recursive: true, force: true }); rmSync(gitDir, { recursive: true, force: true }); }
+  }
+});

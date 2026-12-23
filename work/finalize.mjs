@@ -348,7 +348,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
       if (outcome.pushFailureToken == null) outcome.pushFailureToken = first.pushFailureToken;
     }
     if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.token, outcome.pushFailureToken])}`);
-    return fetchIso?.privDir ? publishFetchResult(fetchIso, outcome.push, (m) => logger?.warn?.(`${label}: ${m}`), onFetchedTips) : outcome.push;
+    return fetchIso?.privDir ? publishFetchResult(fetchIso, outcome.push, (m) => logger?.warn?.(`${label}: ${m}`), onFetchedTips, pushArgs) : outcome.push;
   } finally {
     cleanupIsolatedFetch(fetchIso); // FIRST: never leaves the private git dir behind
     for (const d of [gateDir, credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }

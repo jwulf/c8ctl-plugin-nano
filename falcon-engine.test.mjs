@@ -556,3 +556,43 @@ test('replacing the stream drops cached settlers: in-flight jobs settle over RES
     assert.equal(restLog.filter((e) => e[0] === 'complete').length, 1, `withPing=${withPing}`);
   }
 });
+
+// Issue #680: repeated stalls back off the reopen and are reported as persistent.
+test('repeated stalls count a streak, back off reopens and reset on a frame', async () => {
+  const mk = () => { const s = fakeStream(); s.stream.ping = () => new Promise(() => {}); return s; };
+  const f = mk();
+  let t = 0;
+  let reopened = 0;
+  let cur = f;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 5, reopenBackoffMs: 1000, persistentStalls: 3, now: () => t, reopen: async () => { reopened++; cur = mk(); return cur.stream; } });
+  const act = (ms = 5) => c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: ms });
+  t = 1000;
+  await assert.rejects(act(), (e) => e.falconStallStreak === 1 && !e.falconStallPersistent && /reopened/.test(e.message));
+  assert.equal(reopened, 1);
+  t = 1200; // stalled again, inside the 1s backoff: no reopen
+  await assert.rejects(act(), (e) => e.falconStallStreak === 2 && /backing off/.test(e.message) && /2 stalls in a row/.test(e.message));
+  assert.equal(reopened, 1);
+  t = 3000; // past backoff (1000 * 2^1)
+  await assert.rejects(act(), (e) => e.falconStallStreak === 3 && e.falconStallPersistent && /persistent/.test(e.message) && /reopened/.test(e.message));
+  assert.equal(reopened, 2);
+  assert.equal(c.streamHealth().persistent, true);
+  cur.push('a', 1);
+  assert.equal((await act(1000)).length, 1);
+  assert.deepEqual(c.streamHealth().stallStreak, 0);
+  c.close?.();
+});
+
+test('a slow but live ping (answered after the timeout) widens the ping timeout', async () => {
+  const f = fakeStream();
+  let resolvePing;
+  f.stream.ping = () => new Promise((r) => { resolvePing = r; });
+  let t = 0;
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn() {} }, stallMs: 100, pingTimeoutMs: 10, maxPingTimeoutMs: 500, now: () => t, reopen: async () => { const n = fakeStream(); n.stream.ping = async () => {}; return n.stream; } });
+  t = 1000;
+  await assert.rejects(c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 }), /ping unanswered/);
+  t = 1300;
+  resolvePing();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(c.streamHealth().pingTimeoutMs, 500);
+  c.close?.();
+});

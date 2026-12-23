@@ -48,6 +48,7 @@ import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, 
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
+import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs } from './provision-failure.mjs';
 import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
 import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
 import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, primedGhAuthTokenValue } from './gh-auth.mjs';
@@ -423,7 +424,8 @@ export async function workAgent(req, flags, ctx) {
     : 1_073_741_824; // 1 GiB default floor
 
   // Git provisioning knobs (increment 2a — host harness with a repository).
-  const cloneTimeoutMs = intFlag(flags?.['clone-timeout'], 120_000);
+  // #706: unset → resolveCloneTimeoutMs picks a per-repo default (longer for scoped clones).
+  const cloneTimeoutMs = flags?.['clone-timeout'] != null ? intFlag(flags['clone-timeout'], 0) : 0;
   const keepRuns = coerceBool(flags?.['keep-runs'], false);
   // --stream: tee each agent job's live stdout/stderr to this console (spy/debug),
   // in addition to the existing byte-capped capture used for the result envelope.
@@ -2071,7 +2073,7 @@ export async function workAgent(req, flags, ctx) {
             mkdirSync(workerNsDir, { recursive: true });
             runDir = mkdtempSync(join(workerNsDir, 'run-'));
             liveRunDirs.add(runDir);
-            provisioned = provisionRepo({ envelope, token: repoToken, runDir, runId, timeoutMs: cloneTimeoutMs, logger, corr: aiCorr, abortSignal, credentialSource: repoCredentialSource });
+            provisioned = provisionRepo({ envelope, token: repoToken, runDir, runId, timeoutMs: resolveCloneTimeoutMs(envelope.repository, cloneTimeoutMs), logger, corr: aiCorr, abortSignal, credentialSource: repoCredentialSource });
             // #293: provisioning's clone auth-retry may have ROTATED the token
             // (adopting the fresh gh token into the workspace's askpass env).
             // Adopt that effective credential for the rest of the job —
@@ -2091,6 +2093,9 @@ export async function workAgent(req, flags, ctx) {
             if (provisioned.baseFetchError) {
               logger.warn(`[${jobType}] job ${job.jobKey} base fetch failed (${aiCorr}) — ${oneLineLog(provisioned.baseFetchError)}; base...head diffs may be unavailable`);
             }
+            // #706: never start the agent without a checkout.
+            const missingCheckout = checkoutProblem(provisioned.workspaceDir, { exists: existsSync });
+            if (missingCheckout) throw new ProvisionError(missingCheckout);
             cwd = provisioned.workspaceDir;
             extraEnv = {
               AGENT_WORKSPACE: provisioned.workspaceDir,
@@ -2122,7 +2127,7 @@ export async function workAgent(req, flags, ctx) {
             // yield. The throwaway clone is the only residue, and it is reaped.
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) { await discardAgentInstanceProducer(); return; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
-            const msg = err instanceof ProvisionError ? err.message : `provisioning error: ${err.message}`;
+            const msg = provisioningFailureMessage(err instanceof ProvisionError ? err.message : `provisioning error: ${err.message}`);
             // #229: include the correlation keys — a clone/checkout failure occurs
             // before provisionRepo reaches either branch-decision log, so this is the
             // ONLY git-provisioning signal and must be joinable to the other channels.

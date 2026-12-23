@@ -1,0 +1,38 @@
+// Issue #706: when a job asks for a repository, the agent must never start
+// without a checkout. These pure helpers decide whether a repository was
+// requested, the default clone timeout, and the failure message.
+
+const isPlainObject = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+
+// Default clone timeout (ms) when neither the envelope (`repository.cloneTimeoutMs`)
+// nor the worker (`--clone-timeout`) sets one. A blobless/treeless or single-branch
+// clone of a large repo can exceed the plain 120s default on a slow link, so those
+// get a longer default.
+export const DEFAULT_CLONE_TIMEOUT_MS = 120_000;
+export const DEFAULT_SCOPED_CLONE_TIMEOUT_MS = 300_000;
+
+export function defaultCloneTimeoutMs(repo) {
+  if (repo && (repo.filter || repo.singleBranch)) return DEFAULT_SCOPED_CLONE_TIMEOUT_MS;
+  return DEFAULT_CLONE_TIMEOUT_MS;
+}
+
+// Resolve the clone timeout: envelope override > worker flag > scoped default.
+export function resolveCloneTimeoutMs(repo, flagMs) {
+  if (repo && Number(repo.cloneTimeoutMs) > 0) return Number(repo.cloneTimeoutMs);
+  if (Number(flagMs) > 0) return Number(flagMs);
+  return defaultCloneTimeoutMs(repo);
+}
+
+// Defensive check after provisioning reported success: the workspace must be an
+// existing git checkout, or the agent would run without one (issue #706).
+export function checkoutProblem(workspaceDir, { exists }) {
+  if (!workspaceDir) return 'no workspace directory was provisioned';
+  if (!exists(workspaceDir)) return `workspace ${workspaceDir} does not exist`;
+  if (!exists(`${workspaceDir}/.git`)) return `workspace ${workspaceDir} is not a git checkout`;
+  return null;
+}
+
+export function provisioningFailureMessage(cause) {
+  const text = cause instanceof Error ? cause.message : String(cause ?? 'unknown error');
+  return /^workspace provisioning failed: /.test(text) ? text : `workspace provisioning failed: ${text}`;
+}

@@ -26,6 +26,7 @@ test('buildRunOwnership fails closed', () => {
   assert.equal(buildRunOwnership({ ...base, branchCommits: [] }).ownsBranch, false);
   const r = buildRunOwnership({ ...base, provenanceUnverified: true });
   assert.equal(r.ownsBranch, false, 'checkpoint-restored commits'); assert.equal(r.provenanceUnverified, true);
+  assert.equal(r.runCommits, null, 'unverified provenance withholds runCommits'); assert.equal(r.headOwned, false);
 });
 
 for (const [name, importRef] of [['FETCH_HEAD', null], ['a local branch', 'refs/heads/other'], ['a nano checkpoint ref', 'refs/nano/wip/7'], ['a tag', 'refs/tags/t']]) {
@@ -162,9 +163,10 @@ test('publishFetchResult reports every fetched tip to the supervisor hook', asyn
     const seen = [];
     publishFetchResult({ privDir, gitDir }, { status: 0 }, null, (s) => seen.push(...s));
     assert.deepEqual(seen, [a, b]);
-    const none = [];
-    publishFetchResult({ privDir, gitDir }, { status: 1 }, null, (s) => none.push(...s));
-    assert.deepEqual(none, []);
+    // A failed (possibly partial, non-atomic) fetch still records its readable tips, incomplete.
+    const partial = []; let complete;
+    publishFetchResult({ privDir, gitDir }, { status: 1 }, null, (s, c) => { partial.push(...s); complete = c; });
+    assert.deepEqual(partial, [a, b]); assert.equal(complete, false);
   } finally { rmSync(privDir, { recursive: true, force: true }); rmSync(gitDir, { recursive: true, force: true }); }
 });
 

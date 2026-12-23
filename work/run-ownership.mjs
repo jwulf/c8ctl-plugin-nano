@@ -17,7 +17,8 @@
 // - `provenanceUnverified`: the workspace was seeded from a WIP checkpoint, whose commits
 //   have no per-run provenance, or a brokered fetch succeeded but its tips could not all be read
 //   from the private FETCH_HEAD (missing, unreadable, --no-write-fetch-head, --dry-run), so
-//   ownership is never claimed.
+//   ownership is never claimed: `runCommits` is null and `headOwned`/`ownsBranch` are false.
+//   A brokered fetch that FAILS also marks it (a non-atomic fetch may have imported refs).
 //
 // Limit: history imported OUTSIDE the brokered fetch (e.g. objects copied into the store and
 // referenced only by the work branch, with every other ref deleted) is not detected.
@@ -97,7 +98,8 @@ export function buildRunOwnership({ runId = null, branch = null, startSha = null
   const runSet = new Set(scanned ? runCommits : []);
   const all = [...new Set(branchCommits || [])];
   const allOwned = scanned && all.length > 0 && all.every((c) => runSet.has(c));
-  const headOwned = !!headSha && runSet.has(headSha);
+  // Unverified provenance withholds every authorship claim, not only ownsBranch.
+  const headOwned = !provenanceUnverified && !!headSha && runSet.has(headSha);
   const ownsBranch = !!(!provenanceUnverified && pushed && branchCreatedByPush && allOwned && headOwned);
   return {
     version: RUN_OWNERSHIP_VERSION,
@@ -105,7 +107,7 @@ export function buildRunOwnership({ runId = null, branch = null, startSha = null
     branch,
     startSha: startSha || null,
     headSha: headSha || null,
-    runCommits: scanned ? runCommits : null,
+    runCommits: scanned && !provenanceUnverified ? runCommits : null,
     scanError: !scanned,
     pushed: !!pushed,
     branchCreatedByPush: !!branchCreatedByPush,

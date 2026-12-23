@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs } from './provision-failure.mjs';
+import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs, capCloneTimeoutToLease } from './provision-failure.mjs';
 
 test('#706: clone timeout resolution — envelope > flag > scoped default', () => {
   assert.equal(resolveCloneTimeoutMs({ cloneTimeoutMs: 5000, filter: 'blob:none' }, 9000), 5000);
@@ -21,4 +21,12 @@ test('#706: a missing or non-git workspace is a provisioning failure', () => {
   assert.match(checkoutProblem('/w', has([])), /does not exist/);
   assert.match(checkoutProblem('/w', has(['/w'])), /not a git checkout/);
   assert.equal(checkoutProblem('/w', has(['/w', '/w/.git'])), null);
+});
+
+test('clone timeout is capped below the job lease (sync clone blocks heartbeats)', () => {
+  assert.equal(capCloneTimeoutToLease(300_000, 300_000), 120_000);
+  assert.equal(capCloneTimeoutToLease(300_000, 15 * 60_000), 300_000);
+  assert.equal(capCloneTimeoutToLease(300_000, 1_000), 5_000);
+  assert.equal(capCloneTimeoutToLease(300_000, undefined), 300_000);
+  assert.ok(2 * capCloneTimeoutToLease(300_000, 300_000) < 300_000);
 });

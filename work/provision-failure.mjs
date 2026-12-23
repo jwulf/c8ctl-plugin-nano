@@ -36,3 +36,15 @@ export function provisioningFailureMessage(cause) {
   const text = cause instanceof Error ? cause.message : String(cause ?? 'unknown error');
   return /^workspace provisioning failed: /.test(text) ? text : `workspace provisioning failed: ${text}`;
 }
+
+// Provisioning runs synchronously (spawnSync), so lock heartbeats cannot renew
+// the job lease while a clone runs (Copilot review on #751). Cap each clone
+// attempt so that the clone plus one auth-retry clone stay within 80% of the
+// lease (recovery window); the rest is left for settling the job.
+export const MIN_CLONE_TIMEOUT_MS = 5_000;
+export function capCloneTimeoutToLease(timeoutMs, leaseMs) {
+  const lease = Number(leaseMs);
+  if (!(lease > 0)) return timeoutMs;
+  const cap = Math.max(MIN_CLONE_TIMEOUT_MS, Math.floor(lease * 0.4));
+  return Math.min(timeoutMs, cap);
+}

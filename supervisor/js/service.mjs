@@ -151,7 +151,7 @@ export function ghPathNotice({ ghPath, addedDir }, env = process.env) {
   return null;
 }
 
-export const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME', 'NANO_FIRST_TOKEN_TIMEOUT_MS', 'NANO_GH_USAGE', 'NANO_GH_USAGE_URL', 'NANO_TEST_CONCURRENCY', 'NANO_AGENT_MEMORY', 'NANO_SLEEP_GUARD', 'NANO_AGENT_ENGINE', 'NANO_AGENT_ENGINE_URL']; // #155: first-token deadline override; #553: usage opt-out + endpoint override; #681 test concurrency; #717 agent memory opt-out; #735 sleep guard opt-out; #444 agent engine isolation
+export const SUPERVISOR_SERVICE_ENV_KEYS = ['PATH', 'HOME', 'LANG', 'LC_ALL', 'C8CTL_NANO_HOME', 'XDG_DATA_HOME', 'NANO_FIRST_TOKEN_TIMEOUT_MS', 'NANO_GH_USAGE', 'NANO_GH_USAGE_URL', 'NANO_TEST_CONCURRENCY', 'NANO_AGENT_MEMORY', 'NANO_SLEEP_GUARD', 'NANO_AGENT_ENGINE', 'NANO_AGENT_ENGINE_URL', 'NANO_AGENT_ENGINE_BLOCK_PORTS']; // #155: first-token deadline override; #553: usage opt-out + endpoint override; #681 test concurrency; #717 agent memory opt-out; #735 sleep guard opt-out; #444 agent engine isolation
 export const SUPERVISOR_SERVICE_PREFLIGHT_KEYS = ['NANO_SECRET_PREFLIGHT', 'NANO_SECRET_PREFLIGHT_REQUIRE'];
 export const keepServiceEnvEntry = ([k, v]) => v != null && (v !== '' || k === 'NANO_SECRET_PREFLIGHT_REQUIRE');
 

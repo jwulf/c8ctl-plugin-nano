@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 // Run one activated job through the profile's harness (`runAgentJob`, `runDecideJob`). Moved from c8ctl-plugin.js.
 
+import { withEngineGuardNodeOptions } from '../lib/engine-isolation.mjs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 import { buildDecideRequest, decideArgs, interpretDecideRun } from '../decide.mjs';
@@ -65,7 +66,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   }
   // #470: decide harnesses are host harnesses too — strip credential env and
   // refuse to spawn if a credential value still leaks.
-  const decideEnv = { ...process.env, ...env, ...baseAgentEnv(profile, job) };
+  const decideEnv = withEngineGuardNodeOptions({ ...process.env, ...env, ...baseAgentEnv(profile, job) }); // #749
   const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
   // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
   const credValues = stripNames.length
@@ -219,7 +220,7 @@ export function runAgentJob(profile, job, opts = {}) {
     // (jwulf/c8ctl-plugin-nano#151): the parent's process-wide setDefaultResultOrder
     // can't reach the child, so its own Node runtime must read the flag at startup.
     // Merges (never clobbers) any inherited/operator NODE_OPTIONS.
-    const harnessEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...(lockedEnv || {}), ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+    const harnessEnv = withEngineGuardNodeOptions(withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...(lockedEnv || {}), ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv })); // #749: engine guard preload
     // #433: the gh broker is only a boundary if the harness can't hold the token itself.
     // #470: also drop any variable carrying a stripped credential VALUE, then refuse
     // to spawn if one still leaks (spawn-time sentinel).

@@ -333,7 +333,7 @@ export function createHostMemoryReporter({
 } = {}) {
   const buffer = [];
   let prevCounters = null; let timer = null; let ticking = null; let posting = null; let stopped = false;
-  let failures = 0; let pausedUntil = 0; let lastSampleMs = 0;
+  let failures = 0; let pausedUntil = 0; let lastSampleMs = 0; let refusedPause = false; // #725: 401/403/404/405/410 cooldown (not a transient backoff)
   const stats = { samples: 0, sent: 0, dropped: 0, failures: 0, lastError: null, hostKey: 'unknown' };
   // #726 per-host key state. The key value lives only in this closure; never logged or sent elsewhere.
   let loadKey = typeof config.loadKey === 'function' ? config.loadKey : () => ({ key: config.key ?? null, error: config.key ? null : 'no host key configured' });
@@ -354,7 +354,7 @@ export function createHostMemoryReporter({
       if (next !== hostKey && hostKey !== null) logger.warn?.('[host-memory] host key changed; resending buffered samples');
       lastKeyNote = null;
       stats.hostKey = next === rejectedKey ? 'rejected' : 'loaded';
-      if (authPaused && next !== rejectedKey) { authPaused = false; pausedUntil = 0; rejectedKey = null; }
+      if (authPaused && next !== rejectedKey) { authPaused = false; pausedUntil = 0; rejectedKey = null; refusedPause = false; }
     }
     hostKey = next;
     return hostKey;
@@ -405,7 +405,7 @@ export function createHostMemoryReporter({
         });
         status = res.status;
         if (res.ok) {
-          stats.sent += batch.length; failures = 0;
+          stats.sent += batch.length; failures = 0; refusedPause = false;
           const body = await res.json().catch(() => null);
           if (body?.rejected?.length) logger.debug?.(`[host-memory] Workforce rejected ${body.rejected.length} sample(s): ${String(body.rejected[0]?.error ?? '').slice(0, 200)}`);
           return;
@@ -415,7 +415,7 @@ export function createHostMemoryReporter({
         // #726: key missing, wrong or revoked. Keep the samples; resume as soon as a different key is
         // loaded (checked every tick), else retry after the long cooldown. Log at most once per cooldown.
         buffer.unshift(...batch);
-        rejectedKey = key; authPaused = true; stats.hostKey = 'rejected';
+        rejectedKey = key; authPaused = true; stats.hostKey = 'rejected'; refusedPause = true;
         pausedUntil = now() + cooldownMs;
         stats.lastError = 'HTTP 401'; stats.failures++;
         if (now() - last401LogMs >= cooldownMs) {
@@ -425,7 +425,7 @@ export function createHostMemoryReporter({
       } else if ([403, 404, 405, 410].includes(status)) {
         // Older Workforce (no route) or no/mismatched secret: keep the samples, pause for a long cooldown.
         buffer.unshift(...batch);
-        pausedUntil = now() + cooldownMs;
+        pausedUntil = now() + cooldownMs; refusedPause = true;
         stats.lastError = `HTTP ${status}`;
         stats.failures++;
         logger.warn?.(`[host-memory] Workforce refused host memory samples (HTTP ${status}: ${status === 401 || status === 403 ? 'secret not accepted' : 'route not available — older Workforce?'}); pausing ${Math.round(cooldownMs / 60000)} min`);
@@ -476,11 +476,49 @@ export function createHostMemoryReporter({
       if (timer) { clearTimer(timer); timer = null; }
       let t = null;
       const deadline = new Promise((r) => { t = setTimeout(() => { stopCtl.abort(); r(); }, Math.max(0, deadlineMs)); });
-      try { await Promise.race([(async () => { await ticking; await posting; if (now() >= pausedUntil) await flush(); })(), deadline]); } catch { /* best effort */ }
+      // #725: one bounded hand-over flush. A transient backoff (network/5xx) is overridden — this is the
+      // last chance before the buffer goes — but a refusal cooldown (401/403/404/405/410) is honoured.
+      try {
+        await Promise.race([(async () => {
+          await ticking; await posting;
+          if (now() < pausedUntil && !refusedPause) pausedUntil = 0;
+          if (now() >= pausedUntil) await flush();
+        })(), deadline]);
+      } catch { /* best effort */ }
       clearTimeout(t);
       stopCtl.abort();
-      if (buffer.length) { stats.dropped += buffer.length; buffer.length = 0; }
+      if (buffer.length) {
+        stats.dropped += buffer.length;
+        logger.warn?.(`[host-memory] stopping: discarded ${buffer.length} unsent sample(s) (display-only telemetry)`);
+        buffer.length = 0;
+      }
     },
     stats: () => ({ ...stats, buffered: buffer.length, pausedUntil, lastSampleMs }),
   };
+}
+
+/**
+ * #725: adopt a changed `hostMemory` configuration on `supervisor reload` (the documented rollout step)
+ * without a daemon restart. Starts the reporter when it was off and is now enabled, stops it when it is
+ * now disabled, restarts it when url/host/interval/secret changed, else only re-reads the key.
+ * Returns the reporter to keep (or null). Never throws.
+ */
+export async function reconcileHostMemoryReporter({ current = null, conf, create, logger = console, deadlineMs = 3_000 }) {
+  const log = (m) => { try { (logger.warn || logger.log)?.call(logger, m); } catch { /* ignore */ } };
+  try {
+    if (!conf?.enabled) {
+      if (current) { await current.reporter.stop({ deadlineMs }); log(`host memory telemetry stopped on reload: ${conf?.reason || 'disabled'}`); }
+      return null;
+    }
+    const same = current && ['url', 'host', 'intervalMs', 'secret'].every((k) => current.conf?.[k] === conf[k]);
+    if (same) { current.reporter.reloadKey(conf.loadKey); return { reporter: current.reporter, conf }; }
+    if (current) await current.reporter.stop({ deadlineMs });
+    const reporter = create(conf);
+    reporter.start();
+    log(`host memory telemetry: sampling every ${Math.round(conf.intervalMs / 1000)}s as host '${conf.host}'${current ? ' (configuration changed on reload)' : ' (enabled on reload)'}`);
+    return { reporter, conf };
+  } catch (err) {
+    log(`host memory telemetry reload failed: ${err?.message || err}`);
+    return current;
+  }
 }

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import {
   HOST_MEMORY_MIN_INTERVAL_MS, buildHostMemorySample, createHostMemoryReporter, darwinPressure, hostMemoryIngestUrl,
   hostToken, parseLinuxPsi, parseMeminfo, parseSwapusageDarwin, parseVmStatDarwin, parseVmstat, readHostMetrics,
-  resolveHostMemoryConfig, sumWorkerTrees, swapRates, loadHostKey, stripHostKeyEnv, HOST_KEY_ENV_DENY,
+  resolveHostMemoryConfig, sumWorkerTrees, swapRates, loadHostKey, stripHostKeyEnv, HOST_KEY_ENV_DENY, reconcileHostMemoryReporter,
 } from './host-memory.mjs';
 import { chmodSync, mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -373,4 +373,54 @@ test('host key: reloadKey(loader) adopts a changed key configuration without dro
   assert.equal(h.calls.length, 2);
   assert.equal(h.calls[1].init.headers['x-host-key'], 'fresh');
   assert.ok(h.calls[1].body.samples.length >= 1, 'buffered samples resent');
+});
+
+// Issue #725: rollout paths.
+test('#725 auth failure (403): backs off and reports once, keeps the producer alive, resumes after the cooldown', async () => {
+  const h = harness({ responses: [{ status: 403 }] });
+  await h.rep.tick();
+  for (let i = 0; i < 30; i++) { h.advance(60_000); await h.rep.tick(); }
+  assert.equal(h.calls.length, 1, 'no spin within the cooldown');
+  assert.equal(h.logs.filter((l) => l.includes('HTTP 403')).length, 1, 'reported once');
+  assert.equal(h.rep.stats().lastError, 'HTTP 403');
+  assert.equal(h.rep.stats().buffered, 31, 'samples kept, not silently dropped');
+  h.advance(31 * 60_000); await h.rep.tick();
+  assert.equal(h.calls.length, 2, 'producer still running after the cooldown');
+  assert.equal(h.rep.stats().buffered, 0);
+  assert.ok(h.rep.stats().samples >= 32);
+});
+
+test('#725 handover: stop flushes buffered samples despite a transient backoff, but not during a refusal cooldown', async () => {
+  const h = harness({ responses: [{ status: 503 }] });
+  await h.rep.tick(); h.advance(1000); await h.rep.tick();
+  assert.equal(h.rep.stats().buffered, 2);
+  await h.rep.stop({ deadlineMs: 1000 });
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[1].body.samples.length, 2, 'buffered samples handed over to Workforce');
+  assert.equal(h.rep.stats().dropped, 0);
+  const r = harness({ responses: [{ status: 404 }] });
+  await r.rep.tick();
+  await r.rep.stop({ deadlineMs: 1000 });
+  assert.equal(r.calls.length, 1, 'refusal cooldown honoured at stop');
+  assert.equal(r.rep.stats().dropped, 1);
+  assert.ok(r.logs.some((l) => /discarded 1 unsent sample/.test(l)), 'loss is reported');
+});
+
+test('#725 reload: enables a reporter that was off, restarts on a changed config, stops when disabled', async () => {
+  const made = [];
+  const create = (conf) => { const r = { conf, started: 0, stopped: 0, keys: 0, start() { this.started++; }, async stop() { this.stopped++; }, reloadKey() { this.keys++; } }; made.push(r); return r; };
+  const logs = []; const logger = { warn: (m) => logs.push(m) };
+  const conf = { enabled: true, url: 'https://example.com/x', host: 'h', intervalMs: 60_000, secret: 's', loadKey: () => ({ key: 'k' }) };
+  assert.equal(await reconcileHostMemoryReporter({ current: null, conf: { enabled: false, reason: 'no ingest URL configured' }, create, logger }), null);
+  const a = await reconcileHostMemoryReporter({ current: null, conf, create, logger });
+  assert.equal(made.length, 1); assert.equal(a.reporter.started, 1);
+  assert.ok(logs.some((l) => l.includes('enabled on reload')));
+  const b = await reconcileHostMemoryReporter({ current: a, conf: { ...conf }, create, logger });
+  assert.equal(b.reporter, a.reporter); assert.equal(a.reporter.keys, 1, 'unchanged config only re-reads the key');
+  const c = await reconcileHostMemoryReporter({ current: b, conf: { ...conf, intervalMs: 120_000 }, create, logger });
+  assert.equal(made.length, 2); assert.equal(a.reporter.stopped, 1); assert.equal(c.reporter.started, 1);
+  assert.equal(await reconcileHostMemoryReporter({ current: c, conf: { enabled: false, reason: 'disabled' }, create, logger }), null);
+  assert.equal(c.reporter.stopped, 1);
+  const broken = await reconcileHostMemoryReporter({ current: c, conf, create: () => { throw new Error('x'); }, logger });
+  assert.equal(broken, c, 'never throws');
 });

@@ -2019,7 +2019,20 @@ export async function workAgent(req, flags, ctx) {
           // like NANO_AGENT_INSTANCE=off (review round 4).
           const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
           const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
-          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, containerMode: isContainer, logger });
+          const priorInstanceKnown = agentInstanceProducer?.adopted === true;
+          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, priorInstanceKnown, containerMode: isContainer, logger });
+          if (resumed.statusUnknown) {
+            // Issue #250: an ADOPTED (409) instance whose status could not be read may
+            // already be finished; re-running it could repeat side effects. Shed
+            // retryably without spawning (infrastructure-only: do not consume a retry).
+            await discardAgentInstanceProducer();
+            if (isContainer) liveRunIds.delete(runId);
+            if (abortSignal?.aborted) return;
+            const retries = Math.max(1, Number(job.retries) || 1);
+            const msg = `agent-instance status unknown: the existing AgentInstance for this element could not be read (${resumed.statusUnknown.error}); not running the agent until its status is known.`;
+            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
+            return await settleJob.fail({ errorMessage: msg, retries, retryBackOff: 30_000 });
+          }
           if (resumed.terminal) {
             // Issue #250: the prior AgentInstance already FINISHED (the run succeeded and
             // its job settlement was lost). Re-running the agent would repeat its side

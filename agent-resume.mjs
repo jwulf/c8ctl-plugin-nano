@@ -804,13 +804,21 @@ async function defaultRead({ camunda, elementInstanceKey, signal, env = process.
   // (and returns instances carrying that same plural array); we send that documented
   // shape and still tolerate a singular scalar from an in-memory fake in the match.
   let instances = [];
+  // Issue #250: track whether ANY lookup answered. When every attempted lookup threw,
+  // the instance's status is UNKNOWN (not absent): throw so the caller can tell a failed
+  // lookup from "no prior instance" and refuse to rerun a known instance blindly.
+  let attempted = 0;
+  let answered = 0;
+  let lastLookupError = null;
   for (const m of SEARCH_METHODS) {
     if (signal?.aborted) return [];
     if (typeof surface[m] !== 'function') continue;
     try {
       countEngineRead('POST /v2/agent-instances/search');
+      attempted++;
       instances = normalizeInstances(await surface[m]({ filter: { elementInstanceKeys: [eik] } }, readConsistency(signal)));
-    } catch { instances = []; }
+      answered++;
+    } catch (err) { instances = []; lastLookupError = err; }
     if (instances.length) break;
   }
   // 2. Fall back to a direct get-by-element.
@@ -819,10 +827,15 @@ async function defaultRead({ camunda, elementInstanceKey, signal, env = process.
       if (signal?.aborted) return [];
       if (typeof surface[m] !== 'function') continue;
       try {
+        attempted++;
         instances = normalizeInstances(await surface[m]({ elementInstanceKey: eik }, readConsistency(signal)));
-      } catch { instances = []; }
+        answered++;
+      } catch (err) { instances = []; lastLookupError = err; }
       if (instances.length) break;
     }
+  }
+  if (!instances.length && attempted > 0 && answered === 0) {
+    throw new Error(`agent-instance status lookup failed: ${String(lastLookupError?.message || lastLookupError)}`);
   }
   if (!instances.length) return [];
 
@@ -979,7 +992,8 @@ export function isTerminalRerunEnabled(env = process.env) {
  * @param {object} [opts.env] Environment for the `NANO_AGENT_PLAN` kill-switch check.
  * @param {boolean} [opts.planDisabled] When true (`NANO_AGENT_PLAN=off`), a recorded
  *        plan is ignored so a plan-only history is NOT resumable (cold rerun).
- * @returns {Promise<{turns: object[], historyCount: number, text: string, plan: object|null, terminal?: boolean, status?: string, agentInstanceKey?: string|null} | null>}
+ * @param {boolean} [opts.reportFailure] Report a failed/timed-out lookup as `{lookupFailed: true}` instead of null (issue #250).
+ * @returns {Promise<{turns?: object[], historyCount: number, text: string, plan: object|null, terminal?: boolean, status?: string, agentInstanceKey?: string|null, lookupFailed?: boolean, error?: string} | null>}
  */
 export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
   const {
@@ -1008,6 +1022,9 @@ export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
     turns = /** @type {InstanceTurns} */ (await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, env, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort()));
   } catch (err) {
     logger?.debug?.(`agent resume: prior-transcript read failed (eik ${elementInstanceKey}) — ${String(err?.message || err)}`);
+    // Issue #250: with `reportFailure`, a failed/timed-out lookup is reported (status
+    // UNKNOWN) instead of looking like "no prior instance".
+    if (opts.reportFailure) return { lookupFailed: true, error: String(err?.message || err), historyCount: 0, text: '', plan: null };
     return null;
   }
   // Issue #250: a TERMINAL prior instance has no remaining work. Report it (even with
@@ -1272,9 +1289,13 @@ function isExternalAgentJob(job) {
  *        sandbox (no host clone/push provisioning) — forces transcript-only recovery.
  * @param {object}  [opts.env]              Environment for the kill-switch check.
  * @param {object}  [opts.logger]           Output-mode-aware logger.
- * @param {(opts: object) => Promise<{text: string, historyCount: number, turns?: object[], plan?: object|null, terminal?: boolean, status?: string, agentInstanceKey?: string|null} | null>} [opts.readPrior] Injected read seam (test hook).
+ * @param {(opts: object) => Promise<{text?: string, historyCount?: number, turns?: object[], plan?: object|null, terminal?: boolean, status?: string, agentInstanceKey?: string|null, lookupFailed?: boolean, error?: string} | null>} [opts.readPrior] Injected read seam (test hook).
  * @param {boolean} [opts.planDisabled]   The `NANO_AGENT_PLAN=off` gate: ignore a recorded plan.
- * @returns {Promise<{envelope: object, resumed: boolean, historyCount: number, plan?: object, terminal?: {status: string, agentInstanceKey: string|null}}>}
+ * @param {boolean} [opts.priorInstanceKnown] The producer ADOPTED an existing instance (409):
+ *        a prior instance is known to exist, so a FAILED status lookup must not cold-run it.
+ * @returns {Promise<{envelope: object, resumed: boolean, historyCount: number, plan?: object, terminal?: {status: string, agentInstanceKey: string|null}, statusUnknown?: {error: string}}>}
+ *   `statusUnknown` (issue #250) is set when a prior instance is known to exist but its
+ *   status could not be read: the caller must fail retryably WITHOUT running the harness.
  *   `terminal` (issue #250) is set when the prior AgentInstance already finished
  *   (`isTerminalAgentInstanceStatus`): the caller must NOT run the harness.
  *   `plan` (only when resumed with a recorded plan) is the prior plan in the shape an
@@ -1292,6 +1313,7 @@ export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
     // Issue #642: the AgentInstance producer minted a NEW instance for this element
     // (no prior one existed), so there is no transcript to read: skip the read.
     noPriorInstance = false,
+    priorInstanceKnown = false,
     env = process.env,
     logger,
     readPrior = readPriorTranscript,
@@ -1304,7 +1326,13 @@ export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
     // Issue #250: terminal detection runs even when the producer is unavailable (e.g. a
     // 409 without a parseable key): a finished instance found by search must never be
     // cold-run again. Only non-terminal SEEDING is gated off an unavailable producer.
-    const prior = await readPrior({ camunda, job, logger, planDisabled, env });
+    const prior = await readPrior({ camunda, job, logger, planDisabled, env, reportFailure: true });
+    if (prior?.lookupFailed) {
+      if (priorInstanceKnown && !isTerminalRerunEnabled(env)) {
+        return { envelope, resumed: false, historyCount: 0, statusUnknown: { error: String(prior.error || 'lookup failed') } };
+      }
+      return { envelope, resumed: false, historyCount: 0 };
+    }
     if (prior?.terminal) {
       // Issue #250: never seed a FINISHED instance into another run.
       return { envelope, resumed: false, historyCount: prior.historyCount || 0, terminal: { status: prior.status, agentInstanceKey: prior.agentInstanceKey ?? null } };
@@ -1322,6 +1350,9 @@ export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
       }
     }
   } catch (err) {
+    if (priorInstanceKnown && !isTerminalRerunEnabled(env)) {
+      return { envelope, resumed: false, historyCount: 0, statusUnknown: { error: String(err?.message || err) } };
+    }
     logger?.debug?.(`agent resume: effective-envelope resolution skipped — ${String(err?.message || err)}; cold-running.`);
   }
   return { envelope, resumed: false, historyCount: 0 };

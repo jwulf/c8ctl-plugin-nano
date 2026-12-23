@@ -40,6 +40,7 @@
     "agent-hotpath-flip.test.mjs",
     "agent-resume-wiring.test.mjs",
     "nano-fence.test.mjs",
-    "agent-resume.test.mjs"
+    "agent-resume.test.mjs",
+    "agent-resume-terminal.test.mjs"
   ]
 }

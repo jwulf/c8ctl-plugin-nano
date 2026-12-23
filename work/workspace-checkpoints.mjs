@@ -2,10 +2,10 @@
 /** @typedef {import('../types/c8ctl-sdk.ts').CamundaClient} CamundaClient */
 // WIP workspace checkpoint wiring. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpointer, createGitRunner, createWorkspaceCheckpoint, credentialsFromUrl, deleteCheckpointRef, fetchCheckpoint, isPriorFallbackBranch, makeOrphanProbe, normalizeSecretValues, observeRemoteRefSha, predecessorCheckpointRef, pushNamedRef, recoveredCheckpointRef, restoreCheckpoint, resumeRefIsExplicit, shouldSweep, sweepStaleAgentWorkBranches, sweepStaleCheckpoints } from '../agent-checkpoint.mjs';
+import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpointer, createGitRunner, createWorkspaceCheckpoint, credentialsFromUrl, deleteCheckpointRef, fetchCheckpoint, isPriorFallbackBranch, makeOrphanProbe, normalizeSecretValues, observeRemoteRefSha, predecessorCheckpointRef, pushNamedRef, recoveredCheckpointRef, restoreCheckpoint, resumeRefIsExplicit, WORKSPACE_GONE_MESSAGE, shouldSweep, sweepStaleAgentWorkBranches, sweepStaleCheckpoints } from '../agent-checkpoint.mjs';
 import { ghHasOpenPr } from './agent-pr.mjs';
 import { oneLineLog, redactToken, writeAskpass } from './git-exec.mjs';
 
@@ -613,6 +613,11 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
         if (!ownedSha) return null;
         const recRef = recoveredCheckpointRef(job?.elementInstanceKey);
         if (!recRef) return null;
+        // Issue #743: a removed workspace would otherwise surface as `spawn git ENOENT`.
+        if (provisioned.workspaceDir && !existsSync(provisioned.workspaceDir)) {
+          log.warn(`could not preserve recovery checkpoint ${recRef} — ${WORKSPACE_GONE_MESSAGE} (${provisioned.workspaceDir}); the WIP ref ${ref} is still retained for recovery.`);
+          return null;
+        }
         try {
           // Fence the recovery promotion against the sha we OBSERVE on the ref now,
           // so a slower/stale activation that observed an older/absent value loses

@@ -1282,16 +1282,19 @@ export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
     readPrior = readPriorTranscript,
     planDisabled = String(env?.NANO_AGENT_PLAN || '').trim().toLowerCase() === 'off',
   } = opts;
-  if (agentInstanceOff || producerUnavailable || noPriorInstance || isResumeDisabled(env) || !isExternalAgentJob(job)) {
+  if (agentInstanceOff || noPriorInstance || isResumeDisabled(env) || !isExternalAgentJob(job)) {
     return { envelope, resumed: false, historyCount: 0 };
   }
   try {
+    // Issue #250: terminal detection runs even when the producer is unavailable (e.g. a
+    // 409 without a parseable key): a finished instance found by search must never be
+    // cold-run again. Only non-terminal SEEDING is gated off an unavailable producer.
     const prior = await readPrior({ camunda, job, logger, planDisabled, env });
     if (prior?.terminal) {
       // Issue #250: never seed a FINISHED instance into another run.
       return { envelope, resumed: false, historyCount: prior.historyCount || 0, terminal: { status: prior.status, agentInstanceKey: prior.agentInstanceKey ?? null } };
     }
-    if (prior) {
+    if (prior && !producerUnavailable) {
       const recorded = planDisabled ? null : prior.plan || null;
       const planText = recorded ? renderPlan(recorded) : '';
       const seeded = seedResumeEnvelope(envelope, prior.text, { containerMode, planText });

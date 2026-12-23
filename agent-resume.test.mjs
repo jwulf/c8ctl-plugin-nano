@@ -762,7 +762,7 @@ test('resolveEffectiveEnvelope: ineligible / disabled / no-prior → original en
 
   // Producer INERT (neither active nor retry-armed): resuming would seed from a stale
   // transcript but record no new turns, so the next reactivation replays it → repeated
-  // side effects. Must short-circuit to a cold run WITHOUT reading.
+  // side effects. Must cold-run WITHOUT seeding (the read still runs, for #250 terminal detection only).
   let readWhenInert = false;
   const producerInert = await resolveEffectiveEnvelope({
     envelope, job: externalJob, env: {}, producerUnavailable: true,
@@ -770,7 +770,7 @@ test('resolveEffectiveEnvelope: ineligible / disabled / no-prior → original en
   });
   assert.equal(producerInert.envelope, envelope);
   assert.equal(producerInert.resumed, false);
-  assert.equal(readWhenInert, false, 'inert producer short-circuits before reading');
+  assert.equal(readWhenInert, true, 'inert producer still reads for terminal detection (#250), but never seeds');
 
   // No prior work.
   const noPrior = await resolveEffectiveEnvelope({ envelope, job: externalJob, env: {}, readPrior: async () => null });

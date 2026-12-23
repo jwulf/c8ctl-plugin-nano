@@ -51,3 +51,28 @@ test('readPriorTranscript: terminal status wins even when the history fetch fail
   assert.equal(got.agentInstanceKey, 'ai-2');
   assert.equal(historyCalls, 0);
 });
+
+test('resolveEffectiveEnvelope: terminal detection still runs when the producer is unavailable', async () => {
+  const read = async () => ({ terminal: true, status: 'COMPLETED', agentInstanceKey: 'ai-1', historyCount: 1 });
+  const got = await resolveEffectiveEnvelope({ envelope, job, producerUnavailable: true, env: {}, readPrior: read });
+  assert.equal(got.terminal.status, 'COMPLETED');
+  assert.equal(got.resumed, false);
+});
+
+test('resolveEffectiveEnvelope: an unavailable producer still never SEEDS a non-terminal transcript', async () => {
+  const read = async () => ({ text: 'prior', historyCount: 1 });
+  const got = await resolveEffectiveEnvelope({ envelope, job, producerUnavailable: true, env: {}, readPrior: read });
+  assert.equal(got.resumed, false);
+  assert.equal(got.envelope, envelope);
+});
+
+test('workAgent terminal branch is pinned at the source: no spawn, abort recheck before settle, retries 0', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  const start = src.indexOf('if (resumed.terminal) {');
+  assert.ok(start > 0);
+  const block = src.slice(start, src.indexOf('effectiveEnvelope = resumed.envelope;', start));
+  assert.match(block, /if \(abortSignal\?\.aborted\) return;[\s\S]*settleJob\.fail\(\{[^}]*retries: 0/);
+  assert.doesNotMatch(block, /runAgentJob\(|\bspawn\w*\(/);
+  assert.ok(src.indexOf('runAgentJob(', start) > start, 'harness spawn comes only after the terminal branch');
+});

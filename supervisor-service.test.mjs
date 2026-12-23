@@ -516,3 +516,7 @@ test('#367: a handover under systemd leaves the unit active with no restart', as
   assert.equal(systemd.active, false);
   assert.equal(systemd.restarts, 0);
 });
+
+test('supervisorServiceEnv: forwards NANO_AGENT_RESUME_TERMINAL (issue #250)', () => {
+  assert.equal(supervisorServiceEnv({ NANO_AGENT_RESUME_TERMINAL: 'rerun' }).NANO_AGENT_RESUME_TERMINAL, 'rerun');
+});

@@ -302,7 +302,7 @@ test('readPriorTranscript: the deadline aborts the read signal so it stops issui
   // callWithin only stops AWAITING a hung read; the deadline must ALSO abort the read's
   // signal so a partitioned engine cannot leave follow-up SDK requests in flight and
   // accumulate across reactivations (suppressed advisory agent-resume.mjs:420).
-  let captured = null;
+  /** @type {any} */ let captured = null;
   const got = await readPriorTranscript({
     camunda: sdkFake({}),
     job: { elementInstanceKey: '1' },
@@ -504,10 +504,10 @@ test('readPriorTranscript: passes the mandatory consistency option and scopes hi
   const guard = (ec) => { if (!ec || !ec.consistency) throw new Error('Missing consistency options'); };
   const seenSignals = [];
   const camunda = sdkFake({
-    searchAgentInstances: async (_q, ec) => { guard(ec); seenSignals.push(ec.signal); return { items: [{ elementInstanceKeys: ['77', 'sib-9'], agentInstanceKey: 'ai-77' }] }; },
+    searchAgentInstances: async (_q, ec) => { guard(ec); seenSignals.push(/** @type {any} */ (ec).signal); return { items: [{ elementInstanceKeys: ['77', 'sib-9'], agentInstanceKey: 'ai-77' }] }; },
     searchAgentInstanceHistory: async (q, ec) => {
       guard(ec);
-      seenSignals.push(ec.signal);
+      seenSignals.push(/** @type {any} */ (ec).signal);
       assert.equal(q.agentInstanceKey, 'ai-77', 'history keyed by the resolved agentInstanceKey');
       assert.equal(q.filter.elementInstanceKey, '77', 'history is scoped to THIS element instance');
       return { items: [textTurn('ASSISTANT', 'scoped work')] };
@@ -537,7 +537,7 @@ test('readPriorTranscript: paginates searchAgentInstanceHistory and KEEPS the ne
   const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['5'], agentInstanceKey: 'ai-5' }] }),
     searchAgentInstanceHistory: async (q) => {
-      const after = q.page?.after;
+      const after = /** @type {any} */ (q.page)?.after;
       seenAfter.push(after);
       const page = pages[after === undefined ? 'undefined' : after];
       if (!page) throw new Error(`unexpected cursor ${after}`);
@@ -659,7 +659,7 @@ test('readPriorTranscript: a top-level cursor is followed ONLY when the page env
   };
   const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['12'], agentInstanceKey: 'ai-12' }] }),
-    searchAgentInstanceHistory: async (q) => pages[q.page?.after === undefined ? 'undefined' : q.page.after],
+    searchAgentInstanceHistory: async (q) => pages[/** @type {any} */ (q.page)?.after === undefined ? 'undefined' : /** @type {any} */ (q.page).after],
   });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '12' } });
   assert.ok(got);
@@ -683,7 +683,7 @@ test('readPriorTranscript: a pagination error does NOT fall through to a first-p
       // transcript now exists in `all`); the SECOND (cursor) request rejects
       // mid-pagination — this is the real safety case the guard protects, not a
       // first-request reject where nothing was assembled yet.
-      if (q.page?.after === undefined) {
+      if (/** @type {any} */ (q.page)?.after === undefined) {
         return { items: [textTurn('ASSISTANT', 'partial first page')], page: { endCursor: 'n1' } };
       }
       throw new Error('mid-pagination page reject');

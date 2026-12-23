@@ -853,7 +853,7 @@ async function defaultRead({ camunda, elementInstanceKey, signal, env = process.
   let turns = scopeEmbeddedHistoryToElement(match, eik);
   // Issue #250: a TERMINAL instance short-circuits BEFORE any history request, so a
   // failed/timed-out history fetch can never hide the status and cold-run finished work.
-  if (isTerminalAgentInstanceStatus(match?.status ?? match?.state) && !isTerminalRerunEnabled(env)) {
+  if (isTerminalForElement(match) && !isTerminalRerunEnabled(env)) {
     return withInstanceStatus(turns, match);
   }
   if (!hasEmbeddedWorkTurns(turns) && !signal?.aborted) {
@@ -929,10 +929,25 @@ function withInstanceStatus(turns, match) {
   /** @type {InstanceTurns} */
   const out = Array.isArray(turns) ? [...turns] : [];
   const status = match?.status ?? match?.state;
-  if (isNonBlank(status)) out.instanceStatus = String(status);
+  // Only surface a status that is conclusive for THIS element (see isTerminalForElement):
+  // an instance-wide IDLE on a multi-element instance must not mark this job terminal.
+  if (isNonBlank(status) && (!isTerminalAgentInstanceStatus(status) || isTerminalForElement(match))) out.instanceStatus = String(status);
   const aik = match?.agentInstanceKey ?? match?.key;
   if (isNonBlank(aik)) out.agentInstanceKey = String(aik);
   return out;
+}
+
+/**
+ * Is the matched instance's status terminal FOR THE ELEMENT being resumed? COMPLETED/
+ * TERMINATED/CANCELED end the whole instance. IDLE only means the instance's latest run
+ * finished: on an instance spanning several elements a sibling's run can set it, so IDLE
+ * counts only for a single-element instance.
+ */
+export function isTerminalForElement(match) {
+  const status = match?.status ?? match?.state;
+  if (!isTerminalAgentInstanceStatus(status)) return false;
+  if (String(status).trim().toUpperCase() !== 'IDLE') return true;
+  return new Set(instanceElementKeys(match)).size <= 1;
 }
 
 /** `NANO_AGENT_RESUME_TERMINAL=rerun` restores the pre-#250 behaviour (re-run a finished instance). */

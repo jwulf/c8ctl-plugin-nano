@@ -73,6 +73,21 @@ test('workAgent terminal branch is pinned at the source: no spawn, abort recheck
   assert.ok(start > 0);
   const block = src.slice(start, src.indexOf('effectiveEnvelope = resumed.envelope;', start));
   assert.match(block, /if \(abortSignal\?\.aborted\) return;[\s\S]*settleJob\.fail\(\{[^}]*retries: 0/);
+  assert.match(block, /return await settleJob\.fail\(/, "settlement is awaited so the outer finally/error handler see it");
   assert.doesNotMatch(block, /runAgentJob\(|\bspawn\w*\(/);
   assert.ok(src.indexOf('runAgentJob(', start) > start, 'harness spawn comes only after the terminal branch');
+});
+
+test('readPriorTranscript: IDLE on a multi-element instance is NOT terminal for this element (sibling run)', async () => {
+  const camunda = { searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['41', '42'], agentInstanceKey: 'ai-3', status: 'IDLE', history: [work] }] }) };
+  const got = await readPriorTranscript({ camunda, job, env: {} });
+  assert.ok(!got?.terminal, 'not reported terminal (job is resumed or cold-run, never failed)');
+  const out = await resolveEffectiveEnvelope({ envelope, job, camunda, env: {} });
+  assert.ok(!out.terminal);
+});
+
+test('readPriorTranscript: COMPLETED on a multi-element instance is still terminal', async () => {
+  const camunda = { searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['41', '42'], agentInstanceKey: 'ai-4', status: 'COMPLETED', history: [work] }] }) };
+  const got = await readPriorTranscript({ camunda, job, env: {} });
+  assert.equal(got?.terminal, true);
 });

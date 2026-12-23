@@ -77,7 +77,7 @@ import { withWorkerRuntime, runtimeFailOptions, formatRuntimeTag } from './worke
 import { createJobSecretMasker, maskSettleJob, maskAgentResult, registerExplicitSecret, maskLogger, urlPasswordValues } from '../lib/secret-mask.mjs';
 import { resolveAgenticTarget, resolveAgenticWsAuthHeaders } from './agentic-hubs.mjs';
 import { collectAgentResultFile, prepareAgentResultFile } from './agent-result-path.mjs';
-import { createSleepGuard, trackActivation } from './sleep-guard.mjs';
+import { SLEEP_GUARD_LINGER_MS, createSleepGuard, trackActivation } from './sleep-guard.mjs';
 import { createGhUsageReporter, ghUsageEnabled, ghUsageUrl } from './gh-usage.mjs';
 const GH_USAGE_DRAIN_MS = 5_000;
 import { withWorkspaceFenceCheck, workspaceFencePath } from '../nano-fence.mjs';
@@ -933,7 +933,7 @@ export async function workAgent(req, flags, ctx) {
   }
   const activeJobs = new Map(); // jobKey -> { type, since (ms epoch) }
   // #735: macOS idle-sleep assertion while any job is in flight.
-  const sleepGuard = createSleepGuard({ log: (m) => logger.info(m) });
+  const sleepGuard = createSleepGuard({ log: (m) => logger.info(m), lingerMs: SLEEP_GUARD_LINGER_MS });
   // #735 review: one count per runner activation, held for the WHOLE runner promise
   // (incl. an un-awaited settlement it returns and retries inside it) and released
   // exactly once when it settles or its abortSignal fires (lock lost / force stop).

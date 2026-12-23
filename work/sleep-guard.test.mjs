@@ -187,3 +187,21 @@ test('trackActivation takes the count before a callback runner starts, and relea
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(n, 0);
 });
+
+test('#739: the assertion lingers after the last job, is reused by the next, and shutdown releases at once', () => {
+  const { spawn, calls } = fakeSpawn();
+  const timers = [];
+  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn, lingerMs: 30_000,
+    setTimer: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimer: (t) => { t.cleared = true; } });
+  g.sync(1); g.sync(0);
+  assert.equal(g.held, true); assert.equal(g.lingering, true); assert.equal(timers[0].ms, 30_000);
+  g.sync(1); // next job reuses the same caffeinate
+  assert.equal(calls.length, 1); assert.equal(timers[0].cleared, true); assert.equal(g.lingering, false);
+  g.sync(0);
+  timers[1].fn();
+  assert.equal(g.held, false); assert.equal(calls[0].child.killed, true);
+  g.sync(1); g.sync(0);
+  g.release('shutdown');
+  assert.equal(g.held, false); assert.equal(g.lingering, false);
+});

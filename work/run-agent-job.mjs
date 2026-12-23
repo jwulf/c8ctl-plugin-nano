@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 // Run one activated job through the profile's harness (`runAgentJob`, `runDecideJob`). Moved from c8ctl-plugin.js.
 
 import { withEngineGuardNodeOptions } from '../lib/engine-isolation.mjs';
+import { wrapWithEngineNetguard } from '../lib/engine-netguard.mjs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 import { buildDecideRequest, decideArgs, interpretDecideRun } from '../decide.mjs';
@@ -83,7 +84,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   if (memoryLimiter) memoryLimiter.env(decideEnv);
   const memRunId = `decide-${job.jobKey}-${randomUUID()}`; // per activation: overlapping redeliveries must not share registry/OOM files
   let memHandle = null;
-  const decideLine = buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model));
+  const decideLine = netguardLine(buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)), decideEnv, logger, logPrefix); // #765
   let run;
   try {
   run = await spawnCaptureOneShot({
@@ -134,9 +135,21 @@ export async function runDecideJob(profile, job, opts = {}) {
   return { kind: 'fail', fail: { errorMessage: outcome.message.slice(0, 2000), retries, ...(outcome.retryable ? { retryBackOff: 15_000 } : {}) } };
 }
 
+let netguardWarned = false;
+/** #765: wrap a host harness line in the kernel engine guard; say once when it can't apply. */
+export function netguardLine(line, env, logger, logPrefix = '') {
+  const g = wrapWithEngineNetguard(line, env);
+  if (!g.applied && !g.optOut && !netguardWarned) {
+    netguardWarned = true;
+    (logger?.warn ? logger : console).warn(`${logPrefix} kernel engine guard not applied (${g.reason}); only Node clients are kept off the host engine ports`.trim());
+  }
+  return g.line;
+}
+
 export function runAgentJob(profile, job, opts = {}) {
   const memFallbackId = `job-${job.jobKey}-${randomUUID()}`;
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null, logger = null } = opts;
+  const logPrefix = `[job ${job.jobKey}]`;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
   // A `nudgePayload` (#678) carries the bespoke "re-emit your result" prompt for a
@@ -266,7 +279,9 @@ export function runAgentJob(profile, job, opts = {}) {
     const limited = (p) => (memoryLimiter
       ? p.then((r) => { const out = applyMemoryVerdict(r, memHandle); releaseMem(); return out; }, (e) => { releaseMem(); throw e; })
       : p);
-    const wrapLine = (line) => (memoryLimiter ? memoryLimiter.wrapHost(line, memRunId) : line);
+    // #765: the kernel engine guard sits INSIDE the memory scope (systemd-run starts
+    // the scope from the manager, so a guard outside it would not be inherited).
+    const wrapLine = (line) => { const g = netguardLine(line, harnessEnv, logger, logPrefix); return memoryLimiter ? memoryLimiter.wrapHost(g, memRunId) : g; };
 
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe

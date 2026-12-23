@@ -1861,6 +1861,8 @@ export async function workAgent(req, flags, ctx) {
         }
 
         const runId = randomUUID();
+        const brokerFetchedTips = new Set(); // #549: supervisor-owned record of brokered-fetch tips
+        let brokerFetchIncomplete = false; // #549: a successful brokered fetch whose tips could not all be read
         if (isContainer) liveRunIds.add(runId);
 
         // #222: setup-abort gate (stage: agent-instance). The prompt fetch above
@@ -2517,8 +2519,8 @@ export async function workAgent(req, flags, ctx) {
                 secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
                 trustedTips: [provisioned.startSha, provisioned.baseCloneSha], // #439: host-recorded, not agent-writable
               }) : null;
-              const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch` }; // #505: agent fetch + blob hydration
-              const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, serialKey: provisioned.workspaceDir, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGitAsyncForPush(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER, signal }), /* async: never blocks the event loop */ fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) }) : null;
+              const fetchOpts = { workspaceDir: provisioned?.workspaceDir, transport: !repoToken && isSshRemoteUrl(envelope?.repository?.url) ? 'ssh' : 'https', gitEnv: { ...provisioned?.gitEnv, ...jobC8ctlEnv }, token: repoToken, credentialSource: repoCredentialSource, logger, label: `[${jobType}] job ${job.jobKey} brokered git fetch`, onFetchedTips: (shas, complete) => { for (const s of shas) brokerFetchedTips.add(s); if (!complete) brokerFetchIncomplete = true; } }; // #505: agent fetch + blob hydration
+              const gitFetch = (scope.primary && provisioned?.workspaceDir && gitPushBrokerEnabled()) ? /* #505: independent of push eligibility (a detached SHA/tag checkout still fetches) */ ({ fetchArgs, signal, repo, trackingRemote, remote, rawUrls }) => brokeredFetchAndHydrate({ fetchArgs, serialKey: provisioned.workspaceDir, base: provisioned.baseBranch, remote: trackingRemote || 'origin', logger, label: fetchOpts.label, local: (args) => runGitAsyncForPush(args, { cwd: provisioned.workspaceDir, env: { ...brokerPushEnv(fetchOpts.gitEnv), GIT_NO_LAZY_FETCH: '1' }, timeoutMs: 60_000, maxBuffer: HYDRATE_LIST_MAX_BUFFER, signal }), /* async: never blocks the event loop */ fetch: (args) => brokeredAgentPush({ ...fetchOpts, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) , hydrate: (args) => brokeredAgentPush({ ...fetchOpts, onFetchedTips: null, verb: 'fetch', pushArgs: args, signal, repo, trackingRemote, remote, rawUrls }) /* #549 R9043: host-built object-id fetches never touch the provenance record */ }) : null;
               try {
                 {
                   const socketPath = join(jobTmpPath, 'ghb.sock');
@@ -3091,6 +3093,9 @@ export async function workAgent(req, flags, ctx) {
                 secretValues: () => [...Object.values(resolved || {}).filter((v) => typeof v === 'string' && v), ...jobMasker.values()], // #439 pre-push secret scan (resolved: short secrets the masker drops)
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
+                runId, // #549: names the run in the ownership marker
+                provenanceUnverified: !!(checkpointing?.restored || checkpointing?.delivered || brokerFetchIncomplete), // #549: checkpoint commits / unreadable fetch tips carry no run provenance
+                importedTips: brokerFetchedTips, // #549: every tip a brokered fetch imported (supervisor-owned, survives FETCH_HEAD rewrites)
                 startSha: provisioned.startSha,
                 workingBranch: provisioned.workingBranch,
                 baseBranch: provisioned.baseBranch,

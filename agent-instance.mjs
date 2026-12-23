@@ -649,6 +649,20 @@ function contentForResult(result) {
  * @param {string|null} [opts.runtimeVersion] The plugin version recorded on the instance.
  * @param {string|null} [opts.agentCliVersion] The agent CLI version recorded on the instance.
  * @param {object} [opts.sessionAcp] The ACP classifier surface (defaults to the package bridge).
+ * @param {string} [opts.host] Host recorded in the provenance block (defaults to os.hostname()).
+ * @param {number} [opts.pid] Pid recorded in the provenance block (defaults to process.pid).
+ * @param {number} [opts.createRetryBaseMs] Create-retry backoff base.
+ * @param {number} [opts.createRetryMaxMs] Create-retry backoff cap.
+ * @param {number} [opts.preMintBufferMax] Max turns buffered before the instance is minted.
+ * @param {number} [opts.preMintBufferMaxBytes] Max bytes buffered before the instance is minted.
+ * @param {number} [opts.terminalRetryMax] Max retries of the terminal update.
+ * @param {number} [opts.finalizeTimeoutMs] Bound on each create/append/finalize call.
+ * @param {number} [opts.maxInFlightCreates] Max concurrent create attempts.
+ * @param {number} [opts.maxPendingAppends] Max queued appends.
+ * @param {number} [opts.maxPendingAppendBytes] Max queued append bytes.
+ * @param {number} [opts.maxPendingMessageBytes] Max bytes of one pending message.
+ * @param {boolean} [opts.recordPlans] Record ACP `plan` updates as history turns.
+ * @param {(fn: () => void, ms: number) => any} [opts.setTimer] Injected deadline-timer factory.
  */
 export function createAgentInstanceProducer(opts = {}) {
   const {

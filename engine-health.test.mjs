@@ -1,3 +1,4 @@
+// @ts-check
 // Issue #543: engine reachability as a worker health state.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -23,8 +24,8 @@ const clock = (t = 1_000_000) => ({ now: () => t, advance: (ms) => { t += ms; } 
 // A fake endpoint: a port that WAS listening and is now closed (connection refused).
 async function deadEndpoint() {
   const srv = createServer();
-  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
-  const { port } = srv.address();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', () => r(undefined)));
+  const { port } = /** @type {import('node:net').AddressInfo} */ (srv.address());
   await new Promise((r) => srv.close(r));
   return `http://127.0.0.1:${port}`;
 }
@@ -82,7 +83,7 @@ test('an aborted (shutdown) activation does not count as a failure', async () =>
 test('the hook runs once per transition, rate-limited, not every poll', () => {
   const c = clock();
   const spawned = [];
-  const spawnImpl = (cmd, args, opts) => { spawned.push({ cmd, args, env: opts.env }); const e = new EventEmitter(); e.kill = () => {}; children.push(e); return e; };
+  const spawnImpl = (cmd, args, opts) => { spawned.push({ cmd, args, env: opts.env }); const e = /** @type {any} */ (new EventEmitter()); e.kill = () => {}; children.push(e); return e; };
   const children = [];
   const hook = createUnreachableHook({ command: 'echo kick', minIntervalMs: 300_000, spawnImpl, now: c.now });
   const health = createEngineHealth({ failures: 2, now: c.now, onTransition: (cur) => hook.fire(cur, { engine: 'http://e', worker: 'w1' }) });
@@ -124,17 +125,17 @@ test('activation-error noise collapses to one line per cycle while unreachable',
 test('activity JSON and supervisor status carry the state', () => {
   const health = createEngineHealth({ failures: 1 });
   health.recordFailure(new Error('SDK activateJobs failed: Cancelled'));
-  const payload = buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [], engineHealth: engineHealthPayload(health) });
+  const payload = buildActivityPayload(/** @type {any} */ ({ pid: 1, updatedAt: 1, jobs: [], engineHealth: engineHealthPayload(health) }));
   assert.equal(payload.engineHealth.state, 'unreachable');
   const coerced = coerceEngineHealth(JSON.parse(JSON.stringify(payload)).engineHealth);
   assert.equal(coerced.state, 'unreachable');
   assert.equal(coerceEngineHealth({ state: 'bogus' }), null);
   const w = { id: 'w1', profile: 'p', state: 'running', restarts: 0, uptimeMs: 1, activity: { state: 'idle', jobs: [] }, engine: 'http://127.0.0.1:18080', engineHealth: coerced };
   assert.equal(supervisorEngineCell(w), '127.0.0.1:18080 (unreachable)');
-  const text = formatSupervisorStatus({ running: true, daemon: {}, workers: [w] });
+  const text = formatSupervisorStatus(/** @type {any} */ ({ running: true, daemon: {}, workers: [w] }));
   assert.match(text, /engine-unreachable/);
   assert.match(supervisorBlockedLines([w]).join('\n'), /w1 engine-unreachable/);
-  assert.equal(buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [] }).engineHealth, null);
+  assert.equal(buildActivityPayload(/** @type {any} */ ({ pid: 1, updatedAt: 1, jobs: [] })).engineHealth, null);
 });
 
 test('presence registrations carry engineHealth and a transition re-registers', () => {
@@ -163,7 +164,7 @@ test('config precedence: flag > env > profile > defaults', () => {
 test('a poll that hangs (never fails) is flagged after afterMs (two ticks), even after a success', async () => {
   const c = clock();
   const h = createEngineHealth({ failures: 5, afterMs: 1000, now: c.now });
-  let release;
+  /** @type {any} */ let release;
   const raw = { activate: () => new Promise((r) => { release = r; }) };
   const p = wrapRawEngineForHealth(raw, h).activate({});
   c.advance(999); assert.equal(h.check().state, 'reachable');
@@ -187,11 +188,11 @@ test('supervisor add forwards --on-engine-unreachable', () => {
 });
 
 test('the hook runs in its own process group and the group is killed on timeout', { skip: process.platform === 'win32' }, async () => {
-  let opts;
-  const child = new EventEmitter(); child.pid = 424242; child.kill = () => {};
+  /** @type {any} */ let opts;
+  const child = /** @type {any} */ (new EventEmitter()); child.pid = 424242; child.kill = () => {};
   const killed = [];
   const orig = process.kill;
-  process.kill = (pid, sig) => { killed.push([pid, sig]); };
+  process.kill = (pid, sig) => { killed.push([pid, sig]); return true; };
   try {
     const hook = createUnreachableHook({ command: 'sleep 100 & wait', timeoutMs: 5, spawnImpl: (_s, _a, o) => { opts = o; return child; } });
     hook.fire({ state: 'unreachable' });
@@ -246,9 +247,9 @@ test('caller-aborted discovery reads are not engine failures (#543)', async () =
 
 test('shutdown during a pending probe runs no recovery (#543 lifecycle)', async () => {
   let fired = 0;
-  const hook = createUnreachableHook({ command: 'x', spawnImpl: () => { fired += 1; const c = new EventEmitter(); c.kill = () => {}; return c; } });
+  const hook = createUnreachableHook({ command: 'x', spawnImpl: () => { fired += 1; const c = /** @type {any} */ (new EventEmitter()); c.kill = () => {}; return c; } });
   const h = createEngineHealth({ failures: 1, afterMs: 1e9, onTransition: (cur) => hook.fire(cur) });
-  let rejectProbe;
+  /** @type {any} */ let rejectProbe;
   const raw = wrapRawEngineForHealth({ activate: () => new Promise((_r, j) => { rejectProbe = j; }) }, h);
   const p = raw.activate({});
   h.dispose(); hook.dispose();
@@ -263,7 +264,7 @@ test('shutdown during a pending probe runs no recovery (#543 lifecycle)', async 
 test('reload leaves exactly one active hook (#543 lifecycle)', () => {
   const h = createEngineHealth({ failures: 1, afterMs: 1e9 });
   const spawned = [];
-  const mk = (tag) => createUnreachableHook({ command: 'x', minIntervalMs: 0, spawnImpl: () => { spawned.push(tag); const c = new EventEmitter(); c.pid = undefined; c.kill = () => { c.killed = true; }; return c; } });
+  const mk = (tag) => createUnreachableHook({ command: 'x', minIntervalMs: 0, spawnImpl: () => { spawned.push(tag); const c = /** @type {any} */ (new EventEmitter()); c.pid = undefined; c.kill = () => { c.killed = true; }; return c; } });
   const listener = (cur) => current.fire(cur);
   let current = mk('old');
   h.onTransition(listener);
@@ -294,7 +295,7 @@ test('a single late probe does not trigger recovery (#543 debounce)', () => {
 
 test('one hook run at a time: a second transition while running is skipped', () => {
   let n = 0;
-  const hook = createUnreachableHook({ command: 'x', minIntervalMs: 0, spawnImpl: () => { n += 1; const c = new EventEmitter(); c.kill = () => {}; return c; } });
+  const hook = createUnreachableHook({ command: 'x', minIntervalMs: 0, spawnImpl: () => { n += 1; const c = /** @type {any} */ (new EventEmitter()); c.kill = () => {}; return c; } });
   assert.equal(hook.fire({ state: 'unreachable' }), true);
   assert.equal(hook.fire({ state: 'unreachable' }), false);
   assert.equal(n, 1);
@@ -304,7 +305,7 @@ test('one hook run at a time: a second transition while running is skipped', () 
 test('#543 answer: failure, success, failure triggers no recovery', () => {
   let t = 0;
   const fired = [];
-  const hook = createUnreachableHook({ command: 'true', spawnImpl: () => { fired.push(1); return new EventEmitter(); }, now: () => t });
+  const hook = createUnreachableHook({ command: 'true', spawnImpl: () => { fired.push(1); return /** @type {any} */ (new EventEmitter()); }, now: () => t });
   const h = createEngineHealth({ failures: 2, afterMs: 1000, now: () => t, onTransition: (cur) => hook.fire(cur) });
   h.recordFailure(new Error('x')); t += 10;
   h.recordSuccess(); t += 10;
@@ -325,7 +326,7 @@ test('#543 adversarial: stall flips first, then N failures run the hook exactly 
   let t = 0;
   const fired = [];
   const calls = [];
-  const hook = createUnreachableHook({ command: 'true', minIntervalMs: 0, spawnImpl: () => { fired.push(1); const c = new EventEmitter(); setImmediate(() => c.emit('exit', 0)); return c; }, now: () => t });
+  const hook = createUnreachableHook({ command: 'true', minIntervalMs: 0, spawnImpl: () => { fired.push(1); const c = /** @type {any} */ (new EventEmitter()); setImmediate(() => c.emit('exit', 0)); return c; }, now: () => t });
   const h = createEngineHealth({ failures: 3, afterMs: 1000, requestTimeoutMs: 10, now: () => t, onTransition: (cur, prev, info) => { calls.push(info?.thresholdCrossed ? 'crossed' : cur.state); hook.fire(cur); } });
   const id = h.beginAttempt();
   t += 60_000; h.check(); h.check();
@@ -356,7 +357,7 @@ test('#543 answer: a discovery success resets the streak even after activations'
 
 test('#543 answer: a stale unreachable entry clears on activation and cancels a running recovery', async () => {
   let killed = 0;
-  const child = new EventEmitter(); child.kill = () => { killed += 1; };
+  const child = /** @type {any} */ (new EventEmitter()); child.kill = () => { killed += 1; };
   const hook = createUnreachableHook({ command: 'sleep 100', spawnImpl: () => child });
   const h = createEngineHealth({ failures: 1, afterMs: 1e9, onTransition: (cur) => { if (cur.state === 'reachable') hook.cancel(); hook.fire(cur); } });
   h.recordFailure(new Error('down'));

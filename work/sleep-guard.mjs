@@ -5,6 +5,10 @@
 // `-i` prevents idle sleep only: closing the lid (clamshell sleep) still sleeps.
 // If caffeinate exits or fails while jobs are still in flight, it is re-taken
 // after a backoff (cancelled when the worker goes idle or shuts down).
+// Issue #739: when the last job ends, the assertion lingers `lingerMs` before it
+// is released, so the window after the runner settles (job completion call still
+// in flight) and back-to-back jobs stay covered without respawning caffeinate.
+// The extra awake time is bounded by `lingerMs`; shutdown releases at once.
 // No-op on every other platform. `NANO_SLEEP_GUARD=off` disables it.
 import { spawn as nodeSpawn } from 'node:child_process';
 
@@ -13,6 +17,8 @@ export const CAFFEINATE_PATH = '/usr/bin/caffeinate';
 
 export const SLEEP_GUARD_RETRY_BASE_MS = 5_000;
 export const SLEEP_GUARD_RETRY_MAX_MS = 300_000;
+/** #739: how long the assertion outlives the last job (work-command default). */
+export const SLEEP_GUARD_LINGER_MS = 30_000;
 
 export function createSleepGuard({
   platform = process.platform,
@@ -24,6 +30,7 @@ export function createSleepGuard({
   clearTimer = clearTimeout,
   retryBaseMs = SLEEP_GUARD_RETRY_BASE_MS,
   retryMaxMs = SLEEP_GUARD_RETRY_MAX_MS,
+  lingerMs = 0,
 } = {}) {
   const enabled = platform === 'darwin' && String(env.NANO_SLEEP_GUARD ?? '').toLowerCase() !== 'off';
   let child = null;
@@ -32,6 +39,8 @@ export function createSleepGuard({
   let retryTimer = null;
   let failures = 0;
   let disposed = false;
+  let lingerTimer = null;
+  const cancelLinger = () => { if (lingerTimer) { clearTimer(lingerTimer); lingerTimer = null; } };
   const cancelRetry = () => { if (retryTimer) { clearTimer(retryTimer); retryTimer = null; } };
   const scheduleRetry = () => {
     if (disposed || active <= 0 || retryTimer || child) return;
@@ -58,6 +67,7 @@ export function createSleepGuard({
     }
   };
   const release = (reason = 'idle') => {
+    cancelLinger();
     cancelRetry();
     failures = 0;
     if (!child) return;
@@ -72,8 +82,12 @@ export function createSleepGuard({
     sync(activeCount) {
       if (!enabled || disposed) return;
       active = activeCount;
-      if (activeCount > 0 && !child && !retryTimer) take();
-      else if (activeCount <= 0) release('idle');
+      if (activeCount > 0) { cancelLinger(); if (!child && !retryTimer) take(); return; }
+      if (!(lingerMs > 0) || !child) { release('idle'); return; }
+      cancelRetry();
+      if (lingerTimer) return;
+      lingerTimer = setTimer(() => { lingerTimer = null; if (active <= 0) release('idle'); }, lingerMs);
+      lingerTimer?.unref?.();
     },
     release(reason = 'shutdown') {
       active = 0;
@@ -88,6 +102,7 @@ export function createSleepGuard({
     get disposed() { return disposed; },
     get held() { return child !== null; },
     get retryPending() { return retryTimer !== null; },
+    get lingering() { return lingerTimer !== null; },
   };
 }
 

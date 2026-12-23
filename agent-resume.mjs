@@ -965,7 +965,7 @@ export function isTerminalRerunEnabled(env = process.env) {
  * `debug`, degrading to the legacy cold rerun.
  *
  * @param {object} opts
- * @param {Partial<CamundaClient> | null | undefined} opts.camunda  Host SDK client (probed for a read surface).
+ * @param {Partial<CamundaClient> | null | undefined} [opts.camunda] Host SDK client (probed for a read surface).
  * @param {object} opts.job      The activated job (needs `elementInstanceKey`).
  * @param {object} [opts.logger] Output-mode-aware logger.
  * @param {(args:{camunda:object,elementInstanceKey:string,job:object,signal:AbortSignal})=>Promise<object[]>} [opts.read]
@@ -1272,7 +1272,7 @@ function isExternalAgentJob(job) {
  *        sandbox (no host clone/push provisioning) — forces transcript-only recovery.
  * @param {object}  [opts.env]              Environment for the kill-switch check.
  * @param {object}  [opts.logger]           Output-mode-aware logger.
- * @param {typeof readPriorTranscript} [opts.readPrior] Injected read seam (test hook).
+ * @param {(opts: object) => Promise<{text: string, historyCount: number, turns?: object[], plan?: object|null} | null>} [opts.readPrior] Injected read seam (test hook).
  * @param {boolean} [opts.planDisabled]   The `NANO_AGENT_PLAN=off` gate: ignore a recorded plan.
  * @returns {Promise<{envelope: object, resumed: boolean, historyCount: number, plan?: object, terminal?: {status: string, agentInstanceKey: string|null}}>}
  *   `terminal` (issue #250) is set when the prior AgentInstance already finished

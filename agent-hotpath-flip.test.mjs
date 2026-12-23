@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Hot-path flip (issue #172) — end-to-end integration coverage against the
  * in-process WASM engine testkit (`@nanobpm/engine-wasm`), no live cluster.

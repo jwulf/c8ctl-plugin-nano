@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Architectural enforcement (PR #180 follow-up): every engine job-mutation in
  * `supervisor-engine.mjs` that has a typed Camunda SDK equivalent MUST prefer the
@@ -25,6 +26,7 @@ import { test } from "node:test";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
+import { sdkFake, pendingCancelable } from './test-support/sdk-fake.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = readFileSync(join(HERE, "supervisor-engine.mjs"), "utf8");
@@ -137,12 +139,12 @@ test("a raw-allowlisted method does NOT smuggle in an ad-hoc SDK preference with
 test("SDK activateJobs without cancel(): the abort budget still settles the request, so the pool issues a fresh poll", async () => {
   const { createRawEngineClient } = await import("./supervisor-engine.mjs");
   let calls = 0;
-  const camunda = {
+  const camunda = sdkFake({
     activateJobs: () => {
       calls++;
       return calls === 1 ? new Promise(() => {}) : Promise.resolve({ jobs: [] });
     },
-  };
+  });
   const engine = createRawEngineClient({ baseUrl: "http://x/v2", camunda, requestTimeoutSlackMs: 10 });
   await assert.rejects(engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 10, lockMs: 1000 }), /abort/i);
   assert.deepEqual(await engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 10, lockMs: 1000 }), []);

@@ -1,3 +1,4 @@
+// @ts-check
 // Unit test for the engine-client Happy-Eyeballs enabler
 // (jwulf/c8ctl-plugin-nano#139).
 //

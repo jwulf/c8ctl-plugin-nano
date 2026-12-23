@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Wire-level coverage for the concrete C8 v2 REST engine client (issue #156).
  *
@@ -11,8 +12,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createRawEngineClient, v2Base } from "./supervisor-engine.mjs";
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
-/** A scriptable fake `fetch`: records calls, replies from a queue (or a default). */
+/**
+ * A scriptable fake `fetch`: records calls, replies from a queue (or a default).
+ * @param {any[]} [script]
+ * @returns {typeof fetch & { calls: any[] }}
+ */
 function makeFakeFetch(script = []) {
   const calls = [];
   const queue = [...script];
@@ -27,8 +33,7 @@ function makeFakeFetch(script = []) {
       text: async () => next.text ?? "",
     };
   };
-  fake.calls = calls;
-  return fake;
+  return /** @type {any} */ (Object.assign(fake, { calls }));
 }
 
 test("v2Base normalizes with/without a trailing /v2 and slashes", () => {
@@ -150,7 +155,7 @@ test("extendLock: without a camunda client, PATCHes /v2/jobs/{key} with {changes
 
 test("extendLock: delegates to the SDK's typed updateJob ({changeset:{timeout},jobKey}) when a camunda client is injected", async () => {
   const calls = [];
-  const camunda = { updateJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ updateJob: async (arg) => { calls.push(arg); } });
   const fetchImpl = makeFakeFetch([]); // must NOT be touched on the SDK path
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080/v2", fetchImpl, camunda });
   await engine.extendLock("job-key-9", 300_000);
@@ -160,7 +165,7 @@ test("extendLock: delegates to the SDK's typed updateJob ({changeset:{timeout},j
 
 test("extendLock: threads the activation leaseToken as a TOP-LEVEL field on the SDK updateJob (fences a superseded worker)", async () => {
   const calls = [];
-  const camunda = { updateJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ updateJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080/v2", fetchImpl: makeFakeFetch([]), camunda });
   await engine.extendLock("job-key-9", 300_000, "lease-abc");
   // leaseToken is a sibling of changeset/jobKey, NOT nested in the changeset — the engine
@@ -177,7 +182,7 @@ test("extendLock: threads the leaseToken as a TOP-LEVEL field in the raw PATCH b
 
 test("extendLock: a blank/absent leaseToken is OMITTED (preserves the unfenced operator/bulk extend path)", async () => {
   const calls = [];
-  const camunda = { updateJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ updateJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080/v2", fetchImpl: makeFakeFetch([{ status: 204 }]), camunda });
   await engine.extendLock("j1", 1000, "   "); // whitespace-only == blank
   await engine.extendLock("j2", 1000); // omitted entirely
@@ -194,7 +199,7 @@ test("extendLock: a 409 (reclaim race) on the raw path throws so dispatch declin
 });
 
 test("extendLock: an SDK updateJob rejection surfaces so dispatch declines to start", async () => {
-  const camunda = { updateJob: async () => { throw new Error("409 job not activated"); } };
+  const camunda = sdkFake({ updateJob: async () => { throw new Error("409 job not activated"); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await assert.rejects(() => engine.extendLock("j1", 1000), /extendLock j1: SDK updateJob failed.*409/s);
 });
@@ -255,9 +260,9 @@ test("fail: normalizes retries to a non-negative integer (rejects floats/negativ
   assert.deepEqual(JSON.parse(fetchImpl.calls[0].init.body), { retries: 2 });
   await engine.fail("jn", { retries: -3 });
   assert.deepEqual(JSON.parse(fetchImpl.calls[1].init.body), { retries: 0 });
-  await engine.fail("js", { retries: "5" });
+  await engine.fail("js", { retries: /** @type {any} */ ("5") });
   assert.deepEqual(JSON.parse(fetchImpl.calls[2].init.body), { retries: 5 });
-  await engine.fail("jx", { retries: "oops" });
+  await engine.fail("jx", { retries: /** @type {any} */ ("oops") });
   assert.deepEqual(JSON.parse(fetchImpl.calls[3].init.body), { retries: 0 });
 });
 
@@ -269,7 +274,7 @@ test("fail: a non-2xx response throws with status + endpoint", async () => {
 
 test("complete: delegates to the SDK's typed completeJob ({jobKey,variables}) when a camunda client is injected", async () => {
   const calls = [];
-  const camunda = { completeJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ completeJob: async (arg) => { calls.push(arg); } });
   const fetchImpl = makeFakeFetch([]); // must NOT be touched on the SDK path
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080/v2", fetchImpl, camunda });
   await engine.complete("job-7", { status: "opened" });
@@ -279,7 +284,7 @@ test("complete: delegates to the SDK's typed completeJob ({jobKey,variables}) wh
 
 test("complete: SDK path omits `variables` entirely when nullish (never sends variables:null)", async () => {
   const calls = [];
-  const camunda = { completeJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ completeJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await engine.complete("j1");
   await engine.complete("j2", null);
@@ -287,14 +292,14 @@ test("complete: SDK path omits `variables` entirely when nullish (never sends va
 });
 
 test("complete: an SDK completeJob rejection surfaces so the settle is retried/mapped", async () => {
-  const camunda = { completeJob: async () => { throw new Error("409 job not activated"); } };
+  const camunda = sdkFake({ completeJob: async () => { throw new Error("409 job not activated"); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await assert.rejects(() => engine.complete("j9", { a: 1 }), /complete j9: SDK completeJob failed.*409/s);
 });
 
 test("fail: delegates to the SDK's typed failJob ({jobKey,retries,...}) when a camunda client is injected", async () => {
   const calls = [];
-  const camunda = { failJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ failJob: async (arg) => { calls.push(arg); } });
   const fetchImpl = makeFakeFetch([]); // must NOT be touched on the SDK path
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl, camunda });
   await engine.fail("job-3", { retries: 2.9, errorMessage: "boom", retryBackOff: 15_000, variables: { io: 1 } });
@@ -305,7 +310,7 @@ test("fail: delegates to the SDK's typed failJob ({jobKey,retries,...}) when a c
 
 test("fail: SDK path omits optional fields when absent and defaults retries to 0", async () => {
   const calls = [];
-  const camunda = { failJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ failJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await engine.fail("j1");
   await engine.fail("j2", { retries: 1, retryBackOff: 0 }); // non-positive backOff dropped
@@ -313,14 +318,14 @@ test("fail: SDK path omits optional fields when absent and defaults retries to 0
 });
 
 test("fail: an SDK failJob rejection surfaces so the settle is retried/mapped", async () => {
-  const camunda = { failJob: async () => { throw new Error("500 boom"); } };
+  const camunda = sdkFake({ failJob: async () => { throw new Error("500 boom"); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await assert.rejects(() => engine.fail("j9", { retries: 0 }), /fail j9: SDK failJob failed.*500/s);
 });
 
 test("complete: threads the activation leaseToken as a TOP-LEVEL field on the SDK completeJob (fences a superseded worker)", async () => {
   const calls = [];
-  const camunda = { completeJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ completeJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await engine.complete("job-7", { status: "opened" }, "lease-abc");
   // leaseToken is a sibling of jobKey/variables — the engine validates the completion with
@@ -337,7 +342,7 @@ test("complete: threads the leaseToken as a TOP-LEVEL field in the raw completio
 
 test("complete: a blank/absent leaseToken is OMITTED (a non-leased job needs no fence)", async () => {
   const calls = [];
-  const camunda = { completeJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ completeJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await engine.complete("j1", { a: 1 }, "   "); // whitespace-only == blank
   await engine.complete("j2", { a: 1 }); // omitted entirely
@@ -346,7 +351,7 @@ test("complete: a blank/absent leaseToken is OMITTED (a non-leased job needs no 
 
 test("fail: threads the activation leaseToken as a TOP-LEVEL field on the SDK failJob (fences a superseded worker)", async () => {
   const calls = [];
-  const camunda = { failJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ failJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await engine.fail("job-3", { retries: 2, errorMessage: "boom", leaseToken: "lease-abc" });
   assert.deepEqual(calls, [{ jobKey: "job-3", retries: 2, errorMessage: "boom", jobLeaseToken: "lease-abc" }]);
@@ -361,7 +366,7 @@ test("fail: threads the leaseToken as a TOP-LEVEL field in the raw failure body"
 
 test("fail: a blank/absent leaseToken is OMITTED (a non-leased job needs no fence)", async () => {
   const calls = [];
-  const camunda = { failJob: async (arg) => { calls.push(arg); } };
+  const camunda = sdkFake({ failJob: async (arg) => { calls.push(arg); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await engine.fail("j1", { retries: 1, leaseToken: "   " }); // whitespace-only == blank
   await engine.fail("j2", { retries: 1 }); // omitted entirely
@@ -370,7 +375,7 @@ test("fail: a blank/absent leaseToken is OMITTED (a non-leased job needs no fenc
 
 test("activate: delegates to the SDK's typed activateJobs (1:1 body) and maps the batch", async () => {
   const calls = [];
-  const camunda = {
+  const camunda = sdkFake({
     activateJobs: async (input) => {
       calls.push(input);
       return {
@@ -380,7 +385,7 @@ test("activate: delegates to the SDK's typed activateJobs (1:1 body) and maps th
         ],
       };
     },
-  };
+  });
   const fetchImpl = makeFakeFetch([]); // must NOT be touched on the SDK path
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", worker: "host-1", fetchImpl, camunda });
   const jobs = await engine.activate({ type: "senior:plan", maxJobsToActivate: 5, requestTimeoutMs: 10_000, lockMs: 15_000 });
@@ -404,7 +409,7 @@ test("activate: maps the Camunda-v10 activation lease field `leaseToken` onto th
   // field name only on the createAgentInstance REQUEST body (agent-instances.yaml). The
   // harness carries ONE internal name — `leaseToken` — all the way through, and
   // translates to `jobLease` only at the createAgentInstance/updateAgentInstance body.
-  const camunda = {
+  const camunda = sdkFake({
     activateJobs: async () => ({
       jobs: [
         {
@@ -416,26 +421,26 @@ test("activate: maps the Camunda-v10 activation lease field `leaseToken` onto th
         },
       ],
     }),
-  };
+  });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   const [job] = await engine.activate({ type: "senior:feature", maxJobsToActivate: 1, requestTimeoutMs: 0, lockMs: 1 });
   assert.equal(job.leaseToken, "LEASE-abc");
   assert.equal(job.elementInstanceKey, "EIK-7");
   assert.equal(job.elementId, "agent-task");
-  assert.equal(job.jobLease, undefined); // the harness no longer reads/emits the activation lease under `jobLease`
+  assert.equal(/** @type {any} */ (job).jobLease, undefined); // the harness no longer reads/emits the activation lease under `jobLease`
 });
 
 test("activate: SDK path maps an absent/empty jobs array to an empty batch (idle)", async () => {
   const engine = createRawEngineClient({
     baseUrl: "http://engine:8080",
     fetchImpl: makeFakeFetch([]),
-    camunda: { activateJobs: async () => ({}) }, // long-poll expired with no jobs
+    camunda: sdkFake({ activateJobs: async () => ({}) }), // long-poll expired with no jobs
   });
   assert.deepEqual(await engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 0, lockMs: 1 }), []);
 });
 
 test("activate: an SDK activateJobs rejection surfaces for the port to map", async () => {
-  const camunda = { activateJobs: async () => { throw new Error("503 unavailable"); } };
+  const camunda = sdkFake({ activateJobs: async () => { throw new Error("503 unavailable"); } });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await assert.rejects(
     () => engine.activate({ type: "t", maxJobsToActivate: 1, requestTimeoutMs: 1, lockMs: 1 }),
@@ -445,14 +450,13 @@ test("activate: an SDK activateJobs rejection surfaces for the port to map", asy
 
 test("activate: the interruption signal cancels the SDK long-poll via CancelablePromise.cancel()", async () => {
   let cancelled = false;
-  const camunda = {
+  const camunda = sdkFake({
     activateJobs: () => {
       let rejectFn;
       const p = new Promise((_resolve, reject) => { rejectFn = reject; }); // pending long-poll
-      p.cancel = () => { cancelled = true; rejectFn(new Error("canceled")); };
-      return p;
+      return Object.assign(p, { cancel: () => { cancelled = true; rejectFn(new Error("canceled")); } });
     },
-  };
+  });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda, reuseActivations: false });
   const ac = new AbortController();
   const pending = engine.activate(
@@ -466,14 +470,13 @@ test("activate: the interruption signal cancels the SDK long-poll via Cancelable
 
 test("activate: an already-aborted signal cancels the SDK long-poll immediately", async () => {
   let cancelled = false;
-  const camunda = {
+  const camunda = sdkFake({
     activateJobs: () => {
       let rejectFn;
       const p = new Promise((_resolve, reject) => { rejectFn = reject; });
-      p.cancel = () => { cancelled = true; rejectFn(new Error("canceled")); };
-      return p;
+      return Object.assign(p, { cancel: () => { cancelled = true; rejectFn(new Error("canceled")); } });
     },
-  };
+  });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda, reuseActivations: false });
   const ac = new AbortController();
   ac.abort();
@@ -504,7 +507,7 @@ test("createRawEngineClient rejects a non-function fetchImpl", () => {
 
 test("createRawEngineClient rejects a missing/empty baseUrl (required)", () => {
   const fetchImpl = makeFakeFetch();
-  assert.throws(() => createRawEngineClient({ fetchImpl }), /baseUrl/);
+  assert.throws(() => createRawEngineClient(/** @type {any} */ ({ fetchImpl })), /baseUrl/);
   assert.throws(() => createRawEngineClient({ baseUrl: "", fetchImpl }), /baseUrl/);
   assert.throws(() => createRawEngineClient({ baseUrl: "   ", fetchImpl }), /baseUrl/);
 });
@@ -533,7 +536,7 @@ test("activate: a malformed job (missing jobKey/type) throws instead of coercing
 });
 
 test("activate: reads the Camunda 8.10 activation lease field `jobLeaseToken` (issue #277)", async () => {
-  const mk = (job) => createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda: { activateJobs: async () => ({ jobs: [job] }) } });
+  const mk = (job) => createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda: sdkFake({ activateJobs: async () => ({ jobs: [job] }) }) });
   const req = { type: "senior:feature", maxJobsToActivate: 1, requestTimeoutMs: 0, lockMs: 1 };
   let [job] = await mk({ jobKey: 1, type: "senior:feature", jobLeaseToken: "LEASE-new" }).activate(req);
   assert.equal(job.leaseToken, "LEASE-new");
@@ -544,11 +547,11 @@ test("activate: reads the Camunda 8.10 activation lease field `jobLeaseToken` (i
 
 test("complete/fail/extendLock: never send the legacy `leaseToken` wire field (issue #277)", async () => {
   const bodies = [];
-  const camunda = {
+  const camunda = sdkFake({
     updateJob: async (r) => bodies.push(r),
     completeJob: async (r) => bodies.push(r),
     failJob: async (r) => bodies.push(r),
-  };
+  });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda });
   await engine.extendLock("k", 1000, "L");
   await engine.complete("k", {}, "L");

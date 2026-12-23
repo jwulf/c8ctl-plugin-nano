@@ -462,3 +462,15 @@ export function resolveWorkerPollEngineBase(camunda, env = process.env) {
   }
   return resolveWorkerEngineBase(camunda, env);
 }
+
+// Issue #333: the serving-nothing check must read deployments from the engine the
+// worker POLLS (`workerEngine`), not the auxiliary-read override `restConfig` may
+// point at. An explicit NANO_REST_TOKEN only follows when the auxiliary base is
+// same-origin with the poll engine; otherwise the implicit SDK credentials (gated
+// same-origin against the SDK's own restAddress) authenticate the read.
+export function resolvePollEngineRestConfig(restConfig, workerEngine) {
+  const base = workerEngine || restConfig?.baseUrl;
+  let sameOrigin = false;
+  try { sameOrigin = new URL(base).origin === new URL(restConfig?.baseUrl).origin; } catch { sameOrigin = false; }
+  return { baseUrl: base, token: sameOrigin ? (restConfig?.token || '') : '' };
+}

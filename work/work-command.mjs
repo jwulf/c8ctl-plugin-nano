@@ -44,7 +44,7 @@ import { killAllProcessGroupsSync, killGraceFor, resolveKillGraceMs, resolveLive
 import { describeSweep, jobRunEnv, sweepJobProcesses, sweepStaleJobProcesses, sweepSupported } from './job-sweep.mjs';
 import { AGENT_RESULT_KEY, buildAgenticCapability, classifyRepoEnvelope, normalizeTaskEnvelope } from './task-envelope.mjs';
 import { NUDGE_HARD_CAP_MS, NUDGE_IDLE_TIMEOUT_MS, RESULT_SENTINEL, downgradeBudgetStopResult, effectiveHarnessProtocol, parseResultFromStdout, readAgentResultFile, sanitizeResultVars } from './agent-result.mjs';
-import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
+import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolvePollEngineRestConfig, resolveWorkerPollEngineBase } from './engine-fetch.mjs';
 import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
@@ -66,6 +66,7 @@ import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegi
 import { checkSetupAbort, enableEngineHappyEyeballs, isLikelyLocalNetworkTccBlock, localNetworkTccHint, preferIpv4Resolution } from './engine-network.mjs';
 import { detectEmptyAgentJob, detectProtocolMismatch, pickAgentResult, resolveAgentResultWithNudge } from './agent-result-resolve.mjs';
 import { resolveAutoJobTypes } from './auto-job-types.mjs';
+import { createServingNothingChecker } from './serving-nothing.mjs';
 import { composeFencedSettleJob, createSupervisorDeps } from './supervisor-deps.mjs';
 import { resolveLinkedPrompt, resolveLinkedPromptBase, resolveLinkedPromptSource } from './linked-prompt.mjs';
 import { checkWorkerSecrets, credentialValuesFor, resolveJobSecrets } from './job-secrets.mjs';
@@ -1107,6 +1108,8 @@ export async function workAgent(req, flags, ctx) {
   });
   // #502: while auth-rejected, a c8ctl profile change drains this worker so the
   // supervisor restarts it with the new credential (work/auth-restart.mjs).
+  /** @type {ReturnType<typeof createServingNothingChecker> | null} */
+  let servingChecker = null; // #333: non-auto worker polling no deployed agent job type
   const engineHealthTick = () => {
     engineHealth.check();
     authRestart.tick(engineHealth);
@@ -1116,6 +1119,7 @@ export async function workAgent(req, flags, ctx) {
   // Shutdown (drain or teardown): stop the timer, drop late outcomes, kill a running hook.
   const stopEngineHealth = () => {
     engineHealthStopped = true;
+    try { servingChecker?.stop(); } catch { /* best effort */ }
     clearInterval(engineHealthTimer);
     try { engineHealth.dispose(); } catch { /* best effort */ }
     try { engineUnreachableHook?.dispose(); } catch { /* best effort */ }
@@ -1190,7 +1194,7 @@ export async function workAgent(req, flags, ctx) {
     // #293: publish the cached gh token's identity (fingerprint/scopes/age —
     // never the value) so `supervisor status` can answer "is this worker holding
     // a stale token?" in one line.
-    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport });
+    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport, servingNothing: servingChecker ? servingChecker.state() : null });
     const tmp = `${activityFile}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(activityFile), { recursive: true });
@@ -1204,6 +1208,27 @@ export async function workAgent(req, flags, ctx) {
   // Late-bind the SIGUSR1 (reload-credentials) handler's republish hook now that
   // writeActivity exists (#293).
   writeActivityRef = writeActivity;
+  // #333: a non-`--auto` worker whose matrix matches NO deployed agent job type
+  // idles forever while the real jobs queue. Detect it (best effort, periodic),
+  // log it loudly, and publish it on the activity marker for `supervisor status`.
+  if (!autoMode) {
+    // Read from the engine this worker POLLS, not an auxiliary-read override.
+    const servingRestConfig = resolvePollEngineRestConfig(restConfig, workerEngine);
+    servingChecker = createServingNothingChecker({
+      // includeOptOuts: autoSubscribe=false tasks are served by explicit subscriptions.
+      // A partial read (failed fetch / deadline) is UNKNOWN, never proof of absence.
+      readDeployed: async () => {
+        let partial = false;
+        const types = await resolveAutoJobTypes({ restConfig: servingRestConfig, camunda, scope: null, protocol: roleProtocol, xmlCacheRoot: defaultXmlCacheRoot(), includeOptOuts: true, onPartial: () => { partial = true; } });
+        return partial ? null : types;
+      },
+      getJobTypes: () => jobTypes,
+      onChange: () => writeActivity(),
+      logger,
+      profile: name,
+    });
+    servingChecker.check().catch(() => {});
+  }
   // The single-owner supervisor's agentic plane (issue #173): ONE multiplexed
   // host connection carries presence/steer/ownership/transcript for EVERY
   // supervised agent, retiring the per-`work`-process `createWorkChannel` fan-out
@@ -3719,6 +3744,8 @@ export async function workAgent(req, flags, ctx) {
         if (draining) return; // teardown began while we were reading — don't write
         if (mySeq !== reloadSeq) return; // superseded during the async read — skip
         await SupervisorEffect.runPromise(workerRegistry.setTypes(agenticInstance, desired));
+        jobTypes = desired; // #333: the serving-nothing checker reads the live set
+        servingChecker?.check().catch(() => {});
         logger.info(`Profile "${name}" changed — now servicing ${desired.length} job type(s): ${desired.join('  ')}`);
       }).catch((err) => logger.warn(`profile reload failed: ${err?.message || err}`));
     });

@@ -281,6 +281,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
   let engineHealth = null; // #543: { state: 'reachable'|'unreachable', sinceMs, consecutiveFailures, lastSuccessAt, lastError }
   let transport = null; // #548: 'falcon' | 'rest' job transport the worker reported
   let blocked = null; // #467: { reason, sinceMs } while the worker's secret preflight blocks leasing
+  let servingNothing = null; // #333: { jobTypes, deployed } when no polled type is a deployed agent job type
   if (alive) {
     const act = readActivity(w.id, w.activityFile);
     if (act && act.pid === w.pid) {
@@ -320,6 +321,10 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
         ? { reason: act.blocked.reason.replace(/[<>]/g, '').slice(0, 300), sinceMs: Number.isFinite(act.blocked.sinceMs) ? act.blocked.sinceMs : null }
         : null;
       agentic = act.agentic && typeof act.agentic === 'object' ? act.agentic : null;
+      // #333 (untrusted marker → coerce to string arrays).
+      servingNothing = act.servingNothing && typeof act.servingNothing === 'object' && Array.isArray(act.servingNothing.jobTypes)
+        ? { jobTypes: act.servingNothing.jobTypes.filter((t) => typeof t === 'string').slice(0, 64), deployed: (Array.isArray(act.servingNothing.deployed) ? act.servingNothing.deployed : []).filter((t) => typeof t === 'string').slice(0, 256) }
+        : null;
       engineHealth = coerceEngineHealth(act.engineHealth);
       transport = act.transport === 'falcon' || act.transport === 'rest' ? act.transport : null; // #548
       // #293: the gh token identity rides the same marker. Re-age the ticking
@@ -366,6 +371,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
     agentic,
     ghAuth,
     blocked,
+    servingNothing,
     engineHealth,
     // #502: engine credential health, derived from engineHealth (JSON consumers).
     engineAuth: engineAuthOf(engineHealth),
@@ -441,6 +447,10 @@ export function supervisorStatusSignature(workers) {
       w.blocked ? `${w.blocked.reason ?? ''}\u0000${w.blocked.sinceMs ?? ''}` : null,
       // #543: an engine-reachability transition repaints attached consoles.
       w.engineHealth ? `${w.engineHealth.state}\u0000${w.engineHealth.sinceMs ?? ''}` : null,
+      // #333: a serving-nothing flip (and the types it shows) repaints attached consoles.
+      w.servingNothing
+        ? `${(w.servingNothing.jobTypes || []).join(',')}\u0000${(w.servingNothing.deployed || []).join(',')}`
+        : null,
       // #293: the gh credential IDENTITY — presence, fingerprint, scopes, and the
       // token's `since` epoch. A token rotation / scope change / logout on an
       // otherwise-idle worker is a real transition the attached console must
@@ -481,6 +491,10 @@ export function supervisorJobCell(w) {
   // bare `idle`, so an operator can see (and act on) a job caught between an
   // agent's side effect and broker settlement instead of inferring it.
   if (running.length === 0) {
+    // #333: an idle worker that polls no deployed agent job type is NOT a healthy idle.
+    if (pending.length === 0 && w.servingNothing && typeof w.servingNothing === 'object') {
+      return `serving-nothing (polls ${(w.servingNothing.jobTypes || []).join(',') || 'none'}; not deployed — re-add with --auto)`;
+    }
     if (pending.length === 0) return 'idle';
     const [first] = pending;
     const dur = first.sinceMs != null ? ` (${formatDuration(first.sinceMs)})` : '';

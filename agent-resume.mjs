@@ -790,7 +790,7 @@ function scopeEmbeddedHistoryToElement(match, eik) {
 // we cannot cancel a single in-flight call, but we can guarantee no ADDITIONAL request
 // is launched after the deadline.
 /** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, capChars?: number, fullHistory?: boolean, env?: object }} args */
-async function defaultRead({ camunda, elementInstanceKey, signal, env = process.env, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
+async function defaultRead({ camunda, elementInstanceKey, signal, onMatch, env = process.env, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
   if (!isPlainObject(camunda) || !isNonBlank(elementInstanceKey)) return [];
   if (signal?.aborted) return [];
   // Name-probed methods (incl. legacy aliases absent from the SDK types) are viewed
@@ -849,6 +849,9 @@ async function defaultRead({ camunda, elementInstanceKey, signal, env = process.
     .filter((i) => instanceElementKeys(i).includes(eik))
     .pop();
   if (!match) return [];
+  // Issue #250: publish the matched status OUTSIDE the raced promise, so a history read
+  // that outlives the deadline still leaves the caller a KNOWN status.
+  try { onMatch?.(withInstanceStatus([], match)); } catch { /* best-effort */ }
 
   // 3. Prefer an embedded history (SCOPED to this element — see
   //    scopeEmbeddedHistoryToElement); else fetch it element-scoped by agentInstanceKey.
@@ -1027,13 +1030,16 @@ export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
   // fires so the read stops before issuing its next SDK call, rather than leaving
   // search/history requests in flight after we have already degraded to a cold run.
   const controller = new AbortController();
+  /** @type {InstanceTurns | undefined} */
+  let matched;
+  const onMatch = (/** @type {InstanceTurns} */ m) => { matched = m; };
   try {
-    turns = /** @type {InstanceTurns} */ (await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, env, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort()));
+    turns = /** @type {InstanceTurns} */ (await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, onMatch, env, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort()));
   } catch (err) {
     logger?.debug?.(`agent resume: prior-transcript read failed (eik ${elementInstanceKey}) — ${String(err?.message || err)}`);
     // Issue #250: the status was read but the history fetch failed. A terminal status is
     // still reported; a known nonterminal one degrades to the best-effort cold run.
-    const known = /** @type {InstanceTurns | undefined} */ (err?.priorInstance);
+    const known = /** @type {InstanceTurns | undefined} */ (err?.priorInstance ?? matched);
     // The instance itself was read (a shared IDLE is dropped from `instanceStatus` as
     // inconclusive for this element), so the status is KNOWN: never report it unknown.
     if (Array.isArray(known)) {

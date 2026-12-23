@@ -180,3 +180,18 @@ test('isPriorInstanceKnown: an adopt or an unparsed 409 conflict is a known prio
   assert.equal(isPriorInstanceKnown({ adopted: false, permanentlyRejected: null }), false);
   assert.equal(isPriorInstanceKnown(null), false);
 });
+
+test('readPriorTranscript: a matched status survives a history read that outlives the deadline (#250)', async () => {
+  const mk = (status) => sdkFake({
+    searchAgentInstances: async () => /** @type {any} */ ({ items: [{ elementInstanceKeys: ['42'], agentInstanceKey: 'ai-6', status }] }),
+    searchAgentInstanceHistory: () => new Promise(() => {}),
+  });
+  const got = await readPriorTranscript({ camunda: mk('THINKING'), job, env: {}, reportFailure: true, readTimeoutMs: 50 });
+  assert.equal(got, null, 'a known nonterminal status degrades to the cold run, never lookupFailed');
+  const term = await readPriorTranscript({ camunda: mk('COMPLETED'), job, env: {}, reportFailure: true, readTimeoutMs: 50 });
+  assert.equal(term?.terminal, true);
+  // Search itself hanging is still unknown.
+  const hung = sdkFake({ searchAgentInstances: () => new Promise(() => {}) });
+  const unk = await readPriorTranscript({ camunda: hung, job, env: {}, reportFailure: true, readTimeoutMs: 50 });
+  assert.equal(unk?.lookupFailed, true);
+});

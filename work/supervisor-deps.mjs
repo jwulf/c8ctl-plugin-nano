@@ -134,8 +134,10 @@ export async function createSupervisorDeps(opts = {}) {
   // the runtime uses (activate/extendLock), and any future port instrumentation
   // covers the settle path too.
   const settle = {
-    complete: (jobKey, variables, leaseToken) => rt.Effect.runPromise(engine.complete(jobKey, variables, leaseToken)),
-    fail: (jobKey, opts2) => rt.Effect.runPromise(engine.fail(jobKey, opts2)),
+    // Issue #742: mark the job settling BEFORE the call, so a heartbeat beat due
+    // now neither extends nor reports the engine's NOT_FOUND as a lost lock.
+    complete: (jobKey, variables, leaseToken) => { rt.markJobSettling?.(jobKey); return rt.Effect.runPromise(engine.complete(jobKey, variables, leaseToken)); },
+    fail: (jobKey, opts2) => { rt.markJobSettling?.(jobKey); return rt.Effect.runPromise(engine.fail(jobKey, opts2)); },
   };
 
   // Issue #320: a FRESH, lease-fenced ownership check for `fence-check` — the same

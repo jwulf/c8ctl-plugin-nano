@@ -59,7 +59,7 @@ const LEASE_LOST_RE =
 export const leaseLostReason = (err: SupervisorError): string => {
   if (!isLeaseLostError(err)) return "lease-lost: unrenewable";
   const status = renewalStatusOf(err);
-  if (status === 404) return "job-gone";
+  if (status === 404 || renewalEndKind(err) === "cancelled") return "job-gone";
   return `lease-lost: ${status ?? "not-activated"}`;
 };
 
@@ -152,6 +152,60 @@ export const recordExternalRenewal = (jobKey: string, leaseToken?: string): Effe
       if (externalRenewals.has(k)) externalRenewals.set(k, Math.max(now, externalRenewals.get(k) ?? 0));
     })),
   );
+
+// Issue #742: jobs whose runner has STARTED settling (complete/fail called) —
+// keyed by jobKey, only while the job is being dispatched. Once a job is settling,
+// the heartbeat stops renewing and ignores any extend failure: the engine
+// answering NOT_FOUND for a job we just completed is not a lost lock.
+const dispatchingJobs = new Map<string, number>();
+const settlingJobs = new Set<string>();
+/** Mark `jobKey` as settling (call BEFORE complete/fail). No-op unless dispatched. */
+export const markJobSettling = (jobKey: string): void => {
+  if (dispatchingJobs.has(jobKey)) settlingJobs.add(jobKey);
+};
+/** Is `jobKey` currently settling? (exported for tests/diagnostics) */
+export const isJobSettling = (jobKey: string): boolean => settlingJobs.has(jobKey);
+
+/**
+ * Issue #742: why a heartbeat ended the run, for stable, greppable log lines:
+ *   - `cancelled`   — the engine no longer has the job (NOT_FOUND / 404): cancelled
+ *                     by a boundary event or a cancelled process;
+ *   - `superseded`  — the lease is held by someone else (409 / INVALID_STATE /
+ *                     lease mismatch / not activated);
+ *   - `lapsed`      — no successful extend within the recovery window;
+ *   - `unrenewable` — renewal permanently impossible (400/401/403/422).
+ */
+export type RenewalEndKind = "cancelled" | "superseded" | "lapsed" | "unrenewable";
+
+const NOT_FOUND_RE = /\bNOT_FOUND\b|\bnot found\b|\bno job with key\b/i;
+
+/** Classify a terminal renewal error (see {@link RenewalEndKind}). */
+export const renewalEndKind = (err: SupervisorError): RenewalEndKind => {
+  if (err instanceof RenewalEnded) return err.kind;
+  const status = renewalStatusOf(err);
+  if (status === 404) return "cancelled";
+  if (status === undefined && isLeaseLostError(err) && NOT_FOUND_RE.test(err.message)) return "cancelled";
+  if (isLeaseLostError(err)) return "superseded";
+  return "unrenewable";
+};
+
+/** A renewal error tagged with why the heartbeat ended (issue #742). */
+export class RenewalEnded extends SupervisorError {
+  readonly kind: RenewalEndKind;
+  constructor(kind: RenewalEndKind, message: string, cause?: unknown) {
+    super(message, cause);
+    this.kind = kind;
+  }
+}
+
+/** The stable log line for a heartbeat-ended run (issue #742). */
+export const renewalEndLogLine = (type: string, jobKey: string, err: SupervisorError): string => {
+  const kind = renewalEndKind(err);
+  if (kind === "cancelled") {
+    return `[${type}] job ${jobKey}: job cancelled by the engine (no longer exists) — agent stopped; slot released — ${err.message}`;
+  }
+  return `[${type}] job ${jobKey}: lock lost: ${kind} — agent interrupted; slot released — ${err.message}`;
+};
 
 export interface DispatchConfig {
   /** The window the winner's lock is held to and heartbeated at (ms). */
@@ -305,8 +359,11 @@ export const dispatch = (
       // (a sleeping laptop) therefore keeps its work when the broker has not
       // re-activated the job.
       type Attempt = { readonly ok: true } | { readonly ok: false; readonly reason: string };
+      // Issue #742: once the runner has started settling the job, never extend
+      // again and never report a failure — the job is finished, not lost.
+      const settled: Effect.Effect<Attempt> = Effect.succeed<Attempt>({ ok: true });
       const attemptExtend: Effect.Effect<Attempt, SupervisorError> = Effect.suspend(() =>
-        engine.extendLock(job.jobKey, config.recoveryWindowMs, job.leaseToken).pipe(
+        settlingJobs.has(job.jobKey) ? settled : engine.extendLock(job.jobKey, config.recoveryWindowMs, job.leaseToken).pipe(
           // Bound each extend: a hung call surfaces a `TimeoutException`, i.e. a
           // transient failure, instead of freezing the heartbeat.
           Effect.timeout(Duration.millis(extendTimeoutMs)),
@@ -314,7 +371,9 @@ export const dispatch = (
           Effect.flatMap((now) => Ref.set(lastOkAtRef, now)),
           Effect.as<Attempt>({ ok: true }),
           Effect.catch((err: SupervisorError | { message?: string }) =>
-            err instanceof SupervisorError && isTerminalRenewalError(err)
+            settlingJobs.has(job.jobKey)
+              ? settled
+              : err instanceof SupervisorError && isTerminalRenewalError(err)
               ? notifyLeaseLost(leaseLostReason(err)).pipe(Effect.andThen(Effect.fail(err)))
               : Effect.succeed<Attempt>({ ok: false, reason: err?.message ?? String(err) }),
           ),
@@ -365,9 +424,11 @@ export const dispatch = (
               yield* Effect.sleep(Duration.millis(retryDelay));
               continue;
             }
+            if (settlingJobs.has(job.jobKey)) return;
             yield* notifyLeaseLost("lease-lost: lapsed");
             return yield* Effect.fail(
-              new SupervisorError(
+              new RenewalEnded(
+                "lapsed",
                 `job ${job.jobKey}: lock lapsed — no successful extend in ${finalSinceOk}ms (recovery window ${config.recoveryWindowMs}ms); last error: ${last.reason}`,
               ),
             );
@@ -383,6 +444,15 @@ export const dispatch = (
         Effect.sync(() => { externalRenewals.set(extKey, 0); }),
         () => Effect.forever(beatOnce),
         () => Effect.sync(() => { externalRenewals.delete(extKey); }),
+      );
+      const trackDispatching = <A, E>(eff: Effect.Effect<A, E>) => Effect.acquireUseRelease(
+        Effect.sync(() => { dispatchingJobs.set(job.jobKey, (dispatchingJobs.get(job.jobKey) ?? 0) + 1); }),
+        () => eff,
+        () => Effect.sync(() => {
+          const n = (dispatchingJobs.get(job.jobKey) ?? 1) - 1;
+          if (n > 0) dispatchingJobs.set(job.jobKey, n);
+          else { dispatchingJobs.delete(job.jobKey); settlingJobs.delete(job.jobKey); }
+        }),
       );
 
       // The agent child runs under a claim whose lifetime == the child's own
@@ -402,13 +472,11 @@ export const dispatch = (
       // finishes and the heartbeat is interrupted. The failure is caught here → the
       // run stopped because the lock can no longer be held (superseded, or renewal
       // permanently impossible).
-      return yield* Effect.raceFirst(owned, heartbeatUntilLost).pipe(
+      return yield* trackDispatching(Effect.raceFirst(owned, heartbeatUntilLost)).pipe(
         Effect.as(false),
         Effect.catch((err: SupervisorError) =>
           Effect.sync(() => {
-            logger.warn(
-              `[${job.type}] job ${job.jobKey}: lock lost mid-run — agent interrupted (lock unrenewable); slot released — ${err.message}`,
-            );
+            logger.warn(renewalEndLogLine(job.type, job.jobKey, err));
             return true;
           }),
         ),

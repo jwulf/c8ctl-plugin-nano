@@ -515,3 +515,14 @@ test('#538: redaction counts match the markers emitted', async () => {
   assert.equal(m2.total(), markers);
   assert.deepEqual(m2.counts(), { known: 2, github: 1, keyed: 1 });
 });
+
+test('#538: placeholder lookup is case-insensitive for every entry', async () => {
+  const { createSecretMasker, isCredentialPlaceholder, CREDENTIAL_PLACEHOLDERS } = await import('./lib/secret-mask.mjs');
+  for (const p of CREDENTIAL_PLACEHOLDERS) assert.equal(p, p.toLowerCase(), `${p} must be stored lowercase`);
+  const m = createSecretMasker({});
+  for (const v of ['YOUR_API_KEY', 'your_api_key', 'Your_Api_Key', 'YOUR_TOKEN', 'your_token', 'Your_Token', 'X-Access-Token', 'ChangeMe']) {
+    assert.equal(isCredentialPlaceholder(v), true, v);
+    assert.equal(m.mask(`api_key: ${v}`), `api_key: ${v}`, v);
+    assert.equal(m.mask(`Authorization: Bearer ${v}`), `Authorization: Bearer ${v}`, v);
+  }
+});

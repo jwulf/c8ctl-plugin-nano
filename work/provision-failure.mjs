@@ -41,7 +41,9 @@ export function provisioningFailureMessage(cause) {
 // the job lease while a clone runs (Copilot review on #751). Cap each clone
 // attempt so that the clone plus one auth-retry clone stay within 80% of the
 // lease (recovery window); the rest is left for settling the job.
-export const MIN_CLONE_TIMEOUT_MS = 5_000;
+// No floor above the lease-derived budget: a floor would let a short lease be
+// exceeded (Copilot review on #751). Only a 1ms floor keeps the timeout positive.
+export const MIN_CLONE_TIMEOUT_MS = 1;
 export function capCloneTimeoutToLease(timeoutMs, leaseMs) {
   const lease = Number(leaseMs);
   if (!(lease > 0)) return timeoutMs;

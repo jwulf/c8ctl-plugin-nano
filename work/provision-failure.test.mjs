@@ -26,7 +26,9 @@ test('#706: a missing or non-git workspace is a provisioning failure', () => {
 test('clone timeout is capped below the job lease (sync clone blocks heartbeats)', () => {
   assert.equal(capCloneTimeoutToLease(300_000, 300_000), 120_000);
   assert.equal(capCloneTimeoutToLease(300_000, 15 * 60_000), 300_000);
-  assert.equal(capCloneTimeoutToLease(300_000, 1_000), 5_000);
+  assert.equal(capCloneTimeoutToLease(300_000, 1_000), 400);
+  assert.ok(capCloneTimeoutToLease(300_000, 1_000) < 1_000);
+  assert.equal(capCloneTimeoutToLease(300_000, 2), 1);
   assert.equal(capCloneTimeoutToLease(300_000, undefined), 300_000);
   assert.ok(2 * capCloneTimeoutToLease(300_000, 300_000) < 300_000);
 });

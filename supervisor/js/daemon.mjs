@@ -12,6 +12,7 @@ import { credentialIsolationStatus, fleetCredentialIsolation, staleAdoptedWorker
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
 import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
 import { pluginPackage, readConfig } from '../../lib/config.mjs';
+import { SUPERVISOR_SECRET_FILES_ENV, encodeSecretFiles, supervisorSecretFiles } from '../../lib/supervisor-secret-files.mjs';
 import { createHostMemoryReporter, resolveHostMemoryConfig, stripHostKeyEnv } from './host-memory.mjs';
 import { SUPERVISOR_HANDOFF_RETIRE_WAIT_MS, awaitPidExit, isPidAlive } from '../../lib/process.mjs';
 import { readHires, readHiresStrict } from '../../lib/hires.mjs';
@@ -449,6 +450,9 @@ export async function runSupervisorDaemon() {
     // process.env values (plist/launchd/systemd) still take precedence.
     const childEnv = { ...process.env, NANO_SUPERVISOR_ACTIVITY_FILE: activityFile, NANO_SUPERVISOR_DAEMON_PID: String(process.pid) };
     // #726: the host-memory key (and its file path) belongs to the daemon only — never to workers/agents.
+    // #729: resolve the secret-file inventory BEFORE stripping (the key-file override lives only
+    // here) and hand it to the worker on a worker-only variable it deletes at start.
+    try { childEnv[SUPERVISOR_SECRET_FILES_ENV] = encodeSecretFiles(supervisorSecretFiles({ config: readConfig(), env: process.env })); } catch { delete childEnv[SUPERVISOR_SECRET_FILES_ENV]; }
     stripHostKeyEnv(childEnv);
     const upgradeSuccessorPid = Number(process.env.NANO_SUPERVISOR_UPGRADE_PID ?? '', 10);
     if (Number.isInteger(upgradeSuccessorPid) && upgradeSuccessorPid > 0) childEnv.NANO_SUPERVISOR_UPGRADE_PID = String(upgradeSuccessorPid);

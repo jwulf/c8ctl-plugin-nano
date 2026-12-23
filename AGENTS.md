@@ -254,8 +254,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   hostname), even with an explicit `--baseUrl`. A job meant to reach the host engine blanks `NANO_ENGINE_GUARD`.
   Tests: `lib/engine-guard.test.mjs` (real c8ctl e2e).
   **Kernel guard for non-Node clients (issue #765, `lib/engine-netguard.mjs` + `.py`):** on Linux 6.7+ (Landlock
-  TCP rules) with `python3`, the host harness line (and decide runs) is wrapped so `engine-netguard.py` applies a
-  Landlock policy refusing TCP connect to the `NANO_ENGINE_GUARD` ports (on EVERY address, remote too) and execs it;
+  TCP rules) with `python3` (absolute path cached by the probe), the host harness line (and decide runs) is wrapped so `engine-netguard.py` applies a
+  Landlock policy refusing TCP connect to the `NANO_ENGINE_GUARD` ports (on EVERY address, remote too; shared ports 80/443 are never kernel-blocked, `SHARED_PORTS`) and execs it;
   every descendant (curl, Java, Go) inherits it. It sits inside the memory scope wrapper. Fail-open with one warning
   when unsupported (the preload still guards Node); `NANO_ENGINE_NETGUARD=off` disables it. Tests:
   `lib/engine-netguard.test.mjs`.

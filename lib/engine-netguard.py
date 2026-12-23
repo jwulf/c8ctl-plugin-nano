@@ -14,6 +14,7 @@ SYS_CREATE, SYS_ADD_RULE, SYS_RESTRICT = 444, 445, 446  # same on x86_64 and aar
 RULE_NET_PORT = 2
 ACCESS_NET_CONNECT_TCP = 2
 PR_SET_NO_NEW_PRIVS = 38
+SHARED_PORTS = {80, 443}
 
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
@@ -55,11 +56,14 @@ def ports_from_env():
         p = json.loads(os.environ.get('NANO_ENGINE_GUARD') or '{}').get('ports') or []
     except ValueError:
         return set()
-    return {int(x) for x in p if isinstance(x, int) and 0 < x < 65536}
+    # Port-wide (every address) rules cannot be address-aware, so shared web
+    # ports are never kernel-blocked: that would cut model-provider HTTPS too.
+    return {int(x) for x in p if isinstance(x, int) and 0 < x < 65536 and x not in SHARED_PORTS}
 
 
 def main(argv):
     if argv[:1] == ['--probe']:
+        print(sys.executable)
         return 0 if abi() >= 4 else 1
     if not argv:
         sys.stderr.write('engine-netguard: no command\n')

@@ -16,9 +16,11 @@
 //
 // - `provenanceUnverified`: the workspace was seeded from a WIP checkpoint, whose commits
 //   have no per-run provenance, or a brokered fetch succeeded but its tips could not all be read
-//   from the private FETCH_HEAD (missing, unreadable, --no-write-fetch-head, --dry-run), so
+//   from the private FETCH_HEAD (missing, unreadable, or not rewritten by git, e.g. any spelling of
+//   --no-write-fetch-head / --dry-run), so
 //   ownership is never claimed: `runCommits` is null and `headOwned`/`ownsBranch` are false.
-//   A brokered fetch that FAILS also marks it (a non-atomic fetch may have imported refs).
+//   A brokered fetch with ANY failed attempt (even one a transport/auth retry hid) also marks it
+//   (a non-atomic fetch may have imported refs).
 //
 // Limit: history imported OUTSIDE the brokered fetch (e.g. objects copied into the store and
 // referenced only by the work branch, with every other ref deleted) is not detected.

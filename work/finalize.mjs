@@ -332,12 +332,13 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
       if (v == null) scanned = null;
       return v;
     })());
+    let anyFetchFailed = false; // #549: a failed attempt (even one a retry hid) may have imported refs
     const attempt = (env = pushEnv, tok = token) => runPushAsync(pushWithAuthRecovery({
       pushArgs, workspaceDir, gitEnv: env, token: tok, credentialSource, verb,
       rebindToken: credTokenFile ? (fresh) => { writeFileSync(credTokenFile, fresh, { mode: 0o600 }); return true; } : null,
       timeoutMs: () => timeoutMs, log: logger, label, prePushCheck: pushScan,
       hydrateRemote: trackingRemote || dest, hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal(localGit, { verb: 'fetch', trackingRemote, dest }),
-    }), (args, opts) => (opts?.scan ? runGitAsyncForPush(args, { ...opts, signal }) : runner(args, opts)));
+    }), (args, opts) => (opts?.scan ? runGitAsyncForPush(args, { ...opts, signal }) : Promise.resolve(runner(args, opts)).then((r) => { if (verb === 'fetch' && r?.status !== 0) anyFetchFailed = true; return r; })));
     let outcome = await attempt();
     // Issue #472: a transport disconnect ("remote end hung up", sideband/EOF/reset) is transient;
     // retry ONCE so the agent's own push (and its `gh pr create`) does not fail on a blip.
@@ -348,7 +349,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
       if (outcome.pushFailureToken == null) outcome.pushFailureToken = first.pushFailureToken;
     }
     if (outcome.push.status !== 0) logger?.warn?.(`${label}: push FAILED — ${brokeredPushFailureSummary(outcome.push, [token, outcome.token, outcome.pushFailureToken])}`);
-    return fetchIso?.privDir ? publishFetchResult(fetchIso, outcome.push, (m) => logger?.warn?.(`${label}: ${m}`), onFetchedTips, pushArgs) : outcome.push;
+    return fetchIso?.privDir ? publishFetchResult(fetchIso, anyFetchFailed ? { ...outcome.push, anyAttemptFailed: true } : outcome.push, (m) => logger?.warn?.(`${label}: ${m}`), onFetchedTips) : outcome.push;
   } finally {
     cleanupIsolatedFetch(fetchIso); // FIRST: never leaves the private git dir behind
     for (const d of [gateDir, credDir, guardDir]) if (d) try { rmSync(d, { recursive: true, force: true }); } catch { /* best effort */ }

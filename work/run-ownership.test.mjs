@@ -191,7 +191,7 @@ test('#549 R9033: history fetched into a custom ref with --no-write-fetch-head i
     let complete = null; const tips = new Set();
     try {
       execFileSync('git', ['fetch', '-q', ...fetchArgs], { cwd: ws, env: { ...env, ...prep.env } });
-      publishFetchResult(prep, { status: 0 }, () => {}, (shas, c) => { for (const s of shas) tips.add(s); complete = c; }, fetchArgs);
+      publishFetchResult(prep, { status: 0 }, () => {}, (shas, c) => { for (const s of shas) tips.add(s); complete = c; });
     } finally { cleanupIsolatedFetch(prep); }
     assert.equal(complete, false, 'a --no-write-fetch-head fetch reports incomplete tips');
     assert.ok(!tips.has(foreign));
@@ -226,25 +226,57 @@ test('#549 R9033: an ordinary new branch checked out at HEAD still owns its bran
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test('#549 R9033: publishFetchResult reports completeness of fetched tips', async () => {
+test('#549: completeness comes from whether git rewrote FETCH_HEAD, not from the option spelling (real git)', async () => {
+  const { writeFileSync } = await import('node:fs');
+  const { prepareIsolatedFetch, publishFetchResult, cleanupIsolatedFetch } = await import('../lib/fetch-head-isolation.mjs');
+  const root = mkdtempSync(join(tmpdir(), 'own-spell-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+  const up = join(root, 'up'); const ws = join(root, 'ws');
+  const g = (cwd, ...a) => execFileSync('git', a, { cwd, encoding: 'utf8', env }).trim();
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', up], { env });
+    g(up, 'commit', '-q', '--allow-empty', '-m', 'base');
+    g(up, 'branch', 'other');
+    execFileSync('git', ['clone', '-q', '--single-branch', '-b', 'main', up, ws], { env });
+    const cases = [
+      [['origin', 'other:refs/imported/a'], true],
+      [['--no-write-fetch-h', 'origin', 'other:refs/imported/b'], false], // accepted abbreviation
+      [['--no-write-fetch-head', '--server-option', '--write-fetch-head', 'origin', 'other:refs/imported/c'], false], // option value, not a flag
+      [['--dry-run', 'origin', 'other'], false],
+      [['--dry-ru', 'origin', 'other'], false],
+      [['--no-write-fetch-head', '--write-fetch-head', 'origin', 'other'], true],
+    ];
+    for (const [args, want] of cases) {
+      // Seed a prior FETCH_HEAD so a suppressed write would republish stale-but-parseable tips.
+      writeFileSync(join(ws, '.git', 'FETCH_HEAD'), `${'d'.repeat(40)}\t\tbranch 'old' of x\n`);
+      const prep = prepareIsolatedFetch((a) => realGit(a, { cwd: ws }), args, { workTree: ws });
+      assert.ok(prep.privDir, prep.refuse);
+      let got = null;
+      try {
+        const r = (() => { try { execFileSync('git', ['fetch', '-q', ...args], { cwd: ws, env: { ...env, ...prep.env }, stdio: 'pipe' }); return 0; } catch (e) { return e.status ?? 1; } })();
+        publishFetchResult(prep, { status: r }, () => {}, (_s, c) => { got = c; });
+      } finally { cleanupIsolatedFetch(prep); }
+      assert.equal(got, want, JSON.stringify(args));
+    }
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('#549: a failed earlier attempt (hidden by a successful retry) marks the tips incomplete', async () => {
   const { mkdtempSync: mk, writeFileSync } = await import('node:fs');
   const { publishFetchResult } = await import('../lib/fetch-head-isolation.mjs');
   const a = 'a'.repeat(40);
-  const cases = [
-    [`${a}\t\tbranch x\n`, ['origin'], true],
-    [`${a}\t\tbranch x\n`, ['--dry-run', 'origin'], false],
-    [`${a}\t\tbranch x\n`, ['--no-write-fetch-head', 'origin'], false],
-    [`${a}\t\tbranch x\n`, ['--no-write-fetch-head', '--write-fetch-head', 'origin'], true],
-    [`${a}\t\tbranch x\ngarbage\n`, ['origin'], false],
-    [null, ['origin'], false],
-  ];
-  for (const [text, args, want] of cases) {
+  for (const [text, result, want] of [
+    [`${a}\t\tbranch x\n`, { status: 0 }, true],
+    [`${a}\t\tbranch x\n`, { status: 0, anyAttemptFailed: true }, false],
+    [`${a}\t\tbranch x\ngarbage\n`, { status: 0 }, false],
+    [null, { status: 0 }, false],
+  ]) {
     const privDir = mk(join(tmpdir(), 'fh-p-')); const gitDir = mk(join(tmpdir(), 'fh-g-'));
     try {
       if (text != null) writeFileSync(join(privDir, 'FETCH_HEAD'), text);
       let got = null;
-      publishFetchResult({ privDir, gitDir }, { status: 0 }, () => {}, (_s, c) => { got = c; }, args);
-      assert.equal(got, want, JSON.stringify(args));
+      publishFetchResult({ privDir, gitDir }, result, () => {}, (_s, c) => { got = c; });
+      assert.equal(got, want, JSON.stringify([text, result]));
     } finally { rmSync(privDir, { recursive: true, force: true }); rmSync(gitDir, { recursive: true, force: true }); }
   }
 });

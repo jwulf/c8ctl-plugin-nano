@@ -370,7 +370,7 @@ export function agenticStateForTarget(target, safeUrl = (u) => u) {
   }
 }
 
-export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked, engineHealth, transport }) {
+export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked, engineHealth, transport, servingNothing }) {
   const jobList = Array.isArray(jobs) ? jobs : [];
   return {
     pid,
@@ -420,5 +420,9 @@ export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, re
     version: typeof version === 'string' && version ? version : null,
     // #340: when this worker began a graceful drain (null while serving).
     drainStartedAt: Number.isFinite(drainStartedAt) ? drainStartedAt : null,
+    // #333: { jobTypes, deployed } when none of the polled job types is a deployed
+    // agent job type (a non-`--auto` worker serving nothing); null otherwise.
+    // Omitted (key absent) when the worker serves something or the state is unknown.
+    ...(servingNothing && Array.isArray(servingNothing.jobTypes) ? { servingNothing: { jobTypes: servingNothing.jobTypes, deployed: Array.isArray(servingNothing.deployed) ? servingNothing.deployed : [] } } : {}),
   };
 }

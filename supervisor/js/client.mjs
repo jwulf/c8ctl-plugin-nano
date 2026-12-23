@@ -4,7 +4,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { platform as osPlatform } from 'node:os';
 import { createInterface as createReadline } from 'node:readline';
-import { FORCE_STOP_DAEMON_GRACE_MS, getLogger } from '../../lib/paths.mjs';
+import { FORCE_STOP_DAEMON_GRACE_MS, WORKER_FORCE_STOP_BACKSTOP_MS, getLogger } from '../../lib/paths.mjs';
 import { getSupervisorLogDir, getSupervisorSocketPath, parseReloadSurge, supervisorUpgradeCliWaitBudgetMs } from '../../lib/supervisor-state.mjs';
 import { pluginPackage } from '../../lib/config.mjs';
 import { isPidAlive } from '../../lib/process.mjs';
@@ -28,6 +28,15 @@ import { startSupervisorDaemon } from './daemon.mjs';
 export async function startSupervisorWithServicePolicy(logger = getLogger()) {
   const serviceOwned = await maybeReparentOrWarnOnStart(logger);
   return startSupervisorDaemon({ adoptOnly: serviceOwned });
+}
+
+/** #333: lines explaining an empty fleet after `supervisor start`, or null. */
+export function noWorkersRestoredNote(snap) {
+  if (!snap || !snap.reachable || (Array.isArray(snap.workers) && snap.workers.length > 0)) return null;
+  return [
+    'No workers were restored: the saved fleet is cleared by an explicit `supervisor stop` (or was never saved).',
+    'Re-add workers with `c8ctl nano supervisor add <profile> --auto [--instances N]`, or compose a reusable fleet with `c8ctl nano workforce`.',
+  ];
 }
 
 export async function supervisorStartCmd(req, flags, ctx) {
@@ -61,6 +70,13 @@ export async function supervisorStartCmd(req, flags, ctx) {
     return;
   }
   await supervisorStatusCmd();
+  if (specs.length === 0) {
+    try {
+      const snap = await fetchSupervisorWorkers();
+      const note = noWorkersRestoredNote(snap);
+      if (note) { logger.info(''); for (const l of note) logger.warn(l); }
+    } catch { /* advisory */ }
+  }
   logger.info('');
   logger.info('Attach an interactive console with: c8ctl nano supervisor');
   logger.info('Manage without it:                  c8ctl nano supervisor add|remove|restart|reload|status|stop');
@@ -110,6 +126,39 @@ function printLaunchdQos(logger, pid) {
   for (const l of lines) logger.info(l);
 }
 
+/**
+ * #333: response budget for add/remove. A force-remove waits for the worker's
+ * stop backstop (grace + recovery), which outlasts the default 15s socket
+ * deadline — the CLI used to report failure while the daemon finished the job.
+ */
+export const SUPERVISOR_MUTATION_TIMEOUT_MS = Math.max(15_000, WORKER_FORCE_STOP_BACKSTOP_MS + 30_000);
+
+/** #333: last `--instances N` / `--instances=N` in a raw argv, or undefined. */
+export function instancesFromArgv(argv) {
+  const { count, error } = extractInstancesFlag(Array.isArray(argv) ? argv.filter((a) => typeof a === 'string') : []);
+  if (error) return undefined;
+  return Array.isArray(argv) && argv.some((a) => a === '--instances' || (typeof a === 'string' && a.startsWith('--instances='))) ? String(count) : undefined;
+}
+
+/**
+ * #333: issue `count` add requests (each a distinct auto-named worker) and
+ * report each. Every add has its own long response budget, so a slow spawn is
+ * not mistaken for a failure that stops the rest. `request` is injectable for tests.
+ */
+export async function addSupervisorInstances({ profile, name, count, args, logger, request = supervisorRequest }) {
+  let added = 0;
+  let failed = 0;
+  const ids = [];
+  for (let i = 0; i < count; i++) {
+    let res;
+    try { res = await request({ op: 'add', profile, name, args }, { responseTimeoutMs: SUPERVISOR_MUTATION_TIMEOUT_MS }); } catch (err) { res = { ok: false, error: err?.message || String(err) }; }
+    if (res && res.ok) { added++; ids.push(res.worker?.id); logger.info(`Added worker "${res.worker?.id}" (profile ${profile}); pid ${res.worker?.pid ?? 'starting'}.`); }
+    else { failed++; logger.error(`Could not add "${profile}": ${res?.error}`); }
+  }
+  if (count > 1) logger.info(`Added ${added}/${count} instance(s) of "${profile}".`);
+  return { added, failed, ids };
+}
+
 export async function supervisorAddCmd(req, flags, ctx) {
   const logger = getLogger();
   // The positional profile is what runs; `--name` names this worker instance
@@ -118,7 +167,9 @@ export async function supervisorAddCmd(req, flags, ctx) {
   // spawns N distinct auto-named workers of the profile in one call.
   const profile = req.positional[1];
   if (!profile) { logger.error('Usage: c8ctl nano supervisor add <profile> [--name <worker>] [--instances <n>] [work flags]'); process.exit(1); }
-  const { count, error } = parseInstancesCount(flags?.instances);
+  // #333: a host c8ctl whose parser dropped `--instances` would silently start
+  // ONE worker; recover the value from the raw argv when the flag is missing.
+  const { count, error } = parseInstancesCount(flags?.instances ?? instancesFromArgv(process.argv));
   if (error) { logger.error(error); process.exit(1); }
   const name = flags?.name ? String(flags.name).trim() : undefined;
   // A single `--name` can't apply to several distinct workers (each needs its
@@ -133,14 +184,7 @@ export async function supervisorAddCmd(req, flags, ctx) {
   // `supervisor add … --profile <conn>` connects them to <conn>, matching
   // `supervisor start` (jwulf/c8ctl-plugin-nano#189).
   const workArgs = withConnectionProfileArg(reconstructWorkArgs(flags), ctx);
-  let added = 0;
-  let failed = 0;
-  for (let i = 0; i < count; i++) {
-    const res = await supervisorRequest({ op: 'add', profile, name, args: workArgs });
-    if (res.ok) { added++; logger.info(`Added worker "${res.worker.id}" (profile ${profile}); pid ${res.worker.pid ?? 'starting'}.`); }
-    else { failed++; logger.error(`Could not add "${profile}": ${res.error}`); }
-  }
-  if (count > 1) logger.info(`Added ${added}/${count} instance(s) of "${profile}".`);
+  const { failed } = await addSupervisorInstances({ profile, name, count, args: workArgs, logger });
   if (failed > 0) process.exit(1);
 }
 
@@ -204,7 +248,14 @@ export async function supervisorRemoveCmd(req, flags) {
   if (!target) { logger.error('Usage: c8ctl nano supervisor remove <id|profile|all> [--force] [--no-wait]'); process.exit(1); }
   if (!await liveSupervisor()) { logger.error('Supervisor is not running.'); process.exit(1); }
   const request = buildRemoveRequest(target, flags);
-  const res = await supervisorRequest(request);
+  let res;
+  try {
+    // #333: a force-remove can take the whole worker stop backstop; wait for it.
+    res = await supervisorRequest(request, { responseTimeoutMs: SUPERVISOR_MUTATION_TIMEOUT_MS });
+  } catch (err) {
+    logger.warn(`No reply from the supervisor yet (${err?.message || err}); the removal may still complete — check \`c8ctl nano supervisor status\`.`);
+    process.exit(1);
+  }
   if (!res.ok) { logger.error(res.error); process.exit(1); }
   if (res.removed.length === 0) { logger.warn(`No worker matched "${target}".`); return; }
   if (request.force) { logger.info(`Removed worker(s): ${res.removed.join(', ')} (aborted in-flight work).`); return; }

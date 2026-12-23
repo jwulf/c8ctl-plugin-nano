@@ -1352,3 +1352,13 @@ client it gets from `createClient()` as `CamundaClient` (issue #707). Import bot
 checked module. Unchecked modules that a checked one imports may need a JSDoc `@param` on
 options objects (TypeScript otherwise infers them from the destructuring defaults only).
 The source-scan guard `work/sdk-consistency.test.mjs` is retired: the type check replaces it.
+
+## Serving-nothing workers and supervisor add/remove/start (issue #333, `work/serving-nothing.mjs`)
+
+A non-`--auto` worker checks (at start, then every 5 min, best effort) whether any job type it polls is a
+deployed agent job type. When none is, it logs `SERVING NOTHING` and publishes `servingNothing` on its
+activity marker; `supervisor status` shows `serving-nothing (…)` in the JOB cell instead of `idle`.
+`supervisor add --instances N` sends N add requests (`addSupervisorInstances`), recovering a dropped
+`--instances` from argv. add/remove wait `SUPERVISOR_MUTATION_TIMEOUT_MS` (covers the worker force-stop
+backstop). `supervisor start` with no restored workers says why and how to re-add them.
+Tests: `work/serving-nothing.test.mjs`.

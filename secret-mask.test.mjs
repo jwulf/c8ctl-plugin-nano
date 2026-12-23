@@ -472,3 +472,57 @@ test('#509 r17: settleRunError masks a multiline secret before whitespace normal
   assert.ok(!all.includes('line-one-SECRET'), all);
   assert.ok(!all.includes('line-two-SECRET'), all);
 });
+
+// Issue #538: placeholders stay usable; every redaction is counted.
+test('#538: credential placeholders are never registered or redacted', async () => {
+  const { createSecretMasker, isCredentialPlaceholder } = await import('./lib/secret-mask.mjs');
+  const m = createSecretMasker({ values: ['x-access-token', '${GITHUB_TOKEN}', 'YOUR_API_KEY'] });
+  m.addValues(['x-oauth-basic', 'token'], { explicit: true });
+  const text = 'git clone https://x-access-token:${GITHUB_TOKEN}@github.com/o/r.git; password: YOUR_API_KEY; user x-oauth-basic token\nAuthorization: Bearer ${GITHUB_TOKEN}';
+  assert.equal(m.mask(text), text);
+  assert.equal(m.total(), 0);
+  assert.equal(isCredentialPlaceholder('x-access-token'), true);
+  assert.equal(isCredentialPlaceholder('s3cr3tPass!'), false);
+  // A real value beside a placeholder is still masked.
+  assert.match(createSecretMasker().mask('https://x-access-token:s3cr3tPass9@github.com/o/r'), /x-access-token:\[redacted:userinfo\]@/);
+});
+
+test('#538: structured Authorization values keep their placeholders', async () => {
+  const { createSecretMasker } = await import('./lib/secret-mask.mjs');
+  const m = createSecretMasker();
+  for (const key of ['Authorization', 'Proxy-Authorization', 'authorization']) {
+    for (const v of ['Bearer ${GITHUB_TOKEN}', 'Bearer YOUR_API_KEY', 'token x-access-token', 'Basic ${BASIC_AUTH}']) {
+      assert.deepEqual(m.maskDeep({ [key]: v }), { [key]: v }, `${key}: ${v}`);
+    }
+  }
+  assert.equal(m.total(), 0);
+  // A real credential is still redacted.
+  assert.deepEqual(m.maskDeep({ Authorization: 'Bearer Zq9vLm2Kp7XwRt' }), { Authorization: 'Bearer [redacted:authorization]' });
+});
+
+test('#538: redaction counts match the markers emitted', async () => {
+  const { createSecretMasker } = await import('./lib/secret-mask.mjs');
+  const secret = 'Zq9vLm2Kp7Xw';
+  const m = createSecretMasker({ values: [secret] });
+  // Fully clipped value (both edges cover it) is counted.
+  const periodic = createSecretMasker({ values: ['abcdabcdabcd'] });
+  assert.equal(periodic.maskEdges('abcdabcd'), '[redacted:known]');
+  assert.equal(periodic.counts().known, 1);
+  assert.equal(m.total(), 0);
+  const m2 = createSecretMasker({ values: [secret] });
+  const out = m2.mask(`a ${secret} b ghp_${'a'.repeat(36)} password=s3cr3tPass9 c ${secret}`);
+  const markers = out.match(/\[redacted:[a-z]+\]/g).length;
+  assert.equal(m2.total(), markers);
+  assert.deepEqual(m2.counts(), { known: 2, github: 1, keyed: 1 });
+});
+
+test('#538: placeholder lookup is case-insensitive for every entry', async () => {
+  const { createSecretMasker, isCredentialPlaceholder, CREDENTIAL_PLACEHOLDERS } = await import('./lib/secret-mask.mjs');
+  for (const p of CREDENTIAL_PLACEHOLDERS) assert.equal(p, p.toLowerCase(), `${p} must be stored lowercase`);
+  const m = createSecretMasker({});
+  for (const v of ['YOUR_API_KEY', 'your_api_key', 'Your_Api_Key', 'YOUR_TOKEN', 'your_token', 'Your_Token', 'X-Access-Token', 'ChangeMe']) {
+    assert.equal(isCredentialPlaceholder(v), true, v);
+    assert.equal(m.mask(`api_key: ${v}`), `api_key: ${v}`, v);
+    assert.equal(m.mask(`Authorization: Bearer ${v}`), `Authorization: Bearer ${v}`, v);
+  }
+});

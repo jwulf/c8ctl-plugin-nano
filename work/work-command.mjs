@@ -2045,7 +2045,7 @@ export async function workAgent(req, flags, ctx) {
             if (abortSignal?.aborted) return;
             const msg = `agent already finished: AgentInstance ${resumed.terminal.agentInstanceKey ?? '?'} is ${resumed.terminal.status} — the previous run completed but its job settlement was lost; not re-running the agent (it would repeat side effects). Reconcile the job manually (complete it with the run's result, or set NANO_AGENT_RESUME_TERMINAL=rerun and retry to run it again).`;
             logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
-            return await settleJob.fail({ errorMessage: msg, retries: 0 });
+            return await failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
           effectiveEnvelope = resumed.envelope;
           resumePlan = resumed.plan ?? null;

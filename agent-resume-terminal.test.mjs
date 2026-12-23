@@ -74,8 +74,9 @@ test('workAgent terminal branch is pinned at the source: no spawn, abort recheck
   const start = src.indexOf('if (resumed.terminal) {');
   assert.ok(start > 0);
   const block = src.slice(start, src.indexOf('effectiveEnvelope = resumed.envelope;', start));
-  assert.match(block, /if \(abortSignal\?\.aborted\) return;[\s\S]*settleJob\.fail\(\{[^}]*retries: 0/);
-  assert.match(block, /return await settleJob\.fail\(/, "settlement is awaited so the outer finally/error handler see it");
+  assert.match(block, /if \(abortSignal\?\.aborted\) return;[\s\S]*failProvisioningJob\(settleJob, \{[^}]*retries: 0/);
+  assert.match(block, /return await failProvisioningJob\(/, "settled via failProvisioningJob so a rejected fail keeps retries 0 (not job.retries - 1)");
+  assert.doesNotMatch(block, /settleJob\.fail\(/);
   assert.doesNotMatch(block, /runAgentJob\(|\bspawn\w*\(/);
   assert.ok(src.indexOf('runAgentJob(', start) > start, 'harness spawn comes only after the terminal branch');
 });

@@ -39,3 +39,15 @@ test('resolveEffectiveEnvelope: terminal prior instance is not seeded and is fla
   assert.equal(out.envelope, envelope);
   assert.deepEqual(out.terminal, { status: 'IDLE', agentInstanceKey: 'ai-1' });
 });
+
+test('readPriorTranscript: terminal status wins even when the history fetch fails (no embedded history)', async () => {
+  let historyCalls = 0;
+  const camunda = {
+    searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['42'], agentInstanceKey: 'ai-2', status: 'COMPLETED' }] }),
+    searchAgentInstanceHistory: async () => { historyCalls++; throw new Error('boom'); },
+  };
+  const got = await readPriorTranscript({ camunda, job, env: {} });
+  assert.equal(got?.terminal, true);
+  assert.equal(got.agentInstanceKey, 'ai-2');
+  assert.equal(historyCalls, 0);
+});

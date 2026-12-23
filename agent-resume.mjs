@@ -789,8 +789,8 @@ function scopeEmbeddedHistoryToElement(match, eik) {
 // consistent search backend's methods are positional and may not accept a signal, so
 // we cannot cancel a single in-flight call, but we can guarantee no ADDITIONAL request
 // is launched after the deadline.
-/** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, capChars?: number, fullHistory?: boolean }} args */
-async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
+/** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, capChars?: number, fullHistory?: boolean, env?: object }} args */
+async function defaultRead({ camunda, elementInstanceKey, signal, env = process.env, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
   if (!isPlainObject(camunda) || !isNonBlank(elementInstanceKey)) return [];
   if (signal?.aborted) return [];
   // Name-probed methods (incl. legacy aliases absent from the SDK types) are viewed
@@ -851,6 +851,11 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
   //    fetch. (A genuinely plan-only run stays resumable — hasResumableTranscript, which
   //    counts a plan, governs that downstream in readPriorTranscript.)
   let turns = scopeEmbeddedHistoryToElement(match, eik);
+  // Issue #250: a TERMINAL instance short-circuits BEFORE any history request, so a
+  // failed/timed-out history fetch can never hide the status and cold-run finished work.
+  if (isTerminalAgentInstanceStatus(match?.status ?? match?.state) && !isTerminalRerunEnabled(env)) {
+    return withInstanceStatus(turns, match);
+  }
   if (!hasEmbeddedWorkTurns(turns) && !signal?.aborted) {
     const aik = match.agentInstanceKey ?? match.key;
     if (isNonBlank(aik)) {
@@ -887,7 +892,7 @@ async function defaultRead({ camunda, elementInstanceKey, signal, capChars = RES
           return marker ? `${aik}|${eik}|${marker}|${mode}` : null;
         })();
         const cached = cacheGet(cacheKey);
-        if (cached) { countEngineRead('agent-instance-history:cached'); return cached; }
+        if (cached) { countEngineRead('agent-instance-history:cached'); return withInstanceStatus(cached, match); }
         const onPage = () => countEngineRead('POST /v2/agent-instances/{key}/history/search');
         const fetched = fullHistory
           ? await readHistoryAllPages(surface[m].bind(surface), baseReq, signal, onPage)
@@ -918,7 +923,10 @@ export function isTerminalAgentInstanceStatus(status) {
 
 // Attach the matched instance's status/key to the returned turns WITHOUT mutating a
 // cached array (the history cache may hand back the same reference).
+/** @typedef {object[] & {instanceStatus?: string, agentInstanceKey?: string}} InstanceTurns */
+/** @returns {InstanceTurns} */
 function withInstanceStatus(turns, match) {
+  /** @type {InstanceTurns} */
   const out = Array.isArray(turns) ? [...turns] : [];
   const status = match?.status ?? match?.state;
   if (isNonBlank(status)) out.instanceStatus = String(status);
@@ -956,7 +964,7 @@ export function isTerminalRerunEnabled(env = process.env) {
  * @param {object} [opts.env] Environment for the `NANO_AGENT_PLAN` kill-switch check.
  * @param {boolean} [opts.planDisabled] When true (`NANO_AGENT_PLAN=off`), a recorded
  *        plan is ignored so a plan-only history is NOT resumable (cold rerun).
- * @returns {Promise<{turns: object[], historyCount: number, text: string, plan: object|null} | null>}
+ * @returns {Promise<{turns: object[], historyCount: number, text: string, plan: object|null, terminal?: boolean, status?: string, agentInstanceKey?: string|null} | null>}
  */
 export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
   const {
@@ -975,13 +983,14 @@ export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
   } = opts;
   const elementInstanceKey = job?.elementInstanceKey != null ? String(job.elementInstanceKey) : '';
   if (!isNonBlank(elementInstanceKey)) return null;
+  /** @type {InstanceTurns} */
   let turns = [];
   // Bound the read's request fan-out to the deadline: abort the signal when the timer
   // fires so the read stops before issuing its next SDK call, rather than leaving
   // search/history requests in flight after we have already degraded to a cold run.
   const controller = new AbortController();
   try {
-    turns = await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort());
+    turns = /** @type {InstanceTurns} */ (await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, env, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort()));
   } catch (err) {
     logger?.debug?.(`agent resume: prior-transcript read failed (eik ${elementInstanceKey}) — ${String(err?.message || err)}`);
     return null;

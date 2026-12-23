@@ -371,3 +371,31 @@ test('#505 review r10: a regular .git/commondir redirecting the store is refused
     assert.equal((await go('fetch', ['origin', 'main'])).status, 0);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test('#549 R9043: hydration after an ordinary agent fetch keeps provenance complete (real partial clone)', { skip: process.platform === 'win32' }, async () => {
+  const { brokeredAgentPush } = await import('./c8ctl-plugin.js');
+  const f = fixture();
+  const logs = [];
+  const logger = { info: (m) => logs.push(m), warn: (m) => logs.push(m) };
+  const hostEnv = { ...process.env, GIT_CONFIG_GLOBAL: f.hostGlobal, GIT_CONFIG_NOSYSTEM: '1' };
+  const tips = new Set(); let incomplete = false; let hydrateCalls = 0;
+  const onFetchedTips = (shas, complete) => { for (const s of shas) tips.add(s); if (!complete) incomplete = true; };
+  const opts = { workspaceDir: f.ws, _remoteUrl: `file://${f.bare}`, _hostCa: {}, gitEnv: hostEnv, token: null, credentialSource: null, logger, onFetchedTips };
+  const local = (args) => spawnSync('git', args, { cwd: f.ws, env: { ...brokerPushEnv(hostEnv), GIT_NO_LAZY_FETCH: '1' }, encoding: 'utf8' });
+  const call = (fetchArgs) => brokeredFetchAndHydrate({
+    fetchArgs, base: 'main', logger, local,
+    fetch: (args) => brokeredAgentPush({ ...opts, verb: 'fetch', pushArgs: args }),
+    hydrate: (args) => { hydrateCalls++; return brokeredAgentPush({ ...opts, onFetchedTips: null, verb: 'fetch', pushArgs: args }); },
+  });
+  try {
+    const r = await call(['origin']);
+    assert.equal(r.status, 0, `${r.stderr}\n${logs.join('\n')}`);
+    assert.ok(hydrateCalls > 0, 'the fetch needed blob hydration');
+    assert.equal(incomplete, false, 'host hydration fetches must not mark provenance incomplete');
+    assert.ok(tips.has(git(f.bare, 'rev-parse', 'main')), 'the agent fetch tip is recorded');
+    // The agent's own --no-write-fetch-head fetch keeps the strict rule.
+    const r2 = await call(['--no-write-fetch-head', 'origin', 'main:refs/imported/x']);
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(incomplete, true);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});

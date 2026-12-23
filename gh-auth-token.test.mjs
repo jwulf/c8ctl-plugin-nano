@@ -1724,3 +1724,16 @@ test('#470 review: credentialValuesFor includes the primed gh token cache with n
   assert.ok(vals.includes('gho_primed_cache_tok'));
   invalidateGhAuthToken();
 });
+
+test('#549 R9043: the finalize push runs with LC_ALL=C so the [new branch] line is English', { skip: !gitAvailable }, () => {
+  const { root, envelope, prov } = provisionWithCommit();
+  try {
+    const seen = [];
+    const pushSeam = (args, opts) => { if (args.includes('push')) seen.push(opts?.env?.LC_ALL); return runGit(args, opts); };
+    const out = finalizeGit({ ...prov, envelope, logger: { warn: () => {}, error: () => {}, info: () => {}, debug: () => {} }, _pushGit: pushSeam });
+    assert.ok(seen.length > 0, 'the push ran');
+    assert.ok(seen.every((v) => v === 'C'), `LC_ALL on every push attempt: ${JSON.stringify(seen)}`);
+    assert.equal(out.pushed, true);
+    assert.equal(out.runOwnership?.branchCreatedByPush, true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

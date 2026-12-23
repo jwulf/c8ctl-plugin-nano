@@ -14,7 +14,11 @@ import { test } from "node:test";
 import { createRawEngineClient, v2Base } from "./supervisor-engine.mjs";
 import { sdkFake } from './test-support/sdk-fake.mjs';
 
-/** A scriptable fake `fetch`: records calls, replies from a queue (or a default). */
+/**
+ * A scriptable fake `fetch`: records calls, replies from a queue (or a default).
+ * @param {any[]} [script]
+ * @returns {typeof fetch & { calls: any[] }}
+ */
 function makeFakeFetch(script = []) {
   const calls = [];
   const queue = [...script];
@@ -29,8 +33,7 @@ function makeFakeFetch(script = []) {
       text: async () => next.text ?? "",
     };
   };
-  fake.calls = calls;
-  return fake;
+  return /** @type {any} */ (Object.assign(fake, { calls }));
 }
 
 test("v2Base normalizes with/without a trailing /v2 and slashes", () => {
@@ -257,9 +260,9 @@ test("fail: normalizes retries to a non-negative integer (rejects floats/negativ
   assert.deepEqual(JSON.parse(fetchImpl.calls[0].init.body), { retries: 2 });
   await engine.fail("jn", { retries: -3 });
   assert.deepEqual(JSON.parse(fetchImpl.calls[1].init.body), { retries: 0 });
-  await engine.fail("js", { retries: "5" });
+  await engine.fail("js", { retries: /** @type {any} */ ("5") });
   assert.deepEqual(JSON.parse(fetchImpl.calls[2].init.body), { retries: 5 });
-  await engine.fail("jx", { retries: "oops" });
+  await engine.fail("jx", { retries: /** @type {any} */ ("oops") });
   assert.deepEqual(JSON.parse(fetchImpl.calls[3].init.body), { retries: 0 });
 });
 
@@ -424,7 +427,7 @@ test("activate: maps the Camunda-v10 activation lease field `leaseToken` onto th
   assert.equal(job.leaseToken, "LEASE-abc");
   assert.equal(job.elementInstanceKey, "EIK-7");
   assert.equal(job.elementId, "agent-task");
-  assert.equal(job.jobLease, undefined); // the harness no longer reads/emits the activation lease under `jobLease`
+  assert.equal(/** @type {any} */ (job).jobLease, undefined); // the harness no longer reads/emits the activation lease under `jobLease`
 });
 
 test("activate: SDK path maps an absent/empty jobs array to an empty batch (idle)", async () => {
@@ -451,8 +454,7 @@ test("activate: the interruption signal cancels the SDK long-poll via Cancelable
     activateJobs: () => {
       let rejectFn;
       const p = new Promise((_resolve, reject) => { rejectFn = reject; }); // pending long-poll
-      p.cancel = () => { cancelled = true; rejectFn(new Error("canceled")); };
-      return p;
+      return Object.assign(p, { cancel: () => { cancelled = true; rejectFn(new Error("canceled")); } });
     },
   });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda, reuseActivations: false });
@@ -472,8 +474,7 @@ test("activate: an already-aborted signal cancels the SDK long-poll immediately"
     activateJobs: () => {
       let rejectFn;
       const p = new Promise((_resolve, reject) => { rejectFn = reject; });
-      p.cancel = () => { cancelled = true; rejectFn(new Error("canceled")); };
-      return p;
+      return Object.assign(p, { cancel: () => { cancelled = true; rejectFn(new Error("canceled")); } });
     },
   });
   const engine = createRawEngineClient({ baseUrl: "http://engine:8080", fetchImpl: makeFakeFetch([]), camunda, reuseActivations: false });
@@ -506,7 +507,7 @@ test("createRawEngineClient rejects a non-function fetchImpl", () => {
 
 test("createRawEngineClient rejects a missing/empty baseUrl (required)", () => {
   const fetchImpl = makeFakeFetch();
-  assert.throws(() => createRawEngineClient({ fetchImpl }), /baseUrl/);
+  assert.throws(() => createRawEngineClient(/** @type {any} */ ({ fetchImpl })), /baseUrl/);
   assert.throws(() => createRawEngineClient({ baseUrl: "", fetchImpl }), /baseUrl/);
   assert.throws(() => createRawEngineClient({ baseUrl: "   ", fetchImpl }), /baseUrl/);
 });

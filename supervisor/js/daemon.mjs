@@ -9,9 +9,9 @@ import { createLogRing, resolveLogMaxBytes } from '../../supervisor-log-ring.mjs
 import { WORKER_LOG_FILE_ENV } from '../../worker-stdio.mjs';
 import { createCpuAffinityBalancer, pinnedSpawnCommand } from '../../lib/cpu-affinity.mjs';
 import { credentialIsolationStatus, fleetCredentialIsolation, staleAdoptedWorkerIds } from '../../gh-broker.mjs';
-import { createQuiesceDeadline } from '../../lib/quiesce-deadline.mjs';
+import { createQuiesceDeadline, writeQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
-import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
+import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, getSupervisorUpgradeProgressFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
 import { pluginPackage, readConfig } from '../../lib/config.mjs';
 import { SUPERVISOR_SECRET_FILES_ENV, encodeSecretFiles, supervisorSecretFiles } from '../../lib/supervisor-secret-files.mjs';
 import { createHostMemoryReporter, resolveHostMemoryConfig, stripHostKeyEnv } from './host-memory.mjs';
@@ -149,6 +149,7 @@ export async function runSupervisorDaemon() {
         const onFrame = (frame) => {
           if (!frame || frame.type !== 'quiesce-progress') return undefined;
           quiesceDeadline.progress();
+          writeQuiesceProgress(getSupervisorUpgradeProgressFile(), { successorPid: process.pid });
           dlogBoot(`upgrade mode: predecessor pid ${st.pid} finished admitted work (${frame.pendingOps ?? '?'} mutation(s) still queued) — deadline re-armed`);
           return Math.max(SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, quiesceDeadline.remainingMs());
         };

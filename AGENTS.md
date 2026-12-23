@@ -252,7 +252,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `--import` preload to the harness `NODE_OPTIONS`, so every Node process of the job (c8ctl, test runners) gets
   ECONNREFUSED connecting to those ports on any local address (loopback, unspecified, interface addresses, the
   hostname), even with an explicit `--baseUrl`. A job meant to reach the host engine blanks `NANO_ENGINE_GUARD`.
-  Non-Node clients (curl) are not covered. Tests: `lib/engine-guard.test.mjs` (real c8ctl e2e).
+  Tests: `lib/engine-guard.test.mjs` (real c8ctl e2e).
+  **Kernel guard for non-Node clients (issue #765, `lib/engine-netguard.mjs` + `.py`):** on Linux 6.7+ (Landlock
+  TCP rules) with `python3` (absolute path cached by the probe), the host harness line (and decide runs) is wrapped so `engine-netguard.py` applies a
+  Landlock policy refusing TCP connect to the `NANO_ENGINE_GUARD` ports (on EVERY address, remote too; shared ports 80/443 are never kernel-blocked, `SHARED_PORTS`) and execs it;
+  every descendant (curl, Java, Go) inherits it. It sits inside the memory scope wrapper. Fail-open with one warning
+  when unsupported (the preload still guards Node); `NANO_ENGINE_NETGUARD=off` disables it. Tests:
+  `lib/engine-netguard.test.mjs`.
 - **Agent memory isolation (issue #717, `lib/agent-memory.mjs`).** Every HOST job (and decide run) gets
   `NANO_CODER_MEMORY_DIR=<stateHome>/agent-memory/memory` (created owner-only, 0700), so fleet jobs never recall or
   write the operator's interactive memory store. Isolation needs a nano-coder release that reads this variable

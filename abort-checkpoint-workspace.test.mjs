@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, isAbsolute } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
   createGitRunner, createWorkspaceCheckpoint, createCheckpointer, pushNamedRef, observeRemoteRefSha,
@@ -91,7 +91,7 @@ test('abort with a removed workspace logs the clear message and does not throw',
 
 test('resolveWorkerGit returns an absolute git from PATH, else bare git', () => {
   const g = resolveWorkerGit(process.env.PATH);
-  assert.ok(g === 'git' || g.startsWith('/'));
+  assert.ok(g === 'git' || isAbsolute(g));
   assert.equal(resolveWorkerGit('/nonexistent-dir'), 'git');
 });
 

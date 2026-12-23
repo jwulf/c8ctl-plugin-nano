@@ -2,18 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { killAllProcessGroupsSync, liveProcessGroups, trackProcessGroup } from './liveness.mjs';
+import { alive, waitDead, zombie } from '../test-support/wait-dead.mjs';
 
 const skip = process.platform === 'win32';
-// A zombie (killed but not yet reaped, e.g. reparented to a non-reaping PID 1) or a task being torn
-// down (state X) counts as dead.
-const zombie = (pid) => { try { const st = readFileSync(`/proc/${pid}/stat`, 'utf8'); return 'ZX'.includes(st.slice(st.lastIndexOf(')') + 1).trim()[0]); } catch { return false; } };
-const alive = (pid) => { try { process.kill(pid, 0); } catch (e) { return e.code === 'EPERM'; } return !(process.platform === 'linux' && zombie(pid)); };
-// Probe once per iteration and treat a dead verdict as final: probing again after the loop could see
-// a transient flip (zombie seen, then the stat read races the reap) and report a dead process alive.
-const waitDead = async (pid, ms = 3000) => { const end = Date.now() + ms; for (;;) { if (!alive(pid)) return true; if (Date.now() >= end) return false; await new Promise((r) => setTimeout(r, 50)); } };
 
 test('killAllProcessGroupsSync SIGKILLs every tracked group, descendants included', { skip }, async () => {
   const child = spawn('sh', ['-c', 'sleep 30 & echo $!; wait'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });

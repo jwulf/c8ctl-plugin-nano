@@ -1793,9 +1793,11 @@ the fleet untouched, so a failed upgrade never strands the workers.
   to their log file, which survives the swap) or roll the workers afterward
   with `supervisor reload`.
 - Tunables (rarely needed): `NANO_SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS` (how
-  long the successor waits for the old daemon to quiesce, default 49s: one
-  admitted worker force-stop — up to 34s while a worker flushes an interrupted
-  agent job's recovery checkpoint — plus 15s slack; the old daemon's log names
+  long the successor waits for the old daemon to quiesce WITHOUT progress,
+  default 49s: one admitted worker force-stop — up to 34s while a worker flushes
+  an interrupted agent job's recovery checkpoint — plus 15s slack. The budget
+  re-arms each time the old daemon finishes an admitted worker stop or
+  mutation, so a `restart all` over several busy workers completes; the old daemon's log names
   how long the quiesce waited on admitted mutations and the CPU affinity pass),
   `NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS` (how long the handoff waits for the
   workers' watchdog-retarget acks, default 15s), `NANO_SUPERVISOR_ADOPT_POLL_MS`

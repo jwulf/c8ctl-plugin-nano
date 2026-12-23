@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs, capCloneTimeoutToLease } from './provision-failure.mjs';
+import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs, capCloneTimeoutToLease, leaseCappedClone } from './provision-failure.mjs';
 
 test('#706: clone timeout resolution — envelope > flag > scoped default', () => {
   assert.equal(resolveCloneTimeoutMs({ cloneTimeoutMs: 5000, filter: 'blob:none' }, 9000), 5000);
@@ -29,4 +29,19 @@ test('clone timeout is capped below the job lease (sync clone blocks heartbeats)
   assert.equal(capCloneTimeoutToLease(300_000, 1_000), 5_000);
   assert.equal(capCloneTimeoutToLease(300_000, undefined), 300_000);
   assert.ok(2 * capCloneTimeoutToLease(300_000, 300_000) < 300_000);
+});
+
+test('lease cap binds the timeout git gets: envelope override and the shortest lease (#751)', () => {
+  // explicit 600s envelope override, 300s worker lease → both supplied values capped
+  const env = { repository: { url: 'u', cloneTimeoutMs: 600_000, filter: 'blob:none' }, task: {} };
+  const a = leaseCappedClone(env, undefined, 300_000, 300_000);
+  assert.equal(a.timeoutMs, 120_000);
+  assert.equal(a.envelope.repository.cloneTimeoutMs, 120_000); // provisionRepo prefers this
+  assert.equal(env.repository.cloneTimeoutMs, 600_000); // caller's envelope untouched
+  // a longer per-task recovery override does not lift the worker-level cap
+  const b = leaseCappedClone({ repository: { url: 'u' } }, 600_000, 300_000, 900_000);
+  assert.equal(b.timeoutMs, 120_000);
+  assert.equal(b.envelope.repository.cloneTimeoutMs, undefined);
+  // a shorter per-task window wins too
+  assert.equal(leaseCappedClone({ repository: { url: 'u' } }, 600_000, 900_000, 100_000).timeoutMs, 40_000);
 });

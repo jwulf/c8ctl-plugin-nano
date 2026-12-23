@@ -48,3 +48,16 @@ export function capCloneTimeoutToLease(timeoutMs, leaseMs) {
   const cap = Math.max(MIN_CLONE_TIMEOUT_MS, Math.floor(lease * 0.4));
   return Math.min(timeoutMs, cap);
 }
+
+// The cap must bind the timeout git actually gets: `provisionRepo` prefers
+// `repository.cloneTimeoutMs` over its `timeoutMs` argument, so cap BOTH, and cap
+// against the shortest lease in play — the worker-level recovery window the
+// dispatcher activates with and any per-task override (Copilot review on #751).
+export function leaseCappedClone(envelope, flagTimeoutMs, ...leasesMs) {
+  const leases = leasesMs.map(Number).filter((n) => n > 0);
+  const lease = leases.length ? Math.min(...leases) : undefined;
+  const timeoutMs = capCloneTimeoutToLease(resolveCloneTimeoutMs(envelope?.repository, flagTimeoutMs), lease);
+  const repo = envelope?.repository;
+  if (!repo || !(Number(repo.cloneTimeoutMs) > 0)) return { envelope, timeoutMs };
+  return { envelope: { ...envelope, repository: { ...repo, cloneTimeoutMs: timeoutMs } }, timeoutMs };
+}

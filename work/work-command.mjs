@@ -48,7 +48,7 @@ import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, 
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
-import { checkoutProblem, provisioningFailureMessage, resolveCloneTimeoutMs, capCloneTimeoutToLease } from './provision-failure.mjs';
+import { checkoutProblem, provisioningFailureMessage, leaseCappedClone } from './provision-failure.mjs';
 import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
 import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
 import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, primedGhAuthTokenValue } from './gh-auth.mjs';
@@ -2073,7 +2073,8 @@ export async function workAgent(req, flags, ctx) {
             mkdirSync(workerNsDir, { recursive: true });
             runDir = mkdtempSync(join(workerNsDir, 'run-'));
             liveRunDirs.add(runDir);
-            provisioned = provisionRepo({ envelope, token: repoToken, runDir, runId, timeoutMs: capCloneTimeoutToLease(resolveCloneTimeoutMs(envelope.repository, cloneTimeoutMs), effectiveRecoveryWindowMs), logger, corr: aiCorr, abortSignal, credentialSource: repoCredentialSource });
+            const cappedClone = leaseCappedClone(envelope, cloneTimeoutMs, recoveryWindowMs, effectiveRecoveryWindowMs);
+            provisioned = provisionRepo({ envelope: cappedClone.envelope, token: repoToken, runDir, runId, timeoutMs: cappedClone.timeoutMs, logger, corr: aiCorr, abortSignal, credentialSource: repoCredentialSource });
             // #293: provisioning's clone auth-retry may have ROTATED the token
             // (adopting the fresh gh token into the workspace's askpass env).
             // Adopt that effective credential for the rest of the job —

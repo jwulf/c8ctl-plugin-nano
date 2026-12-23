@@ -20,6 +20,10 @@
     "agent-resume.mjs",
     "work/engine-fetch.mjs",
     "work/recovery-pointer.mjs",
-    "work/work-command.mjs"
+    "work/work-command.mjs",
+    "work/linked-prompt-typed.test.mjs",
+    "work/recovery-pointer.test.mjs",
+    "supervisor-engine-sdk-preference.test.mjs",
+    "test-support/sdk-fake.mjs"
   ]
 }

@@ -15,3 +15,15 @@ export type CamundaClient = ReturnType<C8ctlPluginRuntime['createClient']>;
 export type ProcessInstanceKey = NonNullable<
   Awaited<ReturnType<CamundaClient['getProcessInstance']>>['processInstanceKey']
 >;
+
+/**
+ * Test fake of the SDK client (issue #708): `Partial<CamundaClient>` with each method's
+ * PARAMETERS taken from the real signature, so a fake can't accept a call shape the
+ * SDK rejects. Return types are loosened (a fake resolves a plain value / Promise, not
+ * the SDK's CancelablePromise of the full response type).
+ */
+export type SdkFake = {
+  [K in keyof CamundaClient]?: CamundaClient[K] extends (...args: infer A) => unknown
+    ? (...args: A) => unknown
+    : CamundaClient[K];
+};

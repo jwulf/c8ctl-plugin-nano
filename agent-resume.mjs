@@ -1034,8 +1034,10 @@ export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
     // Issue #250: the status was read but the history fetch failed. A terminal status is
     // still reported; a known nonterminal one degrades to the best-effort cold run.
     const known = /** @type {InstanceTurns | undefined} */ (err?.priorInstance);
-    if (Array.isArray(known) && isNonBlank(known.instanceStatus)) {
-      if (isTerminalAgentInstanceStatus(known.instanceStatus) && !isTerminalRerunEnabled(env)) {
+    // The instance itself was read (a shared IDLE is dropped from `instanceStatus` as
+    // inconclusive for this element), so the status is KNOWN: never report it unknown.
+    if (Array.isArray(known)) {
+      if (isNonBlank(known.instanceStatus) && isTerminalAgentInstanceStatus(known.instanceStatus) && !isTerminalRerunEnabled(env)) {
         return { terminal: true, status: String(known.instanceStatus).trim().toUpperCase(), agentInstanceKey: known.agentInstanceKey ?? null, turns: known, historyCount: 0, text: '', plan: null };
       }
       return null;

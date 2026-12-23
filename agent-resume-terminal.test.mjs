@@ -158,3 +158,15 @@ test('workAgent: retry-preserving sheds go through failProvisioningJob, never a 
   const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
   assert.equal(/settleJob\.fail\(\{[^\n]*retries, retryBackOff: 30_000/.test(src), false);
 });
+
+test('readPriorTranscript: a shared (multi-element) IDLE status survives a history-fetch failure (no lookupFailed)', async () => {
+  const camunda = sdkFake({
+    searchAgentInstances: async () => /** @type {any} */ ({ items: [{ elementInstanceKeys: ['42', '43'], agentInstanceKey: 'ai-6', status: 'IDLE' }] }),
+    searchAgentInstanceHistory: async () => { throw new Error('history page cap exceeded'); },
+  });
+  const got = await readPriorTranscript({ camunda, job, env: {}, reportFailure: true });
+  assert.equal(got, null);
+  const out = await resolveEffectiveEnvelope({ envelope, job, camunda, env: {}, priorInstanceKnown: true });
+  assert.ok(!out.statusUnknown, 'a read shared IDLE must not be reported unknown');
+  assert.ok(!out.terminal);
+});

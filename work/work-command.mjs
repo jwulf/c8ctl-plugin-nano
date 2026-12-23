@@ -1211,7 +1211,13 @@ export async function workAgent(req, flags, ctx) {
   // log it loudly, and publish it on the activity marker for `supervisor status`.
   if (!autoMode) {
     servingChecker = createServingNothingChecker({
-      readDeployed: () => resolveAutoJobTypes({ restConfig, camunda, scope: null, protocol: roleProtocol, xmlCacheRoot: defaultXmlCacheRoot() }),
+      // includeOptOuts: autoSubscribe=false tasks are served by explicit subscriptions.
+      // A partial read (failed fetch / deadline) is UNKNOWN, never proof of absence.
+      readDeployed: async () => {
+        let partial = false;
+        const types = await resolveAutoJobTypes({ restConfig, camunda, scope: null, protocol: roleProtocol, xmlCacheRoot: defaultXmlCacheRoot(), includeOptOuts: true, onPartial: () => { partial = true; } });
+        return partial ? null : types;
+      },
       getJobTypes: () => jobTypes,
       onChange: () => writeActivity(),
       logger,
@@ -3730,6 +3736,8 @@ export async function workAgent(req, flags, ctx) {
         if (draining) return; // teardown began while we were reading — don't write
         if (mySeq !== reloadSeq) return; // superseded during the async read — skip
         await SupervisorEffect.runPromise(workerRegistry.setTypes(agenticInstance, desired));
+        jobTypes = desired; // #333: the serving-nothing checker reads the live set
+        servingChecker?.check().catch(() => {});
         logger.info(`Profile "${name}" changed — now servicing ${desired.length} job type(s): ${desired.join('  ')}`);
       }).catch((err) => logger.warn(`profile reload failed: ${err?.message || err}`));
     });

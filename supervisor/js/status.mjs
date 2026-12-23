@@ -447,6 +447,10 @@ export function supervisorStatusSignature(workers) {
       w.blocked ? `${w.blocked.reason ?? ''}\u0000${w.blocked.sinceMs ?? ''}` : null,
       // #543: an engine-reachability transition repaints attached consoles.
       w.engineHealth ? `${w.engineHealth.state}\u0000${w.engineHealth.sinceMs ?? ''}` : null,
+      // #333: a serving-nothing flip (and the types it shows) repaints attached consoles.
+      w.servingNothing
+        ? `${(w.servingNothing.jobTypes || []).join(',')}\u0000${(w.servingNothing.deployed || []).join(',')}`
+        : null,
       // #293: the gh credential IDENTITY — presence, fingerprint, scopes, and the
       // token's `since` epoch. A token rotation / scope change / logout on an
       // otherwise-idle worker is a real transition the attached console must

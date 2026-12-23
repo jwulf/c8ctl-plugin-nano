@@ -65,3 +65,23 @@ test('start explains an empty fleet', () => {
   assert.equal(noWorkersRestoredNote({ reachable: true, workers: [{}] }), null);
   assert.equal(noWorkersRestoredNote({ reachable: false, workers: [] }), null);
 });
+
+test('instancesFromArgv returns the raw invalid value so validation rejects it', () => {
+  assert.equal(instancesFromArgv(['add', 'p', '--instances', '0']), '0');
+  assert.equal(instancesFromArgv(['add', 'p', '--instances=65']), '65');
+  assert.equal(instancesFromArgv(['add', 'p', '--instances=abc']), 'abc');
+});
+
+test('supervisorStatusSignature changes when servingNothing flips', async () => {
+  const { supervisorStatusSignature } = await import('../supervisor/js/status.mjs');
+  const base = { id: 'w', state: 'running', activity: { state: 'idle', jobs: [] } };
+  assert.notEqual(supervisorStatusSignature([base]), supervisorStatusSignature([{ ...base, servingNothing: { jobTypes: ['a'], deployed: ['b'] } }]));
+});
+
+test('scanAgentTaskLeaves includeOptOuts keeps autoSubscribe=false leaves', async () => {
+  const { scanAgentTaskLeaves } = await import('./auto-job-types.mjs');
+  const xml = '<bpmn:serviceTask id="T"><zeebe:property name="io.nanobpm.agentTask.autoSubscribe" value="false" /></bpmn:serviceTask>';
+  const scan = () => [{ elementId: 'T', taskType: 't', process: 'p', external: true }];
+  assert.deepEqual(scanAgentTaskLeaves(xml, scan), []);
+  assert.deepEqual(scanAgentTaskLeaves(xml, scan, { includeOptOuts: true }), [{ taskType: 't', process: 'p' }]);
+});

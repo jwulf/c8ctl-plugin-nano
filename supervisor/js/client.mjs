@@ -135,9 +135,16 @@ export const SUPERVISOR_MUTATION_TIMEOUT_MS = Math.max(15_000, WORKER_FORCE_STOP
 
 /** #333: last `--instances N` / `--instances=N` in a raw argv, or undefined. */
 export function instancesFromArgv(argv) {
-  const { count, error } = extractInstancesFlag(Array.isArray(argv) ? argv.filter((a) => typeof a === 'string') : []);
-  if (error) return undefined;
-  return Array.isArray(argv) && argv.some((a) => a === '--instances' || (typeof a === 'string' && a.startsWith('--instances='))) ? String(count) : undefined;
+  // Return the RAW last value so the caller's parseInstancesCount rejects an
+  // invalid count (e.g. 0 or 65) instead of silently defaulting to one.
+  const list = Array.isArray(argv) ? argv.filter((a) => typeof a === 'string') : [];
+  let raw;
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    if (a === '--instances') { raw = i + 1 < list.length && !list[i + 1].startsWith('--') ? list[i + 1] : ''; if (raw !== '') i++; }
+    else if (a.startsWith('--instances=')) raw = a.slice('--instances='.length);
+  }
+  return raw;
 }
 
 /**

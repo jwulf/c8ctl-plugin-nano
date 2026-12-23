@@ -69,7 +69,7 @@ export function decisionTaskElementIds(xml) {
 // the real one from the lazily-imported demand surface (`agentic.mjs`).
 // `protocol` (the worker's harness protocol), when given, keeps only the leaves
 // that worker can run: decision tasks for `decide`, every other task otherwise.
-export function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {}) {
+export function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol, includeOptOuts = false } = {}) {
   if (typeof scanTaskDefinitions !== 'function') {
     throw new TypeError(
       'scanAgentTaskLeaves: `scanTaskDefinitions` must be an injected function ' +
@@ -78,7 +78,7 @@ export function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {})
   }
   const src = String(xml || '');
   const externalIds = externalAgentElementIds(src);
-  const optedOutIds = autoSubscribeOptOutElementIds(src);
+  const optedOutIds = includeOptOuts ? new Set() : autoSubscribeOptOutElementIds(src);
   const decisionIds = protocol === undefined ? null : decisionTaskElementIds(src);
   return scanTaskDefinitions(src)
     // A package-supplied boolean `leaf.external` is AUTHORITATIVE: `false` is not
@@ -98,7 +98,7 @@ export function scanAgentTaskLeaves(xml, scanTaskDefinitions, { protocol } = {})
 // agent leaves, and return the distinct job types in first-occurrence order. An
 // optional `scope` narrows to one app/network — kept only when the leaf's
 // `bpmn:process` id equals or is prefixed by the scope string.
-export async function readDeployedAgentJobTypes(reader, { scope = '', protocol, concurrency = DEFAULT_XML_FETCH_CONCURRENCY, signal, onPartial, collected } = {}) {
+export async function readDeployedAgentJobTypes(reader, { scope = '', protocol, includeOptOuts, concurrency = DEFAULT_XML_FETCH_CONCURRENCY, signal, onPartial, collected } = {}) {
   const { demand } = await import('../agentic.mjs');
   const keys = await reader.searchProcessDefinitionKeys(signal);
   // Issue #445: fetch with bounded concurrency and keep partial progress — one
@@ -117,15 +117,15 @@ export async function readDeployedAgentJobTypes(reader, { scope = '', protocol, 
   if (failed.length > 0 && typeof onPartial === 'function') {
     onPartial({ failed: failed.length, total: keys.length, error: failed[0].reason });
   }
-  return agentJobTypesFromXmls(settled.filter((r) => r.status === 'fulfilled').map((r) => r.value), { scope, protocol, demand });
+  return agentJobTypesFromXmls(settled.filter((r) => r.status === 'fulfilled').map((r) => r.value), { scope, protocol, includeOptOuts, demand });
 }
 
 // Distinct agent job types (first-occurrence order) across BPMN XML documents.
-export function agentJobTypesFromXmls(xmls, { scope = '', protocol, demand }) {
+export function agentJobTypesFromXmls(xmls, { scope = '', protocol, includeOptOuts, demand }) {
   const seen = new Set();
   const out = [];
   for (const xml of xmls) {
-    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol })) {
+    for (const leaf of scanAgentTaskLeaves(xml, demand.scanTaskDefinitions, { protocol, includeOptOuts })) {
       if (scope && !(leaf.process === scope || leaf.process.startsWith(scope))) continue;
       if (seen.has(leaf.taskType)) continue;
       seen.add(leaf.taskType);
@@ -495,7 +495,7 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
 /**
  * @param {Record<string, any>} [opts]
  */
-export async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS, xmlCacheRoot, onPartial } = {}) {
+export async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fetchImpl, scope = '', protocol, readerFactory, timeoutMs = AUTO_ENGINE_READ_TIMEOUT_MS, xmlCacheRoot, onPartial, includeOptOuts } = {}) {
   // Abort the read itself on timeout (not just stop awaiting it), so the
   // retrying fetch never keeps attempting in the background past the deadline
   // and overlaps the next crawl (PR #324 review).
@@ -505,7 +505,7 @@ export async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fe
     const reader = readerFactory
       ? await readerFactory({ signal: controller.signal })
       : await defaultC8RestReader(restConfig, { camunda, authHeaders, fetchImpl, signal: controller.signal, xmlCacheRoot });
-    return readDeployedAgentJobTypes(reader, { scope, protocol, signal: controller.signal, onPartial, collected });
+    return readDeployedAgentJobTypes(reader, { scope, protocol, includeOptOuts, signal: controller.signal, onPartial, collected });
   })();
   if (!(timeoutMs > 0)) return read;
   read.catch(() => {}); // a post-timeout abort rejection is expected, not unhandled
@@ -528,7 +528,7 @@ export async function resolveAutoJobTypes({ restConfig, camunda, authHeaders, fe
     if (typeof onPartial === 'function') {
       onPartial({ failed: collected.total - collected.xmls.length, total: collected.total, error: err });
     }
-    return agentJobTypesFromXmls(collected.xmls, { scope, protocol, demand });
+    return agentJobTypesFromXmls(collected.xmls, { scope, protocol, includeOptOuts, demand });
   } finally {
     clearTimeout(timer);
   }

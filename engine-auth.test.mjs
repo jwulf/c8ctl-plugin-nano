@@ -133,20 +133,19 @@ function makeBasicAuthEngineStub() {
     }
     return { ok: false, status: 404, statusText: "Not Found", json: async () => ({}), text: async () => "Not Found" };
   };
-  fetchImpl.requests = requests;
-  return fetchImpl;
+  return /** @type {typeof fetch & { requests: any[] }} */ (/** @type {any} */ (Object.assign(fetchImpl, { requests })));
 }
 
 function makeBasicAuthCamunda(baseUrl = "https://engine.example.com") {
   let calls = 0;
-  return {
+  return sdkFake({
     get calls() { return calls; },
     getConfig: () => ({ restAddress: `${baseUrl}/v2` }),
     getAuthHeaders: async () => {
       calls += 1;
       return { Authorization: EXPECTED_BASIC_HEADER };
     },
-  };
+  });
 }
 
 test("defaultC8RestReader + resolveAutoJobTypes authenticate with basic-auth camunda.getAuthHeaders() (#315)", async () => {
@@ -159,7 +158,7 @@ test("defaultC8RestReader + resolveAutoJobTypes authenticate with basic-auth cam
       restConfig: { baseUrl: "https://engine.example.com" },
       fetchImpl: stub,
     }),
-    (err) => {
+    (/** @type {any} */ err) => {
       assert.match(err.message, /401 Unauthorized/);
       assert.equal(isEngineAuthError(err), true);
       return true;
@@ -337,7 +336,7 @@ test("withEngineAuthFetch races a stalled auth resolution against the caller abo
   // must not keep the wrapped fetch pending past the caller's own abort: the
   // request proceeds WITHOUT auth headers once the signal fires, so a
   // time-boxed caller like hub discovery still honours its fetchTimeoutMs.
-  let authResolve;
+  /** @type {any} */ let authResolve;
   const stalledAuth = new Promise((resolve) => { authResolve = resolve; });
   const camunda = sdkFake({ getAuthHeaders: () => stalledAuth });
   const seen = [];

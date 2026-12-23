@@ -1354,10 +1354,11 @@ options objects (TypeScript otherwise infers them from the destructuring default
 The source-scan guard `work/sdk-consistency.test.mjs` is retired: the type check replaces it.
 SDK test fakes are typed too (issue #708): wrap a fake client in `sdkFake({...})` from
 `test-support/sdk-fake.mjs` (type `SdkFake` in `types/c8ctl-sdk.ts`: `Partial<CamundaClient>` with the
-real parameter types, loose returns; `pendingCancelable` for a never-settling CancelablePromise). The
-test files using it (`work/linked-prompt-typed.test.mjs`, `work/recovery-pointer.test.mjs`,
-`supervisor-engine-sdk-preference.test.mjs`) are `// @ts-check` and listed in `tsconfig.worker.json`,
-so a fake cannot accept a call shape the real SDK rejects. New SDK fakes follow the same pattern.
+real parameter types, loose returns; `pendingCancelable` for a never-settling CancelablePromise). Extra
+non-SDK members (a `calls` recorder) stay visible on the result; to swap one method later use
+`Object.assign(client, sdkFake({ method: … }))`. Every test file that builds an SDK fake is
+`// @ts-check` and listed in `tsconfig.worker.json` (issue #762), so a fake cannot accept a call shape
+the real SDK rejects. New SDK fakes follow the same pattern.
 
 ## Serving-nothing workers and supervisor add/remove/start (issue #333, `work/serving-nothing.mjs`)
 

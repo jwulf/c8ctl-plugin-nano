@@ -117,8 +117,8 @@ test('formatBlockedReason and env kill switch', () => {
 
 test('checkWorkerSecrets falls back to gh and names the failure', async () => {
   const resolver = { resolve: (n) => (n === 'HAVE' ? 'v' : undefined) };
-  assert.deepEqual((await checkWorkerSecrets(resolver, ['HAVE', 'GITHUB_TOKEN'], { refreshGh: async () => ({ token: 't' }) })).missing, []);
-  const r = await checkWorkerSecrets(resolver, ['GITHUB_TOKEN', 'OTHER'], { refreshGh: async () => ({ token: null }) });
+  assert.deepEqual((await checkWorkerSecrets(resolver, ['HAVE', 'GITHUB_TOKEN'], /** @type {any} */ ({ refreshGh: async () => ({ token: 't' }) }))).missing, []);
+  const r = await checkWorkerSecrets(resolver, ['GITHUB_TOKEN', 'OTHER'], /** @type {any} */ ({ refreshGh: async () => ({ token: null }) }));
   assert.deepEqual(r.missing, ['GITHUB_TOKEN', 'OTHER']);
 });
 
@@ -153,9 +153,9 @@ test('a rejected failJob falls back to a minimal message and logs an error', asy
 });
 
 test('status shows a blocked worker and its reason', () => {
-  const payload = buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [], blocked: { blocked: true, reason: 'missing secret GITHUB_TOKEN (gh not found on PATH)', sinceMs: 5 } });
+  const payload = buildActivityPayload(/** @type {any} */ ({ pid: 1, updatedAt: 1, jobs: [], blocked: { blocked: true, reason: 'missing secret GITHUB_TOKEN (gh not found on PATH)', sinceMs: 5 } }));
   assert.equal(payload.blocked.reason, 'missing secret GITHUB_TOKEN (gh not found on PATH)');
-  assert.equal(buildActivityPayload({ pid: 1, updatedAt: 1, jobs: [], blocked: { blocked: false } }).blocked, null);
+  assert.equal(buildActivityPayload(/** @type {any} */ ({ pid: 1, updatedAt: 1, jobs: [], blocked: { blocked: false } })).blocked, null);
   const w = { id: 'w1', profile: 'p', state: 'running', pid: 1, restarts: 0, uptimeMs: 1, activity: { state: 'idle', jobs: [] }, blocked: { reason: 'missing secret GITHUB_TOKEN', sinceMs: Date.now() } };
   assert.equal(supervisorJobCell(w), 'blocked: missing secret GITHUB_TOKEN');
   assert.match(supervisorBlockedLines([w])[0], /worker w1 blocked.*missing secret GITHUB_TOKEN/);
@@ -200,7 +200,7 @@ test('#467 review: required secrets are configurable (empty = nothing up front)'
 
 test('#467 review: an in-flight check superseded by reportMissing never reopens admission', async () => {
   const timers = manualTimers();
-  let release;
+  /** @type {any} */ let release;
   let paused = null;
   let n = 0;
   const pf = createSecretPreflight({
@@ -250,8 +250,8 @@ test('#467 review: quickCheckWorkerSecrets uses resolver + cached gh token, neve
 
 test('#467 review: a close after a spawn error keeps the missing-executable diagnostic', async () => {
   const { EventEmitter } = await import('node:events');
-  const child = new EventEmitter();
-  child.stdout = new EventEmitter(); child.stderr = new EventEmitter(); child.kill = () => {};
+  const child = /** @type {any} */ (new EventEmitter());
+  child.stdout = /** @type {any} */ (new EventEmitter()); child.stderr = /** @type {any} */ (new EventEmitter()); child.kill = () => {};
   const p = readGhAuthTokenAsync({ _spawn: () => child });
   const e = Object.assign(new Error('spawn gh ENOENT'), { code: 'ENOENT' });
   child.emit('error', e);
@@ -272,7 +272,7 @@ test('#467 review: a strict GITHUB_TOKEN (explicit secretRef/authRef) never take
   const strict = new Set(['GITHUB_TOKEN']);
   assert.deepEqual(quickCheckWorkerSecrets(resolver, ['GITHUB_TOKEN'], { cachedGhToken: () => 'tok', strict }), ['GITHUB_TOKEN']);
   let spawned = false;
-  const r = await checkWorkerSecrets(resolver, ['GITHUB_TOKEN'], { refreshGh: async () => { spawned = true; return { token: 't' }; }, strict });
+  const r = await checkWorkerSecrets(resolver, ['GITHUB_TOKEN'], /** @type {any} */ ({ refreshGh: async () => { spawned = true; return { token: 't' }; }, strict }));
   assert.deepEqual(r.missing, ['GITHUB_TOKEN']);
   assert.equal(spawned, false);
 });

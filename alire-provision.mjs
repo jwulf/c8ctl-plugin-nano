@@ -203,8 +203,6 @@ function multilineCloses(text, d) {
   return false;
 }
 
-const startsWithPath = (path, prefix) => prefix.every((p, i) => path[i] === p);
-
 /**
  * The host's default toolchain store, to pin in the per-job settings (pure). ALIRE_SETTINGS_DIR
  * relocates the cache (and with it `<cache>/toolchains`) unless `cache.dir` / `toolchain.dir` are
@@ -357,7 +355,11 @@ export function alireActionsAllowed(env = process.env) {
 
 /** Does an Alire settings.toml select a toolchain (`toolchain.use.<tool>` in any TOML spelling, incl. quoted tool names with dots/dashes)? */
 export function settingsSelectToolchain(text) {
-  return tomlKeyPaths(text).some((k) => startsWithPath(k.path, ['toolchain', 'use']) && (k.header ? k.path.length >= 2 : k.path.length >= 3));
+  // CLIC flattens decoded segments with dots, so `"toolchain.use".gnat` == `toolchain.use.gnat`.
+  return tomlKeyPaths(text).some((k) => {
+    const flat = k.path.join('.');
+    return k.header ? (flat === 'toolchain.use' || flat.startsWith('toolchain.use.')) : flat.startsWith('toolchain.use.');
+  });
 }
 
 /** Off switch: NANO_ALIRE_PROVISION=off. */

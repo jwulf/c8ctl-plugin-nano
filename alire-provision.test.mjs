@@ -265,6 +265,12 @@ test('#550: quoted/escaped TOML keys and tool names with dots or dashes', async 
   assert.equal(settingsSelectToolchain("[toolchain.use]\n'gnat.native' = \"x\"\n"), true);
   assert.equal(settingsSelectToolchain('[\'toolchain\' . "use"]\n'), true);
   assert.equal(settingsSelectToolchain('"toolchain"."use"."gprbuild-x" = "x"\n'), true);
+  // CLIC flattens quoted segments containing dots (#753 review).
+  assert.equal(settingsSelectToolchain('"toolchain.use".gnat = "gnat_native=14"\n'), true);
+  assert.equal(settingsSelectToolchain('["toolchain.use"]\ngnat = "x"\n'), true);
+  assert.equal(settingsSelectToolchain('[toolchain]\n"use.gnat" = "x"\n'), true);
+  assert.equal(settingsSelectToolchain('"toolchain.use" = "x"\n'), false);
+  assert.equal(settingsSelectToolchain('"toolchain.user".gnat = "x"\n'), false);
   assert.equal(settingsSelectToolchain('[toolchain]\nexternal."gnat.x" = 1\n'), false);
   assert.equal(settingsSetKey('"cache".dir = "/c"\n', 'cache.dir'), true);
   assert.equal(settingsSetKey('"\\u0063ache.dir" = 1\n', 'cache.dir'), true);

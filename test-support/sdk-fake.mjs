@@ -7,8 +7,11 @@
 /** @typedef {import('../types/c8ctl-sdk.ts').SdkFake} SdkFake */
 
 /**
- * @param {SdkFake} fake
- * @returns {CamundaClient}
+ * Extra non-SDK members (e.g. a `calls` recorder) are allowed and stay visible on the
+ * result; SDK members are still contextually typed from the real client.
+ * @template {SdkFake} T
+ * @param {T} fake
+ * @returns {CamundaClient & Omit<T, keyof CamundaClient>}
  */
 export function sdkFake(fake) {
   return /** @type {any} */ (fake);

@@ -1,3 +1,4 @@
+// @ts-check
 // Issue #548: the Falcon (push) engine client, transport selection and the supervisor race
 // over both transports.
 import { test } from 'node:test';
@@ -8,6 +9,7 @@ import { settleRunError } from './work/git-exec.mjs';
 import { normalizeStoredProfile } from './lib/hires.mjs';
 import { buildActivityPayload } from './work/agentic.mjs';
 import { supervisorEngineCell } from './supervisor/js/status.mjs';
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 // A fake Falcon job stream: per-type queues; jobs are pushed asynchronously while the
 // subscription holds credits (like a server), never after a revoke.
@@ -80,7 +82,7 @@ test('resolveWorkerTransport: flag > profile > env, default auto, unknown throws
 
 test('selectEngineTransport: auto uses Falcon when offered with leases', async () => {
   const f = fakeStream();
-  const sel = await selectEngineTransport({ mode: 'auto', camunda: { openJobStream: async () => f.stream }, rest: fakeRest() });
+  const sel = await selectEngineTransport({ mode: 'auto', camunda: sdkFake({ openJobStream: async () => f.stream }), rest: fakeRest() });
   assert.equal(sel.transport, 'falcon');
 });
 
@@ -98,7 +100,7 @@ test('selectEngineTransport: auto falls back to REST (REST-only engine, blocked 
     assert.ok(sel.reason);
     await assert.rejects(selectEngineTransport({ mode: 'falcon', camunda, rest }), /falcon unavailable/);
   }
-  const forcedRest = await selectEngineTransport({ mode: 'rest', camunda: { openJobStream: async () => { throw new Error('must not open'); } }, rest });
+  const forcedRest = await selectEngineTransport({ mode: 'rest', camunda: sdkFake({ openJobStream: async () => { throw new Error('must not open'); } }), rest });
   assert.equal(forcedRest.transport, 'rest');
 });
 
@@ -341,11 +343,11 @@ test('Falcon is the default on Nano: auto picks Falcon when the SDK has openJobS
   const mode = resolveWorkerTransport({ env: {} });
   assert.equal(mode, 'auto');
   const f = fakeStream();
-  const onNano = await selectEngineTransport({ mode, camunda: { openJobStream: async () => f.stream }, rest });
+  const onNano = await selectEngineTransport({ mode, camunda: sdkFake({ openJobStream: async () => f.stream }), rest });
   assert.equal(onNano.transport, 'falcon');
   assert.notEqual(onNano.client, rest);
   onNano.client.close?.();
-  const oldSdk = await selectEngineTransport({ mode, camunda: {}, rest });
+  const oldSdk = await selectEngineTransport({ mode, camunda: sdkFake({}), rest });
   assert.equal(oldSdk.transport, 'rest');
   assert.equal(oldSdk.client, rest);
   assert.match(oldSdk.reason, new RegExp(`>= ${MIN_C8CTL_FOR_FALCON.replace(/\./g, '\\.')}`));
@@ -369,7 +371,7 @@ test('selectEngineTransport: no lease names the c8ctl upgrade on an old host c8c
   }
   await assert.rejects(selectEngineTransport({ mode: 'falcon', camunda: noLease, rest, hostC8ctlVersion: '4.8.0-alpha.104' }), /upgrade c8ctl/);
   const f = fakeStream();
-  const ok = await selectEngineTransport({ mode: 'auto', camunda: { openJobStream: async () => f.stream }, rest, hostC8ctlVersion: '4.8.0-alpha.104' });
+  const ok = await selectEngineTransport({ mode: 'auto', camunda: sdkFake({ openJobStream: async () => f.stream }), rest, hostC8ctlVersion: '4.8.0-alpha.104' });
   assert.equal(ok.transport, 'falcon');
   assert.equal(ok.reason, undefined);
   ok.client.close?.();

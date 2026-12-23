@@ -1,3 +1,4 @@
+// @ts-check
 // Runner-level integration test for the engine-transcript resume WIRING
 // (issue #248, follow-up from the review of #241 / #239).
 //
@@ -51,6 +52,7 @@ import { join } from 'node:path';
 import { runAgentJob } from './c8ctl-plugin.js';
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
 import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instance.mjs';
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 const nullLogger = { info() {}, warn() {}, debug() {} };
 
@@ -233,7 +235,7 @@ test('resume gate: an unavailable AgentInstance producer falls through to the OR
   // An SDK client lacking createAgentInstance/updateAgentInstance mints only a disabled
   // producer facade (activate() → false), so `producerUnavailable` is true and resume
   // is gated off — exactly workAgent's round-4 gate.
-  const { stdin, producer } = await driveResumeWiring({ camunda: { activateJobs() {} } });
+  const { stdin, producer } = await driveResumeWiring({ camunda: sdkFake({ activateJobs() {} }) });
 
   assert.equal(producer.active, false, 'the producer facade is inert without the SDK methods');
   assert.equal(stdin.prompt, ORIGINAL_PROMPT, 'an inert producer means no resume — cold harness prompt');

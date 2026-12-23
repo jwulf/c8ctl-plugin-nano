@@ -1,3 +1,4 @@
+// @ts-check
 // Issue #543: engine reachability as a worker health state.
 import test from 'node:test';
 import assert from 'node:assert/strict';

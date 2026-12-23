@@ -1,3 +1,4 @@
+// @ts-check
 /**
  * Basic-auth stub coverage for every hand-rolled engine REST call path
  * (issue #315).
@@ -30,6 +31,7 @@ import {
   resolveLinkedPromptSource,
   withEngineAuthFetch,
 } from "./c8ctl-plugin.js";
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 const BASIC_USER = "engine-user";
 const BASIC_PASS = "s3cr3t-pass!";
@@ -266,9 +268,9 @@ test("withEngineAuthFetch re-resolves rotating auth headers per call and dedupli
     seen.push(init.headers);
     return { ok: true, status: 200 };
   };
-  const camunda = {
+  const camunda = sdkFake({
     getAuthHeaders: async () => ({ Authorization: `Bearer rot-${++n}` }),
-  };
+  });
   const authed = withEngineAuthFetch(baseFetch, { camunda });
 
   await authed("https://engine.example.com/v2/test", { headers: { authorization: "Bearer stale", "content-type": "application/json" } });
@@ -317,8 +319,8 @@ test("createEngineAuthResolver forwards implicit SDK credentials only same-origi
   // explicit destination credentials still apply cross-origin
   assert.deepEqual(await createEngineAuthResolver({ camunda, token: "T", targetUrl: "https://evil.example.com" })(), { Authorization: "Bearer T" });
   // fail closed without a readable restAddress
-  assert.equal(createEngineAuthResolver({ camunda: { getAuthHeaders: async () => ({ A: "b" }) }, targetUrl: "http://x" }), undefined);
-  assert.equal(createEngineAuthResolver({ camunda: { getConfig: () => { throw new Error("x"); }, getAuthHeaders: async () => ({ A: "b" }) }, targetUrl: "http://x" }), undefined);
+  assert.equal(createEngineAuthResolver({ camunda: sdkFake({ getAuthHeaders: async () => ({ A: "b" }) }), targetUrl: "http://x" }), undefined);
+  assert.equal(createEngineAuthResolver({ camunda: sdkFake({ getConfig: () => { throw new Error("x"); }, getAuthHeaders: async () => ({ A: "b" }) }), targetUrl: "http://x" }), undefined);
 });
 
 test("withEngineAuthFetch preserves tuple-array HeadersInit (PR #316 review)", async () => {
@@ -337,7 +339,7 @@ test("withEngineAuthFetch races a stalled auth resolution against the caller abo
   // time-boxed caller like hub discovery still honours its fetchTimeoutMs.
   let authResolve;
   const stalledAuth = new Promise((resolve) => { authResolve = resolve; });
-  const camunda = { getAuthHeaders: () => stalledAuth };
+  const camunda = sdkFake({ getAuthHeaders: () => stalledAuth });
   const seen = [];
   const baseFetch = async (_u, init) => { seen.push(init && init.headers); return { ok: true, status: 200 }; };
   const authed = withEngineAuthFetch(baseFetch, { camunda });

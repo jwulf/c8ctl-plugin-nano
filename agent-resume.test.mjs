@@ -1,3 +1,4 @@
+// @ts-check
 // Tests for engine-transcript resume (issue #239).
 //
 // Deterministic and dependency-injected: the SDK read seam is injected as a fake so
@@ -29,6 +30,7 @@ import {
   renderPlan,
 } from './agent-resume.mjs';
 import { buildPlanContent } from './agent-instance.mjs';
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 // A minimal AgentHistory turn factory mirroring agent-instance.mjs's wire shape.
 // These tests pin the full oldest-first history drain (issue #245), which issue #642
@@ -123,12 +125,12 @@ test('readPriorTranscript: null when no prior work, no eik, or read throws', asy
 });
 
 test('readPriorTranscript: default SDK seam probes searchAgentInstances + embedded history', async () => {
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async ({ filter }) => {
       assert.deepEqual(filter.elementInstanceKeys, ['42'], 'sends the PLURAL elementInstanceKeys array filter');
       return { items: [{ elementInstanceKeys: ['42'], agentInstanceKey: 'ai-1', history: [textTurn('ASSISTANT', 'prior work here')] }] };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '42' } });
   assert.ok(got);
   assert.ok(got.text.includes('prior work here'));
@@ -136,10 +138,10 @@ test('readPriorTranscript: default SDK seam probes searchAgentInstances + embedd
 
 test('readPriorTranscript: default seam falls back to a history-by-key lookup', async () => {
   const calls = [];
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => { calls.push('search'); return { items: [{ elementInstanceKey: '7', agentInstanceKey: 'ai-7' }] }; },
     getAgentInstanceHistory: async ({ agentInstanceKey }) => { calls.push('history'); assert.equal(agentInstanceKey, 'ai-7'); return { history: [textTurn('ASSISTANT', 'looked-up work')] }; },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '7' } });
   assert.ok(got);
   assert.ok(got.text.includes('looked-up work'));
@@ -152,7 +154,7 @@ test('readPriorTranscript: a config-only EMBEDDED history still triggers the by-
   // Gating the by-key fetch on `!turns.length` would then skip the authoritative lookup
   // and make an instance with real prior work cold-rerun. Gate on resumability instead.
   const calls = [];
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => {
       calls.push('search');
       return { items: [{ elementInstanceKey: '8', agentInstanceKey: 'ai-8', history: [configTurn()] }] };
@@ -162,7 +164,7 @@ test('readPriorTranscript: a config-only EMBEDDED history still triggers the by-
       assert.equal(agentInstanceKey, 'ai-8');
       return { history: [configTurn(), textTurn('ASSISTANT', 'real work behind the config turn')] };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '8' } });
   assert.ok(got, 'config-only embedded must not mask a resumable by-key history');
   assert.ok(got.text.includes('real work behind the config turn'));
@@ -177,7 +179,7 @@ test('readPriorTranscript: a plan-only EMBEDDED history still triggers the by-ke
   // transcript and could repeat earlier side effects).
   const plan = { role: 'ASSISTANT', content: buildPlanContent({ sessionUpdate: 'plan', entries: ENTRIES }) };
   const calls = [];
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => {
       calls.push('search');
       return { items: [{ elementInstanceKey: '8', agentInstanceKey: 'ai-8', history: [configTurn(), plan] }] };
@@ -187,7 +189,7 @@ test('readPriorTranscript: a plan-only EMBEDDED history still triggers the by-ke
       assert.equal(agentInstanceKey, 'ai-8');
       return { history: [configTurn(), plan, textTurn('ASSISTANT', 'real work behind the plan turn')] };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '8' } });
   assert.ok(got, 'plan-only embedded must not mask a resumable by-key history');
   assert.ok(got.text.includes('real work behind the plan turn'));
@@ -199,17 +201,17 @@ test('readPriorTranscript: a plan-only embed with no by-key surface keeps its pl
   // plan-only history is retained rather than clobbered to empty, so a genuinely
   // plan-only run stays resumable via its plan.
   const plan = { role: 'ASSISTANT', content: buildPlanContent({ sessionUpdate: 'plan', entries: ENTRIES, _meta: { plan: RICH_PLAN } }) };
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKey: '8', agentInstanceKey: 'ai-8', history: [configTurn(), plan] }] }),
     // No history-by-key method exposed → the fetch loop finds nothing to call.
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '8' } });
   assert.ok(got && got.plan, 'the embedded plan survives when the by-key fetch has no surface');
   assert.deepEqual(got.plan.plan, RICH_PLAN);
 });
 
 test('readPriorTranscript: an SDK with no read surface → null (legacy cold rerun)', async () => {
-  const got = await readPriorTranscript({ camunda: {}, job: { elementInstanceKey: '5' } });
+  const got = await readPriorTranscript({ camunda: sdkFake({}), job: { elementInstanceKey: '5' } });
   assert.equal(got, null);
 });
 
@@ -219,7 +221,7 @@ test('readPriorTranscript: resolves the instance then reads history via searchAg
   // correlation happens via searchAgentInstances first, then history is read by the
   // resolved agentInstanceKey.
   const calls = [];
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async ({ filter }) => {
       calls.push('search');
       assert.deepEqual(filter.elementInstanceKeys, ['99']);
@@ -230,7 +232,7 @@ test('readPriorTranscript: resolves the instance then reads history via searchAg
       assert.equal(agentInstanceKey, 'ai-99', 'history read is keyed by the resolved agentInstanceKey');
       return { items: [textTurn('ASSISTANT', 'history-search work')] };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '99' } });
   assert.ok(got, 'resumes via instance-resolve → history-by-key');
   assert.ok(got.text.includes('history-search work'));
@@ -241,9 +243,9 @@ test('readPriorTranscript: a client exposing ONLY searchAgentInstanceHistory can
   // Without an instance-resolution surface there is no agentInstanceKey to key the
   // history search on, so resume degrades to a cold rerun rather than mis-calling the
   // API with a bare element key.
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstanceHistory: async () => ({ items: [textTurn('ASSISTANT', 'unreachable')] }),
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '99' } });
   assert.equal(got, null);
 });
@@ -252,11 +254,11 @@ test('readPriorTranscript: broad search with no exact element match → null (no
   // A broader/unfiltered search result must NOT seed this job with another
   // element's transcript — an exact elementInstanceKey match is required. The real
   // result carries the PLURAL elementInstanceKeys array.
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({
       items: [{ elementInstanceKeys: ['other-1'], agentInstanceKey: 'ai-x', history: [textTurn('ASSISTANT', 'someone else work')] }],
     }),
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: 'mine-2' } });
   assert.equal(got, null, 'no exact match → resume from nothing');
 });
@@ -266,7 +268,7 @@ test('readPriorTranscript: matches an element within the PLURAL elementInstanceK
   // inside the returned `elementInstanceKeys` array, not a singular scalar. And its
   // embedded history is INSTANCE-granular across those siblings, so it must be SCOPED
   // to THIS element — a sibling's turns must NOT bleed into this job's resume.
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({
       items: [{
         elementInstanceKeys: ['sib-1', 'mine-2', 'sib-3'],
@@ -277,7 +279,7 @@ test('readPriorTranscript: matches an element within the PLURAL elementInstanceK
         ],
       }],
     }),
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: 'mine-2' } });
   assert.ok(got, 'matched via the plural array');
   assert.ok(got.text.includes('my prior work'));
@@ -286,7 +288,7 @@ test('readPriorTranscript: matches an element within the PLURAL elementInstanceK
 
 test('readPriorTranscript: a non-settling read is bounded by the deadline → null', async () => {
   // A read that never settles must not hold the job open before the harness starts.
-  const camunda = { searchAgentInstances: () => new Promise(() => {}) };
+  const camunda = sdkFake({ searchAgentInstances: () => new Promise(() => {}) });
   const got = await readPriorTranscript({
     camunda,
     job: { elementInstanceKey: '1' },
@@ -302,7 +304,7 @@ test('readPriorTranscript: the deadline aborts the read signal so it stops issui
   // accumulate across reactivations (suppressed advisory agent-resume.mjs:420).
   let captured = null;
   const got = await readPriorTranscript({
-    camunda: {},
+    camunda: sdkFake({}),
     job: { elementInstanceKey: '1' },
     read: ({ signal }) => { captured = signal; return new Promise(() => {}); },
     readTimeoutMs: 5,
@@ -501,7 +503,7 @@ test('readPriorTranscript: passes the mandatory consistency option and scopes hi
   // AgentInstance spanning siblings never bleeds another element's turns in.
   const guard = (ec) => { if (!ec || !ec.consistency) throw new Error('Missing consistency options'); };
   const seenSignals = [];
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async (_q, ec) => { guard(ec); seenSignals.push(ec.signal); return { items: [{ elementInstanceKeys: ['77', 'sib-9'], agentInstanceKey: 'ai-77' }] }; },
     searchAgentInstanceHistory: async (q, ec) => {
       guard(ec);
@@ -510,7 +512,7 @@ test('readPriorTranscript: passes the mandatory consistency option and scopes hi
       assert.equal(q.filter.elementInstanceKey, '77', 'history is scoped to THIS element instance');
       return { items: [textTurn('ASSISTANT', 'scoped work')] };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '77' } });
   assert.ok(got, 'resumes when the reads receive their consistency option');
   assert.ok(got.text.includes('scoped work'));
@@ -532,7 +534,7 @@ test('readPriorTranscript: paginates searchAgentInstanceHistory and KEEPS the ne
     'cur-2': { items: [textTurn('ASSISTANT', 'newest work')], page: { startCursor: 'cur-2', endCursor: null, totalItems: 3, hasMoreTotalItems: false } },
   };
   const seenAfter = [];
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['5'], agentInstanceKey: 'ai-5' }] }),
     searchAgentInstanceHistory: async (q) => {
       const after = q.page?.after;
@@ -541,7 +543,7 @@ test('readPriorTranscript: paginates searchAgentInstanceHistory and KEEPS the ne
       if (!page) throw new Error(`unexpected cursor ${after}`);
       return page;
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '5' } });
   assert.ok(got, 'resumes from the fully assembled transcript');
   assert.equal(got.historyCount, 3, 'every page assembled — none dropped');
@@ -556,13 +558,13 @@ test('readPriorTranscript: history is requested OLDEST-first (producedAt ASC) so
   // newest-first SDK default would make us retain the OLDEST turns and repeat completed
   // side effects. Every history page request must carry sort=[{producedAt, ASC}].
   const seenSort = [];
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['21'], agentInstanceKey: 'ai-21' }] }),
     searchAgentInstanceHistory: async (q) => {
       seenSort.push(q.sort);
       return { items: [textTurn('ASSISTANT', 'work')], page: { endCursor: null } };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '21' } });
   assert.ok(got, 'resumes');
   assert.deepEqual(seenSort, [[{ field: 'producedAt', order: 'ASC' }]], 'every page requests producedAt ascending');
@@ -574,13 +576,13 @@ test('readPriorTranscript: a non-advancing history cursor terminates (no infinit
   // echoed page is DISCARDED (its turns are already assembled), so completed turns are
   // never double-inserted into the seeded transcript.
   let calls = 0;
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['8'], agentInstanceKey: 'ai-8' }] }),
     searchAgentInstanceHistory: async () => {
       calls += 1;
       return { items: [textTurn('ASSISTANT', 'stuck work')], page: { startCursor: null, endCursor: 'same' } };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '8' } });
   assert.ok(got);
   // Page 1 (after=undefined) then page 2 (after='same'); the echoed 'same' cursor halts it.
@@ -594,13 +596,13 @@ test('readPriorTranscript: a page-cap hit with an advancing cursor is treated as
   // exact hazard resume prevents — so it must NOT be seeded: the reader rejects the
   // partial and readPriorTranscript takes the documented cold-run fallback (null).
   let calls = 0;
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['9'], agentInstanceKey: 'ai-9' }] }),
     searchAgentInstanceHistory: async () => {
       calls += 1;
       return { items: [textTurn('ASSISTANT', `w${calls}`)], page: { startCursor: null, endCursor: `cur-${calls}` } };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '9' } });
   assert.equal(got, null, 'an incomplete, truncated-newest history is NOT seeded — cold-run fallback');
   assert.equal(calls, RESUME_MAX_HISTORY_PAGES, 'the follow stops at the max-pages guard');
@@ -613,7 +615,7 @@ test('readPriorTranscript: crossing the aggregate byte budget is treated as INCO
   // trim it to the render cap — readPriorTranscript then cold-runs (null).
   let calls = 0;
   const bigText = 'x'.repeat(RESUME_MAX_HISTORY_BYTES + 1_000); // one page already over budget
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['15'], agentInstanceKey: 'ai-15' }] }),
     searchAgentInstanceHistory: async () => {
       calls += 1;
@@ -621,7 +623,7 @@ test('readPriorTranscript: crossing the aggregate byte budget is treated as INCO
       // count cap; the byte budget must trip FIRST, on the very first oversized page.
       return { items: [textTurn('ASSISTANT', bigText)], page: { startCursor: null, endCursor: `cur-${calls}` } };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '15' } });
   assert.equal(got, null, 'an over-budget history is NOT seeded — cold-run fallback');
   assert.equal(calls, 1, 'the byte budget trips on the first oversized page, before the page-count cap');
@@ -634,14 +636,14 @@ test('readPriorTranscript: a present page.endCursor:null is authoritative over a
   // value is null, so the reader must NOT follow the stale top-level cursor into an
   // extra/misordered page.
   let calls = 0;
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['11'], agentInstanceKey: 'ai-11' }] }),
     searchAgentInstanceHistory: async () => {
       calls += 1;
       // page.endCursor:null == end-of-stream, but a stale top-level endCursor also present.
       return { items: [textTurn('ASSISTANT', 'only page')], page: { startCursor: null, endCursor: null }, endCursor: 'stale-cur', nextCursor: 'stale-next' };
     },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '11' } });
   assert.ok(got, 'resumes from the single terminal page');
   assert.equal(calls, 1, 'the present page.endCursor:null ends the stream — the stale top-level cursor is ignored');
@@ -655,10 +657,10 @@ test('readPriorTranscript: a top-level cursor is followed ONLY when the page env
     undefined: { items: [textTurn('ASSISTANT', 'old')], nextCursor: 'n1' },
     n1: { items: [textTurn('ASSISTANT', 'new')] },
   };
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['12'], agentInstanceKey: 'ai-12' }] }),
     searchAgentInstanceHistory: async (q) => pages[q.page?.after === undefined ? 'undefined' : q.page.after],
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '12' } });
   assert.ok(got);
   assert.equal(got.historyCount, 2, 'the top-level nextCursor fallback still assembles every page');
@@ -673,7 +675,7 @@ test('readPriorTranscript: a pagination error does NOT fall through to a first-p
   // marked incomplete → readPriorTranscript cold-runs (null).
   let getCalled = 0;
   let searchCalls = 0;
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['13'], agentInstanceKey: 'ai-13' }] }),
     searchAgentInstanceHistory: async (q) => {
       searchCalls += 1;
@@ -687,7 +689,7 @@ test('readPriorTranscript: a pagination error does NOT fall through to a first-p
       throw new Error('mid-pagination page reject');
     },
     getAgentInstanceHistory: async () => { getCalled += 1; return { history: [textTurn('ASSISTANT', 'oldest-only work')] }; },
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '13' } });
   assert.equal(got, null, 'the PARTIAL transcript assembled before the mid-pagination reject is discarded — cold-run fallback');
   assert.equal(searchCalls, 2, 'a partial page was assembled before the second (cursor) request rejected');
@@ -698,11 +700,11 @@ test('readPriorTranscript: an EMPTY read from one alias still advances to the ne
   // Distinguish "this method name returned no history" (fine to try the next alias) from
   // "a real read failed partway" (propagate). An empty return advances; a throw does not.
   let searchCalled = 0;
-  const camunda = {
+  const camunda = sdkFake({
     searchAgentInstances: async () => ({ items: [{ elementInstanceKeys: ['14'], agentInstanceKey: 'ai-14' }] }),
     searchAgentInstanceHistory: async () => { searchCalled += 1; return { items: [] }; },
     getAgentInstanceHistory: async () => ({ history: [textTurn('ASSISTANT', 'recovered via alias')] }),
-  };
+  });
   const got = await readPriorTranscript({ camunda, job: { elementInstanceKey: '14' } });
   assert.ok(got, 'the next alias supplies the history when the first returns empty');
   assert.equal(searchCalled, 1, 'the empty first alias was tried');

@@ -1,3 +1,4 @@
+// @ts-check
 // Issue #467: workers with a missing required secret must not lease jobs.
 import './test-support/hermetic-service.mjs';
 import test from 'node:test';

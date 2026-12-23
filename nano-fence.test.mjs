@@ -1,3 +1,4 @@
+// @ts-check
 // Issue #320: NANO_FENCE + fence-check.
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -8,6 +9,7 @@ import { spawnSync } from "node:child_process";
 import { connect } from "node:net";
 import { createFenceRegistry, runFenceCheck, writeFence, readFence, FENCE_READ_MAX, FENCE_CHECK_SCRIPT, installFenceCheckCopy } from "./nano-fence.mjs";
 import { createSupervisorDeps } from "./c8ctl-plugin.js";
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 const BASIC = `Basic ${Buffer.from("u:p").toString("base64")}`;
 const job = { jobKey: "J1", type: "agent:code", leaseToken: "lease-1" };
@@ -33,7 +35,7 @@ async function setup(patchStatus) {
   const composed = await createSupervisorDeps({
     runner: { run: async () => {} },
     restConfig: { baseUrl: "https://engine.example.com" },
-    camunda: { getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
+    camunda: sdkFake({ getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) }),
     worker: "w",
     workers: [{ id: "w", types: [], capacity: 1 }],
     fetchImpl: stub.fetchImpl,
@@ -172,7 +174,7 @@ test("a hung engine renewal is bounded and cancelled (unknown, request aborted)"
   const composed = await createSupervisorDeps({
     runner: { run: async () => {} },
     restConfig: { baseUrl: "https://engine.example.com" },
-    camunda: { getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) },
+    camunda: sdkFake({ getConfig: () => ({ restAddress: "https://engine.example.com/v2" }), getAuthHeaders: async () => ({ Authorization: BASIC }) }),
     worker: "w",
     workers: [{ id: "w", types: [], capacity: 1 }],
     fetchImpl,

@@ -1,3 +1,4 @@
+// @ts-check
 // C7 (#72) — the agent-visibility plane wired into the LIVE `nano work` runtime.
 //
 // The sibling slices each carry unit coverage of their surface, and C6

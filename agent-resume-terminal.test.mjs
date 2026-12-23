@@ -134,7 +134,27 @@ test('workAgent statusUnknown branch sheds retryably before any spawn', async ()
   const start = src.indexOf('if (resumed.statusUnknown) {');
   assert.ok(start > 0);
   const block = src.slice(start, src.indexOf('if (resumed.terminal) {', start));
-  assert.match(block, /return await settleJob\.fail\(\{ errorMessage: msg, retries, retryBackOff/);
+  assert.match(block, /return await failProvisioningJob\(settleJob, \{ errorMessage: msg, retries, retryBackOff/);
   assert.doesNotMatch(block, /runAgentJob\(/);
   assert.match(src.slice(src.indexOf('const priorInstanceKnown'), start), /agentInstanceProducer\?\.adopted === true/);
+});
+
+test('readPriorTranscript: a known nonterminal status survives a history-fetch failure (no lookupFailed)', async () => {
+  let historyCalls = 0;
+  const camunda = sdkFake({
+    searchAgentInstances: async () => /** @type {any} */ ({ items: [{ elementInstanceKeys: ['42'], agentInstanceKey: 'ai-5', status: 'THINKING' }] }),
+    searchAgentInstanceHistory: async () => { historyCalls++; throw new Error('history page cap exceeded'); },
+  });
+  const got = await readPriorTranscript({ camunda, job, env: {}, reportFailure: true });
+  assert.ok(historyCalls > 0);
+  assert.equal(got, null);
+  const out = await resolveEffectiveEnvelope({ envelope, job, camunda, env: {}, priorInstanceKnown: true });
+  assert.ok(!out.statusUnknown, 'a read status must not be reported unknown');
+  assert.equal(out.resumed, false);
+});
+
+test('workAgent: retry-preserving sheds go through failProvisioningJob, never a raw settleJob.fail', async () => {
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
+  assert.equal(/settleJob\.fail\(\{[^\n]*retries, retryBackOff: 30_000/.test(src), false);
 });

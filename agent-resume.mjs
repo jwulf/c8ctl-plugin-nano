@@ -907,9 +907,18 @@ async function defaultRead({ camunda, elementInstanceKey, signal, env = process.
         const cached = cacheGet(cacheKey);
         if (cached) { countEngineRead('agent-instance-history:cached'); return withInstanceStatus(cached, match); }
         const onPage = () => countEngineRead('POST /v2/agent-instances/{key}/history/search');
-        const fetched = fullHistory
-          ? await readHistoryAllPages(surface[m].bind(surface), baseReq, signal, onPage)
-          : await readHistoryNewest(surface[m].bind(surface), baseReq, signal, { capChars, onPage });
+        let fetched;
+        try {
+          fetched = fullHistory
+            ? await readHistoryAllPages(surface[m].bind(surface), baseReq, signal, onPage)
+            : await readHistoryNewest(surface[m].bind(surface), baseReq, signal, { capChars, onPage });
+        } catch (err) {
+          // Issue #250: the instance STATUS was read; only its history failed. Carry the
+          // known status so the caller does not report the status as unknown.
+          const e = err instanceof Error ? err : new Error(String(err));
+          /** @type {any} */ (e).priorInstance = withInstanceStatus([], match);
+          throw e;
+        }
         if (fetched.length && !signal?.aborted) cachePut(cacheKey, fetched);
         // Only ADOPT a non-empty authoritative read. If the by-key fetch yields nothing
         // (method absent/empty), retain the embedded turns so a plan-only embedded
@@ -1022,6 +1031,15 @@ export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
     turns = /** @type {InstanceTurns} */ (await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, env, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort()));
   } catch (err) {
     logger?.debug?.(`agent resume: prior-transcript read failed (eik ${elementInstanceKey}) — ${String(err?.message || err)}`);
+    // Issue #250: the status was read but the history fetch failed. A terminal status is
+    // still reported; a known nonterminal one degrades to the best-effort cold run.
+    const known = /** @type {InstanceTurns | undefined} */ (err?.priorInstance);
+    if (Array.isArray(known) && isNonBlank(known.instanceStatus)) {
+      if (isTerminalAgentInstanceStatus(known.instanceStatus) && !isTerminalRerunEnabled(env)) {
+        return { terminal: true, status: String(known.instanceStatus).trim().toUpperCase(), agentInstanceKey: known.agentInstanceKey ?? null, turns: known, historyCount: 0, text: '', plan: null };
+      }
+      return null;
+    }
     // Issue #250: with `reportFailure`, a failed/timed-out lookup is reported (status
     // UNKNOWN) instead of looking like "no prior instance".
     if (opts.reportFailure) return { lookupFailed: true, error: String(err?.message || err), historyCount: 0, text: '', plan: null };

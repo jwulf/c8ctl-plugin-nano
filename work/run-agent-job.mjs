@@ -137,9 +137,9 @@ export async function runDecideJob(profile, job, opts = {}) {
 
 let netguardWarned = false;
 /** #765: wrap a host harness line in the kernel engine guard; say once when it can't apply. */
-function netguardLine(line, env, logger, logPrefix = '') {
+export function netguardLine(line, env, logger, logPrefix = '') {
   const g = wrapWithEngineNetguard(line, env);
-  if (!g.applied && g.reason !== 'no engine guard policy' && !netguardWarned) {
+  if (!g.applied && !g.optOut && !netguardWarned) {
     netguardWarned = true;
     (logger?.warn ? logger : console).warn(`${logPrefix} kernel engine guard not applied (${g.reason}); only Node clients are kept off the host engine ports`.trim());
   }

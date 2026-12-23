@@ -770,6 +770,7 @@ export function createAgentInstanceProducer(opts = {}) {
   let permanentCreateStatus = null;
   let agentInstanceKey = null;
   let freshlyMinted = false;
+  let adopted = false;
   // Create-retry bookkeeping. `creating` dedups a concurrent in-flight attempt;
   // `createAttempts` / `lastCreateAttemptAt` pace the exponential backoff so a
   // failing create is re-attempted (idempotently, on the ACP hot path) without
@@ -1293,6 +1294,7 @@ export function createAgentInstanceProducer(opts = {}) {
       const adoptKey = (Number(d.status) === 409) ? parseAssociatedInstanceKey(d) : null;
       if (adoptKey) {
         agentInstanceKey = adoptKey;
+        adopted = true;
         if (!activatedAt) activatedAt = now();
         if (loopIteration < 1) loopIteration = 1;
         logger?.info?.(
@@ -1757,6 +1759,10 @@ export function createAgentInstanceProducer(opts = {}) {
      */
     get freshlyMinted() {
       return freshlyMinted;
+    },
+    /** True when THIS activation ADOPTED an existing instance on a 409 (issue #250). */
+    get adopted() {
+      return adopted;
     },
     /**
      * Count of AgentHistory turns the engine actually created for this instance

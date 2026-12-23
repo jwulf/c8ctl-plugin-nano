@@ -14,7 +14,7 @@ import { installDaemonStdioDetach } from '../worker-stdio.mjs';
 import { parsePrCreateAttempt } from '../recovered-pr.mjs';
 import { sessionAcp as agenticSessionAcp } from '../agentic.mjs';
 import { createAgentInstanceProducer, isExternalAgentJob } from '../agent-instance.mjs';
-import { resolveEffectiveEnvelope } from '../agent-resume.mjs';
+import { isPriorInstanceKnown, resolveEffectiveEnvelope } from '../agent-resume.mjs';
 import { brokerGhEnv, brokerSetupBlocked, brokerTokenStripNames, buildGhScope, ghBrokerEnabled, brokerPushEnv, gitPushBrokerEnabled, installGhShim, installGitShim, startGhBroker, withGhBrokerNote } from '../gh-broker.mjs';
 import { c8ctlTamperMessage, checkC8ctlTamper, fingerprintC8ctlState, hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync } from '../c8ctl-isolation.mjs';
 import { createSecretPreflight, requiredPreflightSecrets, secretPreflightEnabled } from '../secret-preflight.mjs';
@@ -1643,7 +1643,7 @@ export async function workAgent(req, flags, ctx) {
             const retries = Math.max(1, Number(job.retries) || 1);
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
             logger.warn(`[${jobType}] job ${job.jobKey} shed — low disk on ${tmpBudget.path} (${freeMb}MB free, floor ${Math.round(minFreeBytes / 1_048_576)}MB); not taking work until space is freed; retries left ${retries}`);
-            return settleJob.fail({ errorMessage: `host temp space exhausted: ${tmpBudget.path} has only ${freeMb}MB free`, retries, retryBackOff: 30_000 });
+            return await failProvisioningJob(settleJob, { errorMessage: `host temp space exhausted: ${tmpBudget.path} has only ${freeMb}MB free`, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
         {
@@ -1654,7 +1654,7 @@ export async function workAgent(req, flags, ctx) {
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
             const freeMb = Math.round(mem.free / 1_048_576);
             logger.warn(`[${jobType}] job ${job.jobKey} shed — agent memory pool has ${freeMb}MB free (floor ${Math.round(mem.floor / 1_048_576)}MB); retries left ${retries}`);
-            return settleJob.fail({ errorMessage: `agent memory pool exhausted: ${freeMb}MB free`, retries, retryBackOff: 30_000 });
+            return await failProvisioningJob(settleJob, { errorMessage: `agent memory pool exhausted: ${freeMb}MB free`, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
         if (isContainer) {
@@ -1669,7 +1669,7 @@ export async function workAgent(req, flags, ctx) {
             // retryable provisioning failure that races the force-stop yield.
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
             logger.warn(`[${jobType}] job ${job.jobKey} shed — low disk (${freeMb}MB free); retries left ${retries}`);
-            return settleJob.fail({ errorMessage: `disk budget exceeded (only ${freeMb}MB free)`, retries, retryBackOff: 30_000 });
+            return await failProvisioningJob(settleJob, { errorMessage: `disk budget exceeded (only ${freeMb}MB free)`, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
 
@@ -1791,7 +1791,7 @@ export async function workAgent(req, flags, ctx) {
             if (decideDir) { removeRunTree(decideDir, { root: decideDir }); liveRunDirs.delete(decideDir); }
             const retries = Math.max(1, Number(job.retries) || 1);
             logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
-            return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+            return await failProvisioningJob(settleJob, { errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
           const decideHostDir = hostC8ctlDataDir();
           const decideHostBefore = fingerprintC8ctlState(decideHostDir);
@@ -1856,8 +1856,8 @@ export async function workAgent(req, flags, ctx) {
           }
           // #560: an abort that landed during the sweep/cleanup still wins — never settle.
           if (settlement.kind === 'aborted' || abortSignal?.aborted) return;
-          if (settlement.kind === 'complete') return settleJob.complete(settlement.variables);
-          return settleJob.fail(settlement.fail);
+          if (settlement.kind === 'complete') return await settleJob.complete(settlement.variables);
+          return await settleJob.fail(settlement.fail);
         }
 
         const runId = randomUUID();
@@ -2021,7 +2021,32 @@ export async function workAgent(req, flags, ctx) {
           // like NANO_AGENT_INSTANCE=off (review round 4).
           const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
           const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
-          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, containerMode: isContainer, logger });
+          const priorInstanceKnown = isPriorInstanceKnown(agentInstanceProducer);
+          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, priorInstanceKnown, containerMode: isContainer, logger });
+          if (resumed.statusUnknown) {
+            // Issue #250: an ADOPTED (409) instance whose status could not be read may
+            // already be finished; re-running it could repeat side effects. Shed
+            // retryably without spawning (infrastructure-only: do not consume a retry).
+            await discardAgentInstanceProducer();
+            if (isContainer) liveRunIds.delete(runId);
+            if (abortSignal?.aborted) return;
+            const retries = Math.max(1, Number(job.retries) || 1);
+            const msg = `agent-instance status unknown: the existing AgentInstance for this element could not be read (${resumed.statusUnknown.error}); not running the agent until its status is known.`;
+            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
+            return await failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+          }
+          if (resumed.terminal) {
+            // Issue #250: the prior AgentInstance already FINISHED (the run succeeded and
+            // its job settlement was lost). Re-running the agent would repeat its side
+            // effects, and its result variables are not recoverable here, so raise an
+            // incident (retries 0) for an operator to reconcile instead of spawning.
+            await discardAgentInstanceProducer();
+            if (isContainer) liveRunIds.delete(runId);
+            if (abortSignal?.aborted) return;
+            const msg = `agent already finished: AgentInstance ${resumed.terminal.agentInstanceKey ?? '?'} is ${resumed.terminal.status} — the previous run completed but its job settlement was lost; not re-running the agent (it would repeat side effects). Reconcile the job manually (complete it with the run's result, or set NANO_AGENT_RESUME_TERMINAL=rerun and retry to run it again).`;
+            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
+            return await failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+          }
           effectiveEnvelope = resumed.envelope;
           resumePlan = resumed.plan ?? null;
           if (resumed.resumed) {
@@ -2439,7 +2464,7 @@ export async function workAgent(req, flags, ctx) {
               // Fail closed: never hand the harness the host's real c8ctl state.
               const retries = Math.max(1, Number(job.retries) || 1);
               logger.warn(`[${jobType}] job ${job.jobKey} shed — could not create a private C8CTL_DATA_DIR; refusing to run against the host c8ctl state; retries left ${retries}`);
-              return settleJob.fail({ errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 });
+              return await failProvisioningJob(settleJob, { errorMessage: 'could not create a private C8CTL_DATA_DIR for the job', retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
             }
             if (jobC8ctlEnv.C8CTL_DATA_DIR) hostC8ctlDir = hostC8ctlDataDir();
             if (hostC8ctlDir) hostC8ctlBefore = fingerprintC8ctlState(hostC8ctlDir);

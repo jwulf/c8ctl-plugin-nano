@@ -1,3 +1,4 @@
+// @ts-check
 // C7 (#72) — the agent-visibility plane wired into the LIVE `nano work` runtime.
 //
 // The sibling slices each carry unit coverage of their surface, and C6
@@ -79,6 +80,7 @@ function makeTransportDouble() {
   };
   return {
     factory,
+    /** @returns {any[]} */
     frames() {
       return sent.map((b) => decodeFrame(b));
     },
@@ -126,6 +128,7 @@ function makeGatedTransport() {
   };
   return {
     factory,
+    /** @returns {any[]} */
     frames() {
       return sent.map((b) => decodeFrame(b));
     },
@@ -401,9 +404,9 @@ test('the live channel lifecycle rewrites the pid-guarded agentic marker: starti
   // supervisor's `readWorkerActivity` uses, so we assert on the on-disk marker.
   let agenticState = { status: 'starting' };
   const writeActivity = () => {
-    const payload = buildActivityPayload({
+    const payload = buildActivityPayload(/** @type {any} */ ({
       pid: process.pid, updatedAt: Date.now(), jobs: [], engine: 'http://engine', agentic: agenticState,
-    });
+    }));
     const tmp = `${activityFile}.${process.pid}.tmp`;
     mkdirSync(dirname(activityFile), { recursive: true });
     writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });

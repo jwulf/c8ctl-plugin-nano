@@ -14,7 +14,7 @@ import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPER
 import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, getSupervisorUpgradeProgressFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
 import { pluginPackage, readConfig } from '../../lib/config.mjs';
 import { SUPERVISOR_SECRET_FILES_ENV, encodeSecretFiles, supervisorSecretFiles } from '../../lib/supervisor-secret-files.mjs';
-import { createHostMemoryReporter, resolveHostMemoryConfig, stripHostKeyEnv } from './host-memory.mjs';
+import { createHostMemoryReporter, reconcileHostMemoryReporter, resolveHostMemoryConfig, stripHostKeyEnv } from './host-memory.mjs';
 import { SUPERVISOR_HANDOFF_RETIRE_WAIT_MS, awaitPidExit, isPidAlive } from '../../lib/process.mjs';
 import { readHires, readHiresStrict } from '../../lib/hires.mjs';
 import { SUPERVISOR_CONNECT_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, decodeFrames, encodeFrame, readSupervisorState, runningSupervisor, stateFromStatus, supervisorRequest, writeSupervisorState } from '../../lib/supervisor-client.mjs';
@@ -830,22 +830,33 @@ export async function runSupervisorDaemon() {
 
   // #720: host memory telemetry (advisory, opt-in by an explicit ingest URL): one sample per host per
   // tick, same-tick RSS of every distinct supervised worker tree. Never affects the workers.
-  let hostMemory = null;
+  let hostMemory = null; let hostMemoryConf = null;
+  const createHostMemory = (hmConf) => createHostMemoryReporter({
+    config: hmConf,
+    logger: { warn: dlog, debug: () => {} },
+    listWorkerPids: () => [...workers.values()].flatMap((w) => [...(w.pid && isPidAlive(w.pid) ? [w.pid] : []),
+      ...(Array.isArray(w.retiring) ? w.retiring : []).filter((r) => r && !r.exited && r.pid && isPidAlive(r.pid)).map((r) => r.pid)])
+      .filter((p, i, a) => a.indexOf(p) === i), // live workers only (dead/config-failed records excluded)
+  });
   try {
     const hmConf = resolveHostMemoryConfig(readConfig().hostMemory);
     if (hmConf.enabled) {
-      hostMemory = createHostMemoryReporter({
-        config: hmConf,
-        logger: { warn: dlog, debug: () => {} },
-        listWorkerPids: () => [...workers.values()].flatMap((w) => [...(w.pid && isPidAlive(w.pid) ? [w.pid] : []),
-          ...(Array.isArray(w.retiring) ? w.retiring : []).filter((r) => r && !r.exited && r.pid && isPidAlive(r.pid)).map((r) => r.pid)])
-          .filter((p, i, a) => a.indexOf(p) === i), // live workers only (dead/config-failed records excluded)
-      });
+      hostMemory = createHostMemory(hmConf); hostMemoryConf = hmConf;
       hostMemory.start();
       dlog(`host memory telemetry: sampling every ${Math.round(hmConf.intervalMs / 1000)}s as host '${hmConf.host}'`);
     } else if (hmConf.reason !== 'no ingest URL configured') dlog(`host memory telemetry off: ${hmConf.reason}`);
   } catch (err) { dlog(`host memory telemetry not started: ${err?.message || err}`); hostMemory = null; }
-  const stopHostMemory = async () => { const h = hostMemory; hostMemory = null; if (h) { try { await h.stop({ deadlineMs: 3_000 }); } catch { /* best effort */ } } };
+  // #725: `supervisor reload` adopts a changed hostMemory config (enable, disable, new URL/host/cadence, key).
+  // #725 review: serialized through the mutation queue so two concurrent reloads can never both
+  // replace the same reporter and leave an untracked one sampling.
+  const reloadHostMemory = () => serializeOp(async () => {
+    if (handedOver || shuttingDown) return;
+    let conf;
+    try { conf = resolveHostMemoryConfig(readConfig().hostMemory); } catch (err) { dlog(`host memory telemetry reload: ${err?.message || err}`); return; }
+    const next = await reconcileHostMemoryReporter({ current: hostMemory ? { reporter: hostMemory, conf: hostMemoryConf } : null, conf, create: createHostMemory, logger: { warn: dlog } });
+    hostMemory = next?.reporter ?? null; hostMemoryConf = next?.conf ?? null;
+  });
+  const stopHostMemory = async () => { const h = hostMemory; hostMemory = null; hostMemoryConf = null; if (h) { try { await h.stop({ deadlineMs: 3_000 }); } catch { /* best effort */ } } };
 
   // #340 review: live old-code children of a worker (surge reload).
   const liveRetiring = (w) => (Array.isArray(w.retiring) ? w.retiring : []).filter((r) => r && !r.exited && isPidAlive(r.pid));
@@ -1723,7 +1734,7 @@ export async function runSupervisorDaemon() {
           break;
         }
         case 'reload': {
-          try { hostMemory?.reloadKey(resolveHostMemoryConfig(readConfig().hostMemory).loadKey); } catch { /* best effort (#726: pick up a rotated host key) */ }
+          try { await reloadHostMemory(); } catch { /* best effort (#725/#726: adopt a changed hostMemory config or rotated key) */ }
           // Hot code adoption: rolling graceful drain+respawn so worker children
           // re-read the updated plugin from disk with zero fleet downtime.
           // Accepts a single `target` token (id|profile|all) or a `targets`
@@ -2088,7 +2099,8 @@ export async function runSupervisorDaemon() {
   // unless `upgrading` is latched. Unlike `shutdown`, this path never signals
   // the workers and never clears the state file — the successor owns both now.
   process.on('SIGUSR1', () => {
-    if (!upgrading) return;
+    // #725 review: a repeated SIGUSR1 after the handover must not cut the bounded telemetry flush short.
+    if (!upgrading || handedOver) return;
     dlog(`daemon upgrade: successor confirmed ownership — old daemon (pid ${process.pid}) exiting; workers keep serving`);
     upgradeInfo = upgradeInfo ? { ...upgradeInfo, state: 'handed-over' } : upgradeInfo;
     // #309 review: NO persist here. The quiesce snapshot was this daemon's last
@@ -2096,7 +2108,9 @@ export async function runSupervisorDaemon() {
     // and any write now would clobber it with the exiting predecessor's state.
     handedOver = true;
     quiesceSnapshotIds = null;
-    void stopHostMemory(); // #720: the successor samples now
+    // #725 review: keep the bounded (3s) telemetry stop's promise and exit only after it settles,
+    // so the final flush / discard-count log is not cut off by process.exit().
+    const hostMemoryStopped = stopHostMemory().catch(() => {}); // #720: the successor samples now
     if (monitorTimer) { try { clearInterval(monitorTimer); } catch { /* ignore */ } monitorTimer = null; }
     if (quiesceKeepalive) { try { clearInterval(quiesceKeepalive); } catch { /* ignore */ } quiesceKeepalive = null; }
     if (successorWatchTimer) { try { clearInterval(successorWatchTimer); } catch { /* ignore */ } successorWatchTimer = null; }
@@ -2119,10 +2133,10 @@ export async function runSupervisorDaemon() {
           dlog(`daemon upgrade: the stop could not be forwarded over the socket — signalling successor pid ${successorPid}`);
           try { process.kill(successorPid, 'SIGTERM'); } catch { /* already gone */ }
         }
-      }).finally(() => process.exit(handoverExitCode()));
+      }).finally(() => hostMemoryStopped.finally(() => process.exit(handoverExitCode())));
       return;
     }
-    process.exit(handoverExitCode());
+    hostMemoryStopped.finally(() => process.exit(handoverExitCode()));
   });
   dlog(`supervisor daemon up (pid ${process.pid}) — control ${socketPath}`);
 

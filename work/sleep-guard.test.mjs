@@ -187,3 +187,65 @@ test('trackActivation takes the count before a callback runner starts, and relea
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(n, 0);
 });
+
+test('#739: the assertion lingers after the last job, is reused by the next, and shutdown releases at once', () => {
+  const { spawn, calls } = fakeSpawn();
+  const timers = [];
+  const g = createSleepGuard({ platform: 'darwin', env: {}, spawn, lingerMs: 30_000,
+    setTimer: (fn, ms) => { const t = { fn, ms, cleared: false }; timers.push(t); return t; },
+    clearTimer: (t) => { t.cleared = true; } });
+  g.sync(1); g.sync(0);
+  assert.equal(g.held, true); assert.equal(g.lingering, true); assert.equal(timers[0].ms, 30_000);
+  g.sync(1); // next job reuses the same caffeinate
+  assert.equal(calls.length, 1); assert.equal(timers[0].cleared, true); assert.equal(g.lingering, false);
+  g.sync(0);
+  timers[1].fn();
+  assert.equal(g.held, false); assert.equal(calls[0].child.killed, true);
+  g.sync(1); g.sync(0);
+  g.release('shutdown');
+  assert.equal(g.held, false); assert.equal(g.lingering, false);
+});
+
+// #737: the assertion stays held while the job's settlement (completeJob) is still
+// pending, and is released only once settlement resolves. Mirrors the work-command
+// wiring: holdActivation(() => runActivation(...)) where runActivation awaits settleJob.
+test('#737: the guard is held until job settlement finishes', async () => {
+  const { trackActivation } = await import('./sleep-guard.mjs');
+  const { spawn, calls } = fakeSpawn();
+  const g = createSleepGuard({ platform: 'darwin', env: {}, pid: 42, spawn, lingerMs: 0 });
+  let held = 0;
+  const holdActivation = (p, signal) => trackActivation(p, signal, (d) => { held += d; g.sync(held); });
+  let resolveSettle; let settleCalled = false; let ended = false;
+  const settleJob = { complete: () => { settleCalled = true; return new Promise((r) => { resolveSettle = r; }); } };
+  const runActivation = async () => {
+    try { return await settleJob.complete(); } finally { ended = true; }
+  };
+  const p = holdActivation(() => runActivation(), new AbortController().signal);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(settleCalled, true);
+  assert.equal(ended, false);
+  assert.equal(g.held, true, 'held while settlement is pending');
+  assert.equal(calls[0].child.killed, false);
+  resolveSettle('ok');
+  assert.equal(await p, 'ok');
+  assert.equal(ended, true);
+  assert.equal(g.held, false, 'released once settlement resolves');
+  assert.equal(calls[0].child.killed, true);
+  g.dispose?.('test');
+});
+
+test('#737: work-command awaits settlement inside the tracked activation', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const src = await readFile(new URL('./work-command.mjs', import.meta.url), 'utf8');
+  const start = src.indexOf('async function runActivation(job, abortSignal)');
+  assert.ok(start > 0);
+  const end = src.indexOf('recordJobEnd(job);', start);
+  assert.ok(end > start, 'recordJobEnd runs at the end of runActivation');
+  const body = src.slice(start, end);
+  // Every settlement call in the activation is awaited or returned, so the runner
+  // promise (which holdActivation tracks) adopts it; a fire-and-forget settle would
+  // let the activation, and with it the guard, end before settlement.
+  const settles = body.match(/[^\n]*\bsettle(?:Job\.(?:complete|fail)|RunError)\(/g) ?? [];
+  assert.ok(settles.length > 0);
+  for (const line of settles) assert.match(line, /\b(await|return)\s+settle|=>|function /, line);
+});

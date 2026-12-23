@@ -1506,6 +1506,12 @@ to finish first, because the installer stops the running supervisor and a drain 
 does not finish in time interrupts them). Nothing happens
 on Linux or Windows.
 
+When the last job ends the assertion is kept for 30 more seconds, so the job's
+completion call and a job that starts right after are still covered (issue #739).
+The gap between a job's activation and the assertion being taken is milliseconds,
+far below the minutes of inactivity macOS needs before idle sleep, so it is not
+guarded further.
+
 **Caveat:** `-i` only prevents idle sleep. Closing the lid (clamshell sleep) or a
 manual sleep still sleeps the Mac and interrupts running jobs.
 

@@ -1,3 +1,4 @@
+// @ts-check
 // Runner-level integration test for the engine-transcript resume WIRING
 // (issue #248, follow-up from the review of #241 / #239).
 //
@@ -51,6 +52,7 @@ import { join } from 'node:path';
 import { runAgentJob } from './c8ctl-plugin.js';
 import { resolveEffectiveEnvelope } from './agent-resume.mjs';
 import { createAgentInstanceProducer, isExternalAgentJob } from './agent-instance.mjs';
+import { sdkFake } from './test-support/sdk-fake.mjs';
 
 const nullLogger = { info() {}, warn() {}, debug() {} };
 
@@ -106,11 +108,11 @@ const baseEnvelope = () => ({ task: { prompt: ORIGINAL_PROMPT }, setup: {} });
 // can inspect the exact CONFIGURATION turn it submits (mirrors agent-instance.test.mjs).
 function fakeCamunda() {
   const calls = { create: [], update: [] };
-  return {
+  return sdkFake({
     calls,
     createAgentInstance: async (req) => { calls.create.push(req); return { agentInstanceKey: 'AGENT-248' }; },
     updateAgentInstance: async (req) => { calls.update.push(req); return { createdHistory: Array.isArray(req.history) ? req.history : [] }; },
-  };
+  });
 }
 
 let TMP;
@@ -138,6 +140,11 @@ test.after(() => { try { rmSync(TMP, { recursive: true, force: true }); } catch 
 // Reproduce `workAgent`'s hot-path resume wiring against the REAL collaborators, with
 // the SAME ordering and option keys workAgent uses. Returns the captured harness stdin
 // (parsed) plus the producer's recording SDK so a test can assert both ends.
+/**
+ * @param {{ job?: object, envelope?: object, agentInstanceOff?: boolean,
+ *   camunda?: import('./types/c8ctl-sdk.ts').CamundaClient, env?: object,
+ *   readPrior?: (opts: object) => Promise<any>, containerMode?: boolean }} [opts]
+ */
 async function driveResumeWiring({
   job = EXTERNAL_JOB,
   envelope = baseEnvelope(),
@@ -191,7 +198,7 @@ async function driveResumeWiring({
 
   assert.equal(result.ok, true, `harness should exit 0 (stderr: ${result.stderr})`);
   const stdin = JSON.parse(readFileSync(captureFile, 'utf8'));
-  return { stdin, producer, camunda, resumed, effectiveEnvelope };
+  return { stdin, producer, camunda: /** @type {ReturnType<typeof fakeCamunda>} */ (camunda), resumed, effectiveEnvelope };
 }
 
 test('resume wiring: the SEEDED continuation prompt reaches the harness while the producer keeps the ORIGINAL system prompt', async () => {
@@ -233,7 +240,7 @@ test('resume gate: an unavailable AgentInstance producer falls through to the OR
   // An SDK client lacking createAgentInstance/updateAgentInstance mints only a disabled
   // producer facade (activate() → false), so `producerUnavailable` is true and resume
   // is gated off — exactly workAgent's round-4 gate.
-  const { stdin, producer } = await driveResumeWiring({ camunda: { activateJobs() {} } });
+  const { stdin, producer } = await driveResumeWiring({ camunda: sdkFake({ activateJobs() {} }) });
 
   assert.equal(producer.active, false, 'the producer facade is inert without the SDK methods');
   assert.equal(stdin.prompt, ORIGINAL_PROMPT, 'an inert producer means no resume — cold harness prompt');

@@ -246,6 +246,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   deploy into the host's production engine. Layered under profile/setup env (a job meant to reach an engine sets
   it explicitly). Opt out with `agentEngine: "host"` or `NANO_AGENT_ENGINE=host` (env wins). Tests:
   `lib/engine-isolation.test.mjs`.
+  **Connection guard (issue #749, `lib/engine-guard-preload.mjs`):** the same patch sets `NANO_ENGINE_GUARD`
+  (`{ports}`: 8080, every port in the worker's engine address vars, `agentEngine.blockPorts` /
+  `NANO_AGENT_ENGINE_BLOCK_PORTS`; the disposable engine's port exempt) and `withEngineGuardNodeOptions` adds a
+  `--import` preload to the harness `NODE_OPTIONS`, so every Node process of the job (c8ctl, test runners) gets
+  ECONNREFUSED connecting to those ports on any local address (loopback, unspecified, interface addresses, the
+  hostname), even with an explicit `--baseUrl`. A job meant to reach the host engine blanks `NANO_ENGINE_GUARD`.
+  Non-Node clients (curl) are not covered. Tests: `lib/engine-guard.test.mjs` (real c8ctl e2e).
 - **Agent memory isolation (issue #717, `lib/agent-memory.mjs`).** Every HOST job (and decide run) gets
   `NANO_CODER_MEMORY_DIR=<stateHome>/agent-memory/memory` (created owner-only, 0700), so fleet jobs never recall or
   write the operator's interactive memory store. Isolation needs a nano-coder release that reads this variable
@@ -1352,3 +1359,20 @@ client it gets from `createClient()` as `CamundaClient` (issue #707). Import bot
 checked module. Unchecked modules that a checked one imports may need a JSDoc `@param` on
 options objects (TypeScript otherwise infers them from the destructuring defaults only).
 The source-scan guard `work/sdk-consistency.test.mjs` is retired: the type check replaces it.
+SDK test fakes are typed too (issue #708): wrap a fake client in `sdkFake({...})` from
+`test-support/sdk-fake.mjs` (type `SdkFake` in `types/c8ctl-sdk.ts`: `Partial<CamundaClient>` with the
+real parameter types, loose returns; `pendingCancelable` for a never-settling CancelablePromise). Extra
+non-SDK members (a `calls` recorder) stay visible on the result; to swap one method later use
+`Object.assign(client, sdkFake({ method: … }))`. Every test file that builds an SDK fake is
+`// @ts-check` and listed in `tsconfig.worker.json` (issue #762), so a fake cannot accept a call shape
+the real SDK rejects. New SDK fakes follow the same pattern.
+
+## Serving-nothing workers and supervisor add/remove/start (issue #333, `work/serving-nothing.mjs`)
+
+A non-`--auto` worker checks (at start, then every 5 min, best effort) whether any job type it polls is a
+deployed agent job type. When none is, it logs `SERVING NOTHING` and publishes `servingNothing` on its
+activity marker; `supervisor status` shows `serving-nothing (…)` in the JOB cell instead of `idle`.
+`supervisor add --instances N` sends N add requests (`addSupervisorInstances`), recovering a dropped
+`--instances` from argv. add/remove wait `SUPERVISOR_MUTATION_TIMEOUT_MS` (covers the worker force-stop
+backstop). `supervisor start` with no restored workers says why and how to re-add them.
+Tests: `work/serving-nothing.test.mjs`.

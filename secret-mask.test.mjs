@@ -487,6 +487,19 @@ test('#538: credential placeholders are never registered or redacted', async () 
   assert.match(createSecretMasker().mask('https://x-access-token:s3cr3tPass9@github.com/o/r'), /x-access-token:\[redacted:userinfo\]@/);
 });
 
+test('#538: structured Authorization values keep their placeholders', async () => {
+  const { createSecretMasker } = await import('./lib/secret-mask.mjs');
+  const m = createSecretMasker();
+  for (const key of ['Authorization', 'Proxy-Authorization', 'authorization']) {
+    for (const v of ['Bearer ${GITHUB_TOKEN}', 'Bearer YOUR_API_KEY', 'token x-access-token', 'Basic ${BASIC_AUTH}']) {
+      assert.deepEqual(m.maskDeep({ [key]: v }), { [key]: v }, `${key}: ${v}`);
+    }
+  }
+  assert.equal(m.total(), 0);
+  // A real credential is still redacted.
+  assert.deepEqual(m.maskDeep({ Authorization: 'Bearer Zq9vLm2Kp7XwRt' }), { Authorization: 'Bearer [redacted:authorization]' });
+});
+
 test('#538: redaction counts match the markers emitted', async () => {
   const { createSecretMasker } = await import('./lib/secret-mask.mjs');
   const secret = 'Zq9vLm2Kp7Xw';

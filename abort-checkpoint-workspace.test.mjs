@@ -33,7 +33,7 @@ function fixture() {
 }
 const capture = () => { const lines = []; return { lines, warn: (m) => lines.push(m), info: () => {}, debug: () => {} }; };
 
-test('abort with a live workspace writes the WIP and recovered refs even with cleanup triggered at the same time', async () => {
+test('abort with a live workspace writes the WIP and recovered refs through the worker-resolved git', async () => {
   const f = fixture();
   try {
     // A job env whose PATH has no git must still use the worker's resolved git.
@@ -48,12 +48,9 @@ test('abort with a live workspace writes the WIP and recovered refs even with cl
       await checkpointer.flush('abort', { timeoutMs: 30_000 });
       return pushNamedRef({ git, ref: recoveredCheckpointRef('8687045'), sha: shaSeen });
     })();
-    // Cleanup triggered concurrently waits for the checkpoint chain before reaping.
-    const cleanup = (async () => { await checkpointer.stop(); await recover; f.cleanup(); })();
     const r = await recover;
     assert.ok(shaSeen, `checkpoint taken: ${logger.lines.join('; ')}`);
     assert.ok(r.ok, r.error);
-    await cleanup;
     assert.equal(logger.lines.filter((l) => /ENOENT/.test(l)).length, 0);
   } finally { f.cleanup(); }
 });
@@ -96,4 +93,39 @@ test('resolveWorkerGit returns an absolute git from PATH, else bare git', () => 
   const g = resolveWorkerGit(process.env.PATH);
   assert.ok(g === 'git' || g.startsWith('/'));
   assert.equal(resolveWorkerGit('/nonexistent-dir'), 'git');
+});
+
+test('production checkpointing: close() (the reap drain) waits for an in-flight abort push, and recovery lands both refs', async () => {
+  const { setupWorkspaceCheckpoints } = await import('./work/workspace-checkpoints.mjs');
+  const f = fixture();
+  try {
+    sh(f.dir, 'checkout', '-q', '-b', 'nano/agent-work/main-x');
+    const provisioned = { workspaceDir: f.dir, gitEnv: ENV, committer: { name: 'bot', email: 'bot@example.com' }, startSha: sh(f.dir, 'rev-parse', 'HEAD'), workingBranch: 'nano/agent-work/main-x' };
+    // Hold the first checkpoint push in flight until released.
+    let release; const gate = new Promise((r) => { release = r; });
+    let pushStarted; const started = new Promise((r) => { pushStarted = r; });
+    let held = false;
+    const mkGit = (opts) => {
+      const real = createGitRunner(opts);
+      return async (args, o) => {
+        if (!held && args.includes('push')) { held = true; pushStarted(); await gate; }
+        return real(args, o);
+      };
+    };
+    const s = await setupWorkspaceCheckpoints({ provisioned, job: { jobKey: '1', elementInstanceKey: '743' }, jobType: 't', runId: 'r', logger: capture(), env: { NANO_AGENT_CHECKPOINT: 'on', NANO_AGENT_CHECKPOINT_INTERVAL_MS: '0' }, deps: { sweepRegistry: new Map(), createGitRunner: mkGit } });
+    assert.ok(s, 'checkpointing enabled');
+    writeFileSync(join(f.dir, 'a.txt'), 'uncommitted work\n');
+    const recover = (async () => { await s.checkpointer.flush('abort', { timeoutMs: 30_000 }); return s.preserveRecovery('force-stop'); })();
+    await started;
+    let closed = false;
+    const close = s.close().then(() => { closed = true; });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(closed, false, 'close() must not resolve while the abort checkpoint push is in flight');
+    release();
+    const rec = await recover;
+    await close;
+    assert.ok(rec?.sha, `recovery preserved: ${JSON.stringify(rec)}`);
+    assert.equal(sh(f.remote, 'rev-parse', checkpointRef('743')), rec.sha);
+    assert.equal(sh(f.remote, 'rev-parse', recoveredCheckpointRef('743')), rec.sha);
+  } finally { f.cleanup(); }
 });

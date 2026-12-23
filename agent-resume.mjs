@@ -789,7 +789,7 @@ function scopeEmbeddedHistoryToElement(match, eik) {
 // consistent search backend's methods are positional and may not accept a signal, so
 // we cannot cancel a single in-flight call, but we can guarantee no ADDITIONAL request
 // is launched after the deadline.
-/** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, capChars?: number, fullHistory?: boolean, env?: object }} args */
+/** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, onMatch?: (m: InstanceTurns) => void, capChars?: number, fullHistory?: boolean, env?: object }} args */
 async function defaultRead({ camunda, elementInstanceKey, signal, onMatch, env = process.env, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
   if (!isPlainObject(camunda) || !isNonBlank(elementInstanceKey)) return [];
   if (signal?.aborted) return [];
@@ -993,7 +993,7 @@ export function isTerminalRerunEnabled(env = process.env) {
  * @param {Partial<CamundaClient> | null | undefined} [opts.camunda] Host SDK client (probed for a read surface).
  * @param {object} opts.job      The activated job (needs `elementInstanceKey`).
  * @param {object} [opts.logger] Output-mode-aware logger.
- * @param {(args:{camunda:object,elementInstanceKey:string,job:object,signal:AbortSignal})=>Promise<object[]>} [opts.read]
+ * @param {(args:{camunda:object,elementInstanceKey:string,job:object,signal:AbortSignal,onMatch?:(m:any)=>void,env?:object,capChars?:number,fullHistory?:boolean})=>Promise<object[]>} [opts.read]
  *        Injected read seam (defaults to the SDK probe) — the test hook. Receives the
  *        deadline's `signal` so it can stop issuing further SDK requests once aborted.
  * @param {number} [opts.capChars] Rendered-transcript cap.

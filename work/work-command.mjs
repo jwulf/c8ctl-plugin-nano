@@ -1812,7 +1812,7 @@ export async function workAgent(req, flags, ctx) {
             activationCredValues,
             env: {
               ...providerTimeoutEnv(effectiveIdleTimeoutMs),
-              ...testConcurrencyEnv(readConfig().testConcurrency), ...agentEngineEnv(readConfig().agentEngine), // #681, #444: decide runs are host-only
+              ...testConcurrencyEnv(readConfig().testConcurrency), ...agentEngineEnv(readConfig().agentEngine, process.env, { engineUrls: [workerEngine] }), // #681, #444: decide runs are host-only
               ...agentMemoryEnv({ stateHome: getStateHome(), configValue: readConfig().agentMemory }), // #717
               ...normalizeEnvMap(profileEnv),
               ...normalizeEnvMap(envelope?.setup?.env),
@@ -2622,7 +2622,7 @@ export async function workAgent(req, flags, ctx) {
             cwd,
             extraEnv,
             fenceEnv,
-            tmpEnv: { ...(isContainer ? {} : testConcurrencyEnv(readConfig().testConcurrency)), ...(isContainer ? {} : agentEngineEnv(readConfig().agentEngine)), ...(isContainer ? {} : agentMemoryEnv({ stateHome: getStateHome(), configValue: readConfig().agentMemory, onError: (e) => getLogger().warn?.(`[agent-memory] isolation skipped: ${e?.message ?? e}`) })), ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
+            tmpEnv: { ...(isContainer ? {} : testConcurrencyEnv(readConfig().testConcurrency)), ...(isContainer ? {} : agentEngineEnv(readConfig().agentEngine, process.env, { engineUrls: [workerEngine] })), ...(isContainer ? {} : agentMemoryEnv({ stateHome: getStateHome(), configValue: readConfig().agentMemory, onError: (e) => getLogger().warn?.(`[agent-memory] isolation skipped: ${e?.message ?? e}`) })), ...goModCacheRwEnv(process.env.GOFLAGS), ...jobBuildEnv, ...jobTmpEnv(jobTmpPath), ...jobToolchainEnv },
             // #431: locked so a profile/setup env can't point jobs back at the host dir.
             lockedEnv: { ...(isContainer ? {} : jobRunEnv(runId)), ...sccacheLifecycleEnv(jobBuildEnv), ...jobToolchainLockedEnv, ...jobC8ctlEnv, ...ghBrokerEnv },
             // #470: credential env is stripped from EVERY host harness while the broker is

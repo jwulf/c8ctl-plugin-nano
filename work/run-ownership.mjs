@@ -20,21 +20,45 @@
 // It fails closed: an unreadable scan, a push the agent already made itself (the
 // server then reports nothing new), or a forced update all give `ownsBranch: false`.
 
+import { readFileSync } from 'node:fs';
+import { isAbsolute, join } from 'node:path';
+
 export const RUN_OWNERSHIP_VERSION = 1;
 
 // Commits on `ref` that are new in this run. Returns null when the scan fails.
 export function scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref, timeoutMs }) {
   if (!ref) return null;
+  // `timeoutMs` may be a function returning the remaining budget: it is re-read before EACH git
+  // command so a slow first command cannot let the second overrun the caller's deadline.
+  const budget = () => (typeof timeoutMs === 'function' ? timeoutMs() : timeoutMs);
   // Exclude every other history the workspace holds, not only remote-tracking refs: other local
-  // branches, tags, nano's own refs (checkpoints) and FETCH_HEAD can all carry commits that
-  // existed before this run (e.g. a single-branch clone fetching an existing branch).
+  // branches, tags, nano's own refs (checkpoints) and EVERY FETCH_HEAD entry can all carry commits
+  // that existed before this run (e.g. a single-branch clone fetching existing branches).
   const short = ref.startsWith('refs/heads/') ? ref.slice('refs/heads/'.length) : ref;
-  const fh = runGit(['rev-parse', '--verify', '--quiet', 'FETCH_HEAD^{commit}'], { cwd: workspaceDir, env: gitEnv, timeoutMs });
-  const fetchHead = fh && fh.status === 0 ? String(fh.stdout || '').trim() : '';
-  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), ...(fetchHead ? [fetchHead] : []), '--remotes', '--tags', '--glob=refs/nano/*', `--exclude=${short}`, '--branches'];
-  const r = runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs });
+  const fetchHeads = readFetchHeadShas(runGit, { workspaceDir, gitEnv, timeoutMs: budget() });
+  if (fetchHeads === null) return null; // a failed probe is a scan error, never "no FETCH_HEAD"
+  const args = ['rev-list', ref, '--not', ...(startSha ? [startSha] : []), ...fetchHeads, '--remotes', '--tags', '--glob=refs/nano/*', `--exclude=${short}`, '--branches'];
+  const r = runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: budget() });
   if (!r || r.status !== 0) return null;
   return String(r.stdout || '').trim().split('\n').filter(Boolean);
+}
+
+// Every object id recorded in FETCH_HEAD ([] when there is none), or null when it cannot be read.
+export function readFetchHeadShas(runGit, { workspaceDir, gitEnv, timeoutMs }) {
+  const p = runGit(['rev-parse', '--git-path', 'FETCH_HEAD'], { cwd: workspaceDir, env: gitEnv, timeoutMs });
+  if (!p || p.status !== 0) return null;
+  const rel = String(p.stdout || '').trim();
+  if (!rel) return null;
+  let text;
+  try { text = readFileSync(isAbsolute(rel) ? rel : join(workspaceDir || '.', rel), 'utf8'); } catch (e) { return e && e.code === 'ENOENT' ? [] : null; }
+  const shas = [];
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    const m = /^([0-9a-f]{40}|[0-9a-f]{64})(\t|$)/.exec(line);
+    if (!m) return null; // unrecognised shape: fail closed
+    shas.push(m[1]);
+  }
+  return [...new Set(shas)];
 }
 
 // True when the push output names `branch` as a branch the server created.

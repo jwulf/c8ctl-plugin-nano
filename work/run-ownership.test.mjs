@@ -76,3 +76,52 @@ test('the result envelope forwards runOwnership', () => {
   const env = buildResultEnvelope({ ok: true }, { sandbox: 'none', git: { runOwnership } });
   assert.deepEqual(env.runOwnership, runOwnership);
 });
+
+function fhRepo() {
+  const dir = mkdtempSync(join(tmpdir(), 'own-'));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' };
+  const g = (...a) => execFileSync('git', a, { cwd: dir, encoding: 'utf8', env }).trim();
+  g('init', '-q', '-b', 'main');
+  g('commit', '-q', '--allow-empty', '-m', 'base');
+  const start = g('rev-parse', 'HEAD');
+  const tips = [];
+  for (const n of ['a', 'b']) { g('commit', '-q', '--allow-empty', '-m', n); tips.push(g('rev-parse', 'HEAD')); g('reset', '-q', '--hard', start); }
+  execFileSync('sh', ['-c', `printf '%s\\t\\tbranch a\\n%s\\tnot-for-merge\\tbranch b\\n' ${tips[0]} ${tips[1]} > .git/FETCH_HEAD`], { cwd: dir });
+  g('checkout', '-q', '-b', 'feat');
+  g('merge', '-q', '--no-edit', tips[0], tips[1]);
+  g('commit', '-q', '--allow-empty', '-m', 'mine');
+  return { dir, g, start, tips };
+}
+const realGit = (args, o) => { try { return { status: 0, stdout: execFileSync('git', args, { cwd: o.cwd, encoding: 'utf8' }) }; } catch { return { status: 1, stdout: '' }; } };
+
+test('scanRunCommits excludes EVERY FETCH_HEAD entry', () => {
+  const { dir, g, start, tips } = fhRepo();
+  try {
+    const got = scanRunCommits(realGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat' });
+    assert.ok(Array.isArray(got));
+    for (const t of tips) assert.ok(!got.includes(t), 'imported tip excluded');
+    assert.ok(got.includes(g('rev-parse', 'HEAD')));
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('scanRunCommits fails closed when the FETCH_HEAD probe fails or is unreadable', () => {
+  const { dir, start } = fhRepo();
+  try {
+    for (const bad of [{ status: null, stdout: '' }, { status: 1, stdout: '' }, null]) {
+      const runGit = (args, o) => (args[0] === 'rev-parse' ? bad : realGit(args, o));
+      assert.equal(scanRunCommits(runGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat' }), null);
+    }
+    execFileSync('sh', ['-c', 'printf "garbage\\n" > .git/FETCH_HEAD'], { cwd: dir });
+    assert.equal(scanRunCommits(realGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat' }), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('scanRunCommits re-reads a timeout function before each git command', () => {
+  const { dir, start } = fhRepo();
+  try {
+    let left = 1000; const seen = [];
+    const runGit = (args, o) => { seen.push(o.timeoutMs); left -= 400; return realGit(args, o); };
+    scanRunCommits(runGit, { workspaceDir: dir, startSha: start, ref: 'refs/heads/feat', timeoutMs: () => left });
+    assert.deepEqual(seen, [1000, 600]);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});

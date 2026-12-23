@@ -861,7 +861,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     const ownBranchRef = `refs/heads/${workingBranch}`;
     const ownTip = runGit(['rev-parse', '--verify', '--quiet', ownBranchRef], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
     const ownTipSha = ownTip.status === 0 ? ((ownTip.stdout || '').trim() || null) : null;
-    const ownRunCommits = ownTipSha ? scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref: ownBranchRef, timeoutMs: netTimeoutMs() }) : null;
+    const ownRunCommits = ownTipSha ? scanRunCommits(runGit, { workspaceDir, gitEnv, startSha, ref: ownBranchRef, timeoutMs: netTimeoutMs }) : null;
     const ownBranchCommitsSnapshot = [...branchCommits];
     let pushOutcome;
     try {

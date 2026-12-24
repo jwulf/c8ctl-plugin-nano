@@ -215,7 +215,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     for (let i = 0; i < respBytes.length; i++) {
       for (const line of reader(respBytes.subarray(i, i + 1))) { const m = JSON.parse(line); if (m.t === 'out') outBytes = Buffer.concat([outBytes, Buffer.from(m.d, 'base64')]); }
     }
-    assert.ok(outBytes.includes(Buffer.from(`argv:issue comment 1 --body ${uni}`, 'utf8')), outBytes.toString('utf8'));
+    assert.ok(outBytes.includes(Buffer.from(`argv:issue comment 1 --body ${MARK}${uni}`, 'utf8')), outBytes.toString('utf8'));
     assert.ok(outBytes.includes(Buffer.from(uni, 'utf8')));
     assert.ok(!outBytes.toString('utf8').includes('\uFFFD'));
 
@@ -246,7 +246,7 @@ test('e2e: shim forwards argv/stdin, streams output + exit code, refuses denied 
     // #443 (2): api -F key=@file is read in the sandbox and sent inline.
     const at = await run(['api', 'repos/acme/app/issues/1/comments', '-X', 'POST', '-F', `body=@${body}`]);
     assert.equal(at.status, 0, at.stderr);
-    assert.match(at.stdout, /argv:api repos\/acme\/app\/issues\/1\/comments -X POST -f body=hello from file/);
+    assert.match(at.stdout, /argv:api repos\/acme\/app\/issues\/1\/comments -X POST -f body=<!-- nano-agent -->\n\nhello from file/);
     // #443 (3): no -R → inferred from the cwd remote (the broker still pins/checks it).
     const inf = await run(['pr', 'view', '5']);
     assert.equal(inf.status, 0, inf.stderr);
@@ -766,12 +766,12 @@ test('#455 corpus: common agent commands are ALLOWed with argv unchanged', () =>
 });
 
 // Issue #777: the corpus calls that post a comment reach gh with the attribution marker added (nothing else changes).
-const MARK = '\n\n<!-- nano-agent -->\n';
+const MARK = '<!-- nano-agent -->\n\n';
 const CORPUS_MARKED_ARGV = new Map([
-  ["pr comment 451 -R acme/app --body it's done — ok", ['pr', 'comment', '451', '-R', 'acme/app', '--body', `it's done — ok${MARK}`]],
-  ['pr review 451 -R acme/app --comment -b LGTM', ['pr', 'review', '451', '-R', 'acme/app', '--comment', '-b', `LGTM${MARK}`]],
-  ['api -X POST repos/acme/app/pulls/451/comments/9/replies -f body=thanks', ['api', '-X', 'POST', 'repos/acme/app/pulls/451/comments/9/replies', '-f', `body=thanks${MARK}`]],
-  ['issue --repo acme/app comment 449 --body x', ['issue', 'comment', '--repo', 'acme/app', '449', '--body', `x${MARK}`]],
+  ["pr comment 451 -R acme/app --body it's done — ok", ['pr', 'comment', '451', '-R', 'acme/app', '--body', `${MARK}it's done — ok`]],
+  ['pr review 451 -R acme/app --comment -b LGTM', ['pr', 'review', '451', '-R', 'acme/app', '--comment', '-b', `${MARK}LGTM`]],
+  ['api -X POST repos/acme/app/pulls/451/comments/9/replies -f body=thanks', ['api', '-X', 'POST', 'repos/acme/app/pulls/451/comments/9/replies', '-f', `body=${MARK}thanks`]],
+  ['issue --repo acme/app comment 449 --body x', ['issue', 'comment', '--repo', 'acme/app', '449', '--body', `${MARK}x`]],
 ]);
 const CORPUS_MARKED_STDIN = new Set(['pr comment 451 -R acme/app --body-file -', 'issue comment 449 -R acme/app --body-file -']);
 
@@ -801,7 +801,7 @@ test('#455 corpus e2e: byte-exact argv and stdin forwarding', { skip: !posix }, 
       assert.equal(r.status, 0, `${argv.join(' ')}: ${r.stderr}`);
       const expArgs = Buffer.from((CORPUS_MARKED_ARGV.get(argv.join(' ')) ?? argv).map((a) => `A:${a}\0`).join(''), 'utf8');
       const consumesStdin = argv.includes('-') || (argv[0] === 'workflow' && argv[1] === 'run' && argv.includes('--json'));
-      const exp = Buffer.concat([expArgs, Buffer.from('STDIN:'), consumesStdin ? (CORPUS_MARKED_STDIN.has(argv.join(' ')) ? Buffer.from(`${stdin.toString('utf8').trimEnd()}${MARK}`, 'utf8') : stdin) : Buffer.alloc(0)]);
+      const exp = Buffer.concat([expArgs, Buffer.from('STDIN:'), consumesStdin ? (CORPUS_MARKED_STDIN.has(argv.join(' ')) ? Buffer.from(`${MARK}${stdin.toString('utf8')}`, 'utf8') : stdin) : Buffer.alloc(0)]);
       assert.ok(r.stdout.equals(exp), `${argv.join(' ')}\n got: ${r.stdout.toString('utf8')}`);
     }
     await broker.close();
@@ -1101,4 +1101,15 @@ test('#455 round 6: discussion list/view and repo read-file/read-dir value flags
   assert.equal(pol(['repo', 'read-dir', 'src', '--ref', '--json', '-R', 'example.com/o/r']).allow, false);
   assert.equal(pol(['repo', 'read-file', 'README.md', '--ref', 'main', '-R', 'acme/app']).allow, true);
   assert.equal(pol(['discussion', 'list', '-S', 'bug', '-L', '5', '-R', 'acme/app']).allow, true);
+});
+
+test('#777 escaped triple quotes in a block string do not hide a later app-owned mutation', async () => {
+  const { stripGraphqlNoise } = await import('./gh-broker.mjs');
+  const doc = 'mutation{addComment(input:{subjectId:"I",body:"""a \\""" requestReviews(x) """}){clientMutationId} requestReviews(input:{pullRequestId:"P",userIds:[]}){clientMutationId}}';
+  assert.match(stripGraphqlNoise(doc), /requestReviews\(input/);
+  assert.doesNotMatch(stripGraphqlNoise(doc), /requestReviews\(x/);
+  for (const m of ['requestReviews(input:{pullRequestId:"P",userIds:[]}){clientMutationId}', 'markPullRequestReadyForReview(input:{pullRequestId:"P"}){clientMutationId}']) {
+    const d = pol(['api', 'graphql', '-f', `query=mutation{addComment(input:{subjectId:"I",body:"""q \\""" x"""}){clientMutationId} ${m}}`]);
+    assert.equal(d.allow, false, m);
+  }
 });

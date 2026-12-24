@@ -10,11 +10,11 @@ import { withAgentMarker, attributeGraphqlDocument, AGENT_COMMENT_MARKER as M } 
 
 const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git' });
 const pol = (argv, stdin) => evaluateGhPolicy(argv, scope, { cwdRepos: ['acme/app'], cwdBranch: 'feat/x', env: {}, stdin });
-const marked = (t) => `${t}\n\n${M}\n`;
+const marked = (t) => `${M}\n\n${t}`;
 
 test('withAgentMarker: own line, once, blank left blank', () => {
   assert.equal(withAgentMarker('hi'), marked('hi'));
-  assert.equal(withAgentMarker('hi\n\n'), marked('hi'));
+  assert.equal(withAgentMarker('hi\n\n'), marked('hi\n\n'));
   for (const b of [marked('hi'), `hi\r\n${M}\r\nmore`, `  ${M}  `, '', ' \n']) assert.equal(withAgentMarker(b), b);
   // A mention inside prose or a quoted reply is not the marker line.
   assert.equal(withAgentMarker(`the \`${M}\` marker`), marked(`the \`${M}\` marker`));
@@ -94,12 +94,12 @@ test('GraphQL comment mutations get the marker: variables, literals, stdin and J
   assert.equal(attributeGhCall(['api', 'graphql', '-f', `query=${input}`, '-f', 'input[body]=x']).argv.at(-1), `input[body]=${marked('x')}`);
 
   const doc = (lit) => `mutation{addComment(input:{subjectId:"I", body: ${lit}}){clientMutationId}}`;
-  assert.equal(attributeGraphqlDocument(doc('"say \\"body: hi\\" (ok)"')).doc, doc(`"say \\"body: hi\\" (ok)\\n\\n${M}\\n"`));
-  assert.equal(attributeGraphqlDocument(doc('"""\n    a\n      b\n    """')).doc, doc(`"""\n    a\n      b\n\n    ${M}\n    """`));
+  assert.equal(attributeGraphqlDocument(doc('"say \\"body: hi\\" (ok)"')).doc, doc(`"${M}\\n\\nsay \\"body: hi\\" (ok)"`));
+  assert.equal(attributeGraphqlDocument(doc('"""\n    a\n      b\n    """')).doc, doc(`"""${M}\n    \n    a\n      b\n    """`));
   for (const lit of [`"x\\n${M}"`, `"""x\n${M}\n"""`, '""']) assert.equal(attributeGraphqlDocument(doc(lit)).doc, doc(lit));
   // Only the comment mutation of a mixed document is touched.
   const mixed = `mutation{a:updateIssue(input:{id:"I",body:"keep"}){clientMutationId} addComment(input:{subjectId:"I",body:"x"}){clientMutationId}}`;
-  assert.equal(attributeGraphqlDocument(mixed).doc, mixed.replace('"x"', `"x\\n\\n${M}\\n"`));
+  assert.equal(attributeGraphqlDocument(mixed).doc, mixed.replace('"x"', `"${M}\\n\\nx"`));
 });
 
 const REVIEWERS = /must not change a pull request's reviewers, because .*nano-workforce app requests reviews itself/;
@@ -196,13 +196,36 @@ test('marker recognition matches the canonical, Markdown-aware reader', () => {
 
 test('GraphQL variable defaults feeding a comment are marked', () => {
   assert.equal(attributeGraphqlDocument('mutation($b: String! = "hello", $id: ID!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}').doc,
-    'mutation($b: String! = "hello\\n\\n<!-- nano-agent -->\\n", $id: ID!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}');
+    'mutation($b: String! = "<!-- nano-agent -->\\n\\nhello", $id: ID!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}');
   assert.equal(attributeGraphqlDocument('mutation($in: AddCommentInput = {subjectId:"x", body:"hi"}){addComment(input:$in){clientMutationId}}').doc,
-    'mutation($in: AddCommentInput = {subjectId:"x", body:"hi\\n\\n<!-- nano-agent -->\\n"}){addComment(input:$in){clientMutationId}}');
+    'mutation($in: AddCommentInput = {subjectId:"x", body:"<!-- nano-agent -->\\n\\nhi"}){addComment(input:$in){clientMutationId}}');
   // An unrelated variable's default is left alone.
   const other = 'mutation($t: String = "keep", $b: String!){addComment(input:{subjectId:$t,body:$b}){clientMutationId}}';
   assert.equal(attributeGraphqlDocument(other).doc, other);
   // Through --input -: the document default is marked as well as an explicit override.
   const r = attributeGhCall(['api', 'graphql', '--input', '-'], JSON.stringify({ query: 'mutation($b:String!="d",$i:ID!){addComment(input:{subjectId:$i,body:$b}){clientMutationId}}', variables: { i: 'I' } }));
-  assert.match(JSON.parse(r.stdin).query, /"d\\n\\n<!-- nano-agent -->\\n"/);
+  assert.match(JSON.parse(r.stdin).query, /"<!-- nano-agent -->\\n\\nd"/);
+});
+
+test('markers inside HTML quoting blocks or inline code (also multiline) do not count', () => {
+  for (const b of [`<pre>\n${M}\n</pre>`, `<blockquote>\n${M}\n</blockquote>`, `<code>\n${M}\n</code>`, `x \`a\n${M}\nb\` y`, `x \`\`a\n${M}\nb\`\``]) {
+    assert.equal(withAgentMarker(b), marked(b), JSON.stringify(b));
+  }
+  assert.equal(withAgentMarker(`<pre>a</pre>\n${M}`), `<pre>a</pre>\n${M}`);
+});
+
+test('the marker is placed before an unclosed fence or HTML block, in all three writers', () => {
+  for (const b of ['Example:\n~~~text\noutput', 'Example:\n```\nout', '<pre>\nopen']) {
+    const out = withAgentMarker(b);
+    assert.ok(out.startsWith(`${M}\n\n`)); assert.ok(withAgentMarker(out) === out);
+  }
+  const plain = attributeGraphqlDocument('mutation{addComment(input:{subjectId:"I",body:"x\\n~~~\\nout"}){clientMutationId}}').doc;
+  assert.match(plain, /body:"<!-- nano-agent -->\\n\\nx\\n~~~\\nout"/);
+  const block = attributeGraphqlDocument('mutation{addComment(input:{subjectId:"I",body:"""\n    x\n    ~~~\n    out\n    """}){clientMutationId}}').doc;
+  const lit = /body:("""[\s\S]*?""")/.exec(block)[1];
+  // Block-string value: drop the common indent of lines after the first, trim blank first/last lines.
+  const lines = lit.slice(3, -3).split('\n');
+  const ind = Math.min(...lines.slice(1).filter((l) => l.trim()).map((l) => /^ */.exec(l)[0].length));
+  const value = [lines[0], ...lines.slice(1).map((l) => l.slice(ind))].join('\n').replace(/^\s*\n/, '').replace(/\n\s*$/, '');
+  assert.equal(value, `${M}\n\nx\n~~~\nout`);
 });

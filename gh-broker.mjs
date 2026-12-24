@@ -487,7 +487,7 @@ export function apiMethod(flags) {
 
 /** Strip GraphQL comments and string literals (block and plain), leaving only executable tokens. */
 export function stripGraphqlNoise(doc) {
-  return String(doc).replace(/"""[\s\S]*?(?:"""|$)|"(?:\\.|[^"\\\n])*(?:"|$)|#[^\n]*/g, ' ');
+  return String(doc).replace(/"""(?:\\"""|[\s\S])*?(?:"""|$)|"(?:\\.|[^"\\\n])*(?:"|$)|#[^\n]*/g, ' ');
 }
 
 /** The GraphQL documents a `gh api graphql` call executes: `query`/`--raw-field query=` values,

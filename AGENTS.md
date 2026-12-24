@@ -338,7 +338,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `pr create` gets the agent's branch. No other agent env passes through. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` brokering is
   issue #438 / PR #440 (same deny-list approach, per #449).
   **Workforce rules (issue #777).** Two agent rules are enforced here, not only in prompts. (1) `attributeGhCall`
-  (`gh-broker-attribution.mjs`) adds the hidden `<!-- nano-agent -->` line, unless a line already carries it, to every
+  (`gh-broker-attribution.mjs`) puts the hidden `<!-- nano-agent -->` line first (so an unclosed fence cannot swallow it), unless a prose line already carries it, to every
   comment the broker posts: `pr|issue|discussion comment`, `pr review`, `issue|pr close|reopen -c`, `gh api` POSTs to
   `…/comments`, `…/replies`, `pulls/N/reviews` and its `/events`, and the GraphQL `addComment` / `addPullRequestReview*` /
   `submitPullRequestReview` / `addDiscussionComment` mutations (text in argv, stdin, JSON, a literal or a variable).

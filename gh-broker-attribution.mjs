@@ -12,28 +12,41 @@ export const AGENT_COMMENT_MARKER = '<!-- nano-agent -->';
 /**
  * True when a Markdown PROSE line is exactly the canonical marker, as nano-workforce's attribution
  * reader requires: a variant spelling (`<!--nano-agent-->`), a line indented as code (4+ spaces /
- * a tab) or a line inside a fenced code block does not count, so the marker is still added.
+ * a tab), a line inside a fenced code block, an HTML quoting block (`<pre>`, `<code>`,
+ * `<blockquote>`, …) or an inline-code span (also one spanning lines) does not count, so the
+ * marker is still added.
  */
 export function hasAgentMarker(text) {
   if (typeof text !== 'string') return false;
   let fence = null;
+  const prose = [];
   for (const line of text.split(/\r?\n/)) {
     const f = /^ {0,3}(`{3,}|~{3,})/.exec(line);
     if (f) {
       if (!fence) fence = f[1];
       else if (f[1][0] === fence[0] && f[1].length >= fence.length && !line.slice(f[0].length).trim()) fence = null;
+      prose.push('');
       continue;
     }
-    if (fence || /^( {4}|\t)/.test(line)) continue;
-    if (line.trim() === AGENT_COMMENT_MARKER) return true;
+    prose.push(fence || /^( {4}|\t)/.test(line) ? '' : line);
   }
-  return false;
+  // Blank out HTML quoting blocks and inline-code spans (both may span lines; newlines are kept).
+  const blank = (m) => m.replace(/[^\n]/g, ' ');
+  const rest = prose.join('\n')
+    .replace(HTML_QUOTE_BLOCK_RE, blank)
+    .replace(/(?<!`)(`+)(?!`)[\s\S]*?[^`]\1(?!`)/g, blank);
+  return rest.split('\n').some((line) => line.trim() === AGENT_COMMENT_MARKER);
 }
+const HTML_QUOTE_BLOCK_RE = /<(pre|code|blockquote|textarea|script|style|tt|samp|kbd)\b[^>]*>[\s\S]*?(?:<\/\1\s*>|$)/gi;
 
-/** Append the marker on its own line unless a prose line already carries it. A blank body stays blank (gh/GitHub reject or ignore it). */
+/**
+ * Put the marker on its own line FIRST, unless a prose line already carries it: a marker appended
+ * after the text could land inside an unclosed fence or HTML block and not count. A blank body
+ * stays blank (gh/GitHub reject or ignore it).
+ */
 export function withAgentMarker(body) {
   if (typeof body !== 'string' || !body.trim() || hasAgentMarker(body)) return body;
-  return `${body.replace(/\s+$/, '')}\n\n${AGENT_COMMENT_MARKER}\n`;
+  return `${AGENT_COMMENT_MARKER}\n\n${body}`;
 }
 
 const BODY_FLAGS = { text: ['-b', '--body'], file: ['-F', '--body-file'] };
@@ -71,14 +84,16 @@ function markGraphqlString(lit) {
   if (lit.startsWith('"""')) {
     const text = lit.slice(3, -3);
     if (!text.trim() || hasAgentMarker(text)) return lit;
-    // Block strings drop the common indent of the lines after the first: match it, so the added line does not change it.
+    // Block strings drop the common indent of the lines after the first: the old first line becomes
+    // a later line, so give it (and the blank separator) that indent; the marker sits on line one.
     const indents = text.split(/\r?\n/).slice(1).filter((l) => l.trim()).map((l) => /^[ \t]*/.exec(l)[0]);
     const indent = indents.reduce((a, b) => (b.length < a.length ? b : a), indents[0] ?? '');
-    return `"""${text.replace(/\s+$/, '')}\n\n${indent}${AGENT_COMMENT_MARKER}\n${indent}"""`;
+    // A leading blank line (the usual `"""\n  text`) already separates the marker from the text.
+    return `"""${AGENT_COMMENT_MARKER}\n${indent}${/^[ \t]*\r?\n/.test(text) ? '' : `\n${indent}`}${text}"""`;
   }
   const raw = lit.slice(1, -1);
   const text = raw.replace(/\\(.)/g, (_, c) => (c === 'n' || c === 'r' ? '\n' : c));
-  return !text.trim() || hasAgentMarker(text) ? lit : `"${raw}\\n\\n${AGENT_COMMENT_MARKER}\\n"`;
+  return !text.trim() || hasAgentMarker(text) ? lit : `"${AGENT_COMMENT_MARKER}\\n\\n${raw}"`;
 }
 
 /**

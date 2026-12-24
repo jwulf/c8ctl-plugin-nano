@@ -265,7 +265,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   directory (it sits beside c8ctl connection profiles), so `applyEngineGuard` copies the preload, its policy import and
   `engine-netguard.py` to `<stateHome>/engine-guard/<content-hash>/` (files 0444, dir 0555, the hash keeps them in step
   with the installed version) and points `NODE_OPTIONS`/the netguard line there. The gh/git shim copies in `<res-*>/bin`
-  are 0444 too. Before the harness (and decide runs) `preflightNodeOptions` runs `node -e 0` with the job env under the
+  are 0444 too. Before the harness (and decide runs) `preflightNodeOptions` runs `node -e 0` with only the guard preload of the job's `NODE_OPTIONS` (job-controlled `--import`/`--require` entries never run on the host; spawned without a shell unless wrapped) under the
   same kernel guard; a failure, or a copy that cannot be made, fails the job with a worker-configuration error and the
   agent is not run — the guard is never dropped. Tests: `lib/engine-guard-assets.test.mjs`.
   **Kernel guard for non-Node clients (issue #765, `lib/engine-netguard.mjs` + `.py`):** on Linux 6.7+ (Landlock

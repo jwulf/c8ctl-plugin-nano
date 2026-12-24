@@ -2,6 +2,7 @@
 
 import { hostname } from 'node:os';
 import { coerceBool, isPlainObject } from '../lib/hires.mjs';
+import { normalizeStopGate } from './stop-gate.mjs';
 
 // Reserved namespaces. The INPUT envelope is assembled from the job's static
 // customHeaders (model-authored defaults) deep-merged with per-instance
@@ -216,6 +217,9 @@ export function normalizeTaskEnvelope(customHeaders, variables, opts = {}) {
     // #433: extra repositories in the job's gh broker scope (strings only).
     repos: Array.isArray(task.repos) ? task.repos.filter((r) => typeof r === 'string' && r.trim()).map((r) => r.trim()) : undefined,
   };
+  // #778: the nwf stop gate (null when absent/disabled).
+  const stopGate = normalizeStopGate(raw.stopGate);
+  if (stopGate) env.stopGate = stopGate;
 
   return env;
 }

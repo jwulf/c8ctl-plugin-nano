@@ -59,6 +59,7 @@ import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './worker-lifecycle.mjs';
 import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
+import { installStopGate, mergeStopGateResult, readStopGateResult, stopGateApplies } from './stop-gate.mjs';
 import { mergeSecretFiles, secretFilesExposureWarning, supervisorSecretFiles, takeInheritedSecretFiles } from '../lib/supervisor-secret-files.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
 import { resolveWorkerTransport } from './falcon-engine.mjs';
@@ -2355,6 +2356,7 @@ export async function workAgent(req, flags, ctx) {
         // repo clone so it can't be `git add`ed) to write its job-result vars to.
         let resultDir = null;
         let resultFile = null;
+        let stopGateInstall = null; // #778
         let fenceToken = null;
         // #565 review: memory tracking outlives the harness until the process sweep.
         const memReleases = [];
@@ -2605,6 +2607,7 @@ export async function workAgent(req, flags, ctx) {
           writeJobMarker(workerNsDir, { jobKey: job.jobKey, workerPid: process.pid, incarnation: workerIncarnation, owner: jobMarkerOwner });
           if (provisioned?.workspaceDir && !CONTAINER_SANDBOXES.has(sandbox)) { const jsDepsRows = await ensureJsDeps(provisioned.workspaceDir, { conf: resolveJsDepsConfig(readConfig().jsDeps), cacheRoot: join(getStateHome(), 'js-deps'), env: { ...process.env, ...jobBuildEnv }, signal: abortSignal, onSpawn: (pid) => { liveJsDepsInstallers.add(`${jobMarkerOwner}:${pid}`); recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); }, onExit: (pid) => { liveJsDepsInstallers.delete(`${jobMarkerOwner}:${pid}`); unrecordHarnessPid(workerNsDir, job.jobKey, pid); unrecordLiveHarnessPid(jobLiveMarker, pid); if (jsDepsInstallerAlive) { jsDepsInstallerExited = true; for (const fn of jsDepsDeferred.splice(0)) { Promise.resolve().then(fn).catch(() => { /* best effort */ }); } } }, logger, prefix: `[${jobType}] job ${job.jobKey}:`, harnessEnv: { ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env), ...(resolved || {}) }, stripNames: [ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef })].filter(Boolean), secretValues: [repoToken, ...Object.values(resolved || {})] }).catch((e) => { logger.warn?.(`[${jobType}] job ${job.jobKey}: JS deps install skipped (${e?.message})`); return []; }); jsDepsInstallerAlive = jsDepsRows.some((r) => r?.unconfirmed); effectiveEnvelope = withJsDepsNote(effectiveEnvelope, jsDepsRows); }
           if (provisioned?.workingBranch) effectiveEnvelope = withWorkBranchNote(effectiveEnvelope, provisioned.workingBranch); // #673
+          if (provisioned?.workspaceDir && resultDir && !isContainer && stopGateApplies(envelope?.stopGate, jobType)) { try { stopGateInstall = installStopGate({ workspaceDir: provisioned.workspaceDir, resultDir, stopGate: envelope.stopGate, logger }); } catch (e) { stopGateInstall = null; logger.warn?.(`[${jobType}] job ${job.jobKey}: stop gate not installed (${e?.message})`); } } // #778
           // #515: installers are tracked from onSpawn to a confirmed onExit, so the graceful kill drain is covered too.
           if (jsDepsInstallerAlive) throw new Error('JS deps installer did not exit after SIGKILL; not starting the harness (workspace preserved)'); // #507
           // #320: `fences.register` awaits the socket listen, so a lease-loss /
@@ -3055,6 +3058,7 @@ export async function workAgent(req, flags, ctx) {
             return;
           }
           // #335: copy a workspace-held result into the result dir before the run dir is reaped.
+          stopGateInstall?.cleanup(); // #778: drop the per-job hook before finalization
           if (resultDir && resultFile) resultFile = collectAgentResultFile(resultFile, resultDir, { root: cwd });
           // #565 review: finalizeGit runs SYNCHRONOUS git (clone-side commit, push, pre-push
           // hooks) that blocks the event loop — and so the in-process memory watchdog timer —
@@ -3352,6 +3356,7 @@ export async function workAgent(req, flags, ctx) {
             result.budgetDowngraded = true;
           }
         }
+        if (stopGateInstall) { stopGateInstall.cleanup(); rawResult = mergeStopGateResult(rawResult, readStopGateResult(stopGateInstall.statePath)); } // #778
         if (resultDir) { removeRunTree(resultDir, { root: resultDir }); liveRunDirs.delete(resultDir); }
         // #336: drop the per-job TMPDIR even when the run dir is preserved for recovery.
         if (jobTmpDir) { removeRunTree(jobTmpDir, { root: jobTmpDir, what: "job TMPDIR", killOrphans: true, logger: jobLogger }); }

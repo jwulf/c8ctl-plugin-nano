@@ -215,6 +215,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the old `origin/<branch>` when needed and records `adoptedStray`. Anything else keeps the refuse-and-preserve
   path. Host jobs also get a "Stay on your work branch" prompt note (`withWorkBranchNote`).
   Tests: `work/adopt-rebase.test.mjs`.
+- **nwf stop gate (issue #778, `work/stop-gate.mjs` + `work/stop-gate-hook.mjs`).** When the envelope carries
+  `io.nanobpm.agentTask.stopGate` (`{ enabled, maxAttempts, tailLines, tailBytes, jobTypes, command? }`, normalized as
+  `envelope.stopGate`) and the job type's task segment (`senior:feature` → `feature`) is in `jobTypes`, a HOST job with a
+  provisioned workspace gets a `Stop` hook in `<workspace>/.claude/settings.local.json` (git-excluded via
+  `.git/info/exclude`, never installed when that file is tracked, restored/removed before finalization). The hook (copied
+  0444 into `<res-*>/stop-gate/`, attempt state beside it, outside the workspace) runs `scripts/check.sh` / `.nwf/check.sh`,
+  else `stopGate.command`, else nothing: pass → exit 0; fail → exit 2 with the last `tailLines`/`tailBytes` of output;
+  `maxAttempts` failures → exit 0 + `exhausted`; infra error (not found, timeout) → exit 0 + `friction`. Every result of an
+  installed gate gets `stopGate`/`stopGateAttempts` (+`stopGateSummary` when exhausted). Project hooks need a trusted repo
+  (`--acp`/`--yolo` trust it). Tests: `work/stop-gate.test.mjs`.
 - **Per-run ownership marker (issue #549, `work/run-ownership.mjs`).** `finalizeGit` adds `runOwnership`
   to the git result (forwarded in `io.nanobpm.agentResult`): `{ version, runId, branch, startSha, headSha,
   runCommits, scanError, pushed, branchCreatedByPush, headOwned, ownsBranch }`. `runCommits` is the work

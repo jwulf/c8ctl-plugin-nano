@@ -279,14 +279,15 @@ export async function startCluster(req) {
   let exited = false;
   const stillStarting = [];
   // One overall deadline shared by every node (not a fresh limit per node).
-  const deadline = Date.now() + startTimeoutMs;
+  const waitStart = Date.now();
+  const deadline = waitStart + startTimeoutMs;
   for (const n of nodes) {
     const r = await waitForStartup({
       probe: () => probeHealthy(n.url),
       isAlive: () => isPidAlive(n.pid),
       timeoutMs: Math.max(0, deadline - Date.now()),
       pollMs: READINESS_POLL_MS,
-      onProgress: (ms) => logger.info(`  node ${n.id} still starting (${formatElapsed(ms)} elapsed; may be upgrading its data — log: ${n.logFile})`),
+      onProgress: () => logger.info(`  node ${n.id} still starting (${formatElapsed(Date.now() - waitStart)} elapsed; may be upgrading its data — log: ${n.logFile})`),
     });
     if (r.status === 'ready') {
       logger.info(`  node ${n.id} ready at ${n.url}`);
@@ -295,7 +296,7 @@ export async function startCluster(req) {
       logger.error(`Node ${n.id} (pid ${n.pid}) exited during startup. Check ${n.logFile}`);
     } else {
       stillStarting.push(n);
-      for (const line of stillStartingLines({ what: `Node ${n.id}`, pid: n.pid, logFile: n.logFile, elapsedMs: r.elapsedMs, statusCmd: 'c8ctl nano status' })) logger.warn(`  ${line}`);
+      for (const line of stillStartingLines({ what: `Node ${n.id}`, pid: n.pid, logFile: n.logFile, elapsedMs: Date.now() - waitStart, statusCmd: 'c8ctl nano status' })) logger.warn(`  ${line}`);
     }
   }
 

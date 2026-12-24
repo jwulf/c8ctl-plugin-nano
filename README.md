@@ -1257,6 +1257,10 @@ one per-job unix socket (`<job TMPDIR>/ghb.sock`); every call is audit-logged
   credentials or set secrets (ssh/gpg/deploy keys, Actions secrets/variables,
   webhooks, collaborators, `/user/*` writes, and GraphQL mutations such as
   `addDeployKey`) are denied: the operator must do these. Off switch: `NANO_GH_BROKER=off`.
+  The broker also enforces two workforce rules (issue #777). It adds a hidden
+  `<!-- nano-agent -->` line to every comment, review and thread reply an agent posts,
+  so nano-workforce can tell them from yours. It refuses `gh pr ready` and any change
+  to a PR's reviewers, because the nano-workforce app does both itself.
 - **`git push`** (issue #438, pass-through since issue #449): the `git` shim runs
   **every other subcommand through the real git unchanged** (resolved when the shim
   is written, so it can't recurse) and forwards only `push`. The broker exists to keep

@@ -352,6 +352,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (the shim's `GH_REPO`, else the cwd's github.com `origin`), and a selector-less `gh pr <x>` /
   `pr create` gets the agent's branch. No other agent env passes through. Each call is audit-logged (`[gh-broker] job K (eik E) ALLOW|DENY …`). `git push` brokering is
   issue #438 / PR #440 (same deny-list approach, per #449).
+  **Workforce rules (issue #777).** Two agent rules are enforced here, not only in prompts. (1) `attributeGhCall`
+  (`gh-broker-attribution.mjs`) puts the hidden `<!-- nano-agent -->` line first (so an unclosed fence cannot swallow it), unless a prose line already carries it, to every
+  comment the broker posts: `pr|issue|discussion comment`, `pr review`, `issue|pr close|reopen -c`, `gh api` POSTs to
+  `…/comments`, `…/replies`, `pulls/N/reviews` and its `/events`, and the GraphQL `addComment` / `addPullRequestReview*` /
+  `submitPullRequestReview` / `addDiscussionComment` mutations (text in argv, stdin, JSON, a literal or a variable).
+  `gh api` edits (PATCH/PUT) are not marked: they may target a human's comment. (2) `appOwnedDenial` refuses
+  `gh pr ready` and every reviewer change (`pr edit --add-reviewer/--remove-reviewer`, `pr create --reviewer`, writes to
+  `requested_reviewers`, and the GraphQL equivalents), because the nano-workforce app does both; these denials say
+  "workforce rule", not "credential isolation". `gh-broker.mjs` may import only that module: both are copied beside the
+  shims (`installBrokerModules`). Tests: `gh-broker-attribution.test.mjs`.
 - **Credential isolation (issue #470, `gh-broker.mjs`).** While the broker is on (`NANO_GH_BROKER`
   not `off`) EVERY host harness — not only jobs whose broker started — has `GITHUB_TOKEN`/`GH_TOKEN`/
   `GITHUB_PAT`/`GH_PAT`/enterprise variants and the `authRef` name stripped, plus any variable whose
@@ -534,7 +544,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (`withGhOnPath`) and warn when gh is not found. Tests: `secret-preflight.test.mjs`.
 - **Recovered-delivery PRs (issue #477, `recovered-pr.mjs`).** The gh broker records the agent's
   last `gh pr create` (raw argv + stdin; `lastPrCreate()` on the broker handle — `gh-broker.mjs` is
-  copied beside the shim, so it must not import other modules). When `finalizeGit` pushed the branch
+  copied beside the shim, so it must import no other module than `gh-broker-attribution.mjs`). When `finalizeGit` pushed the branch
   and no PR exists (and the agent attempted one or reported `opened`/`escalated`), it opens the PR
   itself (`openRecoveredPr`): title/body from that attempt (`parsePrCreateAttempt`), else the first
   commit subject + commit bodies + the report `summary`, keeping the commits' closing keyword

@@ -25,6 +25,7 @@ import { spawn, execFile, execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, copyFileSync, mkdirSync, rmSync, writeFileSync, realpathSync, accessSync, statSync, constants as fsConstants } from 'node:fs';
 import { dirname, join, resolve, sep, delimiter, isAbsolute } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { attributeParsedCall } from './gh-broker-attribution.mjs';
 
 export const GH_BROKER_SOCKET_ENV = 'NANO_GH_BROKER_SOCK';
 export const GH_BROKER_ENABLE_ENV = 'NANO_GH_BROKER';
@@ -96,6 +97,7 @@ const VALUE_FLAGS = {
   'issue create': ['-a', '--assignee', '-b', '--body', '-F', '--body-file', '-l', '--label', '-m', '--milestone', '-p', '--project', '-T', '--template', '-t', '--title'],
   'issue edit': ['--add-assignee', '--add-label', '--add-project', '-b', '--body', '-F', '--body-file', '-m', '--milestone', '--remove-assignee', '--remove-label', '--remove-project', '-t', '--title'],
   'issue close': ['-c', '--comment', '-r', '--reason'],
+  'issue reopen': ['-c', '--comment'],
   'repo deploy-key add': ['-t', '--title'],
   'repo view': ['-b', '--branch'],
   'repo edit': ['-d', '--description', '--default-branch', '-h', '--homepage', '--add-topic', '--remove-topic', '--visibility'],
@@ -325,6 +327,36 @@ function foreignResourceHost(value) {
 }
 
 const deny = (reason, extra = {}) => ({ allow: false, reason: `${reason} — ${DENY_HINT}`, ...extra });
+
+// ── issue #777: PR state the nano-workforce app owns ────────────────────────
+// The app requests reviews and promotes drafts itself, once its own review of the head is done.
+const APP_OWNS_REVIEWERS = 'agents must not change a pull request\'s reviewers, because an early or repeated request reviews the wrong head; the nano-workforce app requests reviews itself';
+const APP_OWNS_READY = 'agents must not change a pull request\'s draft state, because the draft holds external review back until the local review is done; the nano-workforce app marks the pull request ready itself';
+const denyAppOwned = (what, rule) => ({ allow: false, reason: `${what}: ${rule}. Leave it as it is and carry on — denied by the nano gh broker (workforce rule)` });
+const REVIEWER_FLAGS = { 'pr edit': ['--add-reviewer', '--remove-reviewer'], 'pr create': ['-r', '--reviewer'] };
+/** GraphQL counterparts of the denied commands (case-insensitive, like DENIED_GRAPHQL_MUTATIONS). */
+const APP_OWNED_MUTATIONS = [
+  [/\b(requestReviews|requestReviewsByLogin)\b/i, APP_OWNS_REVIEWERS],
+  [/\b(markPullRequestReadyForReview|convertPullRequestToDraft)\b/i, APP_OWNS_READY],
+];
+
+/** Denial for a call that changes a PR's reviewers or draft state (issue #777), else null. */
+function appOwnedDenial(key, flags, endpoint, ctx) {
+  if (key === 'pr ready') return denyAppOwned('gh pr ready', APP_OWNS_READY);
+  const reviewerFlag = flags.find((f) => own(REVIEWER_FLAGS, key)?.includes(f.name));
+  if (reviewerFlag) return denyAppOwned(`gh ${key} ${reviewerFlag.name}`, APP_OWNS_REVIEWERS);
+  if (key !== 'api' || typeof endpoint !== 'string') return null;
+  const path = normalizeApiPath(endpoint);
+  if (path === 'graphql') {
+    for (const doc of graphqlDocuments(flags, ctx.stdin)) {
+      for (const [re, rule] of APP_OWNED_MUTATIONS) { const m = re.exec(stripGraphqlNoise(doc)); if (m) return denyAppOwned(`gh api graphql mutation ${m[1]}`, rule); }
+    }
+    return null;
+  }
+  const method = apiMethod(flags);
+  if (method !== 'GET' && method !== 'HEAD' && /(^|\/)pulls\/[^/]+\/requested_reviewers$/.test(path)) return denyAppOwned(`gh api ${method} /${path}`, APP_OWNS_REVIEWERS);
+  return null;
+}
 const MISSING_OPERAND_DENY = (name) => `flag ${name} needs an argument`;
 const flagValues = (flags, ...names) => flags.filter((f) => names.includes(f.name)).map((f) => f.value);
 const hasFlag = (flags, ...names) => flags.some((f) => names.includes(f.name));
@@ -561,6 +593,8 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
   }
   const whole = DENIED.get(cmd) ?? (typeof sub === 'string' ? DENIED.get(`${cmd} ${sub}`) : undefined);
   if (whole) return deny(`gh ${DENIED.has(cmd) ? cmd : `${cmd} ${sub}`}: ${whole}`);
+  const appOwned = appOwnedDenial(key, flags, positionals[0], ctx);
+  if (appOwned) return appOwned;
   if (missingOperand) return deny(MISSING_OPERAND_DENY(missingOperand));
 
   // Credential exfiltration.
@@ -642,6 +676,24 @@ function evaluateGhPolicyCanonical(argv, scope, ctx = {}) {
 }
 
 /**
+ * Issue #777: the argv and stdin to execute for an ALLOWED call, with the agent attribution marker
+ * on any comment/review it posts. Both are returned as given when nothing changes.
+ *   argv  — the decision's argv; stdin — the decoded request stdin (or undefined)
+ */
+export function attributeGhCall(argv, stdin) {
+  const canonical = hoistRepoFlag(argv);
+  const isApi = canonical[0] === 'api';
+  const head = isApi ? 1 : 2;
+  const key = isApi ? 'api' : canonical.slice(0, 2).join(' ');
+  const { items, flags, positionals } = parseArgs(canonical.slice(head), valueFlagsFor(key));
+  const r = attributeParsedCall({ key, items, stdin, ...(isApi ? { method: apiMethod(flags), path: normalizeApiPath(positionals[0]) } : {}) });
+  const args = [...canonical.slice(0, head), ...r.args];
+  // Only an actual edit replaces the caller's argv: the rebuild also splits short clusters (`-iX`).
+  const same = args.join('\0') === [...canonical.slice(0, head), ...items.flatMap((it) => it.raw)].join('\0');
+  return { argv: same ? argv : args, stdin: r.stdin };
+}
+
+/**
  * Insert broker-added flags before the first `--` terminator of a rebuilt argv (argv[0..1] are
  * cmd/sub), else append. A `--` consumed as a value flag's operand is not a terminator.
  * Returns { argv, at } (the insertion index).
@@ -715,7 +767,7 @@ export const GH_BROKER_AGENT_NOTE = [
   '',
   '## gh through the broker',
   '`gh` and `git` (including `git push` and `git fetch`) work normally through the broker. Denied: `gh auth token`/`gh auth status -t`, aliases and',
-  'extensions, host file paths, and other hosts. `git pull` is not brokered: run `git fetch` then `git merge`/`git rebase`.',
+  'extensions, host file paths, other hosts, `gh pr ready` and changing PR reviewers (the app does both). `git pull` is not brokered: run `git fetch` then `git merge`/`git rebase`.',
 ].join('\n');
 
 /** Append GH_BROKER_AGENT_NOTE to an envelope's task prompt (idempotent, never mutates). */
@@ -1218,6 +1270,10 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         return finish(1, `gh (nano broker): refused — ${reason}`);
       }
       logger.info?.(`${tag} ALLOW(${decision.kind}${decision.repo ? ` ${decision.repo}` : ''}) gh ${redactArgv(argv, secretVals)}`);
+      const attributed = attributeGhCall(decision.argv, ctx.stdin);
+      const execArgv = attributed.argv;
+      // Untouched stdin keeps the caller's exact bytes (it need not be UTF-8).
+      const execStdin = attributed.stdin !== ctx.stdin ? Buffer.from(attributed.stdin, 'utf8') : req.stdin ? Buffer.from(req.stdin, 'base64') : undefined;
       if (closing) return finish(1, 'gh (nano broker): the job has ended');
       if (sock.destroyed || callerGone) return finish(1, 'gh (nano broker): the caller disconnected');
       // #477: record the accepted attempt BEFORE spawning (a shutdown that kills the child
@@ -1261,10 +1317,10 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
             if (sig) { onAbort = () => { kill(); res(''); }; sig.addEventListener('abort', onAbort, { once: true }); }
           } catch { res(''); }
         });
-        try { end({ argv: decision.argv, exitCode, stderr: tails.err, stdout: tails.out, sample }); } catch { /* never affects the call */ }
+        try { end({ argv: execArgv, exitCode, stderr: tails.err, stdout: tails.out, sample }); } catch { /* never affects the call */ }
       };
       let child;
-      try { child = _spawn(ghBin, decision.argv, { cwd: BROKER_EXEC_CWD, env: { ...runEnv, ...(decision.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { finish(127, `gh broker: cannot run gh (${e?.message})`); reportUsage(127); return; }
+      try { child = _spawn(ghBin, execArgv, { cwd: BROKER_EXEC_CWD, env: { ...runEnv, ...(decision.env || {}) }, stdio: ['pipe', 'pipe', 'pipe'] }); } catch (e) { finish(127, `gh broker: cannot run gh (${e?.message})`); reportUsage(127); return; }
       children.add(child); mine.add(child);
       if (callerGone) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
       const timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } }, timeoutMs);
@@ -1281,7 +1337,7 @@ export async function startGhBroker({ socketPath, scope, roots = [], defaultCwd 
         reportUsage(exitCode);
       });
       child.stdin.on('error', () => {});
-      try { child.stdin.end(req.stdin ? Buffer.from(req.stdin, 'base64') : undefined); } catch { /* closed */ }
+      try { child.stdin.end(execStdin); } catch { /* closed */ }
     };
   });
   await new Promise((res, rej) => { server.once('error', rej); server.listen(socketPath, () => { server.off('error', rej); res(); }); });
@@ -1336,6 +1392,13 @@ function copyReadOnly(src, dest) {
   chmodSync(dest, 0o444);
 }
 
+/** Copy this module and its one local import beside a shim client. */
+function installBrokerModules(binDir) {
+  const here = fileURLToPath(import.meta.url);
+  copyReadOnly(here, join(binDir, 'gh-broker.mjs'));
+  copyReadOnly(join(dirname(here), 'gh-broker-attribution.mjs'), join(binDir, 'gh-broker-attribution.mjs'));
+}
+
 export const SHIM_CLIENT_SOURCE = join(dirname(fileURLToPath(import.meta.url)), 'gh-broker-shim.mjs');
 
 /** Write `<binDir>/gh` (POSIX sh wrapper → node client). Returns the PATH env patch.
@@ -1346,7 +1409,7 @@ export function installGhShim(binDir, { socketPath, nodePath = process.execPath,
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const client = join(binDir, 'gh-broker-shim.mjs');
   copyReadOnly(SHIM_CLIENT_SOURCE, client);
-  copyReadOnly(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
+  installBrokerModules(binDir);
   const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   const gh = join(binDir, 'gh');
   writeFileSync(gh, `#!/bin/sh\n# nano gh broker shim (issue #433): no credentials here; calls are brokered by the supervisor.\n${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} exec ${q(nodePath)} ${q(client)} "$@"\n`, { mode: 0o755 });
@@ -1860,7 +1923,7 @@ export function installGitShim(binDir, { socketPath, nodePath = process.execPath
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const client = join(binDir, 'git-broker-shim.mjs');
   copyReadOnly(GIT_SHIM_CLIENT_SOURCE, client);
-  copyReadOnly(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
+  installBrokerModules(binDir);
   const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   const git = join(binDir, 'git');
   writeFileSync(git, `#!/bin/sh

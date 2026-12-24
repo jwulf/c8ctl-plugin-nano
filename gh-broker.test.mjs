@@ -765,6 +765,16 @@ test('#455 corpus: common agent commands are ALLOWed with argv unchanged', () =>
   }
 });
 
+// Issue #777: the corpus calls that post a comment reach gh with the attribution marker added (nothing else changes).
+const MARK = '\n\n<!-- nano-agent -->\n';
+const CORPUS_MARKED_ARGV = new Map([
+  ["pr comment 451 -R acme/app --body it's done — ok", ['pr', 'comment', '451', '-R', 'acme/app', '--body', `it's done — ok${MARK}`]],
+  ['pr review 451 -R acme/app --comment -b LGTM', ['pr', 'review', '451', '-R', 'acme/app', '--comment', '-b', `LGTM${MARK}`]],
+  ['api -X POST repos/acme/app/pulls/451/comments/9/replies -f body=thanks', ['api', '-X', 'POST', 'repos/acme/app/pulls/451/comments/9/replies', '-f', `body=thanks${MARK}`]],
+  ['issue --repo acme/app comment 449 --body x', ['issue', 'comment', '--repo', 'acme/app', '449', '--body', `x${MARK}`]],
+]);
+const CORPUS_MARKED_STDIN = new Set(['pr comment 451 -R acme/app --body-file -', 'issue comment 449 -R acme/app --body-file -']);
+
 test('#455 corpus e2e: byte-exact argv and stdin forwarding', { skip: !posix }, async () => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'ghc-')));
   const sockDir = mkdtempSync(join(root.length > 60 ? '/tmp' : root, 'gc-'));
@@ -789,9 +799,9 @@ test('#455 corpus e2e: byte-exact argv and stdin forwarding', { skip: !posix }, 
     for (const argv of CORPUS) {
       const r = await run(argv, stdin);
       assert.equal(r.status, 0, `${argv.join(' ')}: ${r.stderr}`);
-      const expArgs = Buffer.from(argv.map((a) => `A:${a}\0`).join(''), 'utf8');
+      const expArgs = Buffer.from((CORPUS_MARKED_ARGV.get(argv.join(' ')) ?? argv).map((a) => `A:${a}\0`).join(''), 'utf8');
       const consumesStdin = argv.includes('-') || (argv[0] === 'workflow' && argv[1] === 'run' && argv.includes('--json'));
-      const exp = Buffer.concat([expArgs, Buffer.from('STDIN:'), consumesStdin ? stdin : Buffer.alloc(0)]);
+      const exp = Buffer.concat([expArgs, Buffer.from('STDIN:'), consumesStdin ? (CORPUS_MARKED_STDIN.has(argv.join(' ')) ? Buffer.from(`${stdin.toString('utf8').trimEnd()}${MARK}`, 'utf8') : stdin) : Buffer.alloc(0)]);
       assert.ok(r.stdout.equals(exp), `${argv.join(' ')}\n got: ${r.stdout.toString('utf8')}`);
     }
     await broker.close();

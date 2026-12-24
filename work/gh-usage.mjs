@@ -12,7 +12,7 @@
 //   isRateLimitedText — rate-limit detection from the gh stderr / exit
 //   createGhUsageReporter — bounded buffer + batched POST with backoff; never blocks or fails the call
 //
-// gh-broker.mjs is copied beside the shim alone, so it imports nothing from here: the worker
+// gh-broker.mjs is copied beside the shim (with only gh-broker-attribution.mjs), so it imports nothing from here: the worker
 // passes a `usage` hook (`reporter.begin`) into `startGhBroker`.
 import { hostname } from 'node:os';
 import { parseArgs, valueFlagsFor } from '../gh-broker.mjs';

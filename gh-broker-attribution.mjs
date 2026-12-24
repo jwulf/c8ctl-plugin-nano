@@ -1,0 +1,177 @@
+// Issue #777: attribute agent-authored GitHub comments.
+//
+// Agents post under the operator's own GitHub account, so nano-workforce tells an agent's comment
+// from the operator's by a hidden marker line. The broker appends it to every comment, review body
+// and review-thread reply it forwards, instead of relying on the agent's prompt to do it.
+//
+// Pure string → string code with NO imports: this file is copied beside the gh/git shims together
+// with gh-broker.mjs (`installBrokerModules`), which parses the argv and calls `attributeParsedCall`.
+
+export const AGENT_COMMENT_MARKER = '<!-- nano-agent -->';
+const MARKER_LINE_RE = /^[ \t]*<!--[ \t]*nano-agent[ \t]*-->[ \t\r]*$/m;
+
+/** Append the marker on its own line unless a line already carries it. A blank body stays blank (gh/GitHub reject or ignore it). */
+export function withAgentMarker(body) {
+  if (typeof body !== 'string' || !body.trim() || MARKER_LINE_RE.test(body)) return body;
+  return `${body.replace(/\s+$/, '')}\n\n${AGENT_COMMENT_MARKER}\n`;
+}
+
+const BODY_FLAGS = { text: ['-b', '--body'], file: ['-F', '--body-file'] };
+const CLOSE_FLAGS = { text: ['-c', '--comment'], file: [] };
+/** gh commands that post a comment/review → the flags that carry its text. */
+const COMMENT_COMMANDS = new Map([
+  ['issue comment', BODY_FLAGS], ['pr comment', BODY_FLAGS], ['pr review', BODY_FLAGS], ['discussion comment', BODY_FLAGS],
+  ['issue close', CLOSE_FLAGS], ['issue reopen', CLOSE_FLAGS], ['pr close', CLOSE_FLAGS], ['pr reopen', CLOSE_FLAGS],
+]);
+
+/** REST endpoints (normalized path) whose POST creates a comment, a thread reply or a review. */
+const COMMENT_API_PATHS = [
+  /(^|\/)comments$/,
+  /(^|\/)pulls\/[^/]+\/comments\/[^/]+\/replies$/,
+  /(^|\/)pulls\/[^/]+\/reviews$/,
+  /(^|\/)pulls\/[^/]+\/reviews\/[^/]+\/events$/,
+];
+/** GraphQL mutations that create a comment, a thread reply or a review. */
+const COMMENT_MUTATIONS = new Set([
+  'addComment', 'addDiscussionComment', 'addPullRequestReview', 'addPullRequestReviewComment',
+  'addPullRequestReviewThread', 'addPullRequestReviewThreadReply', 'submitPullRequestReview',
+]);
+
+/** Mark every string under a `body` key of a JSON value, recursively. */
+function markBodies(value) {
+  if (Array.isArray(value)) return value.map(markBodies);
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, k === 'body' && typeof v === 'string' ? withAgentMarker(v) : markBodies(v)]));
+}
+
+const GQL_TOKEN_RE = /"""(?:\\"""|[^])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*|\$?[A-Za-z_]\w*|[()[\]{}:]/g;
+
+/** Append the marker inside a GraphQL string literal, keeping its quoting. */
+function markGraphqlString(lit) {
+  if (lit.startsWith('"""')) {
+    const text = lit.slice(3, -3);
+    if (!text.trim() || MARKER_LINE_RE.test(text)) return lit;
+    // Block strings drop the common indent of the lines after the first: match it, so the added line does not change it.
+    const indents = text.split(/\r?\n/).slice(1).filter((l) => l.trim()).map((l) => /^[ \t]*/.exec(l)[0]);
+    const indent = indents.reduce((a, b) => (b.length < a.length ? b : a), indents[0] ?? '');
+    return `"""${text.replace(/\s+$/, '')}\n\n${indent}${AGENT_COMMENT_MARKER}\n${indent}"""`;
+  }
+  const raw = lit.slice(1, -1);
+  const text = raw.replace(/\\(.)/g, (_, c) => (c === 'n' || c === 'r' ? '\n' : c));
+  return !text.trim() || MARKER_LINE_RE.test(text) ? lit : `"${raw}\\n\\n${AGENT_COMMENT_MARKER}\\n"`;
+}
+
+/**
+ * Scan a GraphQL document for comment mutations. Returns the document with the marker added to
+ * literal `body` arguments, plus the variables that feed those mutations: `bodyVars` are the text
+ * itself (`body: $x`), `objectVars` hold it somewhere inside (`input: $x`).
+ */
+export function attributeGraphqlDocument(doc) {
+  const bodyVars = new Set(); const objectVars = new Set();
+  const tokens = [...doc.matchAll(GQL_TOKEN_RE)].filter((m) => !m[0].startsWith('#'));
+  let out = ''; let last = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    if (!COMMENT_MUTATIONS.has(tokens[i][0]) || tokens[i + 1]?.[0] !== '(') continue;
+    let depth = 0;
+    for (i += 1; i < tokens.length; i++) {
+      const t = tokens[i][0];
+      if (t === '(') depth++;
+      else if (t === ')') { if (--depth === 0) break; } else if (tokens[i - 1][0] === ':') {
+        const isBody = tokens[i - 2]?.[0] === 'body';
+        if (t.startsWith('$')) (isBody ? bodyVars : objectVars).add(t.slice(1));
+        else if (isBody && t.startsWith('"')) {
+          out += doc.slice(last, tokens[i].index) + markGraphqlString(t);
+          last = tokens[i].index + t.length;
+        }
+      }
+    }
+  }
+  return { doc: out + doc.slice(last), bodyVars, objectVars };
+}
+
+const isTyped = (f) => f.name === '-F' || f.name === '--field';
+const isField = (f) => isTyped(f) || f.name === '-f' || f.name === '--raw-field';
+
+/** Split a `key=value` api field; `fromStdin` for `-F key=@-`. Null when the flag is not one. */
+function parseField(f) {
+  if (!isField(f) || typeof f.value !== 'string') return null;
+  const eq = f.value.indexOf('=');
+  if (eq < 0) return null;
+  const value = f.value.slice(eq + 1);
+  return { key: f.value.slice(0, eq), value, fromStdin: isTyped(f) && value === '@-' };
+}
+
+function parseJsonObject(text) {
+  try { const j = JSON.parse(text.replace(/^\uFEFF/, '')); return j && typeof j === 'object' && !Array.isArray(j) ? j : null; } catch { return null; }
+}
+
+/** The flag's argv tokens with a new value (an unchanged flag keeps the caller's own spelling). */
+const flagRaw = (f, value) => (value === f.value ? f.raw : f.raw.length === 1 && f.name.startsWith('--') ? [`${f.name}=${value}`] : [f.name, value]);
+
+/**
+ * Add the marker to an allowed gh call. `items` is `parseArgs().items` of the arguments after the
+ * command path, `method`/`path` describe a `gh api` call, `stdin` is the decoded request stdin.
+ * Returns { args, stdin }: the arguments to run (rebuilt from `items`) and the stdin to send, both
+ * unchanged when the call posts no comment.
+ */
+export function attributeParsedCall({ key, items, method = null, path = null, stdin }) {
+  let input = stdin;
+  const markStdin = (fn) => { if (typeof input === 'string') input = fn(input); };
+  const rebuild = (fn) => ({ args: items.flatMap((it) => (it.flag && typeof it.flag.value === 'string' ? flagRaw(it.flag, fn(it.flag)) : it.raw)), stdin: input });
+  const markJsonStdin = (fn) => markStdin((text) => {
+    const j = parseJsonObject(text);
+    if (!j) return text;
+    const next = fn(j);
+    return JSON.stringify(next) === JSON.stringify(j) ? text : JSON.stringify(next);
+  });
+  /** Mark the fields whose key `isBody` accepts, wherever their text comes from. */
+  const markFields = (isBody, other = (f) => f.value) => rebuild((f) => {
+    const p = parseField(f);
+    if (!p || !isBody(p.key)) return other(f);
+    if (p.fromStdin) { markStdin(withAgentMarker); return f.value; }
+    const marked = withAgentMarker(p.value);
+    return marked === p.value ? f.value : `${p.key}=${marked}`;
+  });
+
+  const flags = COMMENT_COMMANDS.get(key);
+  if (flags) {
+    if (items.some((it) => it.flag && flags.file.includes(it.flag.name) && it.flag.value === '-')) markStdin(withAgentMarker);
+    return rebuild((f) => (flags.text.includes(f.name) ? withAgentMarker(f.value) : f.value));
+  }
+  if (key !== 'api') return rebuild((f) => f.value);
+  const inputFromStdin = items.some((it) => it.flag?.name === '--input' && it.flag.value === '-');
+
+  if (path === 'graphql') {
+    const bodyVars = new Set(); const objectVars = new Set();
+    const scan = (doc) => {
+      const r = attributeGraphqlDocument(doc);
+      for (const v of r.bodyVars) bodyVars.add(v);
+      for (const v of r.objectVars) objectVars.add(v);
+      return r.doc;
+    };
+    if (inputFromStdin) {
+      markJsonStdin((j) => {
+        if (typeof j.query !== 'string') return j;
+        const query = scan(j.query);
+        if (!j.variables || typeof j.variables !== 'object') return { ...j, query };
+        const variables = Object.fromEntries(Object.entries(j.variables).map(([k, v]) => [k, bodyVars.has(k) ? withAgentMarker(v) : objectVars.has(k) ? markBodies(v) : v]));
+        return { ...j, query, variables };
+      });
+    }
+    // The document can come after its variables in argv, so read it before marking the variables.
+    const docs = new Map();
+    for (const it of items) {
+      const p = it.flag && parseField(it.flag);
+      if (!p || p.key !== 'query') continue;
+      if (p.fromStdin) markStdin(scan);
+      else docs.set(it.flag, `query=${scan(p.value)}`);
+    }
+    const isBody = (k) => bodyVars.has(k) || (k.endsWith('[body]') && objectVars.has(k.slice(0, k.indexOf('['))));
+    return markFields(isBody, (f) => docs.get(f) ?? f.value);
+  }
+
+  if (method !== 'POST' || typeof path !== 'string' || !COMMENT_API_PATHS.some((re) => re.test(path))) return rebuild((f) => f.value);
+  // A review carries its own body and may carry inline comments (`comments[].body`).
+  if (inputFromStdin) markJsonStdin((j) => ({ ...j, ...(typeof j.body === 'string' ? { body: withAgentMarker(j.body) } : {}), ...(Array.isArray(j.comments) ? { comments: markBodies(j.comments) } : {}) }));
+  return markFields((k) => k === 'body' || (k.startsWith('comments[') && k.endsWith('[body]')));
+}

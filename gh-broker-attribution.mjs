@@ -112,9 +112,13 @@ function markGraphqlString(lit) {
  * Scan a GraphQL document for comment mutations. Returns the document with the marker added to
  * literal `body` arguments, plus the variables that feed those mutations: `bodyVars` are the text
  * itself (`body: $x`), `objectVars` hold it somewhere inside (`input: $x`).
+ *
+ * Variables are operation-local, so they are tracked per operation: `operationName` selects the
+ * operation whose variables are returned (all operations when it is not given or not found), and a
+ * variable default is marked only in an operation that feeds a comment mutation with it. Fragments
+ * can be spread into any operation, so their variables count for every operation.
  */
-export function attributeGraphqlDocument(doc) {
-  const bodyVars = new Set(); const objectVars = new Set();
+export function attributeGraphqlDocument(doc, operationName = null) {
   const tokens = [...doc.matchAll(GQL_TOKEN_RE)].filter((m) => !m[0].startsWith('#'));
   const edits = new Map();
   const mark = (tok) => { if (tok[0].startsWith('"')) edits.set(tok.index, tok[0]); };
@@ -128,33 +132,60 @@ export function attributeGraphqlDocument(doc) {
     }
     return i;
   };
-  for (let i = 0; i < tokens.length; i++) {
-    if (!COMMENT_MUTATIONS.has(tokens[i][0]) || tokens[i + 1]?.[0] !== '(') continue;
-    let depth = 0;
-    for (i += 1; i < tokens.length; i++) {
+  // Split into top-level definitions: a definition ends when its selection set closes.
+  const defs = [];
+  for (let i = 0; i < tokens.length;) {
+    const start = i; let braces = 0; let parens = 0; let opened = false;
+    for (; i < tokens.length; i++) {
       const t = tokens[i][0];
-      if (t === '(') depth++;
-      else if (t === ')') { if (--depth === 0) break; } else if (tokens[i - 1][0] === ':') {
-        const isBody = tokens[i - 2]?.[0] === 'body';
-        if (t.startsWith('$')) (isBody ? bodyVars : objectVars).add(t.slice(1));
-        else if (isBody) mark(tokens[i]);
+      if (t === '(') parens++;
+      else if (t === ')') parens--;
+      else if (t === '{') { braces++; if (parens === 0) opened = true; } else if (t === '}') braces--;
+      if (opened && braces === 0 && parens === 0) { i++; break; }
+    }
+    const kw = tokens[start][0];
+    const named = ['query', 'mutation', 'subscription', 'fragment'].includes(kw) && /^[A-Za-z_]/.test(tokens[start + 1]?.[0] ?? '');
+    defs.push({ start, end: i, fragment: kw === 'fragment', name: named ? tokens[start + 1][0] : null, bodyVars: new Set(), objectVars: new Set() });
+  }
+  for (const def of defs) {
+    for (let i = def.start; i < def.end; i++) {
+      if (!COMMENT_MUTATIONS.has(tokens[i][0]) || tokens[i + 1]?.[0] !== '(') continue;
+      let depth = 0;
+      for (i += 1; i < def.end; i++) {
+        const t = tokens[i][0];
+        if (t === '(') depth++;
+        else if (t === ')') { if (--depth === 0) break; } else if (tokens[i - 1][0] === ':') {
+          const isBody = tokens[i - 2]?.[0] === 'body';
+          if (t.startsWith('$')) (isBody ? def.bodyVars : def.objectVars).add(t.slice(1));
+          else if (isBody) mark(tokens[i]);
+        }
       }
     }
   }
-  // Variable definitions (`$x: Type = default`): an omitted variable takes its default, so mark it too.
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i][0];
-    if (!t.startsWith('$') || tokens[i + 1]?.[0] !== ':') continue;
-    const name = t.slice(1);
-    if (!bodyVars.has(name) && !objectVars.has(name)) continue;
-    let j = i + 2;
-    while (j < tokens.length && !['=', ')'].includes(tokens[j][0]) && !tokens[j][0].startsWith('$')) j++;
-    if (tokens[j]?.[0] !== '=') continue;
-    const v = tokens[j + 1];
-    if (!v) continue;
-    if (bodyVars.has(name)) mark(v);
-    if (objectVars.has(name) && (v[0] === '{' || v[0] === '[')) markObject(j + 1);
+  const ops = defs.filter((d) => !d.fragment);
+  for (const frag of defs.filter((d) => d.fragment)) {
+    for (const op of ops) { for (const v of frag.bodyVars) op.bodyVars.add(v); for (const v of frag.objectVars) op.objectVars.add(v); }
   }
+  // Variable definitions (`$x: Type = default`): an omitted variable takes its default, so mark it too.
+  for (const op of ops) {
+    for (let i = op.start; i < op.end; i++) {
+      const t = tokens[i][0];
+      if (!t.startsWith('$') || tokens[i + 1]?.[0] !== ':') continue;
+      const name = t.slice(1);
+      if (!op.bodyVars.has(name) && !op.objectVars.has(name)) continue;
+      let j = i + 2;
+      while (j < op.end && !['=', ')'].includes(tokens[j][0]) && !tokens[j][0].startsWith('$')) j++;
+      if (tokens[j]?.[0] !== '=' || j >= op.end) continue;
+      const v = tokens[j + 1];
+      if (!v) continue;
+      if (op.bodyVars.has(name)) mark(v);
+      if (op.objectVars.has(name) && (v[0] === '{' || v[0] === '[')) markObject(j + 1);
+    }
+  }
+  const named = typeof operationName === 'string' && operationName ? ops.filter((o) => o.name === operationName) : [];
+  const selected = named.length ? named : ops.length ? ops : defs;
+  const bodyVars = new Set(selected.flatMap((o) => [...o.bodyVars]));
+  const objectVars = new Set(selected.flatMap((o) => [...o.objectVars]));
   let out = ''; let last = 0;
   for (const [index, lit] of [...edits].sort((a, b) => a[0] - b[0])) {
     out += doc.slice(last, index) + markGraphqlString(lit);
@@ -217,8 +248,11 @@ export function attributeParsedCall({ key, items, method = null, path = null, st
 
   if (path === 'graphql') {
     const bodyVars = new Set(); const objectVars = new Set();
-    const scan = (doc) => {
-      const r = attributeGraphqlDocument(doc);
+    // The selected operation (`operationName`): variables belong to one operation, not the document.
+    let opName = null;
+    for (const it of items) { const p = it.flag && parseField(it.flag); if (p?.key === 'operationName' && !p.fromStdin) opName = p.value; }
+    const scan = (doc, name = opName) => {
+      const r = attributeGraphqlDocument(doc, name);
       for (const v of r.bodyVars) bodyVars.add(v);
       for (const v of r.objectVars) objectVars.add(v);
       return r.doc;
@@ -226,7 +260,7 @@ export function attributeParsedCall({ key, items, method = null, path = null, st
     if (inputFromStdin) {
       markJsonStdin((j) => {
         if (typeof j.query !== 'string') return j;
-        const query = scan(j.query);
+        const query = scan(j.query, typeof j.operationName === 'string' ? j.operationName : null);
         if (!j.variables || typeof j.variables !== 'object') return { ...j, query };
         const variables = Object.fromEntries(Object.entries(j.variables).map(([k, v]) => [k, bodyVars.has(k) ? withAgentMarker(v) : objectVars.has(k) ? markBodies(v) : v]));
         return { ...j, query, variables };

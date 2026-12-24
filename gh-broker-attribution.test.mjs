@@ -228,3 +228,14 @@ test('the marker is placed before an unclosed fence or HTML block, in all three 
   const block = attributeGraphqlDocument('mutation{addComment(input:{subjectId:"I",body:"""\n    x\n    ~~~\n    out\n    """}){clientMutationId}}').doc;
   assert.ok(block.includes(`body:${JSON.stringify(`${M}\n\nx\n~~~\nout`)}`));
 });
+
+test('graphql variables are scoped to the selected operation (issue #777)', () => {
+  const doc = 'mutation Edit($b:String!="keep"){updateIssue(input:{id:"I",body:$b}){issue{id}}} mutation Reply($b:String!="d"){addComment(input:{subjectId:"I",body:$b}){clientMutationId}}';
+  const edit = JSON.parse(attributeGhCall(['api', 'graphql', '--input', '-'], JSON.stringify({ query: doc, operationName: 'Edit', variables: { b: 'keep' } })).stdin);
+  assert.equal(edit.variables.b, 'keep');
+  assert.ok(edit.query.includes('Edit($b:String!="keep")'));
+  const reply = JSON.parse(attributeGhCall(['api', 'graphql', '--input', '-'], JSON.stringify({ query: doc, operationName: 'Reply', variables: { b: 'x' } })).stdin);
+  assert.equal(reply.variables.b, marked('x'));
+  assert.deepEqual(attributeGhCall(['api', 'graphql', '-f', `query=${doc}`, '-f', 'operationName=Edit', '-f', 'b=keep']).argv.at(-1), 'b=keep');
+  assert.deepEqual(attributeGhCall(['api', 'graphql', '-f', `query=${doc}`, '-f', 'operationName=Reply', '-f', 'b=x']).argv.at(-1), `b=${marked('x')}`);
+});

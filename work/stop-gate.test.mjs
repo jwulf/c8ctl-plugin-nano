@@ -8,7 +8,7 @@ import { normalizeStopGate, stopGateApplies, installStopGate, mergeStopGateResul
 import { applyStopGateRequest, newStopGateState, startStopGateState, stopGateResultFields, stopGateSocketPath } from './stop-gate-state.mjs';
 import { detectEmptyAgentJob } from './agent-result-resolve.mjs';
 import { sanitizeResultVars } from './agent-result.mjs';
-import { askWorker, evaluateStopGate, tailOutput } from './stop-gate-hook.mjs';
+import { askWorker, evaluateStopGate, runGate, tailOutput } from './stop-gate-hook.mjs';
 import { normalizeTaskEnvelope } from './task-envelope.mjs';
 
 const repo = () => { const d = mkdtempSync(join(tmpdir(), 'sg-')); spawnSync('git', ['init', '-q', d]); return d; };
@@ -185,4 +185,29 @@ test('a symlinked .claude is refused at install and left alone at cleanup', asyn
   assert.equal(readFileSync(external, 'utf8'), '{"host":true}');
   assert.match(warnings.join('\n'), /left \.claude\/settings\.local\.json alone/);
   rmSync(outside, { recursive: true, force: true });
+});
+
+test('malformed record detail is refused without mutating state or throwing', () => {
+  for (const outcome of ['failed', 'error']) {
+    for (const detail of [{ toString: null }, 42, ['x'], { a: 1 }]) {
+      const s = newStopGateState();
+      applyStopGateRequest(s, { op: 'begin' }, 3);
+      const before = JSON.stringify(s);
+      assert.deepEqual(applyStopGateRequest(s, { op: 'record', outcome, detail }, 3), { ok: false, error: 'bad request' });
+      assert.equal(JSON.stringify(s), before);
+    }
+  }
+});
+
+test('the gate reaps background descendants that outlive the check', { skip: process.platform === 'win32' }, async () => {
+  const d = mkdtempSync(join(tmpdir(), 'sg-bg-'));
+  const pidFile = join(d, 'pid');
+  for (const [script, timeoutMs] of [[`trap '' TERM; (trap '' TERM; exec sleep 30) >/dev/null 2>&1 </dev/null & echo $! > ${pidFile}; exit 0`, 10_000],
+    [`(trap '' TERM; exec sleep 30) >/dev/null 2>&1 </dev/null & echo $! > ${pidFile}; sleep 30`, 500]]) {
+    await runGate(['bash', '-c', script], { cwd: d, timeoutMs });
+    const pid = Number(readFileSync(pidFile, 'utf8'));
+    await new Promise((r) => setTimeout(r, 200));
+    assert.throws(() => process.kill(pid, 0), undefined, `descendant ${pid} survived`);
+  }
+  rmSync(d, { recursive: true, force: true });
 });

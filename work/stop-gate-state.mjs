@@ -29,6 +29,8 @@ export function applyStopGateRequest(state, req, maxAttempts) {
     return { ok: true, run: true };
   }
   if (req?.op !== 'record' || !OUTCOMES.has(req.outcome)) return { ok: false, error: 'bad request' };
+  // Validate every client field before mutating state: the hook side is untrusted input.
+  if (req.detail !== undefined && req.detail !== null && typeof req.detail !== 'string') return { ok: false, error: 'bad request' };
   if (state.stopGate === 'exhausted') return { ok: true, block: false };
   if (req.outcome !== 'none' && !state.pending) return { ok: false, error: 'no check in progress' };
   state.pending = false;
@@ -85,7 +87,10 @@ export async function startStopGateState({ socketDir = null, maxAttempts = 3, lo
       sock.off('data', onData);
       let req = null;
       try { req = JSON.parse(buf.slice(0, nl)); } catch { /* rejected below */ }
-      const res = req?.token === token ? applyStopGateRequest(state, req, maxAttempts) : { ok: false, error: 'bad request' };
+      let res;
+      try {
+        res = req?.token === token ? applyStopGateRequest(state, req, maxAttempts) : { ok: false, error: 'bad request' };
+      } catch { res = { ok: false, error: 'bad request' }; }
       sock.end(`${JSON.stringify(res)}\n`);
     };
     sock.on('data', onData);

@@ -58,7 +58,7 @@ export function askWorker(config, req, timeoutMs = 10_000) {
   });
 }
 
-function runGate(argv, { cwd, timeoutMs }) {
+export function runGate(argv, { cwd, timeoutMs }) {
   return new Promise((resolve) => {
     let out = '';
     let timedOut = false;
@@ -72,9 +72,14 @@ function runGate(argv, { cwd, timeoutMs }) {
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
     const kill = (sig) => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } } };
-    const timer = setTimeout(() => { timedOut = true; kill('SIGTERM'); setTimeout(() => kill('SIGKILL'), 2000).unref(); }, timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; kill('SIGTERM'); setTimeout(() => kill('SIGKILL'), 2000); }, timeoutMs);
     child.on('error', (e) => { clearTimeout(timer); resolve({ spawnError: e?.message || String(e), output: out }); });
-    child.on('close', (code, signal) => { clearTimeout(timer); resolve({ code, signal, timedOut, output: out }); });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      // Reap the whole process group on every exit path, so no background descendant that
+      // ignored SIGTERM or detached its stdio can keep mutating the workspace after the gate returns.
+      if (process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group gone */ } }
+      resolve({ code, signal, timedOut, output: out }); });
   });
 }
 

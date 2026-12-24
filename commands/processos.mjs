@@ -1232,5 +1232,6 @@ export function parseProcessosRequest(args, flags) {
     noSpawnNano: Boolean(flags?.['no-spawn-nano'] || flags?.noSpawnNano),
     follow: Boolean(flags?.follow),
     force: Boolean(flags?.force),
+    startTimeout: flags?.['start-timeout'] ?? flags?.startTimeout,
   };
 }

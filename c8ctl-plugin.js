@@ -842,7 +842,7 @@ export const commands = {
       'spawn-nano': { type: 'boolean', description: 'start: force ProcessOS to spawn its own pilot Nano engine (default on when a nano binary is available)' },
       'no-spawn-nano': { type: 'boolean', description: 'start: do NOT spawn a pilot engine; use the --nano-url engine for the pilot too' },
       follow: { type: 'boolean', description: 'logs: stream output (tail -F)', short: 'f' },
-      force: { type: 'boolean', description: 'start: stop any existing instance first' },
+      force: { type: 'boolean', description: 'start: stop any existing instance first' }, 'start-timeout': { type: 'string', description: 'start/restart: seconds to wait for ProcessOS to answer (default 3600; a live process is never stopped)' },
     },
     handler: async (args, flags) => {
       const logger = getLogger();

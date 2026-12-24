@@ -278,11 +278,13 @@ export async function startCluster(req) {
   logger.info('Waiting for nodes to become reachable...');
   let exited = false;
   const stillStarting = [];
+  // One overall deadline shared by every node (not a fresh limit per node).
+  const deadline = Date.now() + startTimeoutMs;
   for (const n of nodes) {
     const r = await waitForStartup({
       probe: () => probeHealthy(n.url),
       isAlive: () => isPidAlive(n.pid),
-      timeoutMs: startTimeoutMs,
+      timeoutMs: Math.max(0, deadline - Date.now()),
       pollMs: READINESS_POLL_MS,
       onProgress: (ms) => logger.info(`  node ${n.id} still starting (${formatElapsed(ms)} elapsed; may be upgrading its data — log: ${n.logFile})`),
     });
@@ -297,6 +299,10 @@ export async function startCluster(req) {
     }
   }
 
+  if (exited && stillStarting.length) {
+    logger.error(`Cluster did not fully start: a node exited (see logs above) while ${stillStarting.length} node(s) are still starting. Do not stop the cluster while they may be upgrading their data; check "c8ctl nano status" and the logs.`);
+    process.exit(1);
+  }
   if (exited) {
     logger.error('Cluster did not fully start. Inspect logs above, then "c8ctl nano stop".');
     process.exit(1);

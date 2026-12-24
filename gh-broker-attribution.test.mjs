@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { attributeGhCall, evaluateGhPolicy, buildGhScope, startGhBroker, installGhShim, shimPrepare } from './gh-broker.mjs';
-import { withAgentMarker, attributeGraphqlDocument, AGENT_COMMENT_MARKER as M } from './gh-broker-attribution.mjs';
+import { withAgentMarker, blockStringValue, attributeGraphqlDocument, AGENT_COMMENT_MARKER as M } from './gh-broker-attribution.mjs';
 
 const scope = buildGhScope({ primaryUrl: 'https://github.com/acme/app.git' });
 const pol = (argv, stdin) => evaluateGhPolicy(argv, scope, { cwdRepos: ['acme/app'], cwdBranch: 'feat/x', env: {}, stdin });
@@ -95,7 +95,11 @@ test('GraphQL comment mutations get the marker: variables, literals, stdin and J
 
   const doc = (lit) => `mutation{addComment(input:{subjectId:"I", body: ${lit}}){clientMutationId}}`;
   assert.equal(attributeGraphqlDocument(doc('"say \\"body: hi\\" (ok)"')).doc, doc(`"${M}\\n\\nsay \\"body: hi\\" (ok)"`));
-  assert.equal(attributeGraphqlDocument(doc('"""\n    a\n      b\n    """')).doc, doc(`"""${M}\n    \n    a\n      b\n    """`));
+  assert.equal(attributeGraphqlDocument(doc('"""\n    a\n      b\n    """')).doc, doc(JSON.stringify(`${M}\n\na\n  b`)));
+  // Block-string whitespace is the value's: first-line indent survives (no re-dedent), escaped quotes decode.
+  assert.equal(attributeGraphqlDocument(doc('"""    const x = 1;"""')).doc, doc(JSON.stringify(`${M}\n\n    const x = 1;`)));
+  assert.equal(attributeGraphqlDocument(doc('"""  a\n\t  b\\""" c"""')).doc, doc(JSON.stringify(`${M}\n\n  a\nb""" c`)));
+  assert.equal(blockStringValue('\n    x\n      y\n  \n'), 'x\n  y');
   for (const lit of [`"x\\n${M}"`, `"""x\n${M}\n"""`, '""']) assert.equal(attributeGraphqlDocument(doc(lit)).doc, doc(lit));
   // Only the comment mutation of a mixed document is touched.
   const mixed = `mutation{a:updateIssue(input:{id:"I",body:"keep"}){clientMutationId} addComment(input:{subjectId:"I",body:"x"}){clientMutationId}}`;
@@ -222,10 +226,5 @@ test('the marker is placed before an unclosed fence or HTML block, in all three 
   const plain = attributeGraphqlDocument('mutation{addComment(input:{subjectId:"I",body:"x\\n~~~\\nout"}){clientMutationId}}').doc;
   assert.match(plain, /body:"<!-- nano-agent -->\\n\\nx\\n~~~\\nout"/);
   const block = attributeGraphqlDocument('mutation{addComment(input:{subjectId:"I",body:"""\n    x\n    ~~~\n    out\n    """}){clientMutationId}}').doc;
-  const lit = /body:("""[\s\S]*?""")/.exec(block)[1];
-  // Block-string value: drop the common indent of lines after the first, trim blank first/last lines.
-  const lines = lit.slice(3, -3).split('\n');
-  const ind = Math.min(...lines.slice(1).filter((l) => l.trim()).map((l) => /^ */.exec(l)[0].length));
-  const value = [lines[0], ...lines.slice(1).map((l) => l.slice(ind))].join('\n').replace(/^\s*\n/, '').replace(/\n\s*$/, '');
-  assert.equal(value, `${M}\n\nx\n~~~\nout`);
+  assert.ok(block.includes(`body:${JSON.stringify(`${M}\n\nx\n~~~\nout`)}`));
 });

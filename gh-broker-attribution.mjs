@@ -79,17 +79,29 @@ function markBodies(value) {
 
 const GQL_TOKEN_RE = /"""(?:\\"""|[^])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*|\$?[A-Za-z_]\w*|[()[\]{}:=]/g;
 
+/** The value of a GraphQL block string's raw content (spec: BlockStringValue). */
+export function blockStringValue(raw) {
+  const lines = raw.replace(/\\"""/g, '"""').split(/\r\n|\n|\r/);
+  let common = null;
+  for (const l of lines.slice(1)) {
+    const ind = /^[ \t]*/.exec(l)[0].length;
+    if (ind < l.length && (common === null || ind < common)) common = ind;
+  }
+  if (common) for (let i = 1; i < lines.length; i++) lines[i] = lines[i].slice(common);
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  return lines.join('\n');
+}
+
 /** Append the marker inside a GraphQL string literal, keeping its quoting. */
 function markGraphqlString(lit) {
   if (lit.startsWith('"""')) {
-    const text = lit.slice(3, -3);
+    // Decode the block string to its real value (GraphQL BlockStringValue: unescape, dedent, trim
+    // blank edge lines), then emit the marked value as a plain quoted string: a block string would
+    // re-dedent around the new first line and change the body's whitespace.
+    const text = blockStringValue(lit.slice(3, -3));
     if (!text.trim() || hasAgentMarker(text)) return lit;
-    // Block strings drop the common indent of the lines after the first: the old first line becomes
-    // a later line, so give it (and the blank separator) that indent; the marker sits on line one.
-    const indents = text.split(/\r?\n/).slice(1).filter((l) => l.trim()).map((l) => /^[ \t]*/.exec(l)[0]);
-    const indent = indents.reduce((a, b) => (b.length < a.length ? b : a), indents[0] ?? '');
-    // A leading blank line (the usual `"""\n  text`) already separates the marker from the text.
-    return `"""${AGENT_COMMENT_MARKER}\n${indent}${/^[ \t]*\r?\n/.test(text) ? '' : `\n${indent}`}${text}"""`;
+    return JSON.stringify(`${AGENT_COMMENT_MARKER}\n\n${text}`);
   }
   const raw = lit.slice(1, -1);
   const text = raw.replace(/\\(.)/g, (_, c) => (c === 'n' || c === 'r' ? '\n' : c));

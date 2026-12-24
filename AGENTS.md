@@ -261,6 +261,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   ECONNREFUSED connecting to those ports on any local address (loopback, unspecified, interface addresses, the
   hostname), even with an explicit `--baseUrl`. A job meant to reach the host engine blanks `NANO_ENGINE_GUARD`.
   Tests: `lib/engine-guard.test.mjs` (real c8ctl e2e).
+  **Sandbox-readable guard files (issue #779, `lib/engine-guard-assets.mjs`):** agents may be denied the plugin
+  directory (it sits beside c8ctl connection profiles), so `applyEngineGuard` copies the preload, its policy import and
+  `engine-netguard.py` to `<stateHome>/engine-guard/<content-hash>/` (files 0444, dir 0555, the hash keeps them in step
+  with the installed version) and points `NODE_OPTIONS`/the netguard line there. The gh/git shim copies in `<res-*>/bin`
+  are 0444 too. Before the harness (and decide runs) `preflightNodeOptions` runs `node -e 0` with the job env under the
+  same kernel guard; a failure, or a copy that cannot be made, fails the job with a worker-configuration error and the
+  agent is not run — the guard is never dropped. Tests: `lib/engine-guard-assets.test.mjs`.
   **Kernel guard for non-Node clients (issue #765, `lib/engine-netguard.mjs` + `.py`):** on Linux 6.7+ (Landlock
   TCP rules) with `python3` (absolute path cached by the probe), the host harness line (and decide runs) is wrapped so `engine-netguard.py` applies a
   Landlock policy refusing TCP connect to the `NANO_ENGINE_GUARD` ports (on EVERY address, remote too; shared ports 80/443 are never kernel-blocked, `SHARED_PORTS`) and execs it;

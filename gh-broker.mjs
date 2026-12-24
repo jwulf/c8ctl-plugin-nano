@@ -1325,6 +1325,17 @@ export function brokerExecEnv(env) {
 
 // ── shim install ────────────────────────────────────────────────────────────
 
+/**
+ * Issue #779: the shims run on Node inside the sandbox, which may be denied the plugin
+ * directory, so they run from copies in the job's bin dir. The copies are read-only
+ * (re-installed by replacing, since a 0444 file can't be opened for writing).
+ */
+function copyReadOnly(src, dest) {
+  rmSync(dest, { force: true });
+  copyFileSync(src, dest);
+  chmodSync(dest, 0o444);
+}
+
 export const SHIM_CLIENT_SOURCE = join(dirname(fileURLToPath(import.meta.url)), 'gh-broker-shim.mjs');
 
 /** Write `<binDir>/gh` (POSIX sh wrapper → node client). Returns the PATH env patch.
@@ -1334,8 +1345,8 @@ export const SHIM_CLIENT_SOURCE = join(dirname(fileURLToPath(import.meta.url)), 
 export function installGhShim(binDir, { socketPath, nodePath = process.execPath, basePath = process.env.PATH || '' } = {}) {
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const client = join(binDir, 'gh-broker-shim.mjs');
-  copyFileSync(SHIM_CLIENT_SOURCE, client);
-  copyFileSync(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
+  copyReadOnly(SHIM_CLIENT_SOURCE, client);
+  copyReadOnly(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
   const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   const gh = join(binDir, 'gh');
   writeFileSync(gh, `#!/bin/sh\n# nano gh broker shim (issue #433): no credentials here; calls are brokered by the supervisor.\n${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} exec ${q(nodePath)} ${q(client)} "$@"\n`, { mode: 0o755 });
@@ -1848,8 +1859,8 @@ export function installGitShim(binDir, { socketPath, nodePath = process.execPath
   if (!real) return null;
   mkdirSync(binDir, { recursive: true, mode: 0o700 });
   const client = join(binDir, 'git-broker-shim.mjs');
-  copyFileSync(GIT_SHIM_CLIENT_SOURCE, client);
-  copyFileSync(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
+  copyReadOnly(GIT_SHIM_CLIENT_SOURCE, client);
+  copyReadOnly(fileURLToPath(import.meta.url), join(binDir, 'gh-broker.mjs'));
   const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
   const git = join(binDir, 'git');
   writeFileSync(git, `#!/bin/sh

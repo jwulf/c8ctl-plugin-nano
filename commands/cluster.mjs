@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_BASE_PORT, READINESS_POLL_MS, STOP_GRACE_MS, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
 import { ensureWorkspace, launcherEnvMarkers, resolveBinary } from '../lib/config.mjs';
-import { formatElapsed, resolveStartTimeoutMs, stillStartingLines, waitForStartup } from '../lib/startup-wait.mjs';
+import { formatElapsed, resolveStartTimeoutMs, stillStartingLines, waitForNodes } from '../lib/startup-wait.mjs';
 import { CLUSTER_PORT_OFFSET, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_ENV, INTERNAL_ADDR_ENV, applyEnvPatch, buildNodeEnv, clearState, clusterListenHost, clusterTlsConfigConflict, consoleLinkLabel, getClusterSecretFile, identifyEndpoint, isPidAlive, isPortBindable, liveNodeCount, planClusterPorts, probeHealthy, probePath, readConfigClusterTlsMode, readState, resolveClusterSecret, resolveClusterTls, webConsoleUrl, writeState } from '../lib/process.mjs';
 
 // ---------------------------------------------------------------------------
@@ -276,26 +276,21 @@ export async function startCluster(req) {
   // upgrade can migrate a large read model for many minutes.
   const startTimeoutMs = resolveStartTimeoutMs(req.startTimeout);
   logger.info('Waiting for nodes to become reachable...');
-  let exited = false;
-  const stillStarting = [];
-  // One overall deadline shared by every node (not a fresh limit per node).
+  // One overall deadline shared by every node (not a fresh limit per node);
+  // a crash of any not-yet-ready node ends the wait at once.
   const waitStart = Date.now();
-  const deadline = waitStart + startTimeoutMs;
-  for (const n of nodes) {
-    const r = await waitForStartup({
-      probe: () => probeHealthy(n.url),
-      isAlive: () => isPidAlive(n.pid),
-      timeoutMs: Math.max(0, deadline - Date.now()),
-      pollMs: READINESS_POLL_MS,
-      onProgress: () => logger.info(`  node ${n.id} still starting (${formatElapsed(Date.now() - waitStart)} elapsed; may be upgrading its data — log: ${n.logFile})`),
-    });
-    if (r.status === 'ready') {
-      logger.info(`  node ${n.id} ready at ${n.url}`);
-    } else if (r.status === 'exited') {
-      exited = true;
-      logger.error(`Node ${n.id} (pid ${n.pid}) exited during startup. Check ${n.logFile}`);
-    } else {
-      stillStarting.push(n);
+  const res = await waitForNodes({
+    nodes: nodes.map((n) => ({ node: n, probe: () => probeHealthy(n.url), isAlive: () => isPidAlive(n.pid) })),
+    timeoutMs: startTimeoutMs,
+    pollMs: READINESS_POLL_MS,
+    onProgress: ({ node: n }) => logger.info(`  node ${n.id} still starting (${formatElapsed(Date.now() - waitStart)} elapsed; may be upgrading its data — log: ${n.logFile})`),
+    onReady: ({ node: n }) => logger.info(`  node ${n.id} ready at ${n.url}`),
+  });
+  const exited = res.exited.length > 0;
+  for (const { node: n } of res.exited) logger.error(`Node ${n.id} (pid ${n.pid}) exited during startup. Check ${n.logFile}`);
+  const stillStarting = res.stillStarting.map((x) => x.node);
+  if (!exited) {
+    for (const n of stillStarting) {
       for (const line of stillStartingLines({ what: `Node ${n.id}`, pid: n.pid, logFile: n.logFile, elapsedMs: Date.now() - waitStart, statusCmd: 'c8ctl nano status' })) logger.warn(`  ${line}`);
     }
   }

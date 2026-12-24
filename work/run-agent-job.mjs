@@ -92,7 +92,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   let memHandle = null;
   const decideLine = netguardLine(buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)), decideEnv, logger, logPrefix, guard.script); // #765
   // #779: Node must start with the job's NODE_OPTIONS under the same wrappers, or the agent is not run.
-  const decidePreflight = preflightNodeOptions(decideEnv, { cwd: opts.cwd, wrap: (l) => netguardLine(l, decideEnv, logger, logPrefix, guard.script) });
+  const decidePreflight = preflightNodeOptions(decideEnv, { preloadUrl: guard.preloadUrl, cwd: opts.cwd, wrap: (l) => netguardLine(l, decideEnv, logger, logPrefix, guard.script) });
   if (decidePreflight) {
     logger?.warn(`${logPrefix} ${decidePreflight}${rtTag}`);
     return { kind: 'fail', fail: { errorMessage: decidePreflight.slice(0, 2000), retries: 0 } };
@@ -150,16 +150,16 @@ export async function runDecideJob(profile, job, opts = {}) {
 /**
  * Issue #779: point the job's NODE_OPTIONS at the sandbox-readable copy of the guard
  * preload (agents may be denied the plugin directory). Mutates env. Returns
- * { script, error }: `script` is the copied netguard script; `error` (a
+ * { script, preloadUrl, error }: `script` is the copied netguard script; `error` (a
  * worker-configuration error) when the guard is active but cannot be copied.
  */
 export function applyEngineGuard(env, { root } = {}) {
-  if (typeof env?.NANO_ENGINE_GUARD !== 'string' || !env.NANO_ENGINE_GUARD.trim()) return { script: undefined, error: null };
+  if (typeof env?.NANO_ENGINE_GUARD !== 'string' || !env.NANO_ENGINE_GUARD.trim()) return { script: undefined, preloadUrl: undefined, error: null };
   let assets;
   try { assets = installEngineGuardAssets(root ? { root } : {}); }
-  catch (e) { return { script: undefined, error: engineGuardConfigError(`copying the guard files: ${e?.code || ''} ${e?.message || e}`) }; }
+  catch (e) { return { script: undefined, preloadUrl: undefined, error: engineGuardConfigError(`copying the guard files: ${e?.code || ''} ${e?.message || e}`) }; }
   withEngineGuardNodeOptions(env, { preload: assets.preloadUrl });
-  return { script: assets.netguardScript, error: null };
+  return { script: assets.netguardScript, preloadUrl: assets.preloadUrl, error: null };
 }
 
 let netguardWarned = false;
@@ -313,7 +313,7 @@ export function runAgentJob(profile, job, opts = {}) {
     const wrapLine = (line) => { const g = netguardLine(line, harnessEnv, logger, logPrefix, guard.script); return memoryLimiter ? memoryLimiter.wrapHost(g, memRunId) : g; };
     // #779: Node must start with the job's NODE_OPTIONS (guard preload) under the
     // same kernel guard as the harness; otherwise fail as a worker-config error.
-    const preflightErr = preflightNodeOptions(harnessEnv, { cwd, wrap: (l) => netguardLine(l, harnessEnv, logger, logPrefix, guard.script) });
+    const preflightErr = preflightNodeOptions(harnessEnv, { preloadUrl: guard.preloadUrl, cwd, wrap: (l) => netguardLine(l, harnessEnv, logger, logPrefix, guard.script) });
     if (preflightErr) { logger?.warn?.(`${logPrefix} ${preflightErr}`.trim()); return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: preflightErr, configError: true, truncated: false, stderrTruncated: false }); }
 
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent

@@ -215,6 +215,21 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the old `origin/<branch>` when needed and records `adoptedStray`. Anything else keeps the refuse-and-preserve
   path. Host jobs also get a "Stay on your work branch" prompt note (`withWorkBranchNote`).
   Tests: `work/adopt-rebase.test.mjs`.
+- **nwf stop gate (issue #778, `work/stop-gate.mjs` + `work/stop-gate-hook.mjs`).** When the envelope carries
+  `io.nanobpm.agentTask.stopGate` (`{ enabled, maxAttempts, tailLines, tailBytes, jobTypes, command? }`, normalized as
+  `envelope.stopGate`) and the job type's task segment (`senior:feature` → `feature`) is in `jobTypes`, a HOST job with a
+  provisioned workspace gets a `Stop` hook in `<workspace>/.claude/settings.local.json` (git-excluded via
+  `.git/info/exclude`, never installed when that file is tracked, restored/removed before finalization). Both files are
+  touched only through `work/confined-file.mjs` (no symlinked directory is ever followed). The hook (copied 0444 into
+  `<res-*>/stop-gate/`) runs `scripts/check.sh` / `.nwf/check.sh`, else `stopGate.command`, else nothing: pass → exit 0;
+  fail → exit 2 with the last `tailLines`/`tailBytes` of output; `maxAttempts` failures → exit 0 + `exhausted`; infra error
+  (not runnable, timeout, killed) → exit 0 + `friction`. The hook runs in the harness sandbox and cannot write outside the
+  workspace, so the attempt state lives in the WORKER (`work/stop-gate-state.mjs`), reached over a per-job socket in the
+  short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. Every result of an
+  installed gate gets `stopGate`/`stopGateAttempts` (every check started, passes included; `maxAttempts` counts failures
+  only) (+`stopGateSummary` when exhausted), merged at settlement, after the empty-job guard judged the agent's own
+  variables. Project hooks need a trusted repo (`--acp`/`--yolo` trust it).
+  Tests: `work/stop-gate.test.mjs`, `work/confined-file.test.mjs`.
 - **Per-run ownership marker (issue #549, `work/run-ownership.mjs`).** `finalizeGit` adds `runOwnership`
   to the git result (forwarded in `io.nanobpm.agentResult`): `{ version, runId, branch, startSha, headSha,
   runCommits, scanError, pushed, branchCreatedByPush, headOwned, ownsBranch }`. `runCommits` is the work

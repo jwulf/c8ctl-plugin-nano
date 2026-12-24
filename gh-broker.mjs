@@ -346,7 +346,7 @@ function appOwnedDenial(key, flags, endpoint, ctx) {
   const reviewerFlag = flags.find((f) => own(REVIEWER_FLAGS, key)?.includes(f.name));
   if (reviewerFlag) return denyAppOwned(`gh ${key} ${reviewerFlag.name}`, APP_OWNS_REVIEWERS);
   if (key !== 'api' || typeof endpoint !== 'string') return null;
-  const path = normalizeApiPath(endpoint);
+  const path = normalizeApiPath(expandApiBranch(endpoint, ctx.cwdBranch));
   if (path === 'graphql') {
     for (const doc of graphqlDocuments(flags, ctx.stdin)) {
       for (const [re, rule] of APP_OWNED_MUTATIONS) { const m = re.exec(stripGraphqlNoise(doc)); if (m) return denyAppOwned(`gh api graphql mutation ${m[1]}`, rule); }
@@ -514,12 +514,16 @@ export function graphqlDocuments(flags, stdin) {
   return docs;
 }
 
+/** A `gh api` endpoint with `{branch}` substituted exactly as execution does: every endpoint policy matches on this. */
+export function expandApiBranch(ep, cwdBranch) {
+  return typeof ep === 'string' && cwdBranch ? ep.split('{branch}').join(encodeURIComponent(cwdBranch)) : ep;
+}
+
 /** Deny reason for a `gh api` call that writes credentials/secrets (issue #510), else null.
  *  `stdin` is the DECODED request body; `cwdBranch` substitutes `{branch}` exactly as execution does. */
 export function sensitiveApiWrite(ep, flags, stdin, cwdBranch) {
   if (typeof ep !== 'string') return null;
-  const effective = cwdBranch ? ep.split('{branch}').join(encodeURIComponent(cwdBranch)) : ep;
-  const path = normalizeApiPath(effective);
+  const path = normalizeApiPath(expandApiBranch(ep, cwdBranch));
   const method = apiMethod(flags);
   if (path === 'graphql') {
     for (const doc of graphqlDocuments(flags, stdin)) {

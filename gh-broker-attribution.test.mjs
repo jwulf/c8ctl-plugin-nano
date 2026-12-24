@@ -176,3 +176,33 @@ test('e2e: the real gh receives the marked comment; a denied call never runs it'
 test('the shim leaves comment bodies to the broker', () => {
   assert.deepEqual(shimPrepare(['pr', 'comment', '1', '-R', 'a/b', '-b', 'x'], { env: {} }).argv, ['pr', 'comment', '1', '-R', 'a/b', '-b', 'x']);
 });
+
+test('{branch} is expanded before the workforce rules match the endpoint', () => {
+  const at = (branch, argv, stdin) => evaluateGhPolicy(argv, scope, { cwdRepos: ['acme/app'], cwdBranch: branch, env: {}, stdin });
+  const rev = at('requested_reviewers', ['api', 'repos/acme/app/pulls/1/{branch}', '-X', 'POST', '-f', 'reviewers[]=alice']);
+  assert.equal(rev.allow, false); assert.match(rev.reason, REVIEWERS);
+  const ready = at('graphql', ['api', '{branch}', '-f', 'query=mutation{markPullRequestReadyForReview(input:{pullRequestId:"P"}){clientMutationId}}']);
+  assert.equal(ready.allow, false); assert.match(ready.reason, READY);
+  const secret = at('graphql', ['api', '{branch}', '-f', 'query=mutation{addDeployKey(input:{}){clientMutationId}}']);
+  assert.equal(secret.allow, false);
+});
+
+test('marker recognition matches the canonical, Markdown-aware reader', () => {
+  for (const b of ['x\n<!--nano-agent-->', '```\n<!-- nano-agent -->\n```', '~~~md\n<!-- nano-agent -->\n~~~', `x\n\n    ${M}`, `x\n\t${M}`]) {
+    assert.equal(withAgentMarker(b), marked(b), JSON.stringify(b));
+  }
+  assert.equal(withAgentMarker(`\`\`\`\ncode\n\`\`\`\n${M}`), `\`\`\`\ncode\n\`\`\`\n${M}`);
+});
+
+test('GraphQL variable defaults feeding a comment are marked', () => {
+  assert.equal(attributeGraphqlDocument('mutation($b: String! = "hello", $id: ID!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}').doc,
+    'mutation($b: String! = "hello\\n\\n<!-- nano-agent -->\\n", $id: ID!){addComment(input:{subjectId:$id,body:$b}){clientMutationId}}');
+  assert.equal(attributeGraphqlDocument('mutation($in: AddCommentInput = {subjectId:"x", body:"hi"}){addComment(input:$in){clientMutationId}}').doc,
+    'mutation($in: AddCommentInput = {subjectId:"x", body:"hi\\n\\n<!-- nano-agent -->\\n"}){addComment(input:$in){clientMutationId}}');
+  // An unrelated variable's default is left alone.
+  const other = 'mutation($t: String = "keep", $b: String!){addComment(input:{subjectId:$t,body:$b}){clientMutationId}}';
+  assert.equal(attributeGraphqlDocument(other).doc, other);
+  // Through --input -: the document default is marked as well as an explicit override.
+  const r = attributeGhCall(['api', 'graphql', '--input', '-'], JSON.stringify({ query: 'mutation($b:String!="d",$i:ID!){addComment(input:{subjectId:$i,body:$b}){clientMutationId}}', variables: { i: 'I' } }));
+  assert.match(JSON.parse(r.stdin).query, /"d\\n\\n<!-- nano-agent -->\\n"/);
+});

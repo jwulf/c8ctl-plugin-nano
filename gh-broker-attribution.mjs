@@ -8,11 +8,31 @@
 // with gh-broker.mjs (`installBrokerModules`), which parses the argv and calls `attributeParsedCall`.
 
 export const AGENT_COMMENT_MARKER = '<!-- nano-agent -->';
-const MARKER_LINE_RE = /^[ \t]*<!--[ \t]*nano-agent[ \t]*-->[ \t\r]*$/m;
 
-/** Append the marker on its own line unless a line already carries it. A blank body stays blank (gh/GitHub reject or ignore it). */
+/**
+ * True when a Markdown PROSE line is exactly the canonical marker, as nano-workforce's attribution
+ * reader requires: a variant spelling (`<!--nano-agent-->`), a line indented as code (4+ spaces /
+ * a tab) or a line inside a fenced code block does not count, so the marker is still added.
+ */
+export function hasAgentMarker(text) {
+  if (typeof text !== 'string') return false;
+  let fence = null;
+  for (const line of text.split(/\r?\n/)) {
+    const f = /^ {0,3}(`{3,}|~{3,})/.exec(line);
+    if (f) {
+      if (!fence) fence = f[1];
+      else if (f[1][0] === fence[0] && f[1].length >= fence.length && !line.slice(f[0].length).trim()) fence = null;
+      continue;
+    }
+    if (fence || /^( {4}|\t)/.test(line)) continue;
+    if (line.trim() === AGENT_COMMENT_MARKER) return true;
+  }
+  return false;
+}
+
+/** Append the marker on its own line unless a prose line already carries it. A blank body stays blank (gh/GitHub reject or ignore it). */
 export function withAgentMarker(body) {
-  if (typeof body !== 'string' || !body.trim() || MARKER_LINE_RE.test(body)) return body;
+  if (typeof body !== 'string' || !body.trim() || hasAgentMarker(body)) return body;
   return `${body.replace(/\s+$/, '')}\n\n${AGENT_COMMENT_MARKER}\n`;
 }
 
@@ -44,13 +64,13 @@ function markBodies(value) {
   return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, k === 'body' && typeof v === 'string' ? withAgentMarker(v) : markBodies(v)]));
 }
 
-const GQL_TOKEN_RE = /"""(?:\\"""|[^])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*|\$?[A-Za-z_]\w*|[()[\]{}:]/g;
+const GQL_TOKEN_RE = /"""(?:\\"""|[^])*?"""|"(?:\\.|[^"\\\n])*"|#[^\n]*|\$?[A-Za-z_]\w*|[()[\]{}:=]/g;
 
 /** Append the marker inside a GraphQL string literal, keeping its quoting. */
 function markGraphqlString(lit) {
   if (lit.startsWith('"""')) {
     const text = lit.slice(3, -3);
-    if (!text.trim() || MARKER_LINE_RE.test(text)) return lit;
+    if (!text.trim() || hasAgentMarker(text)) return lit;
     // Block strings drop the common indent of the lines after the first: match it, so the added line does not change it.
     const indents = text.split(/\r?\n/).slice(1).filter((l) => l.trim()).map((l) => /^[ \t]*/.exec(l)[0]);
     const indent = indents.reduce((a, b) => (b.length < a.length ? b : a), indents[0] ?? '');
@@ -58,7 +78,7 @@ function markGraphqlString(lit) {
   }
   const raw = lit.slice(1, -1);
   const text = raw.replace(/\\(.)/g, (_, c) => (c === 'n' || c === 'r' ? '\n' : c));
-  return !text.trim() || MARKER_LINE_RE.test(text) ? lit : `"${raw}\\n\\n${AGENT_COMMENT_MARKER}\\n"`;
+  return !text.trim() || hasAgentMarker(text) ? lit : `"${raw}\\n\\n${AGENT_COMMENT_MARKER}\\n"`;
 }
 
 /**
@@ -69,7 +89,18 @@ function markGraphqlString(lit) {
 export function attributeGraphqlDocument(doc) {
   const bodyVars = new Set(); const objectVars = new Set();
   const tokens = [...doc.matchAll(GQL_TOKEN_RE)].filter((m) => !m[0].startsWith('#'));
-  let out = ''; let last = 0;
+  const edits = new Map();
+  const mark = (tok) => { if (tok[0].startsWith('"')) edits.set(tok.index, tok[0]); };
+  /** Mark the `body: "…"` literals of the object/list value starting at tokens[i]; returns its last index. */
+  const markObject = (i) => {
+    let depth = 0;
+    for (; i < tokens.length; i++) {
+      const t = tokens[i][0];
+      if (t === '{' || t === '[') depth++;
+      else if (t === '}' || t === ']') { if (--depth === 0) return i; } else if (tokens[i - 1]?.[0] === ':' && tokens[i - 2]?.[0] === 'body') mark(tokens[i]);
+    }
+    return i;
+  };
   for (let i = 0; i < tokens.length; i++) {
     if (!COMMENT_MUTATIONS.has(tokens[i][0]) || tokens[i + 1]?.[0] !== '(') continue;
     let depth = 0;
@@ -79,12 +110,28 @@ export function attributeGraphqlDocument(doc) {
       else if (t === ')') { if (--depth === 0) break; } else if (tokens[i - 1][0] === ':') {
         const isBody = tokens[i - 2]?.[0] === 'body';
         if (t.startsWith('$')) (isBody ? bodyVars : objectVars).add(t.slice(1));
-        else if (isBody && t.startsWith('"')) {
-          out += doc.slice(last, tokens[i].index) + markGraphqlString(t);
-          last = tokens[i].index + t.length;
-        }
+        else if (isBody) mark(tokens[i]);
       }
     }
+  }
+  // Variable definitions (`$x: Type = default`): an omitted variable takes its default, so mark it too.
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i][0];
+    if (!t.startsWith('$') || tokens[i + 1]?.[0] !== ':') continue;
+    const name = t.slice(1);
+    if (!bodyVars.has(name) && !objectVars.has(name)) continue;
+    let j = i + 2;
+    while (j < tokens.length && !['=', ')'].includes(tokens[j][0]) && !tokens[j][0].startsWith('$')) j++;
+    if (tokens[j]?.[0] !== '=') continue;
+    const v = tokens[j + 1];
+    if (!v) continue;
+    if (bodyVars.has(name)) mark(v);
+    if (objectVars.has(name) && (v[0] === '{' || v[0] === '[')) markObject(j + 1);
+  }
+  let out = ''; let last = 0;
+  for (const [index, lit] of [...edits].sort((a, b) => a[0] - b[0])) {
+    out += doc.slice(last, index) + markGraphqlString(lit);
+    last = index + lit.length;
   }
   return { doc: out + doc.slice(last), bodyVars, objectVars };
 }

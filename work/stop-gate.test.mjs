@@ -1,11 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { normalizeStopGate, stopGateApplies, installStopGate, readStopGateResult, mergeStopGateResult } from './stop-gate.mjs';
-import { evaluateStopGate, tailOutput } from './stop-gate-hook.mjs';
+import { spawn, spawnSync } from 'node:child_process';
+import { normalizeStopGate, stopGateApplies, installStopGate, mergeStopGateResult } from './stop-gate.mjs';
+import { applyStopGateRequest, newStopGateState, startStopGateState, stopGateResultFields, stopGateSocketPath } from './stop-gate-state.mjs';
+import { detectEmptyAgentJob } from './agent-result-resolve.mjs';
+import { sanitizeResultVars } from './agent-result.mjs';
+import { askWorker, evaluateStopGate, tailOutput } from './stop-gate-hook.mjs';
 import { normalizeTaskEnvelope } from './task-envelope.mjs';
 
 const repo = () => { const d = mkdtempSync(join(tmpdir(), 'sg-')); spawnSync('git', ['init', '-q', d]); return d; };
@@ -30,40 +33,156 @@ test('tailOutput caps lines and bytes', () => {
   assert.ok(Buffer.byteLength(tailOutput('x'.repeat(20000), 80, 8192)) <= 8192);
 });
 
+// Run evaluateStopGate against an in-memory worker state.
+const evalWith = (config, state, result) => evaluateStopGate(config, {
+  run: async () => result,
+  ask: async (req) => { const r = applyStopGateRequest(state, req, config.maxAttempts); if (!r.ok) throw new Error(r.error); return r; },
+});
+
 test('evaluate: none, pass, fail, exhausted, infra', async () => {
   const ws = repo();
-  const fail = async () => ({ code: 1, output: 'boom\n' });
-  assert.equal((await evaluateStopGate({ workspaceDir: ws }, {})).state.stopGate, 'none');
+  let st = newStopGateState();
+  assert.equal((await evalWith({ workspaceDir: ws, maxAttempts: 2 }, st)).exit, 0);
+  assert.deepEqual(stopGateResultFields(st), { stopGate: 'none', stopGateAttempts: 0 });
   const cfg = { workspaceDir: ws, command: 'false', maxAttempts: 2 };
-  assert.equal((await evaluateStopGate(cfg, {}, { run: async () => ({ code: 0 }) })).exit, 0);
-  const r1 = await evaluateStopGate(cfg, {}, { run: fail });
-  assert.equal(r1.exit, 2); assert.match(r1.stderr, /boom/);
-  const r2 = await evaluateStopGate(cfg, r1.state, { run: fail });
-  assert.equal(r2.exit, 0); assert.equal(r2.state.stopGate, 'exhausted'); assert.equal(r2.state.attempts, 2);
-  const inf = await evaluateStopGate(cfg, {}, { run: async () => ({ timedOut: true }) });
-  assert.equal(inf.exit, 0); assert.equal(inf.state.stopGate, 'error'); assert.equal(inf.state.friction[0].surface, 'worker-config');
+  st = newStopGateState();
+  const r1 = await evalWith(cfg, st, { code: 1, output: 'boom\n' });
+  assert.equal(r1.exit, 2); assert.match(r1.stderr, /boom/); assert.match(r1.stderr, /attempt 1 of 2/);
+  assert.equal((await evalWith(cfg, st, { code: 1, output: 'boom\n' })).exit, 0);
+  assert.equal(st.stopGate, 'exhausted');
+  // once exhausted the bound holds: the check is not even run again
+  assert.equal((await evalWith(cfg, st, { code: 1, output: '' })).exit, 0);
+  assert.equal(stopGateResultFields(st).stopGateAttempts, 2);
+  for (const r of [{ timedOut: true }, { code: 127 }, { code: 126 }, { code: null, signal: 'SIGKILL' }, { spawnError: 'ENOENT' }]) {
+    st = newStopGateState();
+    assert.equal((await evalWith(cfg, st, r)).exit, 0);
+    const out = stopGateResultFields(st);
+    assert.equal(out.stopGate, 'error'); assert.equal(out.stopGateAttempts, 1); assert.equal(out.friction[0].surface, 'worker-config');
+  }
   // the repo script wins over the command
   mkdirSync(join(ws, 'scripts')); writeFileSync(join(ws, 'scripts/check.sh'), 'exit 0\n');
-  let argv; await evaluateStopGate(cfg, {}, { run: async (a) => { argv = a; return { code: 0 }; } });
+  let argv; await evaluateStopGate(cfg, { ask: async () => ({ run: true }), run: async (a) => { argv = a; return { code: 0 }; } });
   assert.deepEqual(argv, ['bash', 'scripts/check.sh']);
 });
 
-test('install writes an excluded hook, the hook runs, results merge, cleanup removes it', () => {
+test('stopGateAttempts counts every executed check; only failures use up maxAttempts', async () => {
+  const cfg = { workspaceDir: repo(), command: 'x', maxAttempts: 2 };
+  let st = newStopGateState();
+  await evalWith(cfg, st, { code: 0 });
+  assert.deepEqual(stopGateResultFields(st), { stopGate: 'passed', stopGateAttempts: 1 });
+  st = newStopGateState();
+  await evalWith(cfg, st, { code: 1, output: '' }); await evalWith(cfg, st, { code: 0 });
+  assert.deepEqual(stopGateResultFields(st), { stopGate: 'passed', stopGateAttempts: 2 });
+  st = newStopGateState();
+  await evalWith(cfg, st, { code: 0 }); await evalWith(cfg, st, { timedOut: true });
+  assert.equal((await evalWith(cfg, st, { code: 1, output: '' })).exit, 2, 'passes and infra errors do not exhaust the gate');
+});
+
+test('a failing check never blocks when its attempt cannot be recorded', async () => {
+  const cfg = { workspaceDir: repo(), command: 'x', maxAttempts: 2 };
+  const run = async () => ({ code: 1, output: 'boom' });
+  let ran = false;
+  const down = await evaluateStopGate(cfg, { run: async () => { ran = true; return run(); }, ask: async () => { throw new Error('down'); } });
+  assert.equal(down.exit, 0); assert.match(down.stderr, /down/); assert.equal(ran, false);
+  const st = newStopGateState();
+  const lost = await evaluateStopGate(cfg, { run, ask: async (req) => { if (req.op === 'record') throw new Error('lost'); return applyStopGateRequest(st, req, 2); } });
+  assert.equal(lost.exit, 0);
+  const out = stopGateResultFields(st);
+  assert.equal(out.stopGate, 'error'); assert.equal(out.stopGateAttempts, 1); assert.match(out.friction[0].what, /never recorded/);
+});
+
+test('gate telemetry is not evidence of agent work', () => {
+  const gate = stopGateResultFields(newStopGateState());
+  const resultVars = sanitizeResultVars(null);
+  assert.ok(detectEmptyAgentJob({ resultVars, stdout: '' }));
+  assert.equal(detectEmptyAgentJob({ resultVars: mergeStopGateResult(resultVars, gate), stdout: '' }), null, 'why the merge must come after the guard');
+  // The worker hands the guard the agent's own variables and merges only when settling.
+  const src = readFileSync(new URL('./work-command.mjs', import.meta.url), 'utf8');
+  assert.match(src, /const resultVars = sanitizeResultVars\(rawResult\);/);
+  assert.doesNotMatch(src, /rawResult = mergeStopGateResult/);
+  assert.match(src, /settleJob\.complete\(\{\s*\.\.\.mergeStopGateResult\(resultVars, stopGateFields\)/);
+  assert.match(src, /result: mergeStopGateResult\(rawResult, stopGateFields\)/);
+});
+
+test('merge: agent cannot forge gate fields, friction is appended', () => {
+  const merged = mergeStopGateResult(
+    { status: 'opened', stopGate: 'passed', stopGateSummary: 'forged', friction: [{ what: 'x', surface: 'prompt' }] },
+    { stopGate: 'failed', stopGateAttempts: 1, friction: [{ what: 'y', surface: 'worker-config' }] });
+  assert.deepEqual(merged, { status: 'opened', stopGate: 'failed', stopGateAttempts: 1, friction: [{ what: 'x', surface: 'prompt' }, { what: 'y', surface: 'worker-config' }] });
+});
+
+test('the state endpoint needs its token and its socket path fits sun_path', async () => {
+  const s = await startStopGateState({ maxAttempts: 1 });
+  try {
+    await assert.rejects(askWorker({ socketPath: s.socketPath, token: 'nope' }, { op: 'begin' }), /bad request/);
+    await assert.rejects(askWorker(s, { op: 'record', outcome: 'failed' }), /no check in progress/);
+    assert.equal((await askWorker(s, { op: 'begin' })).run, true);
+  } finally { s.close(); }
+  await assert.rejects(askWorker(s, { op: 'begin' }));
+  if (process.platform !== 'win32') assert.ok(Buffer.byteLength(stopGateSocketPath(`/tmp/${'x'.repeat(200)}`)) <= 104);
+});
+
+// The hook is a separate process talking to THIS one, so it must be spawned asynchronously.
+const runHook = (inst) => new Promise((resolve) => {
+  const cmd = JSON.parse(readFileSync(inst.settingsPath, 'utf8')).hooks.Stop[0].hooks[0].command;
+  const c = spawn('bash', ['-c', cmd], { stdio: ['pipe', 'ignore', 'pipe'] });
+  let stderr = ''; c.stderr.on('data', (d) => { stderr += d; });
+  c.on('close', (status) => resolve({ status, stderr }));
+  c.stdin.end('{}');
+});
+
+test('install writes an excluded hook, the hook runs, cleanup removes it', async () => {
   const ws = repo();
   const res = mkdtempSync(join(tmpdir(), 'sgres-'));
   const gate = normalizeStopGate({ enabled: true, maxAttempts: 2, command: 'echo nope; exit 3' });
-  const inst = installStopGate({ workspaceDir: ws, resultDir: res, stopGate: gate });
-  const settings = JSON.parse(readFileSync(inst.settingsPath, 'utf8'));
-  const cmd = settings.hooks.Stop[0].hooks[0].command;
-  assert.match(readFileSync(join(ws, '.git/info/exclude'), 'utf8'), /\.claude\/settings\.local\.json/);
+  const inst = await installStopGate({ workspaceDir: ws, resultDir: res, stopGate: gate });
+  assert.match(readFileSync(join(ws, '.git/info/exclude'), 'utf8'), /^\/\.claude\/settings\.local\.json$/m);
   assert.equal(spawnSync('git', ['status', '--porcelain'], { cwd: ws, encoding: 'utf8' }).stdout, '');
-  const run = () => spawnSync('bash', ['-c', cmd], { input: '{}', encoding: 'utf8' });
-  const a = run(); assert.equal(a.status, 2); assert.match(a.stderr, /nope/);
-  const b = run(); assert.equal(b.status, 0);
-  const out = readStopGateResult(inst.statePath);
+  const before = readdirSync(join(res, 'stop-gate')).sort();
+  const a = await runHook(inst); assert.equal(a.status, 2); assert.match(a.stderr, /nope/);
+  const b = await runHook(inst); assert.equal(b.status, 0);
+  // the hook writes nothing outside the workspace (the harness sandbox would refuse it)
+  assert.deepEqual(readdirSync(join(res, 'stop-gate')).sort(), before);
+  const out = inst.result();
   assert.equal(out.stopGate, 'exhausted'); assert.equal(out.stopGateAttempts, 2); assert.match(out.stopGateSummary, /nope/);
-  const merged = mergeStopGateResult({ status: 'opened', friction: [{ what: 'x', surface: 'prompt' }] }, { ...out, friction: [{ what: 'y', surface: 'worker-config' }] });
-  assert.equal(merged.status, 'opened'); assert.equal(merged.friction.length, 2);
-  inst.cleanup();
+  const { command } = JSON.parse(readFileSync(inst.settingsPath, 'utf8')).hooks.Stop[0].hooks[0];
+  inst.cleanup(); inst.cleanup();
   assert.ok(!existsSync(inst.settingsPath));
+  // a hook that outlives the job cannot block
+  assert.equal(spawnSync('bash', ['-c', command], { input: '{}' }).status, 0);
+});
+
+test('existing settings are merged and restored', async () => {
+  const ws = repo();
+  mkdirSync(join(ws, '.claude'));
+  const file = join(ws, '.claude/settings.local.json');
+  const text = '{"env":{"A":"1"},"hooks":{"Stop":[{"hooks":[]}]}}';
+  writeFileSync(file, text);
+  const inst = await installStopGate({ workspaceDir: ws, resultDir: mkdtempSync(join(tmpdir(), 'sgres-')), stopGate: normalizeStopGate({ enabled: true }) });
+  const now = JSON.parse(readFileSync(file, 'utf8'));
+  assert.equal(now.env.A, '1'); assert.equal(now.hooks.Stop.length, 2);
+  inst.cleanup();
+  assert.equal(readFileSync(file, 'utf8'), text);
+});
+
+test('a symlinked .claude is refused at install and left alone at cleanup', async () => {
+  const outside = mkdtempSync(join(tmpdir(), 'sgout-'));
+  const external = join(outside, 'settings.local.json');
+  writeFileSync(external, '{"host":true}');
+  const res = () => mkdtempSync(join(tmpdir(), 'sgres-'));
+  const stopGate = normalizeStopGate({ enabled: true });
+
+  const planted = repo();
+  symlinkSync(outside, join(planted, '.claude'));
+  await assert.rejects(installStopGate({ workspaceDir: planted, resultDir: res(), stopGate }), { code: 'EUNSAFEDIR' });
+
+  const swapped = repo();
+  const warnings = [];
+  const inst = await installStopGate({ workspaceDir: swapped, resultDir: res(), stopGate, logger: { warn: (m) => warnings.push(m) } });
+  renameSync(join(swapped, '.claude'), join(swapped, 'moved'));
+  symlinkSync(outside, join(swapped, '.claude'));
+  inst.cleanup();
+  assert.equal(readFileSync(external, 'utf8'), '{"host":true}');
+  assert.match(warnings.join('\n'), /left \.claude\/settings\.local\.json alone/);
+  rmSync(outside, { recursive: true, force: true });
 });

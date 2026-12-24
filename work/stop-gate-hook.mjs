@@ -5,10 +5,13 @@
 //
 // The gate: the repo's `scripts/check.sh` / `.nwf/check.sh`, else the envelope `command`, else
 // no gate. Pass → exit 0. Fail → exit 2 with the output tail on stderr (the agent keeps going).
-// After `maxAttempts` failures → exit 0 and record `exhausted`. An infra error (missing command,
-// timeout) → exit 0 and record friction. State lives in `statePath` (outside the workspace).
+// After `maxAttempts` failures → exit 0 (`exhausted`). An infra error (missing command, timeout,
+// unreachable state) → exit 0. The attempt state lives in the worker: this process runs in the
+// harness sandbox and cannot persist anything outside the workspace, so it asks over a per-job
+// socket (stop-gate-state.mjs) and blocks the agent ONLY when the worker answered "block".
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync, writeFileSync, renameSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 
@@ -33,7 +36,27 @@ export function pickGateCommand(workspaceDir, command) {
 }
 
 function readJson(path, dflt) { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return dflt; } }
-function writeJson(path, obj) { const tmp = `${path}.tmp`; writeFileSync(tmp, JSON.stringify(obj)); renameSync(tmp, path); }
+
+// One request/reply with the worker; rejects on any transport failure or refusal.
+export function askWorker(config, req, timeoutMs = 10_000) {
+  return new Promise((resolve, reject) => {
+    const sock = connect(config.socketPath);
+    let buf = '';
+    const fail = (e) => { clearTimeout(timer); sock.destroy(); reject(e); };
+    const timer = setTimeout(() => fail(new Error('no reply from the worker')), timeoutMs);
+    sock.setEncoding('utf8');
+    sock.on('connect', () => sock.write(`${JSON.stringify({ ...req, token: config.token })}\n`));
+    sock.on('data', (d) => { buf += d; });
+    sock.on('error', fail);
+    sock.on('end', () => {
+      let res = null;
+      try { res = JSON.parse(buf); } catch { /* reported below */ }
+      if (!res?.ok) { fail(new Error(res?.error || 'connection closed without a reply')); return; }
+      clearTimeout(timer);
+      resolve(res);
+    });
+  });
+}
 
 function runGate(argv, { cwd, timeoutMs }) {
   return new Promise((resolve) => {
@@ -44,6 +67,8 @@ function runGate(argv, { cwd, timeoutMs }) {
       child = spawn(argv[0], argv.slice(1), { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (e) { resolve({ spawnError: e?.message || String(e) }); return; }
     const onData = (d) => { out += d; if (out.length > 4 * 1024 * 1024) out = out.slice(-1024 * 1024); };
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
     child.stdout.on('data', onData);
     child.stderr.on('data', onData);
     const kill = (sig) => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } } };
@@ -53,48 +78,38 @@ function runGate(argv, { cwd, timeoutMs }) {
   });
 }
 
-// Pure decision core (tested directly): returns { exit, stderr, state }.
-export async function evaluateStopGate(config, state, { run = runGate } = {}) {
-  const st = { attempts: 0, ...state };
-  const maxAttempts = Math.max(1, Number(config.maxAttempts) || 3);
+// One Stop-hook invocation: returns { exit, stderr }.
+export async function evaluateStopGate(config, { run = runGate, ask = (req) => askWorker(config, req) } = {}) {
   const gate = pickGateCommand(config.workspaceDir, config.command);
-  if (!gate) { st.stopGate = 'none'; return { exit: 0, stderr: '', state: st }; }
-  if (st.stopGate === 'exhausted') return { exit: 0, stderr: '', state: st };
-  const r = await run(gate.argv, { cwd: config.workspaceDir, timeoutMs: Math.max(1000, Number(config.timeoutMs) || 540_000) });
-  const infra = r.spawnError ? `could not run ${gate.label}: ${r.spawnError}`
-    : r.timedOut ? `${gate.label} timed out after ${Math.round((Number(config.timeoutMs) || 540_000) / 1000)}s`
-      : r.code === 127 ? `${gate.label}: command not found` : null;
-  if (infra) {
-    st.stopGate = 'error';
-    st.friction = [...(Array.isArray(st.friction) ? st.friction : []), { what: `stop gate infra error: ${infra}`, surface: 'worker-config' }].slice(-5);
-    return { exit: 0, stderr: '', state: st };
+  const timeoutMs = Math.max(1000, Number(config.timeoutMs) || 540_000);
+  try {
+    if (!gate) { await ask({ op: 'record', outcome: 'none' }); return { exit: 0, stderr: '' }; }
+    if (!(await ask({ op: 'begin' })).run) return { exit: 0, stderr: '' };
+    const r = await run(gate.argv, { cwd: config.workspaceDir, timeoutMs });
+    const infra = r.spawnError ? `could not run ${gate.label}: ${r.spawnError}`
+      : r.timedOut ? `${gate.label} timed out after ${Math.round(timeoutMs / 1000)}s`
+        : r.signal ? `${gate.label} was killed by ${r.signal}`
+          : r.code === 126 || r.code === 127 ? `${gate.label}: command not runnable (exit ${r.code})` : null;
+    if (infra) { await ask({ op: 'record', outcome: 'error', detail: infra }); return { exit: 0, stderr: `stop gate skipped: ${infra}\n` }; }
+    if (r.code === 0) { await ask({ op: 'record', outcome: 'passed' }); return { exit: 0, stderr: '' }; }
+    const tail = tailOutput(r.output, Number(config.tailLines) || 80, Number(config.tailBytes) || 8192);
+    const res = await ask({ op: 'record', outcome: 'failed', detail: `${gate.label} still failing:\n${tail}` });
+    if (!res.block) return { exit: 0, stderr: '' };
+    return { exit: 2, stderr: `The stop gate \`${gate.label}\` failed (attempt ${res.failures} of ${config.maxAttempts}). Fix the failures below, commit, and finish again.\n\n${tail}\n` };
+  } catch (e) {
+    // Without a recorded attempt the limit cannot be enforced, so never block. A check that had
+    // started is reported by the worker as an infra error (its result was never recorded).
+    return { exit: 0, stderr: `stop gate skipped: ${e?.message || e}\n` };
   }
-  if (r.code === 0) { st.stopGate = 'passed'; return { exit: 0, stderr: '', state: st }; }
-  st.attempts += 1;
-  const tail = tailOutput(r.output, Number(config.tailLines) || 80, Number(config.tailBytes) || 8192);
-  if (st.attempts >= maxAttempts) {
-    st.stopGate = 'exhausted';
-    st.summary = `${gate.label} still failing after ${st.attempts} attempt(s):\n${tail}`;
-    return { exit: 0, stderr: '', state: st };
-  }
-  st.stopGate = 'failed';
-  st.summary = `${gate.label} failed (attempt ${st.attempts}/${maxAttempts}):\n${tail}`;
-  return { exit: 2, stderr: `The stop gate \`${gate.label}\` failed (attempt ${st.attempts} of ${maxAttempts}). Fix the failures below, commit, and finish again.\n\n${tail}\n`, state: st };
 }
 
 async function main() {
-  const configPath = process.argv[2];
-  const config = readJson(configPath, null);
+  const config = readJson(process.argv[2], null);
   if (!config) process.exit(0);
   try { readFileSync(0); } catch { /* the hook payload is not needed */ }
-  const state = readJson(config.statePath, {});
-  let res;
-  try { res = await evaluateStopGate(config, state); } catch (e) {
-    res = { exit: 0, stderr: '', state: { ...state, stopGate: 'error', friction: [{ what: `stop gate crashed: ${e?.message || e}`, surface: 'worker-config' }] } };
-  }
-  try { writeJson(config.statePath, res.state); } catch { /* best effort */ }
+  const res = await evaluateStopGate(config);
   if (res.stderr) process.stderr.write(res.stderr);
-  process.exit(res.exit);
+  process.exitCode = res.exit;
 }
 
 const isMain = () => { try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; } };

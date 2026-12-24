@@ -6,7 +6,7 @@
 import './test-support/hermetic-service.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { mkdtempSync, writeFileSync, rmSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -18,7 +18,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 test('real worker wiring: SIGUSR2 drain settles the in-flight job, then exits despite a leaked handle',
   { skip: process.platform === 'win32' && 'POSIX SIGUSR2 cannot be delivered gracefully on Windows' }, async (t) => {
     const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-drain-wiring-'));
-    t.after(() => rmSync(HOME, { recursive: true, force: true }));
+    t.after(() => { spawnSync('chmod', ['-R', 'u+rwx', HOME]); rmSync(HOME, { recursive: true, force: true }); });
     const events = [];
     let served = false;
     const server = createServer((req, res) => {

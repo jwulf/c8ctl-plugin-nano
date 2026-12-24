@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 
 import { withEngineGuardNodeOptions } from '../lib/engine-isolation.mjs';
 import { wrapWithEngineNetguard } from '../lib/engine-netguard.mjs';
+import { engineGuardConfigError, installEngineGuardAssets, preflightNodeOptions } from '../lib/engine-guard-assets.mjs';
 import { spawnSync } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 import { buildDecideRequest, decideArgs, interpretDecideRun } from '../decide.mjs';
@@ -67,7 +68,12 @@ export async function runDecideJob(profile, job, opts = {}) {
   }
   // #470: decide harnesses are host harnesses too — strip credential env and
   // refuse to spawn if a credential value still leaks.
-  const decideEnv = withEngineGuardNodeOptions({ ...process.env, ...env, ...baseAgentEnv(profile, job) }); // #749
+  const decideEnv = { ...process.env, ...env, ...baseAgentEnv(profile, job) };
+  const guard = applyEngineGuard(decideEnv, { root: opts.engineGuardRoot }); // #749/#779: sandbox-readable preload copy
+  if (guard.error) {
+    logger?.warn(`${logPrefix} ${guard.error}${rtTag}`);
+    return { kind: 'fail', fail: { errorMessage: guard.error.slice(0, 2000), retries: 0 } };
+  }
   const stripNames = brokerTokenStripNames({ brokerActive: ghBrokerEnabled(), authRefName: ghCredentialEnvName({ provider: envelope?.repository?.provider || 'github', authRef: envelope?.repository?.authRef }) });
   // Values from EVERY input layer (supplied env, profile env, setup env), not only the worker env.
   const credValues = stripNames.length
@@ -84,7 +90,13 @@ export async function runDecideJob(profile, job, opts = {}) {
   if (memoryLimiter) memoryLimiter.env(decideEnv);
   const memRunId = `decide-${job.jobKey}-${randomUUID()}`; // per activation: overlapping redeliveries must not share registry/OOM files
   let memHandle = null;
-  const decideLine = netguardLine(buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)), decideEnv, logger, logPrefix); // #765
+  const decideLine = netguardLine(buildAgentCommandLine(profile.command, decideArgs(normalizeArgList(args ?? profile.args), profile.model)), decideEnv, logger, logPrefix, guard.script); // #765
+  // #779: Node must start with the job's NODE_OPTIONS under the same wrappers, or the agent is not run.
+  const decidePreflight = preflightNodeOptions(decideEnv, { preloadUrl: guard.preloadUrl, cwd: opts.cwd, wrap: (l) => netguardLine(l, decideEnv, logger, logPrefix, guard.script) });
+  if (decidePreflight) {
+    logger?.warn(`${logPrefix} ${decidePreflight}${rtTag}`);
+    return { kind: 'fail', fail: { errorMessage: decidePreflight.slice(0, 2000), retries: 0 } };
+  }
   let run;
   try {
   run = await spawnCaptureOneShot({
@@ -135,10 +147,25 @@ export async function runDecideJob(profile, job, opts = {}) {
   return { kind: 'fail', fail: { errorMessage: outcome.message.slice(0, 2000), retries, ...(outcome.retryable ? { retryBackOff: 15_000 } : {}) } };
 }
 
+/**
+ * Issue #779: point the job's NODE_OPTIONS at the sandbox-readable copy of the guard
+ * preload (agents may be denied the plugin directory). Mutates env. Returns
+ * { script, preloadUrl, error }: `script` is the copied netguard script; `error` (a
+ * worker-configuration error) when the guard is active but cannot be copied.
+ */
+export function applyEngineGuard(env, { root } = {}) {
+  if (typeof env?.NANO_ENGINE_GUARD !== 'string' || !env.NANO_ENGINE_GUARD.trim()) return { script: undefined, preloadUrl: undefined, error: null };
+  let assets;
+  try { assets = installEngineGuardAssets(root ? { root } : {}); }
+  catch (e) { return { script: undefined, preloadUrl: undefined, error: engineGuardConfigError(`copying the guard files: ${e?.code || ''} ${e?.message || e}`) }; }
+  withEngineGuardNodeOptions(env, { preload: assets.preloadUrl });
+  return { script: assets.netguardScript, preloadUrl: assets.preloadUrl, error: null };
+}
+
 let netguardWarned = false;
 /** #765: wrap a host harness line in the kernel engine guard; say once when it can't apply. */
-export function netguardLine(line, env, logger, logPrefix = '') {
-  const g = wrapWithEngineNetguard(line, env);
+export function netguardLine(line, env, logger, logPrefix = '', script = undefined) {
+  const g = wrapWithEngineNetguard(line, env, script ? { script } : {});
   if (!g.applied && !g.optOut && !netguardWarned) {
     netguardWarned = true;
     (logger?.warn ? logger : console).warn(`${logPrefix} kernel engine guard not applied (${g.reason}); only Node clients are kept off the host engine ports`.trim());
@@ -148,7 +175,7 @@ export function netguardLine(line, env, logger, logPrefix = '') {
 
 export function runAgentJob(profile, job, opts = {}) {
   const memFallbackId = `job-${job.jobKey}-${randomUUID()}`;
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null, logger = null } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null, logger = null, engineGuardRoot } = opts;
   const logPrefix = `[job ${job.jobKey}]`;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
@@ -233,7 +260,9 @@ export function runAgentJob(profile, job, opts = {}) {
     // (jwulf/c8ctl-plugin-nano#151): the parent's process-wide setDefaultResultOrder
     // can't reach the child, so its own Node runtime must read the flag at startup.
     // Merges (never clobbers) any inherited/operator NODE_OPTIONS.
-    const harnessEnv = withEngineGuardNodeOptions(withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...(lockedEnv || {}), ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv })); // #749: engine guard preload
+    const harnessEnv = withIpv4FirstNodeOptions({ ...process.env, ...gitBaseEnv, ...(tmpEnv || {}), ...staticEnv, ...(lockedEnv || {}), ...secretEnv, ...agentEnv, ...extraEnv, ...resultEnv });
+    const guard = applyEngineGuard(harnessEnv, { root: engineGuardRoot }); // #749/#779: sandbox-readable preload copy
+    if (guard.error) return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: guard.error, configError: true, truncated: false, stderrTruncated: false });
     // #433: the gh broker is only a boundary if the harness can't hold the token itself.
     // #470: also drop any variable carrying a stripped credential VALUE, then refuse
     // to spawn if one still leaks (spawn-time sentinel).
@@ -281,7 +310,11 @@ export function runAgentJob(profile, job, opts = {}) {
       : p);
     // #765: the kernel engine guard sits INSIDE the memory scope (systemd-run starts
     // the scope from the manager, so a guard outside it would not be inherited).
-    const wrapLine = (line) => { const g = netguardLine(line, harnessEnv, logger, logPrefix); return memoryLimiter ? memoryLimiter.wrapHost(g, memRunId) : g; };
+    const wrapLine = (line) => { const g = netguardLine(line, harnessEnv, logger, logPrefix, guard.script); return memoryLimiter ? memoryLimiter.wrapHost(g, memRunId) : g; };
+    // #779: Node must start with the job's NODE_OPTIONS (guard preload) under the
+    // same kernel guard as the harness; otherwise fail as a worker-config error.
+    const preflightErr = preflightNodeOptions(harnessEnv, { preloadUrl: guard.preloadUrl, cwd, wrap: (l) => netguardLine(l, harnessEnv, logger, logPrefix, guard.script) });
+    if (preflightErr) { logger?.warn?.(`${logPrefix} ${preflightErr}`.trim()); return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: preflightErr, configError: true, truncated: false, stderrTruncated: false }); }
 
     // A role opted into ACP (`protocol: acp`) drives its harness over the Agent
     // Client Protocol (JSON-RPC 2.0 over stdio) instead of the stdin/scrape pipe

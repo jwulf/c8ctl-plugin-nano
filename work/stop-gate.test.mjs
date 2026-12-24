@@ -211,3 +211,21 @@ test('the gate reaps background descendants that outlive the check', { skip: pro
   }
   rmSync(d, { recursive: true, force: true });
 });
+
+test('runGate: a background child holding the pipes does not turn a result into a timeout', { skip: process.platform === 'win32' }, async () => {
+  const ws = repo();
+  const t0 = Date.now();
+  const r = await runGate(['bash', '-c', 'sleep 30 & echo boom; exit 1'], { cwd: ws, timeoutMs: 5000 });
+  assert.ok(Date.now() - t0 < 4000, `took ${Date.now() - t0}ms`);
+  assert.equal(r.code, 1); assert.equal(r.timedOut, false); assert.match(r.output, /boom/);
+  const ask = (st, cfg) => async (req) => { const x = applyStopGateRequest(st, req, cfg.maxAttempts); if (!x.ok) throw new Error(x.error); return x; };
+  let cfg = { workspaceDir: ws, command: 'sleep 30 & echo boom; exit 1', maxAttempts: 2, timeoutMs: 5000 };
+  let st = newStopGateState();
+  const fail = await evaluateStopGate(cfg, { ask: ask(st, cfg) });
+  assert.equal(fail.exit, 2); assert.match(fail.stderr, /boom/);
+  assert.equal(st.stopGate, 'failed');
+  cfg = { ...cfg, command: 'sleep 30 & echo ok; exit 0' };
+  st = newStopGateState();
+  assert.equal((await evaluateStopGate(cfg, { ask: ask(st, cfg) })).exit, 0);
+  assert.equal(stopGateResultFields(st).stopGate, 'passed');
+});

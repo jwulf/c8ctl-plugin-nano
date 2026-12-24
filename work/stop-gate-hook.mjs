@@ -74,12 +74,27 @@ export function runGate(argv, { cwd, timeoutMs }) {
     const kill = (sig) => { try { process.kill(-child.pid, sig); } catch { try { child.kill(sig); } catch { /* gone */ } } };
     const timer = setTimeout(() => { timedOut = true; kill('SIGTERM'); setTimeout(() => kill('SIGKILL'), 2000); }, timeoutMs);
     child.on('error', (e) => { clearTimeout(timer); resolve({ spawnError: e?.message || String(e), output: out }); });
-    child.on('close', (code, signal) => {
+    let exited = null;
+    let settled = false;
+    let drainTimer = null;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (drainTimer) clearTimeout(drainTimer);
+      resolve({ code: exited.code, signal: exited.signal, timedOut, output: out });
+    };
+    // Take the outcome from 'exit': 'close' waits for the pipes, which a background descendant
+    // can hold open long past the main process's exit (misreporting a real result as a timeout).
+    child.on('exit', (code, signal) => {
       clearTimeout(timer);
+      exited = { code, signal };
       // Reap the whole process group on every exit path, so no background descendant that
       // ignored SIGTERM or detached its stdio can keep mutating the workspace after the gate returns.
       if (process.platform !== 'win32') { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* group gone */ } }
-      resolve({ code, signal, timedOut, output: out }); });
+      // Drain remaining output on 'close', bounded in case a descendant left the group and holds a pipe.
+      drainTimer = setTimeout(() => { try { child.stdout.destroy(); child.stderr.destroy(); } catch { /* ignore */ } finish(); }, 1000);
+    });
+    child.on('close', () => { if (exited) finish(); });
   });
 }
 

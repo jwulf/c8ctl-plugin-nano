@@ -3,9 +3,10 @@
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { DEFAULT_BASE_PORT, STOP_GRACE_MS, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
+import { DEFAULT_BASE_PORT, READINESS_POLL_MS, STOP_GRACE_MS, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
 import { ensureWorkspace, launcherEnvMarkers, resolveBinary } from '../lib/config.mjs';
-import { CLUSTER_PORT_OFFSET, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_ENV, INTERNAL_ADDR_ENV, applyEnvPatch, buildNodeEnv, clearState, clusterListenHost, clusterTlsConfigConflict, consoleLinkLabel, getClusterSecretFile, identifyEndpoint, isPidAlive, isPortBindable, liveNodeCount, planClusterPorts, probeHealthy, probePath, readConfigClusterTlsMode, readState, resolveClusterSecret, resolveClusterTls, waitForHealthy, webConsoleUrl, writeState } from '../lib/process.mjs';
+import { formatElapsed, resolveStartTimeoutMs, stillStartingLines, waitForNodes } from '../lib/startup-wait.mjs';
+import { CLUSTER_PORT_OFFSET, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_ENV, INTERNAL_ADDR_ENV, applyEnvPatch, buildNodeEnv, clearState, clusterListenHost, clusterTlsConfigConflict, consoleLinkLabel, getClusterSecretFile, identifyEndpoint, isPidAlive, isPortBindable, liveNodeCount, planClusterPorts, probeHealthy, probePath, readConfigClusterTlsMode, readState, resolveClusterSecret, resolveClusterTls, webConsoleUrl, writeState } from '../lib/process.mjs';
 
 // ---------------------------------------------------------------------------
 // start
@@ -270,27 +271,40 @@ export async function startCluster(req) {
   };
   writeState(state);
 
-  // Wait for every node to report reachable on /v2/topology.
+  // Wait for every node to report reachable on /v2/topology. A live node is
+  // never treated as failed on a timeout (issue #775): the first start after an
+  // upgrade can migrate a large read model for many minutes.
+  const startTimeoutMs = resolveStartTimeoutMs(req.startTimeout);
   logger.info('Waiting for nodes to become reachable...');
-  let allHealthy = true;
-  for (const n of nodes) {
-    // A crashed process won't ever become healthy — bail early with its log.
-    if (!isPidAlive(n.pid)) {
-      logger.error(`Node ${n.id} (pid ${n.pid}) exited during startup. Check ${n.logFile}`);
-      allHealthy = false;
-      continue;
-    }
-    const ok = await waitForHealthy(n.url);
-    if (ok) {
-      logger.info(`  node ${n.id} ready at ${n.url}`);
-    } else {
-      allHealthy = false;
-      logger.error(`  node ${n.id} did not become ready within timeout (see ${n.logFile})`);
+  // One overall deadline shared by every node (not a fresh limit per node);
+  // a crash of any not-yet-ready node ends the wait at once.
+  const waitStart = Date.now();
+  const res = await waitForNodes({
+    nodes: nodes.map((n) => ({ node: n, probe: () => probeHealthy(n.url), isAlive: () => isPidAlive(n.pid) })),
+    timeoutMs: startTimeoutMs,
+    pollMs: READINESS_POLL_MS,
+    onProgress: ({ node: n }) => logger.info(`  node ${n.id} still starting (${formatElapsed(Date.now() - waitStart)} elapsed; may be upgrading its data — log: ${n.logFile})`),
+    onReady: ({ node: n }) => logger.info(`  node ${n.id} ready at ${n.url}`),
+  });
+  const exited = res.exited.length > 0;
+  for (const { node: n } of res.exited) logger.error(`Node ${n.id} (pid ${n.pid}) exited during startup. Check ${n.logFile}`);
+  const stillStarting = res.stillStarting.map((x) => x.node);
+  if (!exited) {
+    for (const n of stillStarting) {
+      for (const line of stillStartingLines({ what: `Node ${n.id}`, pid: n.pid, logFile: n.logFile, elapsedMs: Date.now() - waitStart, statusCmd: 'c8ctl nano status' })) logger.warn(`  ${line}`);
     }
   }
 
-  if (!allHealthy) {
+  if (exited && stillStarting.length) {
+    logger.error(`Cluster did not fully start: a node exited (see logs above) while ${stillStarting.length} node(s) are still starting. Do not stop the cluster while they may be upgrading their data; check "c8ctl nano status" and the logs.`);
+    process.exit(1);
+  }
+  if (exited) {
     logger.error('Cluster did not fully start. Inspect logs above, then "c8ctl nano stop".');
+    process.exit(1);
+  }
+  if (stillStarting.length) {
+    logger.warn(`Cluster is still starting (${stillStarting.length} node(s) not answering yet). It was left running; do not stop it while it upgrades.`);
     process.exit(1);
   }
 

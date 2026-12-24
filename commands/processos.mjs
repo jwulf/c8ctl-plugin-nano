@@ -7,6 +7,7 @@ import { dirname, isAbsolute, join, resolve as resolvePath } from 'node:path';
 import { binaryVersion } from '../lib/runtime.mjs';
 import { DEFAULT_NANO_URL, PROCESSOS_BINARY_META_FILE, PROCESSOS_DEFAULT_PORT, PROCESSOS_STATE_FILE, PROCESSOS_UPDATE_CACHE_FILE, PROCESSOS_VERSION_META, READINESS_POLL_MS, READINESS_TIMEOUT_MS, STOP_GRACE_MS, UPDATE_CHECK_TTL_MS, UPDATE_NOTIFY_TTL_MS, expandHome, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
 import { findBinary, getRepoRoot, launcherEnvMarkers, readConfig, resolveBinary, writeConfig } from '../lib/config.mjs';
+import { formatElapsed, resolveStartTimeoutMs, stillStartingLines, waitForStartup } from '../lib/startup-wait.mjs';
 import { isPidAlive, probeHealthy, probePath } from '../lib/process.mjs';
 import { compareSemver } from './update.mjs';
 import { updateNotifierDisabled } from './update-notice.mjs';
@@ -919,12 +920,19 @@ export async function startProcessos(req) {
   writeProcessosState(state);
 
   logger.info(`  pid ${child.pid} — waiting for ${url}/health ...`);
-  const ok = await waitForProcessosHealthy(url);
-  if (!ok) {
-    logger.error(
-      `ProcessOS did not become healthy at ${url}/health. Inspect logs with "c8ctl processos logs", ` +
-        `then "c8ctl processos stop".`,
-    );
+  const r = await waitForStartup({
+    probe: () => probeProcessosHealthy(url),
+    isAlive: () => isPidAlive(child.pid),
+    timeoutMs: resolveStartTimeoutMs(req?.startTimeout),
+    pollMs: READINESS_POLL_MS,
+    onProgress: (ms) => logger.info(`  still starting (${formatElapsed(ms)} elapsed — log: ${logFile})`),
+  });
+  if (r.status === 'exited') {
+    logger.error(`ProcessOS (pid ${child.pid}) exited during startup. Inspect logs with "c8ctl processos logs".`);
+    process.exit(1);
+  }
+  if (r.status === 'timeout') {
+    for (const line of stillStartingLines({ what: 'ProcessOS', pid: child.pid, logFile, elapsedMs: r.elapsedMs, statusCmd: 'c8ctl processos status' })) logger.warn(line);
     process.exit(1);
   }
 
@@ -1224,5 +1232,6 @@ export function parseProcessosRequest(args, flags) {
     noSpawnNano: Boolean(flags?.['no-spawn-nano'] || flags?.noSpawnNano),
     follow: Boolean(flags?.follow),
     force: Boolean(flags?.force),
+    startTimeout: flags?.['start-timeout'] ?? flags?.startTimeout,
   };
 }

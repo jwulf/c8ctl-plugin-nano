@@ -2292,6 +2292,20 @@ unauthenticated API rate limit.
 If the plugin is running from a local checkout rather than a global npm install,
 `update` prints the manual command instead of reinstalling in place.
 
+### First start after an upgrade
+
+The first start of a new engine version can upgrade the read model before the
+API answers. On a large history this takes minutes (a 9 GB data directory took
+over 9 minutes). `c8ctl nano start` / `restart` keep waiting while the node
+process is alive, printing a progress line every 30 seconds with the elapsed time
+and the node's log file, and stop waiting early only if the process exits.
+
+The overall limit is `--start-timeout <seconds>` (default 3600). When it is
+reached and the node is still alive, the command says so and leaves it running:
+**do not stop it** — follow its log (`tail -f <log>`) and check
+`c8ctl nano status` until it answers. A live, starting engine is never killed on
+a timeout by `start`, `restart` or `update` (which only installs the new binary).
+
 ### Automatic "update available" notice
 
 You don't have to remember to run `update --check`: any `nano` or `processos`

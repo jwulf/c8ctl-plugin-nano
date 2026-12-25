@@ -31,18 +31,26 @@ export function stashInternalCommits(entries) {
 // Path lists are NUL-separated and compared as sets, never passed back as pathspecs: git
 // quotes unusual names, and a quoted name matches nothing, which would read as "covered".
 // A failed git call counts as "not covered" (fail closed: keep the workspace).
-export function uncoveredStashes(git, entries, ref) {
+// Every call runs with `--no-literal-pathspecs` (an inherited GIT_LITERAL_PATHSPECS=1 would make
+// `:(literal)x` a filename) and every diff with `--no-textconv --no-ext-diff` (repo-configured
+// drivers must never run on the host). A name decoded lossily (U+FFFD: not valid UTF-8 on disk)
+// cannot be passed back as a pathspec, so its stash counts as "not covered".
+export function uncoveredStashes(git0, entries, ref) {
+  const git = (args) => git0(['--no-literal-pathspecs', ...args]);
+  const DIFF = ['diff', '--no-textconv', '--no-ext-diff', '--no-renames'];
   const paths = (args) => {
     const r = git(args);
     if (r.status !== 0) throw new Error(`git ${args[0]} failed`);
-    return String(r.stdout || '').split('\0').filter(Boolean);
+    const out = String(r.stdout || '').split('\0').filter(Boolean);
+    if (out.some((n) => n.includes('\uFFFD'))) throw new Error('lossy path name');
+    return out;
   };
-  const changed = (a, b) => paths(['diff', '--name-only', '--no-renames', '-z', a, b]);
+  const changed = (a, b) => paths([...DIFF, '--name-only', '-z', a, b]);
   // Every path in `names` is identical in `tree` and `ref`. Compared with `diff --quiet`
   // over bounded batches of literal pathspecs, so no whole-tree path list is captured.
   const inRef = (names, tree) => {
     for (let i = 0; i < names.length; i += PATH_BATCH) {
-      const r = git(['diff', '--quiet', '--no-renames', tree, ref, '--', ...names.slice(i, i + PATH_BATCH).map((n) => `:(literal)${n}`)]);
+      const r = git([...DIFF, '--quiet', tree, ref, '--', ...names.slice(i, i + PATH_BATCH).map((n) => `:(literal)${n}`)]);
       if (r.status === 1 && !r.signal && !r.timedOut) return false;
       if (r.status !== 0) throw new Error('git diff --quiet failed');
     }

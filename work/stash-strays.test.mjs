@@ -150,21 +150,54 @@ test('stash coverage compares bounded literal pathspec batches with --quiet, nev
   const names = Array.from({ length: 450 }, (_, i) => `f${i}`);
   const git = (args) => {
     calls.push(args);
-    if (args[0] === 'ls-tree') return { status: 0, stdout: names.join('\0') };
-    if (args[0] === 'diff' && args.includes('--name-only')) return { status: 0, stdout: '' };
+    if (args.includes('ls-tree')) return { status: 0, stdout: names.join('\0') };
+    if (args.includes('diff') && args.includes('--name-only')) return { status: 0, stdout: '' };
     return { status: 0, stdout: '' };
   };
   assert.deepEqual(uncoveredStashes(git, [{ sha: 's', parents: ['b', 'i', 'u'] }], 'refs/heads/w'), []);
   const quiet = calls.filter((a) => a.includes('--quiet'));
   assert.equal(quiet.length, 3);
   for (const a of quiet) assert.ok(a.slice(a.indexOf('--') + 1).every((p) => p.startsWith(':(literal)')) && a.length < 220);
-  assert.ok(!calls.some((a) => a[0] === 'diff' && a.includes('--name-only') && a[a.length - 1] === 'refs/heads/w'));
+  assert.ok(!calls.some((a) => a.includes('diff') && a.includes('--name-only') && a[a.length - 1] === 'refs/heads/w'));
 });
 
 test('a failed or differing --quiet batch is "not covered"', () => {
-  const mk = (st) => (args) => (args[0] === 'ls-tree' ? { status: 0, stdout: 'a' } : args.includes('--quiet') ? st : { status: 0, stdout: '' });
+  const mk = (st) => (args) => (args.includes('ls-tree') ? { status: 0, stdout: 'a' } : args.includes('--quiet') ? st : { status: 0, stdout: '' });
   assert.deepEqual(uncoveredStashes(mk({ status: 1 }), [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r'), ['s']);
   assert.deepEqual(uncoveredStashes(mk({ status: 128 }), [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r'), ['s']);
+});
+
+test('every coverage git call disables literal pathspecs; every diff disables textconv and external diff', () => {
+  const calls = [];
+  const git = (args) => { calls.push(args); return args.includes('ls-tree') ? { status: 0, stdout: 'a' } : { status: 0, stdout: 'a' }; };
+  uncoveredStashes(git, [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r');
+  assert.ok(calls.length > 0);
+  for (const a of calls) {
+    assert.equal(a[0], '--no-literal-pathspecs');
+    if (a.includes('diff')) assert.ok(a.includes('--no-textconv') && a.includes('--no-ext-diff'), a.join(' '));
+  }
+});
+
+test('a lossily decoded (non-UTF-8) path name is "not covered"', () => {
+  const git = (args) => ({ status: 0, stdout: args.includes('ls-tree') ? 'bad\uFFFD.txt' : '' });
+  assert.deepEqual(uncoveredStashes(git, [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r'), ['s']);
+});
+
+test('inherited GIT_LITERAL_PATHSPECS=1 and a planted textconv driver: uncommitted stash still kept, driver never runs', { skip: !gitOk || process.platform === 'win32' }, () => {
+  const ws = mkdtempSync(join(tmpdir(), 'nano-stash-drv-'));
+  try {
+    g(['init', '-q', ws]); g(['checkout', '-q', '-B', 'main'], ws);
+    commit(ws, 'work.txt', 'work\n', 'seed');
+    const marker = join(ws, '.git', 'pwned');
+    writeFileSync(join(ws, '.git', 'info', 'attributes'), '* diff=evil\n');
+    g(['config', 'diff.evil.textconv', `sh -c 'touch ${marker}; cat "$1"' -`], ws);
+    writeFileSync(join(ws, 'extra.txt'), 'lost?\n');
+    g(['stash', '-q', '-u'], ws);
+    const git = (args) => spawnSync('git', args, { cwd: ws, encoding: 'utf8', env: { ...process.env, GIT_LITERAL_PATHSPECS: '1' } });
+    const { entries } = listStashEntries(git);
+    assert.equal(uncoveredStashes(git, entries, 'refs/heads/main').length, 1);
+    assert.equal(spawnSync('test', ['-e', marker]).status, 1, 'textconv driver ran on the host');
+  } finally { rmSync(ws, { recursive: true, force: true }); }
 });
 
 test('leftoverStashes is forwarded into io.nanobpm.agentResult', async () => {

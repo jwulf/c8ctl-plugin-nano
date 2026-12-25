@@ -11,7 +11,9 @@
 import ctypes, json, os, sys
 
 SYS_CREATE, SYS_ADD_RULE, SYS_RESTRICT = 444, 445, 446  # same on x86_64 and aarch64
+RULE_PATH_BENEATH = 1
 RULE_NET_PORT = 2
+ACCESS_FS_REFER = 1 << 13
 ACCESS_NET_CONNECT_TCP = 2
 PR_SET_NO_NEW_PRIVS = 38
 SHARED_PORTS = {80, 443}
@@ -24,6 +26,12 @@ class RulesetAttr(ctypes.Structure):
     _fields_ = [('fs', ctypes.c_uint64), ('net', ctypes.c_uint64)]
 
 
+class PathBeneathAttr(ctypes.Structure):
+    # The kernel struct is packed (12 bytes) and read by pointer; the natural
+    # layout only adds trailing padding, so no _pack_ (deprecated in 3.14+).
+    _fields_ = [('allowed', ctypes.c_uint64), ('parent_fd', ctypes.c_int32)]
+
+
 class NetPortAttr(ctypes.Structure):
     _fields_ = [('allowed', ctypes.c_uint64), ('port', ctypes.c_uint64)]
 
@@ -33,10 +41,24 @@ def abi():
 
 
 def restrict(blocked):
-    attr = RulesetAttr(0, ACCESS_NET_CONNECT_TCP)
+    # Issue #785: Landlock denies LANDLOCK_ACCESS_FS_REFER (moving/linking a
+    # file into another directory) in every layer that does not handle AND
+    # allow it. A network-only layer is harmless alone (no layer has fs rules),
+    # but once the harness stacks its own filesystem sandbox, this layer would
+    # count as denying REFER and cross-directory renames fail with EXDEV (rustc).
+    # So this network guard handles REFER and grants it on '/': it then has no
+    # effect on files and the harness's own sandbox decides.
+    attr = RulesetAttr(ACCESS_FS_REFER, ACCESS_NET_CONNECT_TCP)
     fd = libc.syscall(SYS_CREATE, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))
     if fd < 0:
         raise OSError(ctypes.get_errno(), 'landlock_create_ruleset')
+    root = os.open('/', os.O_PATH | os.O_CLOEXEC)
+    try:
+        prule = PathBeneathAttr(ACCESS_FS_REFER, root)
+        if libc.syscall(SYS_ADD_RULE, ctypes.c_int(fd), ctypes.c_int(RULE_PATH_BENEATH), ctypes.byref(prule), ctypes.c_uint32(0)) != 0:
+            raise OSError(ctypes.get_errno(), 'landlock_add_rule(path)')
+    finally:
+        os.close(root)
     rule = NetPortAttr(ACCESS_NET_CONNECT_TCP, 0)
     for port in range(65536):
         if port in blocked:

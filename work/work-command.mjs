@@ -3315,7 +3315,7 @@ export async function workAgent(req, flags, ctx) {
               ? (bm.offBranch
                   ? 'push refused — commits left on another local branch'
                   : `push refused — HEAD left the work branch (now on '${bm.actual || 'detached HEAD'}')`)
-              : 'push failed';
+              : (gitResult?.pushFailed ? 'push failed' : 'stash entries hold changes not in the pushed commits');
             logger.error(`[${jobType}] job ${job.jobKey} (${corr}): preserving workspace '${runDir}' (${reason}) so the stranded commit(s) remain recoverable — copy them out before the reaper ages it away`);
           }
           if (runDir) { const rd = runDir; afterJsDepsInstaller(() => liveRunDirs.delete(rd)); }

@@ -16,6 +16,7 @@ import { commitMessagesOf, ownBranchCommitsOf, openRecoveredPr, postAgentAttribu
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { buildRunOwnership, pushCreatedBranch, scanRunCommits } from './run-ownership.mjs';
 import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
+import { listStashEntries, stashInternalCommits, uncoveredStashes } from './stash-strays.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
 import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
 
@@ -490,6 +491,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // abandoned strays: reachable from some local branch, not yet on any remote, and
   // not carried by the branch we are about to push.
   let offBranchStray = [];
+  let stashInternal = new Set();
   if (workingBranch && coerceBool(envelope.branch?.push, true)) {
     // An unborn work branch (an empty clone where the harness made NO first commit)
     // has no `refs/heads/<workingBranch>` object, so feeding it to rev-list is a hard
@@ -516,12 +518,25 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     // NOT publish and fold them into the stray set, so they gate preservation and land
     // in strandedCommits exactly like an off-branch stray. Fail CLOSED on a scan error
     // (preserve) as with every other enumeration above.
+    // Issue #787: the reflog walk includes refs/stash; a stash entry's own commit and its
+    // index/untracked parents are not stranded work. Its first parent may be, so it stays.
+    const stashGit = (args) => runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+    const stashes = listStashEntries(stashGit);
+    if (!stashes.ok) noteScanFail('log -g refs/stash', { status: 1, stderr: 'stash scan failed' });
+    stashInternal = stashInternalCommits(stashes.entries);
+    if (stashes.entries.length && !noCommitYet) {
+      const left = uncoveredStashes(stashGit, stashes.entries, `refs/heads/${workingBranch}`);
+      if (left.length) {
+        out.leftoverStashes = left;
+        log.warn?.(`finalizeGit${cs}: ${left.length} stash entr${left.length === 1 ? 'y holds' : 'ies hold'} changes not in '${workingBranch}' — keeping the workspace for recovery (${left.map((c) => c.slice(0, 12)).join(', ')})`);
+      }
+    }
     const reflogArgs = noCommitYet
       ? ['rev-list', '--reflog', '--not', '--remotes']
       : ['rev-list', '--reflog', '--not', '--remotes', `refs/heads/${workingBranch}`];
     const reflog = runGit(reflogArgs, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
     if (reflog.status === 0) {
-      const reflogStray = reflog.stdout.trim().split('\n').filter(Boolean);
+      const reflogStray = reflog.stdout.trim().split('\n').filter(Boolean).filter((c) => !stashInternal.has(c));
       if (reflogStray.length) offBranchStray = [...new Set([...offBranchStray, ...reflogStray])];
     } else noteScanFail('rev-list --reflog --not --remotes', reflog);
   }
@@ -557,7 +572,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       // Re-scan: the superseded pre-rebase commits (reachable from the old tip) are not strays.
       const rescan = (extra) => runGit(['rev-list', extra, '--not', '--remotes', `refs/heads/${workingBranch}`, adopt.from], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
       const b = rescan('--branches'); const r = rescan('--reflog');
-      if (b.status === 0 && r.status === 0) offBranchStray = [...new Set([...b.stdout.trim().split('\n'), ...r.stdout.trim().split('\n')].filter(Boolean))];
+      if (b.status === 0 && r.status === 0) offBranchStray = [...new Set([...b.stdout.trim().split('\n'), ...r.stdout.trim().split('\n')].filter(Boolean))].filter((c) => !stashInternal.has(c));
       else noteScanFail('rev-list (after adopting a rebase)', b.status === 0 ? r : b);
       const range = startSha ? `${startSha}..refs/heads/${workingBranch}` : `refs/heads/${workingBranch}`;
       const bl = runGit(['rev-list', range], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });

@@ -1,0 +1,98 @@
+// Issue #787: a leftover git stash must not count as stranded commits.
+import '../test-support/hermetic-service.mjs';
+import '../test-support/hermetic-state-home.mjs';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { provisionRepo } from './provision.mjs';
+import { finalizeGit } from './finalize.mjs';
+import { shouldPreserveRunDir } from './agent-pr.mjs';
+
+const gitOk = spawnSync('git', ['--version']).status === 0;
+const g = (args, cwd) => {
+  const r = spawnSync('git', [...ID, ...args], { cwd, encoding: 'utf8', env: { ...process.env, GIT_CONFIG_NOSYSTEM: '1' } });
+  if (r.status !== 0) throw new Error(`git ${args.join(' ')} failed: ${r.stderr || r.stdout}`);
+  return (r.stdout || '').trim();
+};
+const ID = ['-c', 'user.name=nano', '-c', 'user.email=nano@example.com'];
+const commit = (dir, file, text, msg) => { writeFileSync(join(dir, file), text); g(['add', '-A'], dir); g(['commit', '-q', '-m', msg], dir); return g(['rev-parse', 'HEAD'], dir); };
+
+function setup() {
+  const root = mkdtempSync(join(tmpdir(), 'nano-stash-'));
+  const src = join(root, 'src'); mkdirSync(src);
+  g(['init', '-q', src]); g(['checkout', '-q', '-B', 'main'], src);
+  commit(src, 'README.md', '# seed\n', 'seed');
+  const origin = join(root, 'origin.git');
+  g(['clone', '-q', '--bare', src, origin]);
+  const envelope = {
+    schemaVersion: 1,
+    repository: { provider: 'github', url: origin, submodules: false },
+    branch: { base: 'main', create: 'feat/work', push: true },
+    setup: { commands: [], env: {}, secretRefs: [] },
+    task: { allowPr: false },
+  };
+  const prov = provisionRepo({ envelope, token: null, runDir: mkdtempSync(join(root, 'run-')) });
+  return { root, origin, envelope, prov, ws: prov.workspaceDir };
+}
+
+test('stash, apply, commit → pushed, nothing stranded, workspace not kept', { skip: !gitOk }, () => {
+  const { root, origin, envelope, prov, ws } = setup();
+  try {
+    writeFileSync(join(ws, 'README.md'), '# fixed\n');
+    g(['stash', '-q'], ws); g(['stash', 'apply', '-q'], ws);
+    g(['commit', '-q', '-am', 'fix'], ws);
+    const out = finalizeGit({ ...prov, envelope, token: null });
+    assert.equal(out.pushFailed, undefined, JSON.stringify(out));
+    assert.equal(out.pushed, true);
+    assert.equal(out.leftoverStashes, undefined);
+    assert.equal(shouldPreserveRunDir(out), false);
+    assert.equal(g(['rev-parse', 'refs/heads/feat/work'], origin), g(['rev-parse', 'HEAD'], ws));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('stash with untracked files, applied and committed → pushed', { skip: !gitOk }, () => {
+  const { root, envelope, prov, ws } = setup();
+  try {
+    writeFileSync(join(ws, 'README.md'), '# fixed\n');
+    writeFileSync(join(ws, 'new.txt'), 'new\n');
+    g(['stash', '-q', '-u'], ws); g(['stash', 'apply', '-q'], ws);
+    g(['add', '-A'], ws); g(['commit', '-q', '-m', 'fix'], ws);
+    const out = finalizeGit({ ...prov, envelope, token: null });
+    assert.equal(out.pushFailed, undefined, JSON.stringify(out));
+    assert.equal(out.pushed, true);
+    assert.equal(out.leftoverStashes, undefined);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('stash whose changes are not committed → pushed but reported and workspace kept', { skip: !gitOk }, () => {
+  const { root, envelope, prov, ws } = setup();
+  try {
+    commit(ws, 'work.txt', 'work\n', 'work');
+    writeFileSync(join(ws, 'extra.txt'), 'lost?\n');
+    g(['stash', '-q', '-u'], ws);
+    const stash = g(['rev-parse', 'refs/stash'], ws);
+    const out = finalizeGit({ ...prov, envelope, token: null });
+    assert.equal(out.pushed, true, JSON.stringify(out));
+    assert.deepEqual(out.leftoverStashes, [stash]);
+    assert.equal(shouldPreserveRunDir(out), true);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test('stash made on a real stranded detached commit → still refused', { skip: !gitOk }, () => {
+  const { root, envelope, prov, ws } = setup();
+  try {
+    commit(ws, 'work.txt', 'work\n', 'work');
+    g(['checkout', '-q', '--detach'], ws);
+    const stray = commit(ws, 'stray.txt', 'stray\n', 'stray');
+    writeFileSync(join(ws, 'stray.txt'), 'more\n');
+    g(['stash', '-q'], ws);
+    g(['checkout', '-q', 'feat/work'], ws);
+    const out = finalizeGit({ ...prov, envelope, token: null });
+    assert.equal(out.pushFailed, true, JSON.stringify(out));
+    assert.ok(out.strandedCommits.includes(stray));
+    assert.ok(!out.strandedCommits.includes(g(['rev-parse', 'refs/stash'], ws)));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

@@ -137,3 +137,38 @@ test('a change only in the index is kept; a staged version the worktree replaced
   assert.equal(stashed((ws) => stash(ws, 'work\n')), 1);
   assert.equal(stashed((ws) => { stash(ws, 'final\n'); commit(ws, 'work.txt', 'final\n', 'final'); }), 0);
 });
+
+test('stash scan: only a clean missing-ref exit means "no stash"; other failures are not ok', () => {
+  assert.deepEqual(listStashEntries(() => ({ status: 1, stdout: '' })), { ok: true, entries: [] });
+  for (const r of [{ status: 128, signal: 'SIGTERM' }, { status: null }, { status: 1, timedOut: true }, { status: 128 }]) {
+    assert.equal(listStashEntries(() => ({ stdout: '', ...r })).ok, false, JSON.stringify(r));
+  }
+});
+
+test('stash coverage compares bounded literal pathspec batches with --quiet, never a whole-tree list', () => {
+  const calls = [];
+  const names = Array.from({ length: 450 }, (_, i) => `f${i}`);
+  const git = (args) => {
+    calls.push(args);
+    if (args[0] === 'ls-tree') return { status: 0, stdout: names.join('\0') };
+    if (args[0] === 'diff' && args.includes('--name-only')) return { status: 0, stdout: '' };
+    return { status: 0, stdout: '' };
+  };
+  assert.deepEqual(uncoveredStashes(git, [{ sha: 's', parents: ['b', 'i', 'u'] }], 'refs/heads/w'), []);
+  const quiet = calls.filter((a) => a.includes('--quiet'));
+  assert.equal(quiet.length, 3);
+  for (const a of quiet) assert.ok(a.slice(a.indexOf('--') + 1).every((p) => p.startsWith(':(literal)')) && a.length < 220);
+  assert.ok(!calls.some((a) => a[0] === 'diff' && a.includes('--name-only') && a[a.length - 1] === 'refs/heads/w'));
+});
+
+test('a failed or differing --quiet batch is "not covered"', () => {
+  const mk = (st) => (args) => (args[0] === 'ls-tree' ? { status: 0, stdout: 'a' } : args.includes('--quiet') ? st : { status: 0, stdout: '' });
+  assert.deepEqual(uncoveredStashes(mk({ status: 1 }), [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r'), ['s']);
+  assert.deepEqual(uncoveredStashes(mk({ status: 128 }), [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r'), ['s']);
+});
+
+test('leftoverStashes is forwarded into io.nanobpm.agentResult', async () => {
+  const { buildResultEnvelope } = await import('./agent-payload.mjs');
+  assert.deepEqual(buildResultEnvelope({ ok: true }, { sandbox: 'none', git: { leftoverStashes: ['abc'] } }).leftoverStashes, ['abc']);
+  assert.equal(buildResultEnvelope({ ok: true }, { sandbox: 'none', git: {} }).leftoverStashes, undefined);
+});

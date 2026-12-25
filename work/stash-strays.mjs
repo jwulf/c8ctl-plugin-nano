@@ -4,12 +4,16 @@
 // stash's FIRST parent, which can be a genuinely stranded commit) and report stashes
 // whose changes are not in the pushed branch, so the workspace is kept for them.
 
+const PATH_BATCH = 200;
 const lines = (s) => String(s || '').trim().split('\n').filter(Boolean);
 
 // Every stash entry: { sha, parents }. `git` is (args) => { status, stdout }.
 export function listStashEntries(git) {
   const has = git(['rev-parse', '-q', '--verify', 'refs/stash']);
-  if (has.status !== 0) return { ok: true, entries: [] };
+  // Only a clean "ref missing" (exit 1, no signal/timeout/spawn error) means "no stash";
+  // anything else is a failed scan the caller must record (fail closed).
+  if (has.status === 1 && !has.signal && !has.timedOut) return { ok: true, entries: [] };
+  if (has.status !== 0) return { ok: false, entries: [] };
   const r = git(['log', '-g', '--format=%H %P', 'refs/stash']);
   if (r.status !== 0) return { ok: false, entries: [] };
   const entries = lines(r.stdout).map((l) => { const [sha, ...parents] = l.split(' ').filter(Boolean); return { sha, parents }; });
@@ -34,11 +38,15 @@ export function uncoveredStashes(git, entries, ref) {
     return String(r.stdout || '').split('\0').filter(Boolean);
   };
   const changed = (a, b) => paths(['diff', '--name-only', '--no-renames', '-z', a, b]);
-  // Every path in `names` is identical in `tree` and `ref`.
+  // Every path in `names` is identical in `tree` and `ref`. Compared with `diff --quiet`
+  // over bounded batches of literal pathspecs, so no whole-tree path list is captured.
   const inRef = (names, tree) => {
-    if (!names.length) return true;
-    const differs = new Set(changed(tree, ref));
-    return names.every((n) => !differs.has(n));
+    for (let i = 0; i < names.length; i += PATH_BATCH) {
+      const r = git(['diff', '--quiet', '--no-renames', tree, ref, '--', ...names.slice(i, i + PATH_BATCH).map((n) => `:(literal)${n}`)]);
+      if (r.status === 1 && !r.signal && !r.timedOut) return false;
+      if (r.status !== 0) throw new Error('git diff --quiet failed');
+    }
+    return true;
   };
   const covered = ({ sha, parents: [base, index, untracked] }) => {
     if (!base || !index) return false;

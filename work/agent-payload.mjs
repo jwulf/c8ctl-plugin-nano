@@ -146,6 +146,8 @@ export function buildResultEnvelope(result, { sandbox, image, git, result: agent
     // (branch moved from -> to, and `forced` when pushed with --force-with-lease).
     // The durable io.nanobpm.agentResult must record that automatic rewrite.
     if (git.adoptedStray) env.adoptedStray = git.adoptedStray;
+    // #787: stash entries whose changes are not in the pushed branch (workspace kept for them).
+    if (git.leftoverStashes && git.leftoverStashes.length) env.leftoverStashes = git.leftoverStashes;
     if (git.pr) env.pr = git.pr;
     if (git.error) env.gitError = git.error;
     // #295: a durable recovery ref (refs/nano/recovered/<eik>) an SLA-cancelled or

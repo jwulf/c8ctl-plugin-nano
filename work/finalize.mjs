@@ -492,6 +492,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // not carried by the branch we are about to push.
   let offBranchStray = [];
   let stashInternal = new Set();
+  let stashEntries = [];
   if (workingBranch && coerceBool(envelope.branch?.push, true)) {
     // An unborn work branch (an empty clone where the harness made NO first commit)
     // has no `refs/heads/<workingBranch>` object, so feeding it to rev-list is a hard
@@ -524,13 +525,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     const stashes = listStashEntries(stashGit);
     if (!stashes.ok) noteScanFail('log -g refs/stash', { status: 1, stderr: 'stash scan failed' });
     stashInternal = stashInternalCommits(stashes.entries);
-    if (stashes.entries.length && !noCommitYet) {
-      const left = uncoveredStashes(stashGit, stashes.entries, `refs/heads/${workingBranch}`);
-      if (left.length) {
-        out.leftoverStashes = left;
-        log.warn?.(`finalizeGit${cs}: ${left.length} stash entr${left.length === 1 ? 'y holds' : 'ies hold'} changes not in '${workingBranch}' — keeping the workspace for recovery (${left.map((c) => c.slice(0, 12)).join(', ')})`);
-      }
-    }
+    stashEntries = stashes.entries;
     const reflogArgs = noCommitYet
       ? ['rev-list', '--reflog', '--not', '--remotes']
       : ['rev-list', '--reflog', '--not', '--remotes', `refs/heads/${workingBranch}`];
@@ -586,6 +581,16 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       }
     } else {
       log.debug?.(`finalizeGit${cs}: not adopting stray commits for '${workingBranch}': ${adopt.reason}`);
+    }
+  }
+
+  // Stash coverage is judged against the FINAL work ref, i.e. after a rebase adoption moved it.
+  if (workingBranch && stashEntries.length && !noCommitYet) {
+    const stashGit = (args) => runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+    const left = uncoveredStashes(stashGit, stashEntries, `refs/heads/${workingBranch}`);
+    if (left.length) {
+      out.leftoverStashes = left;
+      log.warn?.(`finalizeGit${cs}: ${left.length} stash entr${left.length === 1 ? 'y holds' : 'ies hold'} changes not in '${workingBranch}' — keeping the workspace for recovery (${left.map((c) => c.slice(0, 12)).join(', ')})`);
     }
   }
 

@@ -24,29 +24,30 @@ export function stashInternalCommits(entries) {
 }
 
 // Entries whose changes are not all present, identically, in `ref` (the pushed branch).
+// Path lists are NUL-separated and compared as sets, never passed back as pathspecs: git
+// quotes unusual names, and a quoted name matches nothing, which would read as "covered".
 // A failed git call counts as "not covered" (fail closed: keep the workspace).
 export function uncoveredStashes(git, entries, ref) {
-  const out = [];
-  for (const e of entries) {
-    const [base, , untracked] = e.parents;
-    let covered = !!base;
-    if (covered) {
-      const changed = git(['diff', '--name-only', '--no-renames', base, e.sha]);
-      if (changed.status !== 0) covered = false;
-      else if (lines(changed.stdout).length) {
-        const d = git(['diff', '--name-only', '--no-renames', e.sha, ref, '--', ...lines(changed.stdout)]);
-        covered = d.status === 0 && lines(d.stdout).length === 0;
-      }
-    }
-    if (covered && untracked) {
-      const files = git(['ls-tree', '-r', '--name-only', untracked]);
-      if (files.status !== 0) covered = false;
-      else if (lines(files.stdout).length) {
-        const d = git(['diff', '--name-only', '--no-renames', untracked, ref, '--', ...lines(files.stdout)]);
-        covered = d.status === 0 && lines(d.stdout).length === 0;
-      }
-    }
-    if (!covered) out.push(e.sha);
-  }
-  return out;
+  const paths = (args) => {
+    const r = git(args);
+    if (r.status !== 0) throw new Error(`git ${args[0]} failed`);
+    return String(r.stdout || '').split('\0').filter(Boolean);
+  };
+  const changed = (a, b) => paths(['diff', '--name-only', '--no-renames', '-z', a, b]);
+  // Every path in `names` is identical in `tree` and `ref`.
+  const inRef = (names, tree) => {
+    if (!names.length) return true;
+    const differs = new Set(changed(tree, ref));
+    return names.every((n) => !differs.has(n));
+  };
+  const covered = ({ sha, parents: [base, index, untracked] }) => {
+    if (!base || !index) return false;
+    const worktree = changed(base, sha);
+    if (!inRef(worktree, sha)) return false;
+    // A staged change the worktree version replaced is superseded; one that exists only in the index is not.
+    const seen = new Set(worktree);
+    if (!inRef(changed(base, index).filter((n) => !seen.has(n)), index)) return false;
+    return !untracked || inRef(paths(['ls-tree', '-r', '--name-only', '-z', untracked]), untracked);
+  };
+  return entries.filter((e) => { try { return !covered(e); } catch { return true; } }).map((e) => e.sha);
 }

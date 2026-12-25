@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { provisionRepo } from './provision.mjs';
 import { finalizeGit } from './finalize.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
+import { listStashEntries, uncoveredStashes } from './stash-strays.mjs';
 
 const gitOk = spawnSync('git', ['--version']).status === 0;
 const g = (args, cwd) => {
@@ -95,4 +96,44 @@ test('stash made on a real stranded detached commit → still refused', { skip: 
     assert.ok(out.strandedCommits.includes(stray));
     assert.ok(!out.strandedCommits.includes(g(['rev-parse', 'refs/stash'], ws)));
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// Direct checks of what counts as "covered" by the pushed branch (no push involved).
+function stashed(prepare) {
+  const ws = mkdtempSync(join(tmpdir(), 'nano-stash-unit-'));
+  try {
+    g(['init', '-q', ws]); g(['checkout', '-q', '-B', 'main'], ws);
+    commit(ws, 'work.txt', 'work\n', 'seed');
+    prepare(ws);
+    const git = (args) => spawnSync('git', args, { cwd: ws, encoding: 'utf8' });
+    const { ok, entries } = listStashEntries(git);
+    assert.equal(ok, true);
+    assert.equal(entries.length, 1);
+    return uncoveredStashes(git, entries, 'refs/heads/main').length;
+  } finally { rmSync(ws, { recursive: true, force: true }); }
+}
+
+// Names git C-quotes, or would read as pathspec magic, must not look "covered".
+for (const name of ['café.txt', ':(top)odd.txt', 'tab\there.txt']) {
+  for (const tracked of [false, true]) {
+    test(`${tracked ? 'tracked' : 'untracked'} ${JSON.stringify(name)}: stash kept until committed`, { skip: !gitOk || process.platform === 'win32' }, () => {
+      const stash = (ws) => {
+        if (tracked) commit(ws, name, 'old\n', 'add');
+        writeFileSync(join(ws, name), 'lost?\n');
+        g(['stash', '-q', '-u'], ws);
+      };
+      assert.equal(stashed(stash), 1);
+      assert.equal(stashed((ws) => { stash(ws); commit(ws, name, 'lost?\n', 'apply'); }), 0);
+    });
+  }
+}
+
+test('a change only in the index is kept; a staged version the worktree replaced is not', { skip: !gitOk }, () => {
+  const stash = (ws, worktree) => {
+    writeFileSync(join(ws, 'work.txt'), 'staged\n'); g(['add', 'work.txt'], ws);
+    writeFileSync(join(ws, 'work.txt'), worktree);
+    g(['stash', '-q'], ws);
+  };
+  assert.equal(stashed((ws) => stash(ws, 'work\n')), 1);
+  assert.equal(stashed((ws) => { stash(ws, 'final\n'); commit(ws, 'work.txt', 'final\n', 'final'); }), 0);
 });

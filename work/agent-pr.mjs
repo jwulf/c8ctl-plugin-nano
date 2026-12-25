@@ -261,5 +261,5 @@ export function postAgentAttribution({ workspaceDir, token, number, repo = null,
 // recovery guarantee is unit-tested without spinning a full worker job (issue
 // #231): the cleanup boundary calls this instead of inlining the predicate.
 export function shouldPreserveRunDir(gitResult) {
-  return !!gitResult?.pushFailed;
+  return !!gitResult?.pushFailed || (gitResult?.leftoverStashes?.length ?? 0) > 0; // #787: a stash not in the pushed commits
 }

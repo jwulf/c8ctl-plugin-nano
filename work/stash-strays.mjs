@@ -32,12 +32,14 @@ export function stashInternalCommits(entries) {
 // quotes unusual names, and a quoted name matches nothing, which would read as "covered".
 // A failed git call counts as "not covered" (fail closed: keep the workspace).
 // Every call runs with `--no-literal-pathspecs` (an inherited GIT_LITERAL_PATHSPECS=1 would make
-// `:(literal)x` a filename) and every diff with `--no-textconv --no-ext-diff` (repo-configured
-// drivers must never run on the host). A name decoded lossily (U+FFFD: not valid UTF-8 on disk)
+// `:(literal)x` a filename). Diffs use the `diff-tree` plumbing, which ignores the repo's diff.*
+// UI config, with `--no-textconv --no-ext-diff` (repo-configured drivers must never run on the
+// host) and `--ignore-submodules=none` (`submodule.<name>.ignore` and .gitmodules reach plumbing
+// too, and would hide a submodule-pointer update). A name decoded lossily (U+FFFD: not valid UTF-8 on disk)
 // cannot be passed back as a pathspec, so its stash counts as "not covered".
 export function uncoveredStashes(git0, entries, ref) {
   const git = (args) => git0(['--no-literal-pathspecs', ...args]);
-  const DIFF = ['diff', '--no-textconv', '--no-ext-diff', '--no-renames'];
+  const DIFF = ['diff-tree', '-r', '--no-textconv', '--no-ext-diff', '--no-renames', '--ignore-submodules=none'];
   const paths = (args) => {
     const r = git(args);
     if (r.status !== 0) throw new Error(`git ${args[0]} failed`);
@@ -46,13 +48,13 @@ export function uncoveredStashes(git0, entries, ref) {
     return out;
   };
   const changed = (a, b) => paths([...DIFF, '--name-only', '-z', a, b]);
-  // Every path in `names` is identical in `tree` and `ref`. Compared with `diff --quiet`
+  // Every path in `names` is identical in `tree` and `ref`. Compared with `diff-tree --quiet`
   // over bounded batches of literal pathspecs, so no whole-tree path list is captured.
   const inRef = (names, tree) => {
     for (let i = 0; i < names.length; i += PATH_BATCH) {
       const r = git([...DIFF, '--quiet', tree, ref, '--', ...names.slice(i, i + PATH_BATCH).map((n) => `:(literal)${n}`)]);
       if (r.status === 1 && !r.signal && !r.timedOut) return false;
-      if (r.status !== 0) throw new Error('git diff --quiet failed');
+      if (r.status !== 0) throw new Error('git diff-tree --quiet failed');
     }
     return true;
   };

@@ -151,14 +151,14 @@ test('stash coverage compares bounded literal pathspec batches with --quiet, nev
   const git = (args) => {
     calls.push(args);
     if (args.includes('ls-tree')) return { status: 0, stdout: names.join('\0') };
-    if (args.includes('diff') && args.includes('--name-only')) return { status: 0, stdout: '' };
+    if (args.includes('diff-tree') && args.includes('--name-only')) return { status: 0, stdout: '' };
     return { status: 0, stdout: '' };
   };
   assert.deepEqual(uncoveredStashes(git, [{ sha: 's', parents: ['b', 'i', 'u'] }], 'refs/heads/w'), []);
   const quiet = calls.filter((a) => a.includes('--quiet'));
   assert.equal(quiet.length, 3);
   for (const a of quiet) assert.ok(a.slice(a.indexOf('--') + 1).every((p) => p.startsWith(':(literal)')) && a.length < 220);
-  assert.ok(!calls.some((a) => a.includes('diff') && a.includes('--name-only') && a[a.length - 1] === 'refs/heads/w'));
+  assert.ok(!calls.some((a) => a.includes('diff-tree') && a.includes('--name-only') && a[a.length - 1] === 'refs/heads/w'));
 });
 
 test('a failed or differing --quiet batch is "not covered"', () => {
@@ -167,14 +167,15 @@ test('a failed or differing --quiet batch is "not covered"', () => {
   assert.deepEqual(uncoveredStashes(mk({ status: 128 }), [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r'), ['s']);
 });
 
-test('every coverage git call disables literal pathspecs; every diff disables textconv and external diff', () => {
+test('every coverage git call disables literal pathspecs; every diff is config-independent plumbing', () => {
   const calls = [];
   const git = (args) => { calls.push(args); return args.includes('ls-tree') ? { status: 0, stdout: 'a' } : { status: 0, stdout: 'a' }; };
   uncoveredStashes(git, [{ sha: 's', parents: ['b', 'i', 'u'] }], 'r');
-  assert.ok(calls.length > 0);
+  assert.ok(calls.some((a) => a.includes('diff-tree')));
   for (const a of calls) {
     assert.equal(a[0], '--no-literal-pathspecs');
-    if (a.includes('diff')) assert.ok(a.includes('--no-textconv') && a.includes('--no-ext-diff'), a.join(' '));
+    assert.ok(['diff-tree', 'ls-tree'].includes(a[1]), a.join(' '));
+    if (a[1] === 'diff-tree') for (const f of ['-r', '--no-textconv', '--no-ext-diff', '--ignore-submodules=none']) assert.ok(a.includes(f), a.join(' '));
   }
 });
 
@@ -199,6 +200,30 @@ test('inherited GIT_LITERAL_PATHSPECS=1 and a planted textconv driver: uncommitt
     assert.equal(spawnSync('test', ['-e', marker]).status, 1, 'textconv driver ran on the host');
   } finally { rmSync(ws, { recursive: true, force: true }); }
 });
+
+// Every place git reads a submodule "ignore" setting from; none may hide a stashed pointer update.
+const gitmodules = (ws, extra = '') => writeFileSync(join(ws, '.gitmodules'), `[submodule "sub"]\n\tpath = sub\n\turl = ./sub\n${extra}`);
+const IGNORE_SUBMODULES = {
+  'diff.ignoreSubmodules': (ws) => g(['config', 'diff.ignoreSubmodules', 'all'], ws),
+  'submodule.<name>.ignore': (ws) => { gitmodules(ws); g(['config', 'submodule.sub.ignore', 'all'], ws); },
+  '.gitmodules ignore': (ws) => gitmodules(ws, '\tignore = all\n'),
+};
+for (const [name, ignore] of Object.entries(IGNORE_SUBMODULES)) {
+  test(`staged submodule-pointer update with ${name}=all: stash kept until committed`, { skip: !gitOk }, () => {
+    const point = (ws, digit) => g(['update-index', '--add', '--cacheinfo', `160000,${digit.repeat(40)},sub`], ws);
+    const stash = (ws) => {
+      mkdirSync(join(ws, 'sub'));
+      point(ws, '1'); g(['commit', '-q', '-m', 'add sub'], ws);
+      // git makes no stash entry for a pointer-only change, so pair it with a file change (committed below).
+      writeFileSync(join(ws, 'work.txt'), 'final\n');
+      point(ws, '2'); g(['stash', '-q'], ws);
+      writeFileSync(join(ws, 'work.txt'), 'final\n');
+      g(['commit', '-q', '-m', 'final', 'work.txt'], ws);
+    };
+    assert.equal(stashed((ws) => { stash(ws); ignore(ws); }), 1);
+    assert.equal(stashed((ws) => { stash(ws); point(ws, '2'); g(['commit', '-q', '-m', 'bump sub'], ws); ignore(ws); }), 0);
+  });
+}
 
 test('leftoverStashes is forwarded into io.nanobpm.agentResult', async () => {
   const { buildResultEnvelope } = await import('./agent-payload.mjs');

@@ -2500,7 +2500,11 @@ Before the first start, on every host:
 2. **Listen address.** The server listens on loopback by default, where peers
    cannot reach it, so `nano start` refuses that. Pass `--listen <ip>` (the
    host's private address, or `0.0.0.0`) or export `NANOBPM_LISTEN`. The server
-   then also requires `NANOBPM_API_TOKEN`.
+   then also requires `NANOBPM_API_TOKEN`, or `[security]` settings in the file
+   named by `NANOBPM_CONFIG` that let remote callers authenticate. The plugin
+   cannot verify those settings, so `restart` and `start --force` refuse to
+   replace a running node with new or edited ones: run `nano stop`, then
+   `nano start`. With unchanged settings `restart` works as usual.
 3. **Firewall.** Between the hosts, open the client port (8080 above) and the
    internal cluster port, which is the client port **+ 1000** (9080).
 4. **TLS.** `auto` (the default) needs no setup. For `files` mode, make the CA and

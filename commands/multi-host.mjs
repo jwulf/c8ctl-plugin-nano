@@ -1,10 +1,13 @@
 // One node of a cluster whose peers run on other hosts (`nano start --node-id --nodes`, issue #790):
 // everything that can be checked before a running node is stopped, and the peer part of `nano status`.
 
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { connect, createServer, isIP } from 'node:net';
-import { networkInterfaces } from 'node:os';
+import { endianness, networkInterfaces } from 'node:os';
 import { HEALTH_TIMEOUT_MS, getDataDir } from '../lib/paths.mjs';
-import { CLUSTER_PORT_OFFSET, CLUSTER_SECRET_ENV, CLUSTER_TLS_ENV, LISTEN_ENV, clusterTlsConfigConflict, clusterTlsNodeName, effectiveClusterTlsPaths, getClusterSecretFile, isPidAlive, readConfigClusterTlsMode, resolveClusterSecret, resolveClusterTls } from '../lib/process.mjs';
+import { CLUSTER_PORT_OFFSET, CLUSTER_SECRET_ENV, CLUSTER_TLS_ENV, LISTEN_ENV, clusterTlsConfigConflict, clusterTlsNodeName, effectiveClusterTlsPaths, getClusterSecretFile, isPidAlive, liveNodeCount, readConfigClusterTlsMode, resolveClusterSecret, resolveClusterTls } from '../lib/process.mjs';
 import { GROW_SINGLE_NODE_ISSUE, canonicalIp, certHostError, existingNodeData, isLoopbackHost, listenError, readTopology, resolveTopology, tlsFilesError } from '../lib/cluster-topology.mjs';
 
 const API_TOKEN_ENV = 'NANOBPM_API_TOKEN';
@@ -41,12 +44,6 @@ export function prepareMultiHost(req, { env = process.env } = {}) {
   const badListen = listenError(own.host, listen);
   if (badListen) throw new Error(badListen);
   const warnings = [];
-  if (!isLoopbackHost(listen) && (env[API_TOKEN_ENV] ?? '').trim().length < API_TOKEN_MIN) {
-    const why = `listening on ${listen} needs ${API_TOKEN_ENV} (at least ${API_TOKEN_MIN} characters), which clients on other hosts send as a bearer token`;
-    // A server TOML may set the token; the plugin does not read it.
-    if (!env.NANOBPM_CONFIG?.trim()) throw new Error(`${why}. Export it before starting the node`);
-    warnings.push(`${why}. It is not exported; the node only starts if ${env.NANOBPM_CONFIG.trim()} sets it.`);
-  }
 
   resolveClusterSecret({ nodeCount: nodes.length, env, gen: refuseGeneratedSecret });
 
@@ -58,6 +55,7 @@ export function prepareMultiHost(req, { env = process.env } = {}) {
   if (tlsConfig.error) throw new Error(`cannot read the server config ${tlsConfig.file} (from NANOBPM_CONFIG): ${tlsConfig.error}`);
   const conflict = clusterTlsConfigConflict(clusterTls.mode, tlsConfig);
   if (conflict) throw new Error(conflict);
+  const unverifiedAuth = checkRemoteAuth(listen, tlsConfig, env, warnings);
   const tlsFiles = effectiveClusterTlsPaths(clusterTls, nodeId, tlsConfig);
   const badFiles = tlsFiles && tlsFilesError(tlsFiles);
   if (badFiles) throw new Error(badFiles);
@@ -68,11 +66,48 @@ export function prepareMultiHost(req, { env = process.env } = {}) {
 
   return {
     topology: { ...topology, listen, clusterTls: clusterTls.mode },
-    nodeId, nodes, listen, warnings, clusterTls,
+    nodeId, nodes, listen, warnings, clusterTls, unverifiedAuth,
     port: own.port,
     clusterPort: own.port + CLUSTER_PORT_OFFSET,
     nodesEnv: nodes.map((n) => `${clusterTls.scheme}://${n.host}:${n.port}`).join(','),
   };
+}
+
+/**
+ * The server refuses a non-loopback address unless a remote caller can authenticate. Returns null
+ * when the exported API token settles that. A server TOML with `security` settings decides it in ways
+ * the plugin cannot check (providers, token and user files, OIDC), so for that the result is
+ * `{ file, digest }`: only a running node with the same digest shows that it works.
+ */
+function checkRemoteAuth(listen, config, env, warnings) {
+  const token = (env[API_TOKEN_ENV] ?? '').trim();
+  const usable = token.length >= API_TOKEN_MIN && /^[\x21-\x7e]+$/.test(token);
+  if (token && !usable && !config.security) {
+    throw new Error(`the exported ${API_TOKEN_ENV} is not one the server accepts: it needs at least ${API_TOKEN_MIN} visible ASCII characters and no spaces`);
+  }
+  if (isLoopbackHost(listen) || (usable && !config.security)) return null;
+  if (!usable) {
+    const why = `listening on ${listen} needs ${API_TOKEN_ENV} (at least ${API_TOKEN_MIN} visible ASCII characters), which clients on other hosts send as a bearer token`;
+    if (!config.security) {
+      throw new Error(`${why}. Export it before starting the node${config.file ? `; ${config.file} has no [security] settings that could replace it` : ''}`);
+    }
+    warnings.push(`${why}. No usable one is exported; the node only starts if ${config.file} lets remote callers authenticate.`);
+  }
+  const digest = createHash('sha256').update(`${config.file}\0${usable}\0`).update(readFileSync(config.file)).digest('hex');
+  return { file: config.file, digest };
+}
+
+/** Throw when `plan` would replace a running node with one whose remote authentication is unproven. */
+export function checkReplacementAuth(plan, state) {
+  if (!plan.unverifiedAuth || liveNodeCount(state) === 0 || state.multiHost?.authDigest === plan.unverifiedAuth.digest) return;
+  throw new Error(`cannot verify that the [security] settings in ${plan.unverifiedAuth.file} let remote callers authenticate, which the server needs to listen on ${plan.listen}, ` +
+    'and the running node was not started with these settings. It was left running. To apply them anyway, run "c8ctl nano stop" and then "c8ctl nano start"');
+}
+
+/** Throw unless the server binary runs on this host: it must exist, be executable and fit the platform. */
+export function checkBinaryRuns(path) {
+  const r = spawnSync(path, ['--version'], { stdio: 'ignore', timeout: 10_000, killSignal: 'SIGKILL' });
+  if (r.error || r.status !== 0) throw new Error(`cannot run the server binary ${path}: "--version" failed (${r.error?.code ?? r.signal ?? `exit code ${r.status}`})`);
 }
 
 /** The error code of binding `host:port`, or null when it can be bound. */
@@ -96,9 +131,36 @@ function bindings({ listen, port, clusterPort }) {
 
 /** What the running nodes in `state` hold, and so give back when they stop: `[host, port]`. */
 export function heldBindings(state) {
-  // A local cluster does not record its listen address; `::` stands for "any address".
+  // A cluster started by an older plugin has no recorded listen address; `::` stands for "any address".
   return (state?.nodes ?? []).filter((n) => isPidAlive(n.pid))
-    .flatMap((n) => bindings({ listen: state.multiHost?.listen ?? '::', port: n.port, clusterPort: n.clusterPort }));
+    .flatMap((n) => bindings({ listen: state.multiHost?.listen ?? state.listen ?? '::', port: n.port, clusterPort: n.clusterPort }));
+}
+
+/** An address of /proc/net/tcp{,6}: 32-bit words in host byte order. IPv4-mapped becomes IPv4. */
+function procAddress(hex) {
+  const bytes = hex.match(/.{8}/g).flatMap((w) => {
+    const b = w.match(/../g).map((x) => parseInt(x, 16));
+    return endianness() === 'LE' ? b.reverse() : b;
+  });
+  if (bytes.length === 4) return bytes.join('.');
+  if (bytes.slice(0, 10).every((b) => b === 0) && bytes[10] === 255 && bytes[11] === 255) return bytes.slice(12).join('.');
+  const groups = Array.from({ length: 8 }, (_, i) => ((bytes[2 * i] << 8) | bytes[2 * i + 1]).toString(16));
+  return canonicalIp(groups.join(':'));
+}
+
+/** The addresses of every TCP listener on `port` (Linux), or null when they cannot be read. */
+function linuxListeners(port) {
+  try {
+    return ['tcp', 'tcp6'].flatMap((name) => {
+      let text;
+      try { text = readFileSync(`/proc/net/${name}`, 'utf-8'); } catch (err) {
+        if (name === 'tcp6' && err.code === 'ENOENT') return []; // IPv6 is off
+        throw err;
+      }
+      return text.split('\n').slice(1).map((l) => l.trim().split(/\s+/)).filter((f) => f[3] === '0A')
+        .map((f) => f[1].split(':')).filter(([, p]) => parseInt(p, 16) === port).map(([a]) => procAddress(a));
+    });
+  } catch { return null; }
 }
 
 /** This host's addresses that a listener on the wildcard `host` also takes. */
@@ -116,7 +178,12 @@ async function bindErrorBesides(held, host, port) {
   const isHeld = (h) => holders.some((o) => o === h || o === '::' || (o === '0.0.0.0' && isIP(h) === 4));
   if (isHeld(host)) return null;
   if (!['0.0.0.0', '::'].includes(host)) return code;
-  // A wildcard conflicts with our own listener on one address; look for others on the rest.
+  // A wildcard conflicts with our own listener on one address; look for others on the rest. On Linux
+  // a process can listen on an address no interface lists (127.0.0.2), so read the listeners too.
+  if (process.platform === 'linux') {
+    const others = linuxListeners(port)?.filter((a) => !isHeld(a) && (host === '::' || isIP(a) === 4));
+    if (!others || others.length) return code;
+  }
   for (const address of wildcardAddresses(host)) {
     if (!isHeld(address) && (await bindError(address, port)) === 'EADDRINUSE') return code;
   }

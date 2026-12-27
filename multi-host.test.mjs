@@ -9,7 +9,7 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { parseRequest } from './lib/args.mjs';
 import { canonicalIp, certHostError, isLoopbackHost, listenError, parseNodeList, readTopology, resolveTopology, tlsFilesError, writeTopology } from './lib/cluster-topology.mjs';
-import { checkBindable, heldBindings, prepareMultiHost, probePeers } from './commands/multi-host.mjs';
+import { checkBindable, checkReplacementAuth, heldBindings, prepareMultiHost, probePeers } from './commands/multi-host.mjs';
 
 const HOSTS = 'http://a.example.com:8080,http://b.example.com:8080,http://c.example.com:8080';
 const LOCAL = 'http://127.0.0.1:18080,http://127.0.0.1:18081,http://127.0.0.1:18082';
@@ -122,12 +122,41 @@ test('a loopback listen address is refused when the peers are on other hosts', (
   assert.equal(start({ listen: '0.0.0.0' }).listen, '0.0.0.0');
   assert.equal(start({}, { ...ENV, NANOBPM_LISTEN: '0.0.0.0' }).listen, '0.0.0.0');
   assert.throws(() => start({ listen: '0.0.0.0' }, { NANOBPMN_CLUSTER_SECRET: SECRET }), /NANOBPM_API_TOKEN/);
+  // Long enough, but not what the server accepts as a bearer token.
+  assert.throws(() => start({ listen: '0.0.0.0' }, { ...ENV, NANOBPM_API_TOKEN: `${TOKEN} x` }), /NANOBPM_API_TOKEN is not one the server accepts/);
+  // The server refuses a bad token on loopback too.
+  assert.throws(() => prepareMultiHost(req({ 'node-id': '1', nodes: LOCAL }), { env: { ...ENV, NANOBPM_API_TOKEN: 'short' } }), /not one the server accepts/);
   assert.throws(() => start({ listen: 'fe80::1%eth0' }), /not an IP address/);
   assert.equal(start({ listen: '0:0:0:0:0:0:0:0' }).listen, '::');
   assert.equal(canonicalIp('0:0:0:0:0:0:0:1'), '::1');
   assert.equal(listenError('localhost', '127.0.0.1'), null);
   assert.ok(['127.0.1.1', '[::1]', '[::ffff:127.0.0.1]', '::ffff:7f00:1', 'LOCALHOST'].every(isLoopbackHost));
   assert.ok(!['a.example.com', '192.0.2.1', '127.example.com'].some(isLoopbackHost));
+});
+
+test('a server config file counts as remote authentication only when it has security settings', () => {
+  const toml = join(HOME, 'server.toml');
+  const start = (text, env = {}, listen = '0.0.0.0') => {
+    writeFileSync(toml, text);
+    return prepareMultiHost(req({ ...FLAGS, listen }), { env: { NANOBPMN_CLUSTER_SECRET: SECRET, NANOBPM_CONFIG: toml, ...env } });
+  };
+  const token = { NANOBPM_API_TOKEN: TOKEN };
+  const mtls = '# security\n[cluster.mtls]\nmode = "auto"\n';
+  assert.throws(() => start(mtls), /NANOBPM_API_TOKEN[^]*no \[security\] settings/);
+  assert.equal(start(mtls, token).unverifiedAuth, null);
+  for (const text of ['[security]\nproviders = ["loopback"]\n', 'security.basic.file = "users.toml"\n', 'security = { basic = { file = "u" } }\n', '[[security.oidc]]\nname = "x"\n', '["security".basic]\nfile = "u"\n']) {
+    const plan = start(text);
+    assert.equal(plan.warnings.length, 1, text);
+    assert.equal(start(text, token).warnings.length, 0);
+    const running = (authDigest, pid = process.pid) => ({ multiHost: { authDigest }, nodes: [{ pid }] });
+    assert.throws(() => checkReplacementAuth(plan, running(undefined)), /cannot verify[^]*left running/);
+    // The running node is proof only for the same settings, and the same kind of token.
+    assert.throws(() => checkReplacementAuth(plan, running(start(text, token).unverifiedAuth.digest)), /cannot verify/);
+    assert.throws(() => checkReplacementAuth(plan, running(start(`${text}# edited\n`).unverifiedAuth.digest)), /cannot verify/);
+    checkReplacementAuth(plan, running(plan.unverifiedAuth.digest));
+    checkReplacementAuth(plan, running(undefined, 0)); // nothing runs, so nothing is lost
+    checkReplacementAuth(plan, null);
+  }
 });
 
 test('the listen address and TLS mode are stored, and flags or env still change them', () => {
@@ -227,7 +256,18 @@ test('ports the running node gives back do not count as taken, but those of othe
     await assert.rejects(check('127.0.0.1', state('127.0.0.1', 0)), /already in use/); // that node is gone
     const other = await listenOn('127.0.0.2', port);
     await assert.rejects(check('127.0.0.2', state('127.0.0.1')), /on 127.0.0.2: it is already in use/);
+    // 127.0.0.2 is on no interface, yet it blocks a wildcard; an unrelated ::1 does not.
+    for (const listen of ['0.0.0.0', '::']) await assert.rejects(check(listen, state('127.0.0.1')), /already in use/, listen);
+    await assert.rejects(check('0.0.0.0', { ...state(null), listen: '127.0.0.1' }), /already in use/);
     await close(other);
+    const mapped = await listenOn('::ffff:127.0.0.3', port).catch(() => null);
+    if (mapped) { await assert.rejects(check('0.0.0.0', state('127.0.0.1')), /already in use/); await close(mapped); }
+    const v6 = await listenOn('::1', port).catch(() => null);
+    if (v6) {
+      await check('0.0.0.0', state('127.0.0.1'));
+      await assert.rejects(check('::', state('127.0.0.1')), /already in use/);
+      await close(v6);
+    }
   } finally { await close(own); }
   // Our node holds one address and somebody else 127.0.0.1: a wildcard would not fit after a stop.
   const foreign = await listenOn('127.0.0.1');
@@ -258,8 +298,9 @@ test('start, restart, status, pause, logs, stop and clean act on the local node 
   while (await checkBindable({ listen: '127.0.0.1', port: base + 1, clusterPort: base + 1001 }).then(() => false, () => true));
   const nodes = [0, 1, 2].map((i) => `http://127.0.0.1:${base + i}`).join(',');
   const nano = (args, flags = {}, env = { NANOBPMN_CLUSTER_SECRET: SECRET }) => {
-    const clean = { ...process.env, NANOBPMN_BINARY: bin, ...env };
+    const clean = { ...process.env, NANOBPMN_BINARY: bin };
     for (const k of ['NANOBPM_LISTEN', 'NANOBPM_CONFIG', 'NANOBPMN_CLUSTER_TLS']) delete clean[k];
+    Object.assign(clean, env);
     if (!env.NANOBPMN_CLUSTER_SECRET) delete clean.NANOBPMN_CLUSTER_SECRET;
     const r = spawnSync(process.execPath, ['--input-type=module', '-e', DRIVER, new URL('./c8ctl-plugin.js', import.meta.url).href, JSON.stringify(args), JSON.stringify(flags)], { env: clean, encoding: 'utf-8', timeout: 60_000 });
     const out = r.stdout + r.stderr;
@@ -290,10 +331,20 @@ test('start, restart, status, pause, logs, stop and clean act on the local node 
     assert.equal(r.code, 1);
     assert.match(r.out, /needs the cluster secret/);
     // The same for `start --force`, and for what is only found out by binding or reading files.
+    const [plain, broken] = ['not-executable', 'wrong-format'].map((f) => join(HOME, f));
+    writeFileSync(plain, STUB);
+    writeFileSync(broken, '\x7fELF broken');
+    chmodSync(broken, 0o755);
+    const toml = (name, text) => { writeFileSync(`${name}.toml`, text); return `${name}.toml`; };
     const refused = [
       [{ listen: '192.0.2.1' }, /does not belong to this host/, { NANOBPM_API_TOKEN: TOKEN }],
       [{ console: 'nope' }, /invalid console profile/],
       [{ binary: join(HOME, 'no-such-binary') }, /Binary not found/],
+      [{ binary: HOME }, /cannot run the server binary.*EACCES/],
+      [{ binary: plain }, /cannot run the server binary.*EACCES/],
+      [{ binary: broken }, /cannot run the server binary/],
+      [{ listen: '0.0.0.0' }, /NANOBPM_API_TOKEN/, { NANOBPM_CONFIG: toml(plain, '[cluster.mtls]\nmode = "auto"\n') }],
+      [{ listen: '0.0.0.0' }, /cannot verify that the \[security\] settings/, { NANOBPM_CONFIG: toml(broken, '[security]\nproviders = ["loopback"]\n'), NANOBPM_API_TOKEN: TOKEN }],
       [{ 'cluster-tls': 'files' }, /cannot read the certificate/, Object.fromEntries(['CERT', 'KEY', 'CA'].map((k) => [`NANOBPMN_CLUSTER_TLS_${k}`, join(HOME, 'missing.pem')]))],
     ];
     for (const [flags, re, env] of refused) {

@@ -5,8 +5,8 @@ import { existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_BASE_PORT, READINESS_POLL_MS, STOP_GRACE_MS, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
 import { ensureWorkspace, launcherEnvMarkers, resolveBinary } from '../lib/config.mjs';
-import { checkBindable, heldBindings, prepareMultiHost, refuseGeneratedSecret } from './multi-host.mjs';
-import { writeTopology } from '../lib/cluster-topology.mjs';
+import { checkBinaryRuns, checkBindable, checkReplacementAuth, heldBindings, prepareMultiHost, refuseGeneratedSecret } from './multi-host.mjs';
+import { canonicalIp, writeTopology } from '../lib/cluster-topology.mjs';
 import { formatElapsed, resolveStartTimeoutMs, stillStartingLines, waitForNodes } from '../lib/startup-wait.mjs';
 import { CLUSTER_PORT_OFFSET, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_ENV, INTERNAL_ADDR_ENV, LISTEN_ENV, applyEnvPatch, buildNodeEnv, clearState, clusterListenHost, clusterTlsConfigConflict, consoleLinkLabel, getClusterSecretFile, identifyEndpoint, isPidAlive, isPortBindable, liveNodeCount, planClusterPorts, probeHealthy, probePath, readConfigClusterTlsMode, readState, resolveClusterSecret, resolveClusterTls, webConsoleUrl, writeState } from '../lib/process.mjs';
 
@@ -37,9 +37,11 @@ export function resolveConsoleProfile(reqConsole) {
 /** Everything else that could refuse a multi-host start, checked while the old node still runs. */
 async function checkReplacement(remote, req) {
   if (!remote) return;
-  resolveBinary(req);
+  const state = readState();
+  checkReplacementAuth(remote, state);
+  checkBinaryRuns(resolveBinary(req).path);
   resolveConsoleProfile(req.console);
-  await checkBindable(remote, heldBindings(readState()));
+  await checkBindable(remote, heldBindings(state));
 }
 
 /** `nano restart`. A multi-host node is checked first, so a refused start never leaves it stopped. */
@@ -293,7 +295,7 @@ export async function startCluster(req) {
     inMemory,
     historyMax: historyMax ?? null,
     basePort,
-    ...(remote ? { multiHost: { nodeId: remote.nodeId, nodes: remote.nodes, listen: remote.listen } } : {}),
+    ...(remote ? { multiHost: { nodeId: remote.nodeId, nodes: remote.nodes, listen: remote.listen, ...(remote.unverifiedAuth ? { authDigest: remote.unverifiedAuth.digest } : {}) } } : { listen: canonicalIp(listenHost) }),
     consoleProfile,
     clusterTls: clusterTls.mode
       ? { mode: clusterTls.mode, source: clusterTls.source, dir: clusterTls.mode === 'files' && clusterTls.source !== 'env-files' ? clusterTls.dir : null, ...(clusterTls.exported ? { exported: clusterTls.exported } : {}), ...(clusterTls.mode === 'files' && tlsConfig.paths ? { toml: { file: tlsConfig.file, paths: tlsConfig.paths } } : {}) }

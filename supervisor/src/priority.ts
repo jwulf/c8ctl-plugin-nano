@@ -17,6 +17,9 @@
  *   lost the slot), so a low type under constant higher load still moves up and is
  *   served. A type with no known waiting work does not age: a quiet hour must not
  *   let the next background job overtake open work.
+ * - A type can only be known to wait once a job of it arrived. One that always answers
+ *   after the gather window (and whose poll is then cancelled) would never be known, so a
+ *   round now and then listens longer (`unheard`). A job it finds is ordered like any other.
  */
 
 export interface PriorityConfig {
@@ -111,6 +114,12 @@ export const describePriority = (cfg: PriorityConfig): string =>
     : `${cfg.order.map((t) => t.join("|")).join(" > ")}${cfg.order.some((t) => t.includes("*")) ? "" : " > (unlisted)"}; aging ${cfg.agingMs}ms/tier`;
 
 /**
+ * Shortest interval between two long listens for one type (ms). A long listen can keep a
+ * slot waiting for up to a second, so a tiny `agingMs` must not turn it into the normal case.
+ */
+export const MIN_LISTEN_INTERVAL_MS = 30_000;
+
+/**
  * Tracks since when each type has work waiting, so waiting types age upward.
  * The mark survives the job being handed back to the engine (the work still
  * waits); if another host then ran it, the type is ahead of its tier at most once.
@@ -122,6 +131,13 @@ export interface PriorityTracker {
    * configured order prefers among them; empty while the configured order still decides.
    */
   overdue(types: ReadonlyArray<string>, now: number): ReadonlyArray<string>;
+  /**
+   * True when a type of `types` has been polled for a whole aging step without `heard`: its
+   * polls may all have been cut off before they could answer. The first call starts the clock.
+   */
+  unheard(types: ReadonlyArray<string>, now: number): boolean;
+  /** These types had a fair chance to answer (a job arrived, or a round listened long enough). */
+  heard(types: ReadonlyArray<string>, now: number): void;
   /** A job of `type` is waiting for a slot. Starts its wait unless one is already running. */
   waiting(type: string, now: number): void;
   /** `type` got a slot: its wait is over. */
@@ -134,6 +150,8 @@ export interface PriorityTracker {
 
 export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
   const waitingSince = new Map<string, number>();
+  const heardAt = new Map<string, number>();
+  const listenEveryMs = Math.max(cfg.agingMs, MIN_LISTEN_INTERVAL_MS);
   const waited = (type: string, now: number): number => now - (waitingSince.get(type) ?? now);
   const rank = (type: string, now: number) => effectiveRank(type, waited(type, now), cfg);
   return {
@@ -146,6 +164,15 @@ export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
       const top = Math.min(...types.map((t) => rank(t, now)));
       const first = types.filter((t) => rank(t, now) === top && waited(t, now) >= cfg.agingMs);
       return first.length === types.length ? [] : first;
+    },
+    unheard: (types, now) => {
+      // Without aging a known wait changes nothing, so there is nothing to listen for.
+      if (cfg.agingMs <= 0 || cfg.order.length === 0) return false;
+      for (const t of types) if (!heardAt.has(t)) heardAt.set(t, now);
+      return types.some((t) => now - heardAt.get(t)! >= listenEveryMs);
+    },
+    heard: (types, now) => {
+      for (const t of types) heardAt.set(t, now);
     },
     waiting: (type, now) => {
       if (!waitingSince.has(type)) waitingSince.set(type, now);

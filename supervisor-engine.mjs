@@ -252,8 +252,9 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
    * long-poll) also aborts the in-flight fetch, so a losing `raceAll` fiber stops
    * its poll immediately instead of leaking it until the budget timer fires.
    */
-  // `consume(res)`, when given, reads the body INSIDE the abort budget: a response
-  // whose body stalls after the headers must still be aborted (issue #551).
+  // `consume(res)` checks the status and reads whatever body is needed INSIDE the abort
+  // budget: a response (an error one too) whose body stalls after the headers must still
+  // be aborted (issues #551, #797). The raw response never leaves this function.
   async function call(url, init, abortAfterMs, extSignal, consume) {
     const controller = new AbortController();
     const timer = abortAfterMs > 0 ? setTimeout(() => controller.abort(), abortAfterMs) : null;
@@ -265,12 +266,18 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
     try {
       const headers = await resolveHeaders();
       const res = await fetchImpl(url, { ...init, headers, signal: controller.signal });
-      return consume ? await consume(res) : res;
+      return await consume(res);
     } finally {
       if (timer) clearTimeout(timer);
       if (extSignal) extSignal.removeEventListener("abort", onExtAbort);
     }
   }
+
+  /** `call`'s `consume` for a request without a result body: a non-2xx answer throws with its error body. */
+  const okOrThrow = (label, url) => async (res) => {
+    if (res?.ok) return;
+    throw new Error(`${label}: HTTP ${res ? res.status : "?"} from ${url}${res ? await readErrorBody(res) : ""}`);
+  };
 
   // Issue #551: never abort a losing race poll (that destroys its keep-alive
   // socket); detach it instead, and let the next poll of that type adopt
@@ -416,16 +423,7 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
         }
       }
       const url = `${base}/jobs/${encodeURIComponent(jobKey)}`;
-      const res = await call(
-        url,
-        { method: "PATCH", body: JSON.stringify({ changeset: { timeout: ms }, ...fence }) },
-        15_000,
-        signal,
-      );
-      if (!res || !res.ok) {
-        const status = res ? res.status : "?";
-        throw new Error(`extendLock ${jobKey}: HTTP ${status} from ${url}${res ? await readErrorBody(res) : ""}`);
-      }
+      await call(url, { method: "PATCH", body: JSON.stringify({ changeset: { timeout: ms }, ...fence }) }, 15_000, signal, okOrThrow(`extendLock ${jobKey}`, url));
     },
 
     // ---- Job completion / failure ------------------------------------------
@@ -464,11 +462,7 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
         }
       }
       const url = `${base}/jobs/${encodeURIComponent(jobKey)}/completion`;
-      const res = await call(url, { method: "POST", body: JSON.stringify({ ...vars, ...fence }) }, 15_000);
-      if (!res || !res.ok) {
-        const status = res ? res.status : "?";
-        throw new Error(`complete ${jobKey}: HTTP ${status} from ${url}${res ? await readErrorBody(res) : ""}`);
-      }
+      await call(url, { method: "POST", body: JSON.stringify({ ...vars, ...fence }) }, 15_000, undefined, okOrThrow(`complete ${jobKey}`, url));
     },
 
     async fail(jobKey, opts, signal) {
@@ -513,11 +507,7 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
         }
       }
       const url = `${base}/jobs/${encodeURIComponent(jobKey)}/failure`;
-      const res = await call(url, { method: "POST", body: JSON.stringify({ retries: normRetries, ...extra }) }, 15_000, signal);
-      if (!res || !res.ok) {
-        const status = res ? res.status : "?";
-        throw new Error(`fail ${jobKey}: HTTP ${status} from ${url}${res ? await readErrorBody(res) : ""}`);
-      }
+      await call(url, { method: "POST", body: JSON.stringify({ retries: normRetries, ...extra }) }, 15_000, signal, okOrThrow(`fail ${jobKey}`, url));
     },
   };
   if (reuseActivations) {

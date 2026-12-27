@@ -191,8 +191,8 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     const priority = makePriorityTracker(cfg.priority);
     const preferenceOn = cfg.priority.order.length > 0;
     const gatherMs = preferenceOn ? gatherWindowFor(cfg.priority.gatherWindowMs, cfg.activation) : 0;
-    /** What a round's jobs have left of their lock at worst: the gather window may have used some. */
-    const roundLockMs = cfg.activation.initialLockMs - gatherMs;
+    /** The gather window of a round that listens for types whose polls keep being cut off. */
+    const longGatherMs = gatherWindowFor(Math.max(gatherMs, OVERDUE_PROBE_MS), cfg.activation);
     // The single owner of every activated job without a slot, however it got here.
     const handBack = makeHandBack(deps.engine, logger, priority.waiting);
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
@@ -373,7 +373,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         // The whole hand-off is uninterruptible: a stop arriving between claims must not leave the
         // rest of the batch neither dispatched nor handed back. Each dispatch itself stays
         // interruptible (`restore`), and a hand-back is bounded by the lease left.
-        const dispatchBatch = (jobs: ReadonlyArray<ActivatedJob>): Effect.Effect<void> =>
+        const dispatchBatch = (jobs: ReadonlyArray<ActivatedJob>, lockLeftMs: number): Effect.Effect<void> =>
           Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             const ordered = priority.order(jobs, (j) => j.type, now);
@@ -387,20 +387,31 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
                 priority.served(j.type);
                 yield* Effect.forkChild(restore(dispatch(dispatchDeps, j, worker)));
               } else {
-                yield* handBack([j], roundLockMs);
+                yield* handBack([j], lockLeftMs);
               }
             }
           }));
         const poll = (types: typeof targets, until?: Effect.Effect<unknown>): Effect.Effect<number> =>
-          activateWinner(deps.engine, types, cfg.activation, (type, err, retryInMs) =>
-            logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
-            fireReadinessOnce,
-            mayPoll,
-            gatherMs,
-            until,
-            (jobs) => handBack(jobs, roundLockMs),
-          ).pipe(
-            Effect.flatMap((winners) => dispatchBatch(winners).pipe(Effect.as(winners.length))),
+          Effect.gen(function* () {
+            const names = types.map((t) => t.type);
+            const long = types.length > 1 && priority.unheard(names, yield* Clock.currentTimeMillis);
+            const windowMs = long ? longGatherMs : gatherMs;
+            // What the round's jobs have left of their lock at worst: the window may have used some.
+            const lockLeftMs = cfg.activation.initialLockMs - windowMs;
+            const winners = yield* activateWinner(deps.engine, types, cfg.activation, (type, err, retryInMs) =>
+              logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
+              fireReadinessOnce,
+              mayPoll,
+              windowMs,
+              until,
+              (jobs) => handBack(jobs, lockLeftMs),
+              // Collected jobs belong to dispatchBatch from here on: no yield in between.
+            ).pipe(Effect.tap((jobs) => dispatchBatch(jobs, lockLeftMs)));
+            if (winners.length > 0) {
+              priority.heard(long ? names : winners.map((j) => j.type), yield* Clock.currentTimeMillis);
+            }
+            return winners.length;
+          }).pipe(
             Effect.catch((err) =>
               Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return 0; }),
             ),

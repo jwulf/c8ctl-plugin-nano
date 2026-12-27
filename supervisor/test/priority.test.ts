@@ -213,10 +213,6 @@ const withSupervisor = (
     }).pipe(Effect.provide(TestClock.layer())) as Effect.Effect<void>,
   );
 
-;
-
-;
-
 test("an oversized gather window cannot outlast the leases it collected", async () => {
   const engine = makeEngine({ activate: onceEach({ feature: 1 }) });
   await withSupervisor(
@@ -228,10 +224,6 @@ test("an oversized gather window cannot outlast the leases it collected", async 
       }),
   );
 });
-
-;
-
-;
 
 test("overdue: only a type aged past every preferred one, never while the configured order decides", () => {
   const t = makePriorityTracker({ ...defaultPriorityConfig, agingMs: 1_000 });
@@ -390,4 +382,49 @@ test("an overdue type whose work is gone costs one probe, not one per round", as
         assert.ok(ran.length >= 15, `slot kept busy (ran ${ran.length})`);
       }),
   );
+});
+
+test("a type whose slower delivery is cancelled by every gather window is still found and served", async () => {
+  // analysis needs 80ms; the 50ms window interrupts its poll, which then delivers NOTHING (a revoked credit).
+  const engine = makeEngine({ activate: alwaysWork({ "fix-ci": 1, analysis: 80 }) });
+  await withSupervisor(
+    { engine, runMs: 1_000, types: ["fix-ci", "analysis"], config: { idleSpacingMs: 10, priority: { ...defaultPriorityConfig, agingMs: 2_000 } } },
+    ({ advance, ran }) =>
+      Effect.gen(function* () {
+        yield* advance(120_000, 10);
+        const analysis = ran.filter((k) => typeOf(k) === "analysis").length;
+        assert.ok(analysis >= 2, `analysis was served (${analysis} of ${ran.length})`);
+        assert.ok(ran.length >= 100, `slot kept busy (ran ${ran.length})`);
+        assert.ok(analysis < ran.length / 10, "fix-ci keeps the larger share");
+      }),
+  );
+});
+
+test("listening longer only finds waiting work: the configured order still decides that round", async () => {
+  const { engine, offer } = queueEngine();
+  offer("fix-ci#1");
+  await withSupervisor({ engine, runMs: 600_000, types: ["fix-ci", "analysis"] }, ({ advance, ran }) =>
+    Effect.gen(function* () {
+      yield* advance(500_000, 1_000);
+      offer("analysis#1"); // arrives after a quiet stretch, together with open work
+      offer("fix-ci#2");
+      yield* advance(110_000, 1_000);
+      assert.deepEqual(ran, ["fix-ci#1", "fix-ci#2"]);
+    }));
+});
+
+test("unheard: a type polled for a whole aging step without a fair chance to answer", () => {
+  const t = makePriorityTracker({ ...defaultPriorityConfig, agingMs: 60_000 });
+  assert.equal(t.unheard(["fix-ci", "analysis"], 0), false);
+  t.heard(["fix-ci"], 50_000);
+  assert.equal(t.unheard(["fix-ci"], 60_000), false);
+  assert.equal(t.unheard(["fix-ci", "analysis"], 60_000), true);
+  t.heard(["analysis"], 60_000);
+  assert.equal(t.unheard(["fix-ci", "analysis"], 61_000), false);
+  const tiny = makePriorityTracker({ ...defaultPriorityConfig, agingMs: 1 });
+  tiny.unheard(["analysis"], 0);
+  assert.equal(tiny.unheard(["analysis"], 29_999), false, "a tiny agingMs does not make every round listen long");
+  const off = makePriorityTracker(resolvePriorityConfig(false));
+  off.unheard(["analysis"], 0);
+  assert.equal(off.unheard(["analysis"], 1e9), false);
 });

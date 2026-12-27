@@ -35,6 +35,25 @@ export function pickGateCommand(workspaceDir, command) {
   return null;
 }
 
+// The output line naming the command a shell could not run (`sh: 1: biome: not found`), or null. A
+// `not found` line wins over the other diagnostics, which also occur in benign output.
+export function notRunnableLine(output) {
+  const lines = String(output ?? '').split('\n').map((l) => l.trim());
+  const hit = lines.find((l) => /: not found$|command not found/i.test(l))
+    ?? lines.find((l) => /permission denied|cannot execute|no such file or directory/i.test(l));
+  return hit ? hit.slice(0, 300) : null;
+}
+
+// Why a gate exited 126/127. A repo script is only picked when it exists, so there the command that
+// could not run is one INSIDE the script.
+function notRunnableReason(gate, code, output) {
+  const line = notRunnableLine(output);
+  const what = gate.kind === 'repo'
+    ? `${gate.label}: the script exists but a command inside it is not runnable (exit ${code}); are its dependencies installed?`
+    : `${gate.label}: command not runnable (exit ${code})`;
+  return line ? `${what}: ${line}` : what;
+}
+
 function readJson(path, dflt) { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return dflt; } }
 
 // One request/reply with the worker; rejects on any transport failure or refusal.
@@ -109,7 +128,7 @@ export async function evaluateStopGate(config, { run = runGate, ask = (req) => a
     const infra = r.spawnError ? `could not run ${gate.label}: ${r.spawnError}`
       : r.timedOut ? `${gate.label} timed out after ${Math.round(timeoutMs / 1000)}s`
         : r.signal ? `${gate.label} was killed by ${r.signal}`
-          : r.code === 126 || r.code === 127 ? `${gate.label}: command not runnable (exit ${r.code})` : null;
+          : r.code === 126 || r.code === 127 ? notRunnableReason(gate, r.code, r.output) : null;
     if (infra) { await ask({ op: 'record', outcome: 'error', detail: infra }); return { exit: 0, stderr: `stop gate skipped: ${infra}\n` }; }
     if (r.code === 0) { await ask({ op: 'record', outcome: 'passed' }); return { exit: 0, stderr: '' }; }
     const tail = tailOutput(r.output, Number(config.tailLines) || 80, Number(config.tailBytes) || 8192);

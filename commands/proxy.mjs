@@ -68,9 +68,10 @@ export async function runProxy({ nodes, port, host }, { logger = getLogger(), si
   if (!isLoopbackBind(host)) logger.warn(`Binding to ${host}: other machines can reach the engine through this proxy, which adds no authentication.`);
   // This machine's own error lines go to the log; `log` never sees request data.
   const proxy = createProxy({ nodes, port, host, log: (level, msg) => logger[level](`[nano proxy] ${msg}`) });
-  await proxy.start();
+  const { address } = await proxy.start();
   mkdirSync(stateDir(), { recursive: true });
-  const statusHost = !host || host === '0.0.0.0' || host === 'localhost' ? '127.0.0.1' : host === '::' ? '::1' : host;
+  // The address actually bound: a name such as `localhost` may resolve to either family.
+  const statusHost = address === '0.0.0.0' ? '127.0.0.1' : address === '::' ? '::1' : address;
   writeFileSync(stateFile(port), JSON.stringify({ pid: process.pid, port, host: statusHost, nodes: nodes.map((n) => n.url) }));
   logger.info(`Nano proxy listening on http://${host ?? 'localhost'}:${port} for ${nodes.length} node(s). Press Ctrl-C to stop.`);
   await new Promise((resolve) => { for (const s of ['SIGINT', 'SIGTERM', 'SIGHUP']) signals.once(s, resolve); });

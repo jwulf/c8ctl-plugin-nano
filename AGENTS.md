@@ -116,7 +116,8 @@ service (one per port, reusing the builders of `supervisor/js/service.mjs`). Inv
 
 - **No replay.** The upstream connection (and TLS handshake) is completed before any request byte is written;
   only a failure before that tries another node. Never hand a request to an agent or client that retries.
-- A node's answer (4xx, backpressure 503, even to a probe) says nothing about its health.
+- A node's answer (4xx, backpressure 503, even to a probe) says nothing about its health. Exception: a probe answered
+  502/504 failed, because that is all a reverse proxy in front of a dead node shows.
 - Routing is sticky: only a down node loses the traffic, a returning one never takes it back. Going down
   destroys every connection to that node.
 - Never log request data, headers or node response bodies.

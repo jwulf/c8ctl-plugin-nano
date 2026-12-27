@@ -83,11 +83,30 @@ export async function installProxyService(spec, logger, { platform = osPlatform(
   logger.info(`Point clients at http://localhost:${spec.port} and check it with: c8ctl nano proxy status`);
 }
 
-export async function uninstallProxyService(port, logger, { platform = osPlatform(), launchctl = runLaunchctl, systemctl = runSystemctlUser, uid = process.getuid?.() ?? 0 } = {}) {
+/**
+ * Whether the service manager confirms that the service is not running. The exit code of the stop command
+ * is not that: it fails for a service that was never loaded, and `bootout` returns before the process is gone.
+ */
+function serviceStopped(platform, label, { launchctl, systemctl, uid }) {
+  if (platform === 'darwin') {
+    const r = launchctl(['print', launchdServiceTarget(uid, label)]);
+    return r.code === 113 || (r.code !== 0 && /could not find service/i.test(r.stderr ?? ''));
+  }
+  // Prints the state whatever the exit code; prints nothing when the user manager cannot be reached.
+  return ['inactive', 'failed', 'unknown'].includes(systemctl(['is-active', label]).stdout);
+}
+
+export async function uninstallProxyService(port, logger, { platform = osPlatform(), launchctl = runLaunchctl, systemctl = runSystemctlUser, uid = process.getuid?.() ?? 0, pollMs = 500 } = {}) {
   const target = proxyServiceTarget(port, platform);
   if (!target || !existsSync(target.path)) { logger.info(`No proxy service is installed for port ${port}.`); return; }
-  if (platform === 'darwin') launchctl(['bootout', launchdServiceTarget(uid, target.label)]);
-  else systemctl(['disable', '--now', target.label]);
+  const darwin = platform === 'darwin';
+  const r = darwin ? launchctl(['bootout', launchdServiceTarget(uid, target.label)]) : systemctl(['disable', '--now', target.label]);
+  for (let i = 1; !serviceStopped(platform, target.label, { launchctl, systemctl, uid }); i++) {
+    if (i < 10) { await new Promise((res) => setTimeout(res, pollMs)); continue; }
+    // Keep the file: without it a second uninstall would find nothing to stop.
+    const why = r.code === 0 ? 'it is still running' : failed(darwin ? 'launchctl bootout' : 'systemctl --user disable --now', r).message;
+    throw new Error(`could not confirm that the proxy service ${target.label} stopped (${why}); ${target.path} was kept, run uninstall again`);
+  }
   rmSync(target.path, { force: true });
   if (platform === 'linux') systemctl(['daemon-reload']);
   logger.info(`Removed the proxy service for port ${port}.`);

@@ -7,9 +7,9 @@ import net from 'node:net';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { networkInterfaces, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PROXY_STATUS_PATH, createProxy, endToEndHeaders, parseNodeList, parseNodeUrl } from './proxy-core.mjs';
+import { PROXY_STATUS_PATH, createProxy, endToEndHeaders, isLocalPeer, parseNodeList, parseNodeUrl } from './proxy-core.mjs';
 
 const FAST = { probeIntervalMs: 30, probeTimeoutMs: 150, connectTimeoutMs: 300, closeGraceMs: 100 };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -174,6 +174,19 @@ test('a hung node (accepts, silent) is left: its open requests end with a 502 an
   assert.equal((await send(port)).text, 'b');
 });
 
+for (const code of [502, 504]) {
+  test(`a node whose reverse proxy answers probes with ${code} is left; the same answer to a request is not a failure`, async (t) => {
+    const [a, b] = await pair(t, (req, res) => { res.writeHead(code); res.end('gateway'); });
+    const { port, proxy, currentUrl } = await startProxy(t, [a, b]);
+    for (let i = 0; i < 4; i++) assert.equal((await send(port)).text, 'gateway');
+    await sleep(150);
+    assert.equal(proxy.status().failovers, 0);
+    a.probe = code;
+    await until('failover', () => currentUrl() === b.url);
+    assert.equal(proxy.status().nodes[0].lastError, `HTTP_${code}`);
+  });
+}
+
 test('one slow probe is not a failure', async (t) => {
   const [a, b] = await pair(t);
   const { proxy } = await startProxy(t, [a, b], { failThreshold: 4 });
@@ -321,6 +334,26 @@ test('listens on loopback only; status names the node in use and has no request 
   const s = JSON.parse((await send(port, { path: PROXY_STATUS_PATH })).text);
   assert.equal(s.current, a.url);
   assert.deepEqual(s.nodes.map((n) => [n.url, n.state, n.current]), [[a.url, 'up', true], [b.url, 'up', false]]);
+  assert.equal(a.seen.length, 0);
+});
+
+test('status is for this machine only, on whichever address it connects to', () => {
+  for (const [remoteAddress, localAddress, local] of [
+    ['127.0.0.1', '127.0.0.1', true], ['::1', '::1', true], ['::ffff:127.0.0.1', '::ffff:127.0.0.1', true],
+    ['192.0.2.1', '192.0.2.1', true], ['::ffff:192.0.2.1', '::ffff:192.0.2.1', true],
+    ['192.0.2.9', '192.0.2.1', false], ['2001:db8::9', '2001:db8::1', false], ['::1234', '2001:db8::1', false], [undefined, undefined, false],
+  ]) assert.equal(isLocalPeer({ remoteAddress, localAddress }), local, `${remoteAddress} -> ${localAddress}`);
+});
+
+test('bound to a non-loopback address, the proxy still answers its own status query', async (t) => {
+  const own = Object.values(networkInterfaces()).flat().find((i) => !i.internal && i.family === 'IPv4')?.address;
+  if (!own) return t.skip('no non-loopback address');
+  const [a] = await pair(t);
+  const { port } = await startProxy(t, [a], { host: own });
+  const text = await new Promise((resolve, reject) => {
+    http.get({ host: own, port, path: PROXY_STATUS_PATH, agent: false }, (res) => { let s = ''; res.on('data', (d) => { s += d; }); res.on('end', () => resolve(s)); }).on('error', reject);
+  });
+  assert.equal(JSON.parse(text).proxy, 'nano');
   assert.equal(a.seen.length, 0);
 });
 

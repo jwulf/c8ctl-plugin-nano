@@ -9,7 +9,8 @@
 //     before that point tries another node. After it, a failure is a 502 and the client's own retry
 //     policy decides: the node may have acted on a create or a complete.
 //   - Whatever a node answers is an answer. 4xx and 503 (backpressure) pass through and say nothing
-//     about the node's health.
+//     about the node's health. One exception, for probes only: 502 and 504 are how a reverse proxy in
+//     front of a node says that the node itself is gone, so they count as a failed probe.
 //   - Routing is sticky. Traffic moves only when the current node is declared down; a node that comes
 //     back is a candidate for the next failover, it never takes the traffic back.
 //   - Declaring a node down closes every connection to it, so that clients reconnect at once.
@@ -98,6 +99,12 @@ const problem = (status, detail) => JSON.stringify({ type: 'about:blank', title:
 const NO_NODE = 'nano proxy: no healthy node; the request was not sent';
 const maybeSent = (err) => `nano proxy: lost the connection to the node (${errorLabel(err)}); the request may have reached it and was not retried`;
 
+/**
+ * Whether a connection comes from this machine: over loopback, or to the address it came from (what a
+ * local client gets when the listener is bound to one of the machine's own addresses).
+ */
+export const isLocalPeer = ({ remoteAddress, localAddress }) => !!remoteAddress && (/^(::1$|(::ffff:)?127\.)/.test(remoteAddress) || remoteAddress === localAddress);
+
 /** Close a socket once what is already queued on it has been written. */
 const finishSocket = (s) => { if (typeof s.destroySoon === 'function') s.destroySoon(); else s.end(); };
 
@@ -171,7 +178,10 @@ export function createProxy({ nodes: nodeSpecs, port = 0, host, log = () => {}, 
     if (err?.code === 'ECONNREFUSED' || node.fails >= cfg.failThreshold) markDown(node, err);
   }
 
-  /** One probe: any HTTP answer means alive, except a gateway saying the node behind it is not. */
+  /**
+   * One probe: any HTTP answer means alive, except 502/504. A node behind a TLS-terminating reverse proxy
+   * never refuses a connection when it dies; these answers are then the only sign that it is gone.
+   */
   function probeOnce(node) {
     return new Promise((resolve) => {
       let done = false;
@@ -281,7 +291,7 @@ export function createProxy({ nodes: nodeSpecs, port = 0, host, log = () => {}, 
   async function onRequest(req, res) {
     req.on('error', () => {});
     res.on('error', () => {});
-    if (req.url === PROXY_STATUS_PATH && /^(::1|(::ffff:)?127\.)/.test(req.socket.remoteAddress ?? '')) {
+    if (req.url === PROXY_STATUS_PATH && isLocalPeer(req.socket)) {
       return reply(req, res, 200, JSON.stringify(status()), 'application/json');
     }
     if (!req.url.startsWith('/')) return reply(req, res, 400, problem(400, 'nano proxy: not a forward proxy'));
@@ -428,7 +438,7 @@ export function createProxy({ nodes: nodeSpecs, port = 0, host, log = () => {}, 
     startedAt = Date.now();
     route(choose(), 'started');
     if (!current) log('error', 'no node answered; answering 503 until one responds');
-    return { port: bound };
+    return { port: bound, address: servers[0].address().address };
   }
 
   async function close() {

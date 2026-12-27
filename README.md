@@ -2550,14 +2550,15 @@ Then point workers (the c8ctl profile's address), Nano Workforce and other clien
 
 - It carries REST, long polls, streamed responses and WebSocket upgrades (Falcon job streams).
 - Traffic goes to the first healthy node of the list and stays there. The proxy probes `/v2/topology` on every
-  node each second. A node that refuses connections, or that does not answer three probes in a row, is down:
+  node each second. A node that refuses connections, or that fails three probes in a row (no answer, or a
+  `502`/`504` from a reverse proxy in front of it), is down:
   the next healthy node takes over, and open connections to the lost node are closed so that clients reconnect.
   A node that returns does not take the traffic back.
 - **It never sends a request twice.** Another node is tried only when no connection could be made. When a
   connection breaks later, the node may have acted on the request, so the client gets a `502` and its own retry
   policy decides. When no node can be reached it gets a `503`. Both carry the header `x-nano-proxy: error`.
-- Whatever a node answers is passed through, including `4xx` and a `503` for backpressure. An answer is never a
-  reason to fail over.
+- Whatever a node answers is passed through, including `4xx` and a `503` for backpressure. An answer to a
+  client's request is never a reason to fail over.
 - It listens on loopback only, unless `--host` says otherwise. It adds no authentication: credentials pass
   through unchanged and are never logged. Certificates of `https` nodes are verified; set
   `NODE_EXTRA_CA_CERTS` for a private CA (`proxy install` keeps it in the service).

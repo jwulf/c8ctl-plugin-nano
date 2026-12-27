@@ -3,10 +3,12 @@ import { HERMETIC_STATE_HOME } from '../test-support/hermetic-state-home.mjs';
 import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import dns from 'node:dns';
+import { EventEmitter } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import http from 'node:http';
 import { join } from 'node:path';
-import { DEFAULT_PROXY_PORT, fetchProxyStatus, formatProxyStatus, parseProxyPort, proxyStatusLines, readRunningProxies } from './proxy.mjs';
+import { DEFAULT_PROXY_PORT, fetchProxyStatus, formatProxyStatus, parseProxyPort, proxyStatusLines, readRunningProxies, runProxy } from './proxy.mjs';
 import { parseNodeList } from './proxy-core.mjs';
 import { buildProxyService, installProxyService, proxyServicePorts, uninstallProxyService } from './proxy-service.mjs';
 
@@ -52,6 +54,25 @@ test('the real command: runs, reports status to `nano status`, stops on SIGTERM'
   assert.deepEqual(readRunningProxies(), []);
 });
 
+test('--host localhost: status asks the address that was bound, IPv6 included', async (t) => {
+  const node = http.createServer((req, res) => res.end('{}'));
+  t.after(() => { node.closeAllConnections(); node.close(); });
+  const nodes = parseNodeList(`http://127.0.0.1:${await listen(node)}`);
+  const free = http.createServer();
+  const port = await new Promise((r) => { free.once('error', () => r(null)); free.listen(0, '::1', () => r(free.address().port)); });
+  if (!port) return t.skip('no IPv6 loopback');
+  await new Promise((r) => free.close(r));
+  const real = dns.lookup;
+  t.mock.method(dns, 'lookup', (name, ...rest) => real(name === 'localhost' ? '::1' : name, ...rest));
+  const signals = new EventEmitter();
+  const done = runProxy({ nodes, port, host: 'localhost' }, { logger: quiet, signals });
+  for (let i = 0; i < 100 && !signals.listenerCount('SIGTERM'); i++) await new Promise((r) => setTimeout(r, 20));
+  const lines = await proxyStatusLines();
+  signals.emit('SIGTERM');
+  await done;
+  assert.match(lines.join('\n'), /-> http:\/\/127\.0\.0\.1/);
+});
+
 test('status: another program on the port is not taken for a proxy', async (t) => {
   const other = http.createServer((req, res) => res.end('{}'));
   t.after(() => { other.closeAllConnections(); other.close(); });
@@ -72,10 +93,17 @@ test('service files run the foreground command and restart it', () => {
   for (const s of [unit, plist]) assert.doesNotMatch(s.text, /CLIENT_SECRET/);
 });
 
+// What each service manager says about a service that is stopped, or still running.
+const STATE = {
+  linux: { query: 'is-active', stop: 'disable', stopped: { code: 3, stdout: 'inactive' }, running: { code: 0, stdout: 'active' } },
+  darwin: { query: 'print', stop: 'bootout', stopped: { code: 113, stdout: '', stderr: 'Could not find service' }, running: { code: 0, stdout: 'state = running' } },
+};
+
 for (const platform of ['linux', 'darwin']) {
   test(`install and uninstall on ${platform}`, async () => {
     const calls = [];
-    const run = (args) => { calls.push(args[0]); return { code: 0, stderr: '' }; };
+    const { query, stop, stopped, running } = STATE[platform];
+    const run = (args) => { calls.push(args[0]); return args[0] === query ? stopped : { code: 0, stdout: '', stderr: '' }; };
     const opts = { platform, launchctl: run, systemctl: run, uid: 501, invocation };
     await installProxyService(spec, quiet, opts);
     const { path } = buildProxyService(spec, { platform, invocation });
@@ -85,11 +113,27 @@ for (const platform of ['linux', 'darwin']) {
     await uninstallProxyService(8070, quiet, opts);
     assert.equal(existsSync(path), false);
     assert.deepEqual(proxyServicePorts(platform), []);
+
+    // Uninstall believes the service's state, not the exit code of the stop command.
+    const uninstall = (stopResult, states) => {
+      const answer = (args) => (args[0] === stop ? stopResult : args[0] === query ? (states.length > 1 ? states.shift() : states[0]) : { code: 0 });
+      return uninstallProxyService(8070, quiet, { platform, launchctl: answer, systemctl: answer, uid: 501, pollMs: 1 });
+    };
+    await installProxyService(spec, quiet, opts);
+    await assert.rejects(uninstall({ code: 1, stderr: 'denied' }, [running]), /could not confirm.*denied.*was kept/);
+    await assert.rejects(uninstall({ code: 0 }, [running]), /still running/);
+    await assert.rejects(uninstall({ code: null, error: new Error('spawn failed') }, [{ code: null, stdout: '', stderr: '' }]), /spawn failed/);
+    assert.equal(existsSync(path), true, 'the file stays, so that uninstall can be repeated');
+    await uninstall({ code: 0 }, [running, running, stopped]); // stopping takes a moment
+    assert.equal(existsSync(path), false);
+    await installProxyService(spec, quiet, opts);
+    await uninstall({ code: 5, stderr: 'not loaded' }, [stopped]); // was not loaded in the first place
+    assert.equal(existsSync(path), false);
   });
 }
 
 test('a failed service start is an error', async () => {
   const systemctl = (args) => (args[0] === 'restart' ? { code: 1, stderr: 'boom' } : { code: 0 });
   await assert.rejects(installProxyService(spec, quiet, { platform: 'linux', systemctl, invocation }), /restart failed: boom/);
-  await uninstallProxyService(8070, quiet, { platform: 'linux', systemctl: () => ({ code: 0 }) });
+  await uninstallProxyService(8070, quiet, { platform: 'linux', systemctl: () => STATE.linux.stopped });
 });

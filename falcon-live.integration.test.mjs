@@ -139,10 +139,19 @@ test('live Nano: K types, S slots — the race never holds more than S, every jo
     activate: async () => [],
     extendLock: async () => {},
     complete: async (jobKey, variables) => camunda.completeJob({ jobKey, variables: variables ?? {} }),
-    fail: async (jobKey, o) => camunda.failJob({ jobKey, retries: o?.retries ?? 0, errorMessage: o?.errorMessage }),
+    fail: async (jobKey, o) => camunda.failJob({ jobKey, retries: o?.retries ?? 0, errorMessage: o?.errorMessage, ...(o?.leaseToken ? { jobLeaseToken: o.leaseToken } : {}) }),
   };
   const client = createFalconEngineClient({ stream: counted, rest, worker: 'falcon-live', withLease });
   t.after(() => client.close());
+  // As the supervisor does: a job without a slot goes back to the engine, which offers it again.
+  let handedBack = 0;
+  const handBack = (jobs) => Promise.all(jobs.map(async (j) => {
+    handedBack++;
+    await client.fail(j.jobKey, { retries: j.retries, leaseToken: j.leaseToken });
+    outstanding.delete(String(j.jobKey));
+  }));
+  const lateHandBacks = [];
+  client.onLateJobs((jobs) => { lateHandBacks.push(handBack(jobs)); });
 
   const rt = await import('./supervisor.dist.js');
   const raced = rt.makeEngineClient(client);
@@ -152,13 +161,15 @@ test('live Nano: K types, S slots — the race never holds more than S, every jo
   const held = [];
   let maxHeld = 0;
   let partialActivations = 0;
-  for (let round = 0; round < total * 6 && seen.size < total; round++) {
+  for (let round = 0; round < total * 12 && seen.size < total; round++) {
     const free = S - held.length;
     if (free > 0) {
       if (free < S) partialActivations++;
       // The test's signal interrupts the race (and its retry timers) when the test times out.
-      const batch = await rt.Effect.runPromise(rt.activateWinner(raced, types.map((type) => ({ type, freeSlots: free })), cfg), { signal: t.signal });
-      assert.ok(batch.length <= free, `round ${round}: batch ${batch.length} exceeds free slots ${free}`);
+      const got = await rt.Effect.runPromise(rt.activateWinner(raced, types.map((type) => ({ type, freeSlots: free })), cfg), { signal: t.signal });
+      // Types answering together can exceed the free slots: the surplus goes back.
+      const batch = got.slice(0, free);
+      await handBack(got.slice(free));
       for (const j of batch) {
         assert.ok(types.includes(j.type), `unexpected type ${j.type}`);
         assert.ok(!seen.has(j.jobKey), `job ${j.jobKey} delivered twice`);
@@ -179,10 +190,11 @@ test('live Nano: K types, S slots — the race never holds more than S, every jo
   assert.equal(maxHeld, S, `peak held ${maxHeld}: the pool never filled to S=${S}`);
   assert.ok(partialActivations > 0, 'no activation ran against a partially occupied pool');
   // Credits are granted only per request: the server can never have pushed more than were asked for.
-  assert.ok(pushed <= total, `server pushed ${pushed} jobs for ${total}`);
+  await Promise.all(lateHandBacks);
+  assert.ok(pushed <= total + handedBack, `server pushed ${pushed} jobs for ${total} (+${handedBack} handed back)`);
   // Pushed-but-unsettled jobs: the race holds at most S, and a losing subscription can buffer at
   // most the credits it was granted (its free-slot batch, <= S) before its revoke lands, so the
-  // design bound is S + K*S. Buffered jobs are handed out first next round, never dropped
+  // design bound is S + K*S. Jobs without a slot are handed back, never dropped
   // (work/falcon-engine.mjs); a tighter bound would assert behaviour the design does not promise.
   t.diagnostic(`peak pushed-but-unsettled: ${maxOutstanding}`);
   assert.ok(maxOutstanding <= S + K * S, `peak outstanding ${maxOutstanding} exceeds S + K*S = ${S + K * S}`);

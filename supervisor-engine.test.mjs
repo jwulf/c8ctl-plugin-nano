@@ -561,3 +561,26 @@ test("complete/fail/extendLock: never send the legacy `leaseToken` wire field (i
     assert.equal("leaseToken" in b, false);
   }
 });
+
+test('every settle call stays abortable while a stalled error body is read (issue #797)', async () => {
+  for (const [name, call] of /** @type {const} */ ([
+    ['fail', (c, signal) => c.fail('1', { retries: 1 }, signal)],
+    ['extendLock', (c, signal) => c.extendLock('1', 1_000, 'lease', signal)],
+    ['activate', (c, signal) => c.activateOnce({ type: 't', maxJobsToActivate: 1, requestTimeoutMs: 0, lockMs: 1 }, signal)],
+  ])) {
+    let bodyAborted = false;
+    // Headers arrive at once; the 503 body never does, until the request is aborted.
+    const fetchImpl = async (_url, init) => new Response(new ReadableStream({
+      start(controller) {
+        init.signal.addEventListener('abort', () => { bodyAborted = true; controller.error(init.signal.reason); });
+      },
+    }), { status: 503 });
+    const client = createRawEngineClient({ baseUrl: 'http://engine.example.com', fetchImpl: /** @type {any} */ (fetchImpl) });
+    const abort = new AbortController();
+    const settled = assert.rejects(call(client, abort.signal), /HTTP 503|abort/i);
+    await new Promise((r) => setTimeout(r, 20));
+    abort.abort();
+    await settled;
+    assert.equal(bodyAborted, true, `${name}: the response is aborted with the request`);
+  }
+});

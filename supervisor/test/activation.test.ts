@@ -96,7 +96,7 @@ test("batch respects maxBatchPerType: a hot type with more free slots than the c
   );
 });
 
-test("collision: both types return at once → exactly one type's batch wins; the loser's lease is NOT extended (it lapses)", async () => {
+test("collision: both types answer together → no activated job is lost; both batches reach the caller (issue #797)", async () => {
   await Effect.runPromise(
     Effect.gen(function* () {
       const engine = makeEngine({
@@ -117,11 +117,9 @@ test("collision: both types return at once → exactly one type's batch wins; th
       );
       yield* TestClock.adjust(Duration.millis(10));
       const winners = yield* Fiber.join(fiber);
-      // activateWinner surfaces exactly one type's batch.
-      assert.equal(winners.length, 1);
-      assert.ok(winners[0]!.jobKey === "J-a" || winners[0]!.jobKey === "J-b");
-      // The loser is never extended by this layer — dispatch only ever extends the
-      // returned winners, so any also-leased loser simply lapses. (No fail/unlock RPC.)
+      // Every job the engine leased is handed to the caller (which dispatches it or hands it back).
+      assert.deepEqual(winners.map((j) => j.jobKey).sort(), ["J-a", "J-b"]);
+      assert.deepEqual(engine.leased.slice().sort(), ["J-a", "J-b"]);
       assert.deepEqual(engine.extended, []);
     }).pipe(Effect.provide(TestClock.layer())),
   );
@@ -355,7 +353,7 @@ test("a non-empty batch wins without suspending in onPollSuccess; the hook runs 
       assert.equal(fiber.pollUnsafe(), undefined, "the hook still runs before the round returns");
       yield* TestClock.adjust(Duration.millis(50));
       const winners = yield* Fiber.join(fiber);
-      assert.equal(winners.length, 1);
+      assert.equal(winners.length, 2, "both same-instant batches are kept (issue #797)");
       assert.equal(hooks, 1, "the readiness hook ran once, for the winner, after the race");
     }).pipe(Effect.provide(TestClock.layer())),
   );

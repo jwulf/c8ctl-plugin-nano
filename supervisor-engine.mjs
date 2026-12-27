@@ -252,8 +252,9 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
    * long-poll) also aborts the in-flight fetch, so a losing `raceAll` fiber stops
    * its poll immediately instead of leaking it until the budget timer fires.
    */
-  // `consume(res)`, when given, reads the body INSIDE the abort budget: a response
-  // whose body stalls after the headers must still be aborted (issue #551).
+  // `consume(res)` checks the status and reads whatever body is needed INSIDE the abort
+  // budget: a response (an error one too) whose body stalls after the headers must still
+  // be aborted (issues #551, #797). The raw response never leaves this function.
   async function call(url, init, abortAfterMs, extSignal, consume) {
     const controller = new AbortController();
     const timer = abortAfterMs > 0 ? setTimeout(() => controller.abort(), abortAfterMs) : null;
@@ -265,19 +266,30 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
     try {
       const headers = await resolveHeaders();
       const res = await fetchImpl(url, { ...init, headers, signal: controller.signal });
-      return consume ? await consume(res) : res;
+      return await consume(res);
     } finally {
       if (timer) clearTimeout(timer);
       if (extSignal) extSignal.removeEventListener("abort", onExtAbort);
     }
   }
 
+  /** `call`'s `consume` for a request without a result body: a non-2xx answer throws with its error body. */
+  const okOrThrow = (label, url) => async (res) => {
+    if (res?.ok) return;
+    throw new Error(`${label}: HTTP ${res ? res.status : "?"} from ${url}${res ? await readErrorBody(res) : ""}`);
+  };
+
   // Issue #551: never abort a losing race poll (that destroys its keep-alive
-  // socket); detach it instead, and let the next poll of that type adopt it or
-  // take its stashed batch. `reuseActivations: false` restores the old cancel.
+  // socket); detach it instead, and let the next poll of that type adopt
+  // it; jobs it returns before that go to the late-jobs receiver. `reuseActivations: false` restores the old cancel.
   let pool = null;
+  /** @type {(jobs: any[], lockRemainingMs: number) => void} */
+  let onLate = () => {};
 
   const client = {
+    /** Register the receiver of late activations (the supervisor hands them back to the engine). */
+    onLateJobs: (handler) => { onLate = handler; },
+
     activationStats: () => (pool ? pool.stats() : null),
 
     /** Worker shutdown: abort pooled (detached) activations so none outlives teardown. */
@@ -411,16 +423,7 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
         }
       }
       const url = `${base}/jobs/${encodeURIComponent(jobKey)}`;
-      const res = await call(
-        url,
-        { method: "PATCH", body: JSON.stringify({ changeset: { timeout: ms }, ...fence }) },
-        15_000,
-        signal,
-      );
-      if (!res || !res.ok) {
-        const status = res ? res.status : "?";
-        throw new Error(`extendLock ${jobKey}: HTTP ${status} from ${url}${res ? await readErrorBody(res) : ""}`);
-      }
+      await call(url, { method: "PATCH", body: JSON.stringify({ changeset: { timeout: ms }, ...fence }) }, 15_000, signal, okOrThrow(`extendLock ${jobKey}`, url));
     },
 
     // ---- Job completion / failure ------------------------------------------
@@ -459,14 +462,10 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
         }
       }
       const url = `${base}/jobs/${encodeURIComponent(jobKey)}/completion`;
-      const res = await call(url, { method: "POST", body: JSON.stringify({ ...vars, ...fence }) }, 15_000);
-      if (!res || !res.ok) {
-        const status = res ? res.status : "?";
-        throw new Error(`complete ${jobKey}: HTTP ${status} from ${url}${res ? await readErrorBody(res) : ""}`);
-      }
+      await call(url, { method: "POST", body: JSON.stringify({ ...vars, ...fence }) }, 15_000, undefined, okOrThrow(`complete ${jobKey}`, url));
     },
 
-    async fail(jobKey, opts) {
+    async fail(jobKey, opts, signal) {
       // Tolerate a `null` opts the same as `undefined` (mirrors `complete`'s
       // null-safe `variables`), so a caller passing `null` never trips the
       // signature-destructure TypeError.
@@ -490,21 +489,32 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
       // `POST /v2/jobs/{jobKey}/failure`) when a `camunda` SDK client is injected,
       // else the SAME call issued raw via `fetchImpl`. C8 v2 answers 204.
       if (camunda && typeof camunda.failJob === "function") {
+        // Like `extendLock`: an abort `signal` (a hand-back whose lease budget ran out)
+        // cancels the SDK request instead of leaving it in flight.
+        const p = camunda.failJob({ jobKey: String(jobKey), retries: normRetries, ...extra });
+        const cancel = typeof p?.cancel === "function" ? () => p.cancel() : () => {};
+        if (signal) {
+          if (signal.aborted) cancel();
+          else signal.addEventListener("abort", cancel, { once: true });
+        }
         try {
-          await camunda.failJob({ jobKey: String(jobKey), retries: normRetries, ...extra });
+          await p;
           return;
         } catch (err) {
           throw new Error(`fail ${jobKey}: SDK failJob failed: ${err?.message ?? err}`, { cause: err });
+        } finally {
+          if (signal) signal.removeEventListener("abort", cancel);
         }
       }
       const url = `${base}/jobs/${encodeURIComponent(jobKey)}/failure`;
-      const res = await call(url, { method: "POST", body: JSON.stringify({ retries: normRetries, ...extra }) }, 15_000);
-      if (!res || !res.ok) {
-        const status = res ? res.status : "?";
-        throw new Error(`fail ${jobKey}: HTTP ${status} from ${url}${res ? await readErrorBody(res) : ""}`);
-      }
+      await call(url, { method: "POST", body: JSON.stringify({ retries: normRetries, ...extra }) }, 15_000, signal, okOrThrow(`fail ${jobKey}`, url));
     },
   };
-  if (reuseActivations) pool = createActivationPool({ issue: (req, signal) => client.activateOnce(req, signal) });
+  if (reuseActivations) {
+    pool = createActivationPool({
+      issue: (req, signal) => client.activateOnce(req, signal),
+      onLate: (jobs, lockRemainingMs) => onLate(jobs, lockRemainingMs),
+    });
+  }
   return client;
 }

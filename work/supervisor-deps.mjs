@@ -111,7 +111,8 @@ export async function createSupervisorDeps(opts = {}) {
     autoExtraTypes,
     agenticEndpoint,
     agenticConfig,
-    config: scope ? { ...config, scope } : config,
+    // #797: `config.priority` may be the raw config.json `jobTypePriority` value; normalize it here.
+    config: ((c) => (scope ? { ...c, scope } : c))(config && 'priority' in config ? { ...config, priority: rt.resolvePriorityConfig(config.priority) } : config),
     // Lift the plain readiness thunk into an Effect the runtime runs on its own
     // fiber the instant it starts leasing (#253). Effect-free JS in, Effect out —
     // the same "monolith supplies plain JS, TS lifts it" seam as the other ports.

@@ -20,7 +20,8 @@ step and the `effect` dependency are confined to this module.
 | `src/activation.ts` | Capacity-gated, per-type activation: one `raceAll` long-poll per serviceable-with-capacity type, `maxJobsToActivate=1`; one winner, losers interrupted → lapse. |
 | `src/dispatch.ts` | Dispatch + lock lifecycle: short lock → **extend winner before start** (race-loser guard) → periodic extender; slot released on every exit; never touch a lapsed job. |
 | `src/reconcile.ts` | Single cached reconcile: fetch **only new keys**, reuse cached immutable XML, **skip the crawl entirely** when the key-set hash is unchanged. |
-| `src/parking.ts` | Parking lot: promote a still-locked parked job the instant a slot frees, instead of re-fetching; lapsed entries pruned. |
+| `src/priority.ts` | Job-type preference when a slot frees up (issue #797): configured tiers (`jobTypePriority`), aging against starvation, the reason logged per choice. |
+| `src/hand-back.ts` | The one rule for an activated job without a slot: back to the engine at once, retries preserved; retried only within the lease left. |
 | `src/agentic.ts` | Agentic connection as a scoped `acquireRelease` resource — teardown on success/failure/**interruption**. |
 | `src/supervisor.ts` | Composes the above behind `Schedule` cadences (30s reconcile, activation/dispatch loop). |
 | `test/*.test.ts` | Deterministic coverage driven by Effect's `TestClock` — no wall-clock, no `flaky`. |

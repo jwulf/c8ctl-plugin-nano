@@ -29,6 +29,7 @@ import type {
   ActivatedJob,
   EngineClient,
   JobRunner,
+  LateJobsHandler,
   Logger,
   ReconcileReader,
 } from "./ports.ts";
@@ -75,7 +76,11 @@ export interface RawEngineClient {
       variables?: Record<string, unknown>;
       leaseToken?: string;
     },
+    /** Aborts the request (a hand-back attempt that ran out of lease). */
+    signal?: AbortSignal,
   ): Promise<void>;
+  /** See {@link EngineClient.onLateJobs}. */
+  onLateJobs?(handler: LateJobsHandler): void;
 }
 
 /** Lift a plain {@link RawEngineClient} into the Effect {@link EngineClient} port. */
@@ -105,9 +110,13 @@ export const makeEngineClient = (raw: RawEngineClient): EngineClient => ({
     }),
   fail: (jobKey, opts) =>
     Effect.tryPromise({
-      try: () => Promise.resolve(raw.fail(jobKey, opts)).then(() => undefined),
+      // The abort signal (interruption, e.g. a hand-back attempt's timeout) cancels the request.
+      try: (signal) => Promise.resolve(raw.fail(jobKey, opts, signal)).then(() => undefined),
       catch: toSupervisorError(`fail ${jobKey} failed`),
     }),
+  ...(typeof raw.onLateJobs === "function"
+    ? { onLateJobs: (handler: LateJobsHandler) => raw.onLateJobs!(handler) }
+    : {}),
 });
 
 /**

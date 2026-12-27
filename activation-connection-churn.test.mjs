@@ -75,8 +75,7 @@ function startGateway({ mode = "jobs" } = {}) {
 /**
  * One supervisor-style round: race every type, first non-empty batch wins, losers interrupted.
  * Each type has its own controller and only the LOSERS are aborted: aborting the winner would
- * make the pool restore its already-counted batch, so later rounds would replay it instead of
- * exercising fresh activations.
+ * make the pool pass its already-counted batch to `onLate`.
  */
 async function round(engine, requestTimeoutMs) {
   const controllers = new Map(TYPES.map((t) => [t, new AbortController()]));
@@ -190,111 +189,49 @@ test("activation pool: an interrupted caller detaches; the next poll adopts the 
   assert.deepEqual(await second, [{ jobKey: "1" }]);
 });
 
-test("activation pool: a detached batch is stashed for the next poll, and dropped once its lock is too old", async () => {
-  let t = 0;
-  let release;
-  const pool = createActivationPool({ now: () => t, issue: () => new Promise((r) => (release = r)) });
+test("activation pool: every job without a caller goes to onLate at once (issue #797)", async () => {
+  const releases = {};
+  const late = [];
+  const pool = createActivationPool({
+    issue: (req) => new Promise((r) => (releases[req.type] = r)),
+    onLate: (jobs, lockRemainingMs) => late.push([jobs.map((j) => j.jobKey), lockRemainingMs]),
+  });
+  const tick = () => new Promise((r) => setImmediate(r));
+  // The answer of a detached request.
   const ac = new AbortController();
-  const p = pool.activate({ type: "t", lockMs: 1_000 }, ac.signal);
+  const p = pool.activate({ type: "t", lockMs: 1_000, maxJobsToActivate: 3 }, ac.signal);
   ac.abort();
   await assert.rejects(p);
-  release([{ jobKey: "1" }]);
-  await new Promise((r) => setImmediate(r));
-  assert.equal(pool.inFlight(), 0);
-  assert.deepEqual(await pool.activate({ type: "t", lockMs: 1_000 }), [{ jobKey: "1" }]);
-
+  releases.t([{ jobKey: "1" }]);
+  await tick();
+  assert.deepEqual(late.splice(0), [[["1"], 1_000]]);
+  // The surplus of an adopted request.
   const ac2 = new AbortController();
-  const p2 = pool.activate({ type: "t", lockMs: 1_000 }, ac2.signal);
+  const p2 = pool.activate({ type: "t", lockMs: 1_000, maxJobsToActivate: 3 }, ac2.signal);
   ac2.abort();
   await assert.rejects(p2);
-  release([{ jobKey: "2" }]);
-  await new Promise((r) => setImmediate(r));
-  t = 600; // past half the 1s lock
-  const next = pool.activate({ type: "t", lockMs: 1_000 });
-  assert.equal(pool.stats().droppedStale, 1);
-  await new Promise((r) => setImmediate(r));
-  release([]);
-  assert.deepEqual(await next, []);
-});
-
-test("activation pool: an adopted or stashed batch is capped at the caller's maxJobsToActivate", async () => {
-  let issued = 0;
-  let release;
-  const pool = createActivationPool({
-    issue: () => {
-      issued += 1;
-      return new Promise((r) => (release = r));
-    },
-  });
-  const jobs = [{ jobKey: "1" }, { jobKey: "2" }, { jobKey: "3" }];
-  // Adopted path: issued for 3, adopted by a caller that wants 1.
-  const ac = new AbortController();
-  const first = pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 3 }, ac.signal);
-  ac.abort();
-  await assert.rejects(first);
-  const second = pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 1 });
-  release(jobs);
-  assert.deepEqual(await second, [{ jobKey: "1" }]);
-  // Stash path: the surplus stays, in order, and is again capped.
-  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 1 }), [{ jobKey: "2" }]);
-  // A race loser that is interrupted gives back only what it was handed.
-  const ac2 = new AbortController();
-  const third = pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 5 }, ac2.signal);
-  assert.deepEqual(await third, [{ jobKey: "3" }]);
-  ac2.abort();
-  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 0 }), []);
-  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000, maxJobsToActivate: 2 }), [{ jobKey: "3" }]);
-  assert.equal(issued, 1);
-});
-
-test("activation pool: an already-aborted caller is rejected and leaves the stash for a live poll", async () => {
-  let release;
-  const pool = createActivationPool({ issue: () => new Promise((r) => (release = r)) });
-  const ac = new AbortController();
-  const p = pool.activate({ type: "t", lockMs: 10_000 }, ac.signal);
-  ac.abort();
-  await assert.rejects(p);
-  release([{ jobKey: "1" }]);
-  await new Promise((r) => setImmediate(r));
-  await assert.rejects(pool.activate({ type: "t", lockMs: 10_000 }, AbortSignal.abort()), { name: "AbortError" });
-  assert.deepEqual(await pool.activate({ type: "t", lockMs: 10_000 }), [{ jobKey: "1" }]);
-});
-
-test("activation pool: race losers that took a stashed batch give it back when interrupted", async () => {
-  const releases = {};
-  const pool = createActivationPool({ issue: (req) => new Promise((r) => (releases[req.type] = r)) });
-  for (const type of ["a", "b"]) {
-    const ac = new AbortController();
-    const p = pool.activate({ type, lockMs: 10_000 }, ac.signal);
-    ac.abort();
-    await assert.rejects(p);
-    releases[type]([{ jobKey: type }]);
-  }
-  await new Promise((r) => setImmediate(r));
-  // One round: both types resolve from the stash; the race keeps "a" and interrupts "b".
-  const acA = new AbortController();
-  const acB = new AbortController();
-  const [a, b] = await Promise.all([pool.activate({ type: "a", lockMs: 10_000 }, acA.signal), pool.activate({ type: "b", lockMs: 10_000 }, acB.signal)]);
-  assert.deepEqual(a, [{ jobKey: "a" }]);
-  assert.deepEqual(b, [{ jobKey: "b" }]);
-  acB.abort();
-  assert.equal(pool.stats().restored, 1);
-  assert.deepEqual(await pool.activate({ type: "b", lockMs: 10_000 }), [{ jobKey: "b" }]);
-});
-
-test("activation pool: an expired batch is evicted even if its type is never polled again", async () => {
-  let t = 0;
-  let release;
-  const pool = createActivationPool({ now: () => t, issue: () => new Promise((r) => (release = r)) });
-  const ac = new AbortController();
-  const p = pool.activate({ type: "gone", lockMs: 20 }, ac.signal);
-  ac.abort();
-  await assert.rejects(p);
-  release([{ jobKey: "1" }]);
-  await new Promise((r) => setImmediate(r));
-  t = 50;
-  await new Promise((r) => setTimeout(r, 30));
-  assert.equal(pool.stats().droppedStale, 1);
+  const adopted = pool.activate({ type: "t", lockMs: 1_000, maxJobsToActivate: 1 });
+  releases.t([{ jobKey: "2" }, { jobKey: "3" }]);
+  assert.deepEqual(await adopted, [{ jobKey: "2" }]);
+  assert.deepEqual(late.splice(0), [[["3"], 1_000]]);
+  // A race loser interrupted in the tick its batch was delivered.
+  const ac3 = new AbortController();
+  const loser = pool.activate({ type: "t", lockMs: 1_000, maxJobsToActivate: 1 }, ac3.signal);
+  await tick();
+  releases.t([{ jobKey: "4" }]);
+  await loser;
+  ac3.abort();
+  assert.deepEqual(late.splice(0), [[["4"], 1_000]]);
+  // A delivered batch belongs to its caller: a later abort does not hand it back.
+  const ac4 = new AbortController();
+  const kept = pool.activate({ type: "t", lockMs: 1_000, maxJobsToActivate: 1 }, ac4.signal);
+  await tick();
+  releases.t([{ jobKey: "5" }]);
+  await kept;
+  await new Promise((r) => setTimeout(r, 5));
+  ac4.abort();
+  assert.deepEqual(late, []);
+  assert.equal(pool.inFlight(), 0);
 });
 
 test("raw activation: a response body that stalls after the headers is aborted by the budget", async () => {
@@ -348,7 +285,7 @@ test("close() aborts detached pooled activations so the process exits within the
   assert.ok(Date.now() - started < deadlineMs);
 });
 
-test("pool.close() rejects waiters, aborts issued requests, clears the stash, refuses new activations", async () => {
+test("pool.close() rejects waiters, aborts issued requests, refuses new activations", async () => {
   const signals = [];
   const pool = createActivationPool({
     issue: (_req, signal) => new Promise((_resolve, reject) => {

@@ -122,7 +122,7 @@ test('activate grants credits only for the request and revokes them after', asyn
   assert.equal(f.outstanding(), 0);
 });
 
-test('an interrupted (losing) activate revokes; a job it received is buffered, never lost', async () => {
+test('an interrupted (losing) activate revokes; a job arriving after it is passed on at once', async () => {
   const f = fakeStream();
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest() });
   const ac = new AbortController();
@@ -131,10 +131,17 @@ test('an interrupted (losing) activate revokes; a job it received is buffered, n
   ac.abort();
   assert.deepEqual(await p, []);
   assert.equal(f.outstanding(), 0);
-  // A job the server dispatched before it saw the revoke arrives late: it is kept.
+  // A job the server dispatched before it saw the revoke arrives late: the receiver gets it.
+  const late = [];
+  c.onLateJobs((jobs, left) => late.push([jobs.map((j) => j.jobKey), left > 900]));
   f.subs.get('a').onJob({ jobKey: '42', type: 'a', jobLeaseToken: 'l42' });
-  const next = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 20, lockMs: 1000 });
-  assert.equal(next.length, 1);
+  assert.deepEqual(late, [[['42'], true]]);
+  // Surplus jobs pushed while an activate is in progress go the same way when it ends.
+  const q = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  await new Promise((r) => setImmediate(r));
+  for (const k of ['43', '44']) f.subs.get('a').onJob({ jobKey: k, type: 'a', jobLeaseToken: 'l' });
+  assert.deepEqual((await q).map((j) => j.jobKey), ['43']);
+  assert.deepEqual(late[1], [['44'], true]);
 });
 
 test('complete/fail go through the pushed job; extendLock and unknown jobs use REST; no auto-fail', async () => {
@@ -180,7 +187,8 @@ test('revokeAll (drain) drops every credit; close settles later jobs over REST',
   assert.equal(log[0][0], 'complete');
 });
 
-// The supervisor's own race (activateWinner) over both transports: K types, S slots.
+// The supervisor's own race (activateWinner) over both transports: K types, S slots. A round keeps every
+// batch that answered (issue #797), so the bound here is S per TYPE; the slot bound is asserted below.
 async function raceRounds({ engineRaw, push, K, S, perType, rt }) {
   const types = Array.from({ length: K }, (_, i) => `t${i}`);
   for (const t of types) push(t, perType);
@@ -191,7 +199,10 @@ async function raceRounds({ engineRaw, push, K, S, perType, rt }) {
   for (let round = 0; round < K * perType * 2 && seen.size < K * perType; round++) {
     const targets = types.map((type) => ({ type, freeSlots: free }));
     const batch = await rt.Effect.runPromise(rt.activateWinner(engine, targets, cfg));
-    assert.ok(batch.length <= S, `round ${round}: batch ${batch.length} exceeds S=${S}`);
+    for (const type of types) {
+      const n = batch.filter((j) => j.type === type).length;
+      assert.ok(n <= S, `round ${round}: ${n} jobs of ${type} exceed S=${S}`);
+    }
     for (const j of batch) {
       assert.ok(!seen.has(j.jobKey), `job ${j.jobKey} delivered twice`);
       seen.add(j.jobKey);
@@ -200,7 +211,57 @@ async function raceRounds({ engineRaw, push, K, S, perType, rt }) {
   return seen.size;
 }
 
-test('supervisor race: S never exceeded per round, every job delivered once (falcon + rest)', async () => {
+/** The engine side of a hand-back: the job of that type is offered again (under a new key here). */
+function offeringAgain(raw, push) {
+  const typeOf = new Map();
+  const note = (jobs) => { for (const j of jobs) typeOf.set(j.jobKey, j.type); return jobs; };
+  return {
+    ...raw,
+    activate: async (req, signal) => note(await raw.activate(req, signal)),
+    onLateJobs: (h) => raw.onLateJobs?.((jobs, left) => h(note(jobs), left)),
+    fail: async (key) => push(typeOf.get(key), 1),
+  };
+}
+
+// The whole supervisor over a transport: losers of a round are handed back, never run beyond S, lost or run twice.
+async function superviseAll({ engineRaw, push, K, S, perType, rt }) {
+  const types = Array.from({ length: K }, (_, i) => `t${i}`);
+  for (const t of types) push(t, perType);
+  const total = K * perType;
+  const { Effect, Fiber } = rt;
+  const ran = [];
+  let running = 0, peak = 0, allRan;
+  const done = new Promise((r) => { allRan = r; });
+  const runner = rt.makeJobRunner({
+    run: async (job) => {
+      ran.push(job.jobKey);
+      peak = Math.max(peak, ++running);
+      await new Promise((r) => setTimeout(r, 5));
+      running--;
+      if (ran.length >= total) allRan();
+    },
+  });
+  const registry = await Effect.runPromise(rt.makeRegistry());
+  await Effect.runPromise(registry.add('w', types, S));
+  const sup = await Effect.runPromise(rt.makeSupervisor({
+    engine: rt.makeEngineClient(offeringAgain(engineRaw, push)),
+    runner,
+    registry,
+    reconcileReader: rt.makeReconcileReader({ searchProcessDefinitionKeys: async () => [], getProcessDefinitionXml: async () => '' }),
+    scan: () => [],
+    config: { idleSpacingMs: 10, activation: { requestTimeoutMs: 50, minEmptyPollIntervalMs: 0 } },
+  }));
+  const fiber = Effect.runFork(sup.run);
+  let timer;
+  await Promise.race([done, new Promise((r) => { timer = setTimeout(r, 15_000); })]);
+  clearTimeout(timer);
+  await Effect.runPromise(Fiber.interrupt(fiber));
+  assert.equal(ran.length, total, `ran ${ran.length} of ${total}`);
+  assert.equal(new Set(ran).size, total, 'a job ran twice');
+  assert.ok(peak <= S, `${peak} jobs ran at once with S=${S}`);
+}
+
+test('supervisor race: at most S per type each round, S never exceeded running, every job once (falcon + rest)', async () => {
   const rt = await import('./supervisor.dist.js');
   const K = 4, S = 2, perType = 3;
   // Falcon
@@ -208,6 +269,8 @@ test('supervisor race: S never exceeded per round, every job delivered once (fal
   const falcon = createFalconEngineClient({ stream: f.stream, rest: fakeRest() });
   assert.equal(await raceRounds({ engineRaw: falcon, push: f.push, K, S, perType, rt }), K * perType);
   assert.equal(f.outstanding(), 0);
+  const f2 = fakeStream();
+  await superviseAll({ engineRaw: createFalconEngineClient({ stream: f2.stream, rest: fakeRest() }), push: f2.push, K, S, perType, rt });
   // REST (an in-memory activateJobs)
   const queues = new Map();
   let key = 1;
@@ -226,6 +289,7 @@ test('supervisor race: S never exceeded per round, every job delivered once (fal
   };
   const pushRest = (type, n) => { if (!queues.has(type)) queues.set(type, []); for (let i = 0; i < n; i++) queues.get(type).push({ jobKey: String(key++), type }); };
   assert.equal(await raceRounds({ engineRaw: rest, push: pushRest, K, S, perType, rt }), K * perType);
+  await superviseAll({ engineRaw: rest, push: pushRest, K, S, perType, rt });
 });
 
 test('status: the transport is on the activity marker and in the ENGINE cell', () => {
@@ -384,24 +448,27 @@ test('compareVersions orders prereleases numerically', () => {
   assert.equal(compareVersions('junk', '4.8.0'), null);
 });
 
-// Issue #634: buffered jobs of a removed type are dropped; a stalled stream is reported and reopened.
+// Issue #634: buffered jobs of a removed type are handed back; a stalled stream is reported and reopened.
 test('retainTypes drops a removed type\'s buffer and logs the job keys; idle types are swept', async () => {
   const f = fakeStream();
   const warns = [];
   let t = 1_000_000;
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn: (m) => warns.push(m) }, typeIdleMs: 1000, stallMs: 0, now: () => t });
-  await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
+  const late = [];
+  c.onLateJobs((jobs) => late.push(...jobs.map((j) => j.jobKey)));
+  const p = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000 });
+  await new Promise((r) => setImmediate(r));
   for (const k of ['1', '2', '3']) f.subs.get('a').onJob({ jobKey: k, type: 'a', retries: 3 });
   assert.deepEqual(c.retainTypes(['b']).sort(), ['1', '2', '3']);
-  assert.match(warns.join('\n'), /dropped 3 buffered job\(s\) of type a \(type removed\): 1, 2, 3/);
+  assert.deepEqual(late, ['1', '2', '3']);
+  await p;
+  assert.match(warns.join('\n'), /handed back 3 buffered job\(s\) of type a \(type removed\): 1, 2, 3/);
   assert.equal(f.subs.get('a').closed, true);
   // idle sweep: type b asked once, then not for > typeIdleMs
   await c.activate({ type: 'b', maxJobsToActivate: 1, requestTimeoutMs: 5 });
-  f.subs.get('b').onJob({ jobKey: '4', type: 'b', retries: 3 });
   t += 5000;
   await c.activate({ type: 'c', maxJobsToActivate: 1, requestTimeoutMs: 5 });
   assert.equal(f.subs.get('b').closed, true);
-  assert.match(warns.join('\n'), /type b \(type no longer activated\): 4/);
 });
 
 test('a stalled stream (no frame, ping unanswered) fails activate and is reopened', async () => {
@@ -505,15 +572,12 @@ test('a frame that arrives while the ping is pending prevents a reopen', async (
 
 test('idle types are swept without any further activate (last type removed)', async () => {
   const f = fakeStream();
-  const warns = [];
   let t = 1_000_000;
-  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), logger: { warn: (m) => warns.push(m) }, typeIdleMs: 20, stallMs: 0, now: () => t });
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), typeIdleMs: 20, stallMs: 0, now: () => t });
   await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5 });
-  f.subs.get('a').onJob({ jobKey: '9', type: 'a', retries: 3 });
   t += 5000;
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(f.subs.get('a').closed, true);
-  assert.match(warns.join('\n'), /type a \(type no longer activated\): 9/);
   c.close();
 });
 

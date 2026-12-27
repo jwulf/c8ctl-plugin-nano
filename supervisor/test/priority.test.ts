@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Duration, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import type { ActivateRequest } from "../src/ports.ts";
+import type { ActivateRequest, LateJobsHandler } from "../src/ports.ts";
 import { noopLogger } from "../src/ports.ts";
 import {
   baseRank,
@@ -330,12 +330,47 @@ test("a transiently failed hand-back is retried with its lease and the job is ne
         }),
     };
     // The slot frees up between the first two hand-back attempts.
-    await withSupervisor({ engine, runMs: 124_000, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
+    await withSupervisor({ engine, runMs: 121_500, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
       Effect.gen(function* () {
         yield* advance(150_000);
         assert.deepEqual(tokens, Array.from({ length: attempts }, () => "L"), message);
         assert.equal(yield* parked, 0);
         assert.deepEqual(ran, ["fix-ci#1"], "a job being handed back is not run");
+      }));
+  }
+});
+
+test("a late arrival with half its lock left survives a hung renewal, whatever the other entries do", async () => {
+  // Arrival times cover every phase of the maintenance interval.
+  for (const arriveMs of [2_501, 3_000, 3_499, 4_999, 7_501]) {
+    let lateHandler: LateJobsHandler | null = null;
+    const deadline = new Map<string, number>();
+    const calls = new Map<string, number>();
+    const engine = {
+      ...makeEngine({ activate: onceEach({ "fix-ci": 1 }) }),
+      onLateJobs: (h: LateJobsHandler | null) => { lateHandler = h; },
+      extendLock: (key: string, ms: number) =>
+        Effect.gen(function* () {
+          const n = (calls.get(key) ?? 0) + 1;
+          calls.set(key, n);
+          // "stuck" never answers; the late job's first renewal hangs too.
+          if (key === "stuck" || (key === "late" && n === 1)) return yield* Effect.never;
+          const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+          if (key === "late" && now >= deadline.get(key)!) return yield* failing("HTTP 404 lease lapsed");
+          deadline.set(key, now + ms);
+        }),
+    };
+    await withSupervisor({ engine, runMs: 60_000, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
+      Effect.gen(function* () {
+        yield* advance(arriveMs - 1_000, 1);
+        lateHandler!([job("stuck", "feature")], 7_499);
+        yield* advance(1_000, 1);
+        deadline.set("late", arriveMs + 7_499);
+        lateHandler!([job("late", "feature")], 7_499);
+        yield* advance(20_000);
+        assert.equal(yield* parked, 1, `arrived at ${arriveMs}: renewed on the retry, not pruned`);
+        yield* advance(40_000);
+        assert.ok(ran.includes("late"), `arrived at ${arriveMs}`);
       }));
   }
 });

@@ -8,7 +8,7 @@
  * lock first (via the normal dispatch path), so a job whose lock actually lapsed
  * while parked is caught by the winner-extend guard and dropped safely.
  *
- * While parked, {@link keepParked} renews the lease, so a job is not left to time
+ * While parked, {@link makeParkedKeeper} renews the lease, so a job is not left to time
  * out because another type won the slot. The hold is bounded: agent jobs can run for
  * hours, and a job held that long could not be taken by an idle worker on another
  * host, so after `maxHoldMs` (or at once when draining) it is handed back to the
@@ -155,7 +155,9 @@ export interface KeepParkedConfig {
   readonly lockMs: number;
   /** Hand a job back to the engine once it has been parked this long (ms). */
   readonly maxHoldMs: number;
-  /** Deadline for one engine call (ms). */
+  /** Time between two maintenance passes (ms). */
+  readonly intervalMs: number;
+  /** Upper bound for one engine call (ms); a short lease lowers it. */
   readonly callTimeoutMs: number;
 }
 
@@ -213,41 +215,52 @@ export const handBackParked = (
   );
 
 /**
- * One maintenance pass over the lot: hand back what was held too long (everything
+ * Build the maintenance pass over the lot: hand back what was held too long (everything
  * when `draining`), renew every other lease that is past half of its lock. A
  * transient renewal failure is retried by the next pass until the lock lapses (then
  * the entry is pruned); a definitive loss drops the entry at once.
+ *
+ * Entries arrive with very different leases left (a late activation has used half of its
+ * lock already), so nothing is budgeted against the full lock: a pass only STARTS the
+ * calls, at most one per entry, so a hung call never delays another entry or the next
+ * pass; and each call may use at most half of what its own lease has left after one pass
+ * interval, so there is always time for a retry.
  */
-export const keepParked = (
+export const makeParkedKeeper = (
   lot: ParkingLot,
   engine: LeaseEngine,
   cfg: KeepParkedConfig,
-  draining: boolean,
   logger: Logger,
-): Effect.Effect<void> =>
-  Effect.gen(function* () {
-    const now = yield* Clock.currentTimeMillis;
-    const parked = yield* lot.entries;
-    const over = draining ? parked : parked.filter((p) => p.returning || now - p.parkedAtMs >= cfg.maxHoldMs);
-    const due = parked.filter((p) => !over.includes(p) && p.lockDeadlineMs - now <= cfg.lockMs / 2);
-    const handBack = handBackParked(
-      lot, engine, over, cfg.callTimeoutMs,
-      draining ? "the worker is draining" : `no slot freed within ${cfg.maxHoldMs}ms`, logger,
-    );
-    const renew = Effect.forEach(
-      due,
-      (p) =>
-        Effect.gen(function* () {
-          const err = yield* attempt(engine.extendLock(p.job.jobKey, cfg.lockMs, p.job.leaseToken), cfg.callTimeoutMs);
-          // Deadline counted from before the call: never later than the engine's own.
-          if (err === null) return yield* lot.renewed(p, now + cfg.lockMs);
-          const lost = err instanceof SupervisorError && isTerminalRenewalError(err);
-          // Promoted (or handed back) meanwhile: its new owner reports any real loss.
-          if (lost && !(yield* lot.remove(p))) return;
-          logger.warn(`[${p.job.type}] job ${p.job.jobKey}: parked lease ${lost ? "lost" : "renewal failed (retrying)"} — ${messageOf(err)}`);
-        }),
-      { concurrency: "unbounded", discard: true },
-    );
-    // Together: a slow hand-back must not cost the other parked jobs their renewal.
-    yield* Effect.all([handBack, renew], { concurrency: "unbounded", discard: true });
-  });
+): ((draining: boolean) => Effect.Effect<void>) => {
+  /** Entries with an engine call in flight. */
+  const busy = new Set<string>();
+  const renew = (p: ParkedJob, now: number, timeoutMs: number): Effect.Effect<void> =>
+    Effect.gen(function* () {
+      const err = yield* attempt(engine.extendLock(p.job.jobKey, cfg.lockMs, p.job.leaseToken), timeoutMs);
+      // Deadline counted from before the call: never later than the engine's own.
+      if (err === null) return yield* lot.renewed(p, now + cfg.lockMs);
+      const lost = err instanceof SupervisorError && isTerminalRenewalError(err);
+      // Promoted (or handed back) meanwhile: its new owner reports any real loss.
+      if (lost && !(yield* lot.remove(p))) return;
+      logger.warn(`[${p.job.type}] job ${p.job.jobKey}: parked lease ${lost ? "lost" : "renewal failed (retrying)"} — ${messageOf(err)}`);
+    });
+  return (draining) =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      for (const p of yield* lot.entries) {
+        const key = `${p.job.jobKey}\u0000${p.job.leaseToken ?? ""}`;
+        if (busy.has(key)) continue;
+        const left = p.lockDeadlineMs - now;
+        const over = draining || p.returning || now - p.parkedAtMs >= cfg.maxHoldMs;
+        if (!over && left > cfg.lockMs / 2) continue;
+        const timeoutMs = Math.max(1, Math.min(cfg.callTimeoutMs, Math.floor((left - cfg.intervalMs) / 2)));
+        const why = draining ? "the worker is draining" : `no slot freed within ${cfg.maxHoldMs}ms`;
+        busy.add(key);
+        yield* Effect.forkChild(
+          (over ? handBackParked(lot, engine, [p], timeoutMs, why, logger) : renew(p, now, timeoutMs)).pipe(
+            Effect.ensuring(Effect.sync(() => { busy.delete(key); })),
+          ),
+        );
+      }
+    });
+};

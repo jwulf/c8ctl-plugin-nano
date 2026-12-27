@@ -105,7 +105,7 @@ configured tier order, parking the rest (no activated job is dropped). config.js
 job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. A type aged past
 every preferred type is asked alone first (`overdue`), so a slow answer cannot cost it the slot. The gather window is
 capped at a third of the initial lock. Before a parked job takes a freed slot, better-ranked types are polled briefly
-(`PREFERRED_PROBE_MS`). `keepParked` (`parking.ts`) renews parked leases and hands a job back (`fail`, retries
+(`PREFERRED_PROBE_MS`). `makeParkedKeeper` (`parking.ts`; one engine call per entry, budgeted on the lease that entry has left) renews parked leases and hands a job back (`fail`, retries
 preserved) after `parkMaxHoldMs` (2 min), on drain and on stop, so a long agent run never hoards work another host could take; a transiently failed hand-back
 stays in the lot (`returning`, never promoted) and is retried. Jobs that arrive after their poll was interrupted (REST
 pool stash, Falcon buffer) and find no slot within half their lock are parked too (`onLateJobs`, `lib/late-jobs.mjs`).

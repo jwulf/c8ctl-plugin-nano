@@ -22,7 +22,7 @@
 import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
 import { activateWinner, defaultActivationConfig, gatherWindowFor, type ActivationConfig } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
-import { handBackParked, keepParked, makeParkingLot, type ParkingLot } from "./parking.ts";
+import { handBackParked, makeParkedKeeper, makeParkingLot, type ParkingLot } from "./parking.ts";
 import { defaultPriorityConfig, describePriority, makePriorityTracker, type PriorityConfig } from "./priority.ts";
 import { DEFAULT_RECONCILE_CONCURRENCY, describeErrorWithCause, emptyCache, isAuthError, reconcile, type ReconcileCache } from "./reconcile.ts";
 
@@ -202,14 +202,17 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     const priority = makePriorityTracker(cfg.priority);
     const preferenceOn = cfg.priority.order.length > 0;
     const gatherMs = preferenceOn ? gatherWindowFor(cfg.priority.gatherWindowMs, cfg.activation) : 0;
-    const keepIntervalMs = Math.max(1, Math.min(5_000, Math.floor(cfg.activation.initialLockMs / 6)));
-    const keepParkedConfig = {
+    // Short against the half lock a late activation has left (see `makeParkedKeeper`); a pass
+    // with nothing due costs no engine call.
+    const keepIntervalMs = Math.max(1, Math.min(1_000, Math.floor(cfg.activation.initialLockMs / 15)));
+    const keepParked = makeParkedKeeper(parking, deps.engine, {
       // At least the lock dispatch sets: a renewal still in flight at promotion must never
       // shorten a running job's lease below what its heartbeats assume.
       lockMs: Math.max(cfg.activation.initialLockMs, 2 * cfg.dispatch.extendIntervalMs, cfg.dispatch.recoveryWindowMs),
       maxHoldMs: cfg.parkMaxHoldMs,
-      callTimeoutMs: keepIntervalMs,
-    };
+      intervalMs: keepIntervalMs,
+      callTimeoutMs: Math.max(1, Math.min(5_000, Math.floor(cfg.activation.initialLockMs / 6))),
+    }, logger);
     logger.info(`job-type preference: ${describePriority(cfg.priority)}`);
     const cacheRef = yield* Ref.make<ReconcileCache>(emptyCache);
 
@@ -511,7 +514,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       yield* Effect.forkChild(
         Effect.sleep(Duration.millis(keepIntervalMs)).pipe(
           Effect.andThen(deps.registry.quiescing),
-          Effect.flatMap((draining) => keepParked(parking, deps.engine, keepParkedConfig, draining, logger)),
+          Effect.flatMap(keepParked),
           Effect.forever,
         ),
       );

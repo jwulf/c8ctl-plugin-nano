@@ -139,3 +139,24 @@ jobs:
         run: npm ci
       - name: Brokered push integration test
         run: node --test git-push-broker-http.test.mjs
+
+  # Issue #790: three state homes (standing in for three hosts) form one RF=3 cluster with the real
+  # published server binary, lose a node and get it back.
+  multi-host-cluster:
+    name: Multi-host cluster
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          cache: 'npm'
+      - name: Install deps
+        run: npm ci
+      - name: Install the published server binary
+        run: npm install --no-save --no-package-lock @nanobpm/c8ctl-plugin-nano-linux-x64@latest
+      - name: Multi-host end-to-end test
+        run: node --test --test-force-exit multi-host-e2e.test.mjs
+        env:
+          NANO_E2E_REQUIRED: '1'

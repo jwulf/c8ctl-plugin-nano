@@ -2112,6 +2112,7 @@ install script and CI can consume it.
 ```bash
 c8ctl nano clean              # remove engine data + logs (cluster must be stopped)
 c8ctl nano clean --workspace  # ALSO delete models & workers (destructive!)
+c8ctl nano clean --topology   # ALSO forget the stored multi-host topology
 c8ctl nano stop --purge       # stop and remove engine data in one step
 ```
 
@@ -2472,6 +2473,70 @@ agree on the cluster map with no coordinator. With `RF=1` each partition lives o
 one node and the others forward to it; with `RF>1` partitions are Raft-replicated
 across nodes.
 
+## Multi-host clusters (one node per machine)
+
+`nano start 3 --rf 3` runs every node on one machine, so losing that machine
+loses the cluster. To put each node on its own machine, run this on every host,
+changing only `--node-id` (the index of that host's URL in `--nodes`, from 0):
+
+```bash
+# on b.example.com, which is node 1
+export NANOBPM_API_TOKEN=...        # at least 32 characters; clients on other hosts send it as a bearer token
+c8ctl nano start --node-id 1 --rf 3 --listen 0.0.0.0 \
+  --nodes http://a.example.com:8080,http://b.example.com:8080,http://c.example.com:8080
+```
+
+`--nodes`, `--rf` and `--partitions` must be the same on every host. Partitions
+default to the number of nodes. `--rf` defaults to 1, which survives no failure:
+use `--rf 3`.
+
+Before the first start, on every host:
+
+1. **Cluster secret.** Give every node the same one: either export
+   `NANOBPMN_CLUSTER_SECRET`, or copy one file to `<state home>/cluster-secret`
+   (mode 0600). `nano start` refuses to run without it; unlike for a local
+   cluster, it never generates one, because it would not match the peers. To
+   create one: `(umask 077; openssl rand -hex 32 > cluster-secret)`.
+2. **Listen address.** The server listens on loopback by default, where peers
+   cannot reach it, so `nano start` refuses that. Pass `--listen <ip>` (the
+   host's private address, or `0.0.0.0`) or export `NANOBPM_LISTEN`. The server
+   then also requires `NANOBPM_API_TOKEN`.
+3. **Firewall.** Between the hosts, open the client port (8080 above) and the
+   internal cluster port, which is the client port **+ 1000** (9080).
+4. **TLS.** `auto` (the default) needs no setup. For `files` mode, make the CA and
+   the certificates on one host, naming the host used in `--nodes`:
+
+   ```bash
+   c8ctl nano tls init
+   c8ctl nano tls issue --node node-1 --san b.example.com   # repeat per node
+   ```
+
+   Copy `ca/ca.pem` and `nodes/node-<i>/` to `<state home>/cluster-tls/` on host
+   `<i>`. Keep `ca-key.pem` where it is. Use the same TLS mode on every host.
+   `nano start` refuses a certificate that does not name this node's host.
+
+A node is ready when it answers locally; it does not wait for its peers, so the
+hosts can be started in any order. Work starts once a majority is up.
+
+**Everyday use.** `start`, `stop`, `restart`, `status`, `logs`, `pause`, `resume`
+and `clean` act on this host's node only (`pause` and `resume` need no node id).
+`status` also shows whether each peer's client API and cluster port can be
+reached from this host.
+
+The node id, peers, partitions, RF, listen address and TLS mode are stored in
+`<state home>/cluster-topology.json`, so a plain `c8ctl nano start` or `restart`
+brings back the same node on the same data. The secret and the API token are not
+stored there: if you export them, export them for later starts too. Flags that
+conflict with the stored id, peers, partitions or RF are refused, and a refused
+`restart` leaves the running node up. `--listen` and `--cluster-tls` may be changed.
+
+`nano clean` deletes this node's engine data but keeps the topology, so a plain
+start rejoins with an empty node. `nano clean --topology` forgets it too.
+
+**Existing data.** A state home that already holds engine data is refused and left
+untouched. Turning an existing single node into a cluster is not supported yet:
+see [nano-bpm#4337](https://github.com/nanobpm/nano-bpm/issues/4337).
+
 ## Cluster TLS
 
 nanobpmn >= 0.19.0 encrypts the intra-cluster `/cluster` channel with mutual TLS.
@@ -2565,6 +2630,7 @@ directory (override with `C8CTL_NANO_HOME`):
 ```
 <home>/config.json         # persistent settings (binary path, workspace dir)
 <home>/cluster.json        # tracked cluster: nodes, pids, ports, config
+<home>/cluster-topology.json # multi-host node: id, peers, partitions, RF (kept by stop and clean)
 <home>/data/node-<i>/      # per-node engine data (journal, spill, snapshots) — ephemeral
 <home>/logs/node-<i>.log   # per-node stdout/stderr
 <home>/workspace/          # default shared workspace (models/, workers/) — persistent
@@ -2585,6 +2651,9 @@ workspace is never removed except by `nano clean --workspace`.
 | `--capture`    | start      | Enable trace capture (recorded-input replay) on every node |
 | `--binary`     | start      | Path to the nanobpmn server binary (overrides `set bin`) |
 | `--force`      | start      | Stop any existing cluster first                          |
+| `--node-id`    | start      | Run only this node of a [multi-host cluster](#multi-host-clusters-one-node-per-machine); needs `--nodes <url>,<url>,...` |
+| `--listen`     | start      | With `--node-id`: IP address to listen on                |
+| `--topology`   | clean      | Also forget the stored multi-host topology               |
 | `--purge`      | stop       | Also delete per-node engine data                         |
 | `--workspace`  | clean      | Also delete the workspace (models + workers)             |
 | `--follow`,`-f`| logs       | Stream log output (`tail -F`)                            |

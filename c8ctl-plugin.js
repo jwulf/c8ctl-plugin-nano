@@ -176,7 +176,7 @@ import { workAgent } from './work/work-command.mjs';
 export { PROVIDER_TIMEOUT_ENV, deriveProviderTimeoutSecs, providerTimeoutEnv, providerTimeoutWarning };
 import { collectAgentResultFile, createSandboxLineScanner, isResultPathConfined, parseHarnessSandboxMode, prepareAgentResultFile, resultRootFor } from './work/agent-result-path.mjs';
 import { NANO_EXIT_CONFIG, autoWorkerName, exitConfigError, isValidWorkerName, randomNameSuffix, resolveConnectionProfile, sanitizeNameToken } from './lib/worker-names.mjs';
-import { startCluster, stopCluster } from './commands/cluster.mjs';
+import { restartCluster, startCluster, stopCluster } from './commands/cluster.mjs';
 import { statusCluster } from './commands/status.mjs';
 export { clusterTlsStatusLines } from './commands/status.mjs';
 import { logsCluster } from './commands/logs.mjs';
@@ -689,7 +689,7 @@ export const metadata = {
 export const commands = {
   nano: {
     flags: {
-      nodes: { type: 'string', description: 'Number of nodes to start (alt to positional arg)' },
+      nodes: { type: 'string', description: 'Number of nodes to start (alt to positional arg), or, with --node-id, the comma-separated URLs of every node of a multi-host cluster' }, 'node-id': { type: 'string', description: 'start: run only this node (its index in the --nodes URLs); the peers run on other hosts' }, listen: { type: 'string', description: 'start --node-id: IP address to listen on (default NANOBPM_LISTEN, else 127.0.0.1); needs NANOBPM_API_TOKEN when not loopback' },
       port: { type: 'string', description: 'start: base port (node i = basePort+i); status: endpoint port to probe (default 8080)' },
       partitions: { type: 'string', description: 'Total partitions across the cluster (default = node count)' },
       rf: { type: 'string', description: 'Replication factor; >1 enables Raft (default 1)' },
@@ -705,7 +705,7 @@ export const commands = {
       force: { type: 'boolean', description: 'start: stop any existing cluster first; supervisor/workforce stop, supervisor remove, workforce remove --stop: abort in-flight work (kill harness, yield jobs for retry) instead of the default graceful drain' },
       stop: { type: 'boolean', description: 'workforce remove: also stop the removed entry\'s running workers (graceful drain by default; --force aborts in-flight work)' },
       'no-wait': { type: 'boolean', description: 'supervisor remove: request the drain and return immediately instead of waiting for the workers to exit' },
-      workspace: { type: 'boolean', description: 'clean: also delete the workspace (models + workers)' },
+      workspace: { type: 'boolean', description: 'clean: also delete the workspace (models + workers)' }, topology: { type: 'boolean', description: 'clean: also forget the stored multi-host topology (start --node-id)' },
       check: { type: 'boolean', description: 'update: report whether a new release is available (with the changelog since the installed version); do not install' },
       binary: { type: 'string', description: 'Path to the nanobpmn server binary' },
       'cluster-tls': { type: 'string', description: 'start/restart (multi-node): cluster transport TLS auto|files|off (default: files when `nano tls issue` made a certificate for every node, else auto). Use off only on a trusted network or during a mixed-version roll' },
@@ -775,8 +775,7 @@ export const commands = {
             logsCluster(req);
             break;
           case 'restart':
-            await stopCluster({ purge: req.purge });
-            await startCluster({ ...req, force: true });
+            await restartCluster(req);
             break;
           case 'pause':
             controlNode(req, { signal: 'SIGSTOP', verb: 'pause', paused: true });
@@ -903,6 +902,7 @@ export const commands = {
 function printUsage() {
   console.log('Usage:');
   console.log('  c8ctl nano start [<nodes>] [--port <basePort>] [--partitions <n>] [--rf <n>] [--raft] [--capture] [--in-memory] [--history-max <n>] [--console <profile>] [--binary <path>]');
+  console.log('  c8ctl nano start --node-id <i> --nodes <url0>,<url1>,... [--rf <n>] [--partitions <n>] [--listen <ip>]   (one node; its peers run on other hosts)');
   console.log('  c8ctl nano status [--port <port>]');
   console.log('  c8ctl nano tls init [--dir <dir>] | tls issue --node <name> [--san <a,b>] [--days <n>] | tls issue-client --name <client> | tls status');
   console.log('  c8ctl nano stop [--purge]');
@@ -910,7 +910,7 @@ function printUsage() {
   console.log('  c8ctl nano pause <nodeId>');
   console.log('  c8ctl nano resume <nodeId>');
   console.log('  c8ctl nano restart [<nodes>] [--purge] ...');
-  console.log('  c8ctl nano clean [--workspace]');
+  console.log('  c8ctl nano clean [--workspace] [--topology]');
   console.log('  c8ctl nano set <bin|model-dir> <path>');
   console.log('  c8ctl nano unset <bin|model-dir>');
   console.log('  c8ctl nano config');

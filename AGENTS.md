@@ -108,6 +108,20 @@ never overwrites). `resolveClusterTls` picks the multi-node mode (flag > exporte
 file and `nano status` prints it with cert expiry (`clusterTlsStatusLines`).
 Tests: `cluster-tls.test.mjs`.
 
+## Multi-host cluster node (issue #790, `lib/cluster-topology.mjs`, `commands/multi-host.mjs`)
+
+`nano start --node-id <i> --nodes <url>,<url>,...` runs ONE node whose peers are on other hosts.
+`resolveTopology` parses the flags strictly and compares them with `<stateHome>/cluster-topology.json`
+(kept apart from `cluster.json`, which `stop` clears); a plain start uses the stored one, a conflict is
+refused, a damaged file is an error. `prepareMultiHost` makes every check without side effects (existing
+data, listen address, API token, secret, TLS certificate host), so `restartCluster` and `start --force` call
+it BEFORE stopping anything. Never generate a cluster secret here (`refuseGeneratedSecret`) and never touch
+data that has no stored topology. State carries `multiHost: { nodeId, nodes, listen }` and `nodes` holds only
+the local node, so its id is not its array index. `status` probes peers directly (`probePeers`): the engine's
+`/v2/topology` reports dead peers as healthy. Only `clean --topology` removes the file.
+Tests: `multi-host.test.mjs` (stub server lifecycle), `multi-host-e2e.test.mjs` (real server, three state homes;
+skips without a binary, set `NANO_E2E_BINARY`; required in the "Multi-host cluster" CI job).
+
 ## Runtime APIs
 
 At runtime c8ctl injects `globalThis.c8ctl`. This plugin uses

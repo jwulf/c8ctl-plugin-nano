@@ -1,0 +1,275 @@
+// #790: `nano start --node-id --nodes` runs one node of a cluster whose peers run on other hosts.
+import { HERMETIC_STATE_HOME as HOME } from './test-support/hermetic-state-home.mjs';
+import { afterEach, test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { join } from 'node:path';
+import { parseRequest } from './lib/args.mjs';
+import { certHostError, isLoopbackHost, listenError, parseNodeList, readTopology, resolveTopology, writeTopology } from './lib/cluster-topology.mjs';
+import { checkBindable, prepareMultiHost, probePeers } from './commands/multi-host.mjs';
+
+const HOSTS = 'http://a.example.com:8080,http://b.example.com:8080,http://c.example.com:8080';
+const LOCAL = 'http://127.0.0.1:18080,http://127.0.0.1:18081,http://127.0.0.1:18082';
+const SECRET = 'test-only-value';
+const TOKEN = 't'.repeat(32);
+const ENV = { NANOBPMN_CLUSTER_SECRET: SECRET, NANOBPM_API_TOKEN: TOKEN };
+const req = (flags = {}, positional = []) => parseRequest(['start', ...positional], flags);
+const FLAGS = { 'node-id': '1', nodes: HOSTS, rf: '3' };
+const resolve = (r, stored = null) => resolveTopology({ raw: r.raw, positional: r.positional, raft: r.raft, stored });
+
+afterEach(() => { for (const e of readdirSync(HOME)) rmSync(join(HOME, e), { recursive: true, force: true }); });
+
+test('a node count still means a local cluster', () => {
+  for (const r of [req(), req({}, ['3']), req({ nodes: '3', rf: '3', port: '9000' })]) assert.equal(resolve(r), null);
+  assert.equal(req({ nodes: '3' }).nodes, 3);
+  assert.equal(prepareMultiHost(req({}, ['3']), { env: {} }), null);
+});
+
+test('--node-id and --nodes describe one node of a multi-host cluster', () => {
+  const t = resolve(req(FLAGS));
+  assert.deepEqual([t.nodeId, t.partitions, t.rf, t.raft], [1, 3, 3, true]);
+  assert.deepEqual(t.nodes[1], { url: 'http://b.example.com:8080', host: 'b.example.com', port: 8080 });
+});
+
+test('incomplete or malformed flags are refused', () => {
+  const bad = [
+    [{ 'node-id': '1' }, /needs --nodes/],
+    [{ nodes: HOSTS }, /needs --node-id/],
+    [{ ...FLAGS, 'node-id': '3' }, /--node-id must be a whole number from 0 to 2/],
+    [{ ...FLAGS, 'node-id': '1x' }, /--node-id must be/],
+    [{ ...FLAGS, rf: '4' }, /--rf must be a whole number from 1 to 3/],
+    [{ ...FLAGS, port: '9000' }, /--port 9000 differs/],
+    [{ 'node-id': '0', nodes: '3' }, /cannot be combined/],
+    [{ listen: '0.0.0.0' }, /--listen needs --node-id/],
+  ];
+  for (const [flags, re] of bad) assert.throws(() => resolve(req(flags)), re, JSON.stringify(flags));
+  assert.throws(() => resolve(req(FLAGS, ['3'])), /cannot be combined/);
+});
+
+test('peer lists that cannot work are refused', () => {
+  const bad = [
+    ['http://a.example.com:8080', /at least 2/],
+    ['http://a.example.com:8080,', /empty entry/],
+    ['a.example.com:8080,b.example.com:8080', /not a peer URL/],
+    ['http://a.example.com/x,http://b.example.com', /no path/],
+    ['http://a.example.com,http://A.example.com:80', /used twice/],
+    ['http://a.example.com:8080,http://a.example.com:9080', /used twice/],
+    ['http://a.example.com:65000,http://b.example.com', /out of range/],
+    ['http://0.0.0.0:8080,http://b.example.com', /wildcard/],
+    ['http://127.0.0.1:8080,http://b.example.com:8080', /mixes loopback/],
+  ];
+  for (const [raw, re] of bad) assert.throws(() => parseNodeList(raw), re, raw);
+  assert.throws(() => parseNodeList('http://u:hunter2@a.example.com,http://b.example.com'), (e) => /credentials/.test(e.message) && !e.message.includes('hunter2'));
+  assert.deepEqual(parseNodeList('http://a.example.com,https://b.example.com').map((n) => n.port), [80, 443]);
+});
+
+test('a stored topology comes back with a plain start and accepts matching flags', () => {
+  const stored = resolve(req(FLAGS));
+  writeTopology(stored);
+  assert.deepEqual(readTopology(), stored);
+  assert.deepEqual(resolve(req(), readTopology()), stored);
+  assert.deepEqual(resolve(req({ ...FLAGS, partitions: '3', port: '8080' }), stored), stored);
+});
+
+test('flags that conflict with the stored topology are refused, all of them named', () => {
+  const stored = resolve(req(FLAGS));
+  const cases = [
+    [req({ 'node-id': '2' }), /--node-id: stored 1, given 2/],
+    [req({ nodes: HOSTS.replace('c.', 'd.') }), /--nodes: stored/],
+    [req({ rf: '1' }), /--rf: stored 3, given 1/],
+    [req({ partitions: '6' }), /--partitions: stored 3, given 6/],
+    [req({ raft: false }), /--raft: stored true, given false/],
+    [req({ port: '9000' }), /--port: stored 8080, given 9000/],
+    [req({}, ['3']), /local cluster of 3/],
+    [req({ nodes: '3' }), /local cluster of 3/],
+    [req({ 'node-id': '0', rf: '2' }), /--node-id[^]*--rf/],
+  ];
+  for (const [r, re] of cases) assert.throws(() => resolve(r, stored), re);
+});
+
+test('a damaged topology file is an error, never "no topology"', () => {
+  for (const text of ['{', '{"version":1}', JSON.stringify({ ...resolve(req(FLAGS)), nodeId: 7 })]) {
+    writeFileSync(join(HOME, 'cluster-topology.json'), text);
+    assert.throws(() => prepareMultiHost(req(), { env: ENV }), /cannot read the stored cluster topology/);
+  }
+});
+
+test('a missing cluster secret is refused and none is generated', () => {
+  const file = join(HOME, 'cluster-secret');
+  const local = { 'node-id': '0', nodes: LOCAL };
+  assert.throws(() => prepareMultiHost(req(local), { env: {} }), /needs the cluster secret/);
+  writeFileSync(file, '\n');
+  assert.throws(() => prepareMultiHost(req(local), { env: {} }), /needs the cluster secret/);
+  assert.equal(readFileSync(file, 'utf-8'), '\n');
+  writeFileSync(file, `${SECRET}\n`);
+  const plan = prepareMultiHost(req(local), { env: {} });
+  assert.ok(!JSON.stringify(plan).includes(SECRET));
+});
+
+test('a loopback listen address is refused when the peers are on other hosts', () => {
+  const start = (flags, env = ENV) => prepareMultiHost(req({ ...FLAGS, ...flags }), { env });
+  assert.throws(() => start({}), /b\.example\.com.*loopback.*--listen/s);
+  assert.throws(() => start({ listen: '127.0.0.1' }), /loopback/);
+  assert.throws(() => start({ listen: 'b.example.com' }), /not an IP address/);
+  assert.equal(start({ listen: '0.0.0.0' }).listen, '0.0.0.0');
+  assert.equal(start({}, { ...ENV, NANOBPM_LISTEN: '0.0.0.0' }).listen, '0.0.0.0');
+  assert.throws(() => start({ listen: '0.0.0.0' }, { NANOBPMN_CLUSTER_SECRET: SECRET }), /NANOBPM_API_TOKEN/);
+  assert.equal(listenError('localhost', '127.0.0.1'), null);
+  assert.ok(['127.0.1.1', '[::1]', '[::ffff:127.0.0.1]', '::ffff:7f00:1', 'LOCALHOST'].every(isLoopbackHost));
+  assert.ok(!['a.example.com', '192.0.2.1', '127.example.com'].some(isLoopbackHost));
+});
+
+test('the listen address and TLS mode are stored, and flags or env still change them', () => {
+  const first = prepareMultiHost(req({ ...FLAGS, listen: '0.0.0.0', 'cluster-tls': 'off' }), { env: ENV });
+  writeTopology(first.topology);
+  const again = prepareMultiHost(req(), { env: ENV });
+  assert.deepEqual([again.listen, again.clusterTls.mode], ['0.0.0.0', 'off']);
+  assert.equal(prepareMultiHost(req({ 'cluster-tls': 'auto' }), { env: ENV }).clusterTls.mode, 'auto');
+  assert.equal(prepareMultiHost(req(), { env: { ...ENV, NANOBPMN_CLUSTER_TLS: 'auto' } }).clusterTls.mode, 'auto');
+});
+
+test('existing engine data is refused, points to the engine issue, and stays untouched', () => {
+  const file = join(HOME, 'data', 'node-0', 'journal.jsonl');
+  mkdirSync(join(HOME, 'data', 'node-0'), { recursive: true });
+  const local = req({ 'node-id': '1', nodes: LOCAL });
+  prepareMultiHost(local, { env: ENV }); // an empty directory holds nothing to lose
+  writeFileSync(file, 'x');
+  assert.throws(() => prepareMultiHost(local, { env: ENV }), /nano-bpm\/issues\/4337/);
+  assert.equal(readFileSync(file, 'utf-8'), 'x');
+  assert.throws(() => prepareMultiHost(req({ 'node-id': '1', nodes: LOCAL, 'in-memory': true }), { env: ENV }), /--in-memory/);
+});
+
+const openssl = spawnSync('openssl', ['version']).status === 0;
+test('files mode needs only this node\'s certificate, and it must name the node\'s host', { skip: !openssl && 'no openssl' }, () => {
+  const tls = join(HOME, 'cluster-tls');
+  const nodeDir = join(tls, 'nodes', 'node-1');
+  mkdirSync(nodeDir, { recursive: true });
+  mkdirSync(join(tls, 'ca'));
+  const issue = (san) => execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=b.example.com',
+    '-addext', `subjectAltName=${san}`, '-keyout', join(nodeDir, 'node-1-key.pem'), '-out', join(nodeDir, 'node-1.pem')], { stdio: 'ignore' });
+  issue('DNS:b.example.com,IP:192.0.2.7');
+  writeFileSync(join(tls, 'ca', 'ca.pem'), readFileSync(join(nodeDir, 'node-1.pem')));
+  const start = () => prepareMultiHost(req({ ...FLAGS, listen: '0.0.0.0' }), { env: ENV });
+  const plan = start();
+  assert.equal(plan.clusterTls.mode, 'files');
+  assert.equal(plan.nodesEnv, HOSTS.replaceAll('http:', 'https:'));
+  assert.equal(certHostError(join(nodeDir, 'node-1.pem'), '192.0.2.7'), null);
+  issue('DNS:other.example.com'); // the subject still names b.example.com, which peers ignore
+  assert.throws(start, /not valid for "b\.example\.com"[^]*tls issue --node node-1 --san b\.example\.com/);
+});
+
+test('both the client port and the internal port must be bindable', async () => {
+  const srv = createServer();
+  await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+  const { port } = srv.address();
+  const free = createServer();
+  await new Promise((r) => free.listen(0, '127.0.0.1', r));
+  const other = free.address().port;
+  await new Promise((r) => free.close(r));
+  await assert.rejects(checkBindable({ listen: '127.0.0.1', port, clusterPort: other }), /client port \d+ on 127.0.0.1: it is already in use/);
+  await assert.rejects(checkBindable({ listen: '127.0.0.1', port: other, clusterPort: port }), /internal cluster port.*already in use/);
+  await assert.rejects(checkBindable({ listen: '192.0.2.1', port: other, clusterPort: other + 1 }), /does not belong to this host/);
+  await new Promise((r) => srv.close(r));
+});
+
+// The real start/restart/status/stop/clean code against a stub server that logs its environment.
+const STUB = `#!${process.execPath}
+const http = require('node:http');
+const e = process.env;
+if (process.argv.includes('--version')) { console.log('stub 0.0.0'); process.exit(0); }
+require('node:fs').writeFileSync(e.NANOBPMN_DATA_DIR + '/env.json', JSON.stringify({ id: e.NANOBPMN_NODE_ID, nodes: e.NANOBPMN_NODES, partitions: e.NANOBPMN_PARTITIONS, rf: e.NANOBPMN_RF, raft: e.NANOBPMN_RAFT, listen: e.NANOBPM_LISTEN, port: e.PORT, starts: 1 }));
+const topo = JSON.stringify({ brokers: [], nano: { engine: 'nanobpmn' } });
+http.createServer((q, r) => { r.statusCode = q.url === '/v2/topology' ? 200 : 404; r.end(topo); }).listen(Number(e.PORT), '127.0.0.1');
+process.on('SIGTERM', () => process.exit(0));
+`;
+const DRIVER = "const { commands } = await import(process.argv[1]); await commands.nano.handler(JSON.parse(process.argv[2]), JSON.parse(process.argv[3]));";
+
+test('start, restart, status, pause, logs, stop and clean act on the local node only', { skip: process.platform === 'win32' && 'POSIX signals', timeout: 90_000 }, async () => {
+  const bin = join(HOME, 'stub-server.cjs');
+  writeFileSync(bin, STUB);
+  chmodSync(bin, 0o755);
+  // Below the ephemeral range, so no outgoing connection of a parallel test can take the ports.
+  let base;
+  do base = 20000 + Math.floor(Math.random() * 10000);
+  while (await checkBindable({ listen: '127.0.0.1', port: base + 1, clusterPort: base + 1001 }).then(() => false, () => true));
+  const nodes = [0, 1, 2].map((i) => `http://127.0.0.1:${base + i}`).join(',');
+  const nano = (args, flags = {}, env = { NANOBPMN_CLUSTER_SECRET: SECRET }) => {
+    const clean = { ...process.env, NANOBPMN_BINARY: bin, ...env };
+    for (const k of ['NANOBPM_LISTEN', 'NANOBPM_CONFIG', 'NANOBPMN_CLUSTER_TLS']) delete clean[k];
+    if (!env.NANOBPMN_CLUSTER_SECRET) delete clean.NANOBPMN_CLUSTER_SECRET;
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', DRIVER, new URL('./c8ctl-plugin.js', import.meta.url).href, JSON.stringify(args), JSON.stringify(flags)], { env: clean, encoding: 'utf-8', timeout: 60_000 });
+    const out = r.stdout + r.stderr;
+    assert.ok(!out.includes(SECRET), 'the secret is never printed');
+    return { code: r.status, out };
+  };
+  const state = () => JSON.parse(readFileSync(join(HOME, 'cluster.json'), 'utf-8'));
+  const seen = () => JSON.parse(readFileSync(join(HOME, 'data', 'node-1', 'env.json'), 'utf-8'));
+  const want = { id: '1', nodes, partitions: '6', rf: '3', raft: '1', listen: '127.0.0.1', port: String(base + 1), starts: 1 };
+  try {
+    let r = nano(['start'], { 'node-id': '1', nodes, rf: '3', partitions: '6', binary: bin });
+    assert.equal(r.code, 0, r.out); // ready although no peer is up
+    assert.deepEqual(state().nodes.map((n) => n.id), [1]);
+    assert.deepEqual(seen(), want);
+    assert.deepEqual(readdirSync(join(HOME, 'data')), ['node-1']);
+
+    r = nano(['status']);
+    assert.match(r.out, /runs node 1 of 3/);
+    assert.match(r.out, new RegExp(`^  0 +unreachable +unreachable +http://127.0.0.1:${base}$`, 'm'));
+    assert.match(r.out, /cluster TLS: auto/);
+
+    // A refused restart leaves the running node alone.
+    const { pid } = state().nodes[0];
+    r = nano(['restart'], { rf: '1', binary: bin });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /--rf: stored 3, given 1/);
+    r = nano(['restart'], { binary: bin }, {});
+    assert.equal(r.code, 1);
+    assert.match(r.out, /needs the cluster secret/);
+    assert.equal(state().nodes[0].pid, pid);
+    process.kill(pid, 0);
+
+    assert.equal(nano(['pause']).code, 0);
+    assert.equal(state().nodes[0].paused, true);
+    assert.equal(nano(['resume', '1']).code, 0);
+    assert.equal(nano(['pause', '0']).code, 1);
+    assert.equal(nano(['logs', '1']).code, 0);
+
+    r = nano(['restart'], { binary: bin });
+    assert.equal(r.code, 0, r.out);
+    assert.notEqual(state().nodes[0].pid, pid);
+    assert.deepEqual(seen(), want);
+
+    assert.equal(nano(['stop']).code, 0);
+    assert.match(nano(['status']).out, /Node 1 of a multi-host cluster is set up[^]*Peers on other hosts/);
+    r = nano(['start', '3'], { binary: bin });
+    assert.equal(r.code, 1);
+    assert.match(r.out, /local cluster of 3/);
+    r = nano(['start'], { binary: bin });
+    assert.equal(r.code, 0, r.out);
+    assert.deepEqual(seen(), want);
+
+    assert.equal(nano(['clean']).code, 1); // refused while running
+    nano(['stop']);
+    nano(['clean']);
+    assert.ok(!existsSync(join(HOME, 'data')) && readTopology().nodeId === 1);
+    nano(['clean'], { topology: true });
+    assert.equal(readTopology(), null);
+    assert.ok(!existsSync(join(HOME, 'cluster-secret')), 'no secret was generated');
+  } finally {
+    nano(['stop']);
+  }
+});
+
+test('peers are probed directly: up, asking for a token, and down', async () => {
+  const { createServer: http } = await import('node:http');
+  const up = http((q, r) => { r.statusCode = 401; r.end(); });
+  await new Promise((r) => up.listen(0, '127.0.0.1', r));
+  const { port } = up.address();
+  const nodes = [{ url: 'http://a.invalid:80', host: 'a.invalid', port: 80 }, { url: `http://127.0.0.1:${port}`, host: '127.0.0.1', port }, { url: 'http://127.0.0.1:1', host: '127.0.0.1', port: 1 }];
+  const peers = await probePeers({ nodeId: 0, nodes });
+  up.closeAllConnections();
+  await new Promise((r) => up.close(r));
+  assert.deepEqual(peers.map((p) => [p.id, p.client]), [[1, 'reachable'], [2, 'unreachable']]);
+});

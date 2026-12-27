@@ -398,10 +398,10 @@ export function createFalconEngineClient({
         throw settleError('complete', jobKey, err);
       }
     },
-    async fail(jobKey, opts = {}) {
+    async fail(jobKey, opts = {}, signal) {
       const { leaseToken, ...failOpts } = opts || {};
       const ent = closed ? null : entryOf(jobKey, leaseToken);
-      if (!ent || typeof ent.raw.fail !== 'function') return rest.fail(jobKey, opts);
+      if (!ent || typeof ent.raw.fail !== 'function') return rest.fail(jobKey, opts, signal);
       try {
         await ent.raw.fail(failOpts);
         forget(jobKey, ent);

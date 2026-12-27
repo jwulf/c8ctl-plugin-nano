@@ -34,6 +34,9 @@ export const makeHandBack = (
       const tag = `[${job.type}] job ${job.jobKey}`;
       for (let pauseMs = RETRY_INITIAL_MS; ; pauseMs *= 2) {
         const left = deadlineMs - (yield* Clock.currentTimeMillis);
+        // No lease left (a late delivery with none, or a retry that woke too late): the
+        // lease expires on its own; a call now could only outlive it.
+        if (left <= 0) return logger.warn(`${tag}: lock already expired, not handed back; the engine offers it again`);
         const err = yield* engine
           .fail(job.jobKey, {
             retries: Math.max(1, job.retries ?? 1),
@@ -42,7 +45,7 @@ export const makeHandBack = (
           })
           .pipe(
             // Half of what is left, so a hung call leaves time for another attempt.
-            Effect.timeout(Duration.millis(Math.max(1, Math.min(ATTEMPT_TIMEOUT_MS, Math.floor(left / 2))))),
+            Effect.timeout(Duration.millis(Math.max(1, Math.min(ATTEMPT_TIMEOUT_MS, Math.floor(left / 2), left)))),
             Effect.as(null as unknown),
             Effect.catch((e) => Effect.succeed<unknown>(e)),
             Effect.catchDefect((d) => Effect.succeed<unknown>(d ?? new Error("defect"))),

@@ -106,6 +106,6 @@ test('falcon: a hand-back the stream rejected is retried over REST with the same
   const opts = { retries: 1, leaseToken: j.leaseToken };
   await assert.rejects(c.fail('7', opts), /503/);
   await c.fail('7', opts);
-  assert.deepEqual(calls, [['7', opts]]);
+  assert.deepEqual(calls, [['7', opts, undefined]]);
   c.close();
 });

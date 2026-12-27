@@ -236,9 +236,9 @@ export const activateWinner = (
       for (let i = 0; i < SAME_INSTANT_YIELDS; i++) yield* Effect.yieldNow;
     }
     yield* Fiber.interruptAll(fibers);
+    // Inside the interruption guard: a stop while the success hook runs still hands the
+    // collected jobs back instead of dropping them.
+    if (collected.length > 0) yield* onPollSuccess;
     return collected.slice();
-  }).pipe(
-    Effect.onInterrupt(() => onInterrupted(collected)),
-    Effect.tap((jobs) => (jobs.length > 0 ? onPollSuccess : Effect.void)),
-  );
+  }).pipe(Effect.onInterrupt(() => onInterrupted(collected)));
 };

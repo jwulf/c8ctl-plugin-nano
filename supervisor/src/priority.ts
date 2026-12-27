@@ -139,10 +139,13 @@ export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
   return {
     rank,
     overdue: (types, now) => {
+      // A type that ranks first AND has waited at least one aging step. Its base tier does
+      // not matter: a type sharing the best tier with a type that always answers first
+      // would otherwise lose every gather window and never be asked alone.
+      if (cfg.agingMs <= 0 || cfg.order.length === 0) return [];
       const top = Math.min(...types.map((t) => rank(t, now)));
-      const bestBase = Math.min(...types.map((t) => baseRank(t, cfg)));
-      const first = types.filter((t) => rank(t, now) === top);
-      return first.some((t) => baseRank(t, cfg) === bestBase) ? [] : first;
+      const first = types.filter((t) => rank(t, now) === top && waited(t, now) >= cfg.agingMs);
+      return first.length === types.length ? [] : first;
     },
     waiting: (type, now) => {
       if (!waitingSince.has(type)) waitingSince.set(type, now);

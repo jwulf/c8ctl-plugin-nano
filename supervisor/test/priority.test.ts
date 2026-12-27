@@ -242,6 +242,13 @@ test("overdue: only a type aged past every preferred one, never while the config
   assert.deepEqual(t.overdue(["fix-ci", "analysis"], 60_000), []);
 });
 
+test("overdue: a waiting type that shares the best tier with a busy one is still asked alone", () => {
+  const t = makePriorityTracker({ ...defaultPriorityConfig, order: [["rebase", "fix-ci"]], agingMs: 1_000 });
+  t.waiting("rebase", 0);
+  assert.deepEqual(t.overdue(["fix-ci", "rebase"], 500), []);
+  assert.deepEqual(t.overdue(["fix-ci", "rebase"], 1_000), ["rebase"]);
+});
+
 /** An engine that owns its jobs: a handed-back job is offered again. `offer` adds work; polls answer after 1ms. */
 const queueEngine = () => {
   const queue: ActivatedJob[] = [];

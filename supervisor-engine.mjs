@@ -471,7 +471,7 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
       }
     },
 
-    async fail(jobKey, opts) {
+    async fail(jobKey, opts, signal) {
       // Tolerate a `null` opts the same as `undefined` (mirrors `complete`'s
       // null-safe `variables`), so a caller passing `null` never trips the
       // signature-destructure TypeError.
@@ -495,15 +495,25 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
       // `POST /v2/jobs/{jobKey}/failure`) when a `camunda` SDK client is injected,
       // else the SAME call issued raw via `fetchImpl`. C8 v2 answers 204.
       if (camunda && typeof camunda.failJob === "function") {
+        // Like `extendLock`: an abort `signal` (a hand-back whose lease budget ran out)
+        // cancels the SDK request instead of leaving it in flight.
+        const p = camunda.failJob({ jobKey: String(jobKey), retries: normRetries, ...extra });
+        const cancel = typeof p?.cancel === "function" ? () => p.cancel() : () => {};
+        if (signal) {
+          if (signal.aborted) cancel();
+          else signal.addEventListener("abort", cancel, { once: true });
+        }
         try {
-          await camunda.failJob({ jobKey: String(jobKey), retries: normRetries, ...extra });
+          await p;
           return;
         } catch (err) {
           throw new Error(`fail ${jobKey}: SDK failJob failed: ${err?.message ?? err}`, { cause: err });
+        } finally {
+          if (signal) signal.removeEventListener("abort", cancel);
         }
       }
       const url = `${base}/jobs/${encodeURIComponent(jobKey)}/failure`;
-      const res = await call(url, { method: "POST", body: JSON.stringify({ retries: normRetries, ...extra }) }, 15_000);
+      const res = await call(url, { method: "POST", body: JSON.stringify({ retries: normRetries, ...extra }) }, 15_000, signal);
       if (!res || !res.ok) {
         const status = res ? res.status : "?";
         throw new Error(`fail ${jobKey}: HTTP ${status} from ${url}${res ? await readErrorBody(res) : ""}`);

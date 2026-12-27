@@ -237,7 +237,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   touched only through `work/confined-file.mjs` (no symlinked directory is ever followed). The hook (copied 0444 into
   `<res-*>/stop-gate/`) runs `scripts/check.sh` / `.nwf/check.sh`, else `stopGate.command`, else nothing: pass → exit 0;
   fail → exit 2 with the last `tailLines`/`tailBytes` of output; `maxAttempts` failures → exit 0 + `exhausted`; infra error
-  (not runnable, timeout, killed) → exit 0 + `friction`. The hook runs in the harness sandbox and cannot write outside the
+  (not runnable, timeout, killed) → exit 0 + `friction` (126/127 from an existing repo script is reported as a command
+  inside it not being runnable, with the first `not found` output line). The hook runs in the harness sandbox and cannot write outside the
   workspace, so the attempt state lives in the WORKER (`work/stop-gate-state.mjs`), reached over a per-job socket in the
   short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. Every result of an
   installed gate gets `stopGate`/`stopGateAttempts` (every check started, passes included; `maxAttempts` counts failures

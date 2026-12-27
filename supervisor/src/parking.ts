@@ -34,9 +34,16 @@ export function takeValidFor(
   parked: ReadonlyArray<ParkedJob>,
   types: ReadonlySet<string>,
   now: number,
+  rank?: (type: string) => number,
 ): { picked: ParkedJob | null; rest: ReadonlyArray<ParkedJob> } {
   const live = prune(parked, now);
-  const idx = live.findIndex((p) => types.has(p.job.type));
+  let idx = -1;
+  for (let i = 0; i < live.length; i++) {
+    if (!types.has(live[i]!.job.type)) continue;
+    // Oldest first; with a `rank`, the best-ranked type wins (issue #797), oldest among equals.
+    if (idx === -1 || (rank && rank(live[i]!.job.type) < rank(live[idx]!.job.type))) idx = i;
+    if (!rank) break;
+  }
   if (idx === -1) return { picked: null, rest: live };
   const picked = live[idx]!;
   const rest = live.filter((_, i) => i !== idx);
@@ -58,7 +65,7 @@ export interface ParkingLot {
    * Promote the oldest live parked job servicing one of `types`, pruning expired.
    * Returns the whole `ParkedJob` so its `lockDeadlineMs` survives a re-park round-trip.
    */
-  takeFor(types: ReadonlySet<string>): Effect.Effect<ParkedJob | null>;
+  takeFor(types: ReadonlySet<string>, rank?: (type: string) => number): Effect.Effect<ParkedJob | null>;
   /** Current parked count after pruning lapsed entries (telemetry/tests). */
   readonly size: Effect.Effect<number>;
 }
@@ -81,11 +88,11 @@ export const makeParkingLot = (): Effect.Effect<ParkingLot> =>
             ),
           ),
         ),
-      takeFor: (types) =>
+      takeFor: (types, rank) =>
         Clock.currentTimeMillis.pipe(
           Effect.flatMap((now) =>
             Ref.modify(ref, (lot) => {
-              const { picked, rest } = takeValidFor(lot, types, now);
+              const { picked, rest } = takeValidFor(lot, types, now, rank);
               return [picked, rest];
             }),
           ),

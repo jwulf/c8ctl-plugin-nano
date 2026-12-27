@@ -1,0 +1,147 @@
+/**
+ * Job-type preference when a slot frees up (issue #797).
+ *
+ * When workers are scarce, the type that answers its long-poll first used to win
+ * the slot, so new feature work could take the slots that open pull requests
+ * need. This module ranks job types by a CONFIGURED order (tiers of type
+ * patterns; the scheduler core names no type itself) so that, among the jobs a
+ * round collected, the ones that finish open work are dispatched first.
+ *
+ * - A pattern matches the full job type (`senior:fix-ci`) or its task segment
+ *   (`fix-ci`, the part after the last `:`). A trailing `*` is a prefix match.
+ * - The bare `*` entry places every UNLISTED type in its tier. Without it,
+ *   unlisted types share one tier after every listed one. With an empty order
+ *   every type has the same rank: today's first-come behaviour.
+ * - Starvation guard (aging): a type's rank improves by one tier for every
+ *   `agingMs` it has waited since it was last served, so a low type under
+ *   constant higher load still moves up and is served.
+ */
+
+export interface PriorityConfig {
+  /** Tiers, best first. Each tier is a list of type patterns. */
+  readonly order: ReadonlyArray<ReadonlyArray<string>>;
+  /** A waiting type moves up one tier per this many ms since it was last served. <= 0 disables aging. */
+  readonly agingMs: number;
+  /**
+   * How long a round keeps collecting other types' answers after the first
+   * non-empty batch before it interrupts the remaining polls (ms). Lets a
+   * higher type that answers a moment later still be compared. 0 = only what
+   * already arrived.
+   */
+  readonly gatherWindowMs: number;
+}
+
+/** Suggested default: finish open work first, then implementation, then background analysis. */
+export const defaultPriorityConfig: PriorityConfig = {
+  order: [
+    ["rebase", "fix-ci"],
+    ["pr-review", "review", "review-*", "scope-classify"],
+    ["feature", "implement*"],
+    ["*"],
+    ["analysis", "analyze*", "triage", "friction*", "background*"],
+  ],
+  agingMs: 120_000,
+  gatherWindowMs: 50,
+};
+
+const taskSegment = (type: string): string => {
+  const i = type.lastIndexOf(":");
+  return i === -1 ? type : type.slice(i + 1);
+};
+
+const patternMatches = (pattern: string, type: string): boolean => {
+  const seg = taskSegment(type);
+  if (pattern.endsWith("*")) {
+    const prefix = pattern.slice(0, -1);
+    return type.startsWith(prefix) || seg.startsWith(prefix);
+  }
+  return pattern === type || pattern === seg;
+};
+
+/** Base tier of `type` (0 = best). Pure. */
+export const baseRank = (type: string, cfg: PriorityConfig): number => {
+  let wildcard = -1;
+  for (let i = 0; i < cfg.order.length; i++) {
+    for (const p of cfg.order[i]!) {
+      if (p === "*") {
+        wildcard = i;
+        continue;
+      }
+      if (patternMatches(p, type)) return i;
+    }
+  }
+  return wildcard >= 0 ? wildcard : cfg.order.length;
+};
+
+/** Rank after aging: one tier better per `agingMs` waited. Pure. */
+export const effectiveRank = (type: string, waitedMs: number, cfg: PriorityConfig): number => {
+  const base = baseRank(type, cfg);
+  if (cfg.agingMs <= 0 || waitedMs <= 0) return base;
+  return base - Math.floor(waitedMs / cfg.agingMs);
+};
+
+/** Normalize a user-supplied config value (config.json `jobTypePriority`). Never throws. */
+export const resolvePriorityConfig = (raw: unknown): PriorityConfig => {
+  if (raw === false || raw === "off") return { order: [], agingMs: 0, gatherWindowMs: 0 };
+  if (!raw || typeof raw !== "object") return defaultPriorityConfig;
+  const r = raw as Record<string, unknown>;
+  let order = defaultPriorityConfig.order;
+  if (Array.isArray(r.order)) {
+    order = r.order
+      .map((tier) => (Array.isArray(tier) ? tier : typeof tier === "string" ? tier.split(",") : []))
+      .map((tier) => tier.filter((p): p is string => typeof p === "string").map((p) => p.trim()).filter(Boolean))
+      .filter((tier) => tier.length > 0);
+  }
+  const num = (v: unknown, d: number) => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : d);
+  return {
+    order,
+    agingMs: num(r.agingMs, defaultPriorityConfig.agingMs),
+    gatherWindowMs: num(r.gatherWindowMs, defaultPriorityConfig.gatherWindowMs),
+  };
+};
+
+/** One-line description of the order for logs / status. */
+export const describePriority = (cfg: PriorityConfig): string =>
+  cfg.order.length === 0
+    ? "off (first come, first served)"
+    : `${cfg.order.map((t) => t.join("|")).join(" > ")}${cfg.order.some((t) => t.includes("*")) ? "" : " > (unlisted)"}; aging ${cfg.agingMs}ms/tier`;
+
+/**
+ * Tracks when each type was last served, so waiting types age upward. The
+ * first time a type is seen counts as the start of its wait.
+ */
+export interface PriorityTracker {
+  rank(type: string, now: number): number;
+  served(type: string, now: number): void;
+  /** Stable sort of `items` by effective rank (best first). */
+  order<T>(items: ReadonlyArray<T>, typeOf: (t: T) => string, now: number): T[];
+  /** Why `type` was chosen over `others`, for the log. */
+  explain(type: string, others: ReadonlyArray<string>, now: number): string;
+}
+
+export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
+  const lastServed = new Map<string, number>();
+  const waited = (type: string, now: number): number => {
+    if (!lastServed.has(type)) lastServed.set(type, now);
+    return now - lastServed.get(type)!;
+  };
+  const rank = (type: string, now: number) => effectiveRank(type, waited(type, now), cfg);
+  return {
+    rank,
+    served: (type, now) => {
+      lastServed.set(type, now);
+    },
+    order: (items, typeOf, now) =>
+      items
+        .map((item, i) => ({ item, i, r: rank(typeOf(item), now) }))
+        .sort((a, b) => a.r - b.r || a.i - b.i)
+        .map((x) => x.item),
+    explain: (type, others, now) => {
+      const base = baseRank(type, cfg);
+      const r = rank(type, now);
+      const aged = r < base ? `, aged up from tier ${base} after waiting ${waited(type, now)}ms` : "";
+      const rest = [...new Set(others.filter((o) => o !== type))];
+      return `chose ${type} (tier ${r}${aged})${rest.length ? ` over ${rest.map((o) => `${o} (tier ${rank(o, now)})`).join(", ")}` : ""}`;
+    },
+  };
+};

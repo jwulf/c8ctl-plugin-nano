@@ -13,6 +13,7 @@ export * from "./reconcile.ts";
 export * from "./activation.ts";
 export * from "./dispatch.ts";
 export * from "./parking.ts";
+export * from "./priority.ts";
 export * from "./agentic.ts";
 export * from "./emit.ts";
 export * from "./adapters.ts";

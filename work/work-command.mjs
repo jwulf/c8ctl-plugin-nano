@@ -3588,6 +3588,8 @@ export async function workAgent(req, flags, ctx) {
     transport: workerTransportMode,
     config: {
       activation: { requestTimeoutMs: pollTimeoutMs },
+      // #797: job-type preference (config.json `jobTypePriority`; `false` = first come, first served).
+      priority: readConfig().jobTypePriority,
       dispatch: { recoveryWindowMs, extendIntervalMs: lockExtendIntervalMs },
     },
   });

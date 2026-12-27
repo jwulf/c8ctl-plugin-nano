@@ -20,6 +20,7 @@ import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
 import { activateWinner, defaultActivationConfig, type ActivationConfig } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
 import { makeParkingLot, type ParkingLot } from "./parking.ts";
+import { defaultPriorityConfig, describePriority, makePriorityTracker, type PriorityConfig } from "./priority.ts";
 import { DEFAULT_RECONCILE_CONCURRENCY, describeErrorWithCause, emptyCache, isAuthError, reconcile, type ReconcileCache } from "./reconcile.ts";
 
 export { describeErrorWithCause };
@@ -70,6 +71,8 @@ export interface SupervisorConfig {
   readonly scope: string;
   /** Max concurrent XML fetches per reconcile pass (issue #445). */
   readonly reconcileConcurrency: number;
+  /** Job-type preference when a slot frees up (issue #797). */
+  readonly priority: PriorityConfig;
 }
 
 export const defaultSupervisorConfig: SupervisorConfig = {
@@ -80,6 +83,7 @@ export const defaultSupervisorConfig: SupervisorConfig = {
   presence: defaultPresenceConfig,
   scope: "",
   reconcileConcurrency: DEFAULT_RECONCILE_CONCURRENCY,
+  priority: defaultPriorityConfig,
 };
 
 export interface SupervisorDeps {
@@ -176,9 +180,12 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       ...deps.config,
       activation: { ...defaultActivationConfig, ...deps.config?.activation },
       dispatch: { ...defaultDispatchConfig, ...deps.config?.dispatch },
+      priority: { ...defaultPriorityConfig, ...deps.config?.priority },
       presence: { ...defaultPresenceConfig, ...deps.config?.presence },
     };
     const parking = yield* makeParkingLot();
+    const priority = makePriorityTracker(cfg.priority);
+    logger.info(`job-type preference: ${describePriority(cfg.priority)}`);
     const cacheRef = yield* Ref.make<ReconcileCache>(emptyCache);
 
     // Ownership plane (issue #158). The registry is the source of truth; the
@@ -340,22 +347,33 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         // was raced away goes to the parking lot (promote-on-slot-free), never failed.
         const dispatchBatch = (jobs: ReadonlyArray<ActivatedJob>): Effect.Effect<void> =>
           Effect.gen(function* () {
-            for (const j of jobs) {
+            const now = yield* Clock.currentTimeMillis;
+            const ordered = priority.order(jobs, (j) => j.type, now);
+            const types = [...new Set(jobs.map((j) => j.type))];
+            if (types.length > 1) {
+              logger.info(`job-type preference: ${priority.explain(ordered[0]!.type, types, now)}`);
+            }
+            for (const j of ordered) {
               const worker = yield* deps.registry.claim(j.type);
               if (worker) {
+                priority.served(j.type, now);
                 yield* Effect.forkChild(dispatch(dispatchDeps, j, worker));
               } else {
                 yield* parking.park(j, cfg.activation.initialLockMs);
               }
             }
           });
-        const activate: Effect.Effect<void> = parking.takeFor(typeSet).pipe(
-          Effect.flatMap((parked) => {
+        const activate: Effect.Effect<void> = Clock.currentTimeMillis.pipe(
+          Effect.flatMap((now) => parking.takeFor(typeSet, (type) => priority.rank(type, now)).pipe(Effect.map((parked) => ({ parked, now })))),
+          Effect.flatMap(({ parked, now }) => {
             if (parked) {
               return deps.registry.claim(parked.job.type).pipe(
                 Effect.flatMap((worker) =>
                   worker
-                    ? Effect.forkChild(dispatch(dispatchDeps, parked.job, worker)).pipe(Effect.asVoid)
+                    ? Effect.sync(() => priority.served(parked.job.type, now)).pipe(
+                        Effect.andThen(Effect.forkChild(dispatch(dispatchDeps, parked.job, worker))),
+                        Effect.asVoid,
+                      )
                     : parking.repark(parked),
                 ),
               );
@@ -364,6 +382,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
               fireReadinessOnce,
               mayPoll,
+              cfg.priority.order.length > 0 ? cfg.priority.gatherWindowMs : 0,
             ).pipe(
               Effect.flatMap((winners) => dispatchBatch(winners)),
               Effect.catch((err) =>

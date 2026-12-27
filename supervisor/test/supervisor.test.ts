@@ -388,7 +388,8 @@ test("heterogeneous mix: the winning type pulls up to its own free-slot count; e
       });
 
       const fiber = yield* Effect.forkChild(sup.run);
-      yield* TestClock.adjust(Duration.millis(5)); // "a" wins the race
+      yield* TestClock.adjust(Duration.millis(5)); // "a" answers first
+      yield* TestClock.adjust(Duration.millis(50)); // the preference gather window (#797) closes; b is interrupted
       yield* TestClock.adjust(Duration.millis(5)); // let both "a" dispatches run
 
       assert.deepEqual(runner.ran.slice().sort(), ["Ja1", "Ja2"], "type a pulled BOTH its free slots in one round");

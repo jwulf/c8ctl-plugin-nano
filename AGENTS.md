@@ -94,6 +94,17 @@ Per-host key (issue #726): `x-host-key` from `<stateHome>/host-memory.key` (`hos
 out of worker envs; a key file inside the agent runs root is refused.
 Tests: `supervisor/js/host-memory.test.mjs`.
 
+## Job-type preference (issue #797, `supervisor/src/priority.ts`)
+
+When several types have work, a round no longer hands the slot to whichever long-poll answered first: it
+collects every batch that arrived (plus a `gatherWindowMs` window, default 50ms) and dispatches by the
+configured tier order, parking the rest (no activated job is dropped). config.json `jobTypePriority`:
+`{ order: [["rebase","fix-ci"],["pr-review",…],["feature"],["*"],["analysis",…]], agingMs, gatherWindowMs }`
+(patterns match the full type or its task segment, trailing `*` = prefix, bare `*` = unlisted types;
+`false` = first come). Aging lifts a waiting type one tier per `agingMs` (default 2 min) so low types are
+not starved. Capability checks are unchanged. The order is logged at start and every multi-type choice
+logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`.
+
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)
 
 `nano tls init|issue|status` wraps the bundled server's `cluster-tls init|issue`

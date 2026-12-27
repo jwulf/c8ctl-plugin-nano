@@ -3,6 +3,7 @@
 export function printUsage() {
   console.log('Usage:');
   console.log('  c8ctl nano start [<nodes>] [--port <basePort>] [--partitions <n>] [--rf <n>] [--raft] [--capture] [--in-memory] [--history-max <n>] [--console <profile>] [--binary <path>]');
+  console.log('  c8ctl nano start --node-id <i> --nodes <url0>,<url1>,... [--rf <n>] [--partitions <n>] [--listen <ip>]   (one node; its peers run on other hosts)');
   console.log('  c8ctl nano status [--port <port>]');
   console.log('  c8ctl nano tls init [--dir <dir>] | tls issue --node <name> [--san <a,b>] [--days <n>] | tls issue-client --name <client> | tls status');
   console.log('  c8ctl nano proxy [run] --nodes <url,url,url> [--port <p>] [--host <addr>] | proxy status | proxy install --nodes <…> [--port <p>] | proxy uninstall [--port <p>]');
@@ -11,7 +12,7 @@ export function printUsage() {
   console.log('  c8ctl nano pause <nodeId>');
   console.log('  c8ctl nano resume <nodeId>');
   console.log('  c8ctl nano restart [<nodes>] [--purge] ...');
-  console.log('  c8ctl nano clean [--workspace]');
+  console.log('  c8ctl nano clean [--workspace] [--topology]');
   console.log('  c8ctl nano set <bin|model-dir> <path>');
   console.log('  c8ctl nano unset <bin|model-dir>');
   console.log('  c8ctl nano config');

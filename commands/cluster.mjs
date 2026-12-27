@@ -5,8 +5,10 @@ import { existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_BASE_PORT, READINESS_POLL_MS, STOP_GRACE_MS, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
 import { ensureWorkspace, launcherEnvMarkers, resolveBinary } from '../lib/config.mjs';
+import { checkBinaryRuns, checkBindable, checkReplacementAuth, heldBindings, prepareMultiHost, refuseGeneratedSecret } from './multi-host.mjs';
+import { canonicalIp, writeTopology } from '../lib/cluster-topology.mjs';
 import { formatElapsed, resolveStartTimeoutMs, stillStartingLines, waitForNodes } from '../lib/startup-wait.mjs';
-import { CLUSTER_PORT_OFFSET, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_ENV, INTERNAL_ADDR_ENV, applyEnvPatch, buildNodeEnv, clearState, clusterListenHost, clusterTlsConfigConflict, consoleLinkLabel, getClusterSecretFile, identifyEndpoint, isPidAlive, isPortBindable, liveNodeCount, planClusterPorts, probeHealthy, probePath, readConfigClusterTlsMode, readState, resolveClusterSecret, resolveClusterTls, webConsoleUrl, writeState } from '../lib/process.mjs';
+import { CLUSTER_PORT_OFFSET, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_ENV, INTERNAL_ADDR_ENV, LISTEN_ENV, applyEnvPatch, buildNodeEnv, clearState, clusterListenHost, clusterTlsConfigConflict, consoleLinkLabel, getClusterSecretFile, identifyEndpoint, isPidAlive, isPortBindable, liveNodeCount, planClusterPorts, probeHealthy, probePath, readConfigClusterTlsMode, readState, resolveClusterSecret, resolveClusterTls, webConsoleUrl, writeState } from '../lib/process.mjs';
 
 // ---------------------------------------------------------------------------
 // start
@@ -32,8 +34,28 @@ export function resolveConsoleProfile(reqConsole) {
   return profile;
 }
 
+/** Everything else that could refuse a multi-host start, checked while the old node still runs. */
+async function checkReplacement(remote, req) {
+  if (!remote) return;
+  const state = readState();
+  checkReplacementAuth(remote, state);
+  checkBinaryRuns(resolveBinary(req).path);
+  resolveConsoleProfile(req.console);
+  await checkBindable(remote, heldBindings(state));
+}
+
+/** `nano restart`. A multi-host node is checked first, so a refused start never leaves it stopped. */
+export async function restartCluster(req) {
+  await checkReplacement(prepareMultiHost(req), req);
+  await stopCluster({ purge: req.purge });
+  await startCluster({ ...req, force: true });
+}
+
 export async function startCluster(req) {
   const logger = getLogger();
+  // One node of a multi-host cluster (issue #790), or null for a local cluster. Throws on a
+  // conflict or a missing prerequisite, before anything below stops a running node.
+  const remote = prepareMultiHost(req);
 
   // Refuse to start over a live cluster unless forced.
   const existing = readState();
@@ -44,6 +66,7 @@ export async function startCluster(req) {
       logger.info('or "c8ctl nano start ... --force" to stop it and start fresh.');
       return;
     }
+    await checkReplacement(remote, req);
     logger.info('Stopping existing cluster before starting a new one (--force)...');
     await stopCluster({ purge: false });
   } else if (existing) {
@@ -51,12 +74,12 @@ export async function startCluster(req) {
     clearState();
   }
 
-  const nodeCount = Math.max(1, req.nodes ?? (Number.parseInt(req.positional[0] ?? '1', 10) || 1));
-  const basePort = req.basePort ?? DEFAULT_BASE_PORT;
-  const partitions = req.partitions ?? nodeCount;
-  const rf = Math.min(Math.max(1, req.rf ?? 1), nodeCount);
+  const nodeCount = remote ? remote.nodes.length : Math.max(1, req.nodes ?? (Number.parseInt(req.positional[0] ?? '1', 10) || 1));
+  const basePort = remote?.port ?? req.basePort ?? DEFAULT_BASE_PORT;
+  const partitions = remote?.topology.partitions ?? req.partitions ?? nodeCount;
+  const rf = remote?.topology.rf ?? Math.min(Math.max(1, req.rf ?? 1), nodeCount);
   // Raft is required for replication; auto-enable when RF > 1, allow override.
-  const raft = req.raft === undefined ? rf > 1 : Boolean(req.raft);
+  const raft = remote ? remote.topology.raft : req.raft === undefined ? rf > 1 : Boolean(req.raft);
   const capture = Boolean(req.capture);
   const inMemory = Boolean(req.inMemory);
   const historyMax = req.historyMax;
@@ -97,7 +120,10 @@ export async function startCluster(req) {
   // what is in the way (Camunda vs Nano vs some other HTTP server). We refuse to
   // start on top of an existing gateway — pass a different --port to coexist
   // (e.g. run Nano alongside a local Camunda on 8080).
-  const { clientPorts: ports, clusterPorts, error: portPlanError } = planClusterPorts(basePort, nodeCount);
+  const { clientPorts: ports, clusterPorts, error: portPlanError } = remote
+    ? { clientPorts: [remote.port], clusterPorts: [remote.clusterPort], error: null }
+    : planClusterPorts(basePort, nodeCount);
+  const localIds = remote ? [remote.nodeId] : ports.map((_, id) => id);
   if (portPlanError) {
     logger.error(`Cannot start: ${portPlanError}. Choose another --port base.`);
     process.exit(1);
@@ -108,7 +134,8 @@ export async function startCluster(req) {
   // Multi-node (nanobpmn >= 0.19.0, nano-bpm#2674): each node also binds an
   // internal cluster listener on port + 1000 — it must be free too.
   const listenHost = clusterListenHost(process.env);
-  for (const cport of clusterPorts) {
+  for (const warning of remote?.warnings ?? []) logger.warn(warning);
+  for (const cport of remote ? [] : clusterPorts) {
     if (!(await isPortBindable(cport, listenHost))) {
       logger.error(
         `Internal cluster port ${cport} (node port ${cport - CLUSTER_PORT_OFFSET} + ${CLUSTER_PORT_OFFSET}) is already in use on ${listenHost}.`,
@@ -130,7 +157,7 @@ export async function startCluster(req) {
       } else {
         logger.error('A Nano node appears to already be bound to this port.');
       }
-      logger.info(
+      if (!remote) logger.info(
         `Start on a free base port instead, e.g. ` +
           `"c8ctl nano start ${nodeCount} --port ${basePort + 100}".`,
       );
@@ -142,11 +169,13 @@ export async function startCluster(req) {
     }
   }
 
+  if (remote) await checkBindable(remote);
+
   const peers = ports.map((p) => `http://127.0.0.1:${p}`);
   // Cluster transport TLS (issue #426). Files mode refuses plaintext peer URLs,
   // so NANOBPMN_NODES uses https:// there (peers dial the internal port + 1000;
   // the public client listener stays plain http, which our probes use).
-  const clusterTls = resolveClusterTls({ flag: req.clusterTls, nodeCount });
+  const clusterTls = remote?.clusterTls ?? resolveClusterTls({ flag: req.clusterTls, nodeCount });
   if (clusterTls.error) {
     logger.error(`Cannot start: ${clusterTls.error}`);
     process.exit(1);
@@ -160,14 +189,14 @@ export async function startCluster(req) {
   if (nodeCount === 1 && req.clusterTls !== undefined) {
     logger.warn('--cluster-tls has no effect on a single node (no cluster channel).');
   }
-  const nodesEnv = ports.map((p) => `${clusterTls.scheme}://127.0.0.1:${p}`).join(',');
+  const nodesEnv = remote?.nodesEnv ?? ports.map((p) => `${clusterTls.scheme}://127.0.0.1:${p}`).join(',');
 
   mkdirSync(getDataDir(), { recursive: true });
   mkdirSync(getLogDir(), { recursive: true });
   const workspaceDir = ensureWorkspace();
 
   logger.info(
-    `Starting Nano BPM cluster: ${nodeCount} node(s), ${partitions} partition(s), ` +
+    `Starting Nano BPM ${remote ? `node ${remote.nodeId} of a multi-host cluster` : 'cluster'}: ${nodeCount} node(s), ${partitions} partition(s), ` +
       `RF=${rf}${raft ? ', Raft on' : ''}${capture ? ', trace capture on' : ''}` +
       `${inMemory ? ', in-memory (no disk)' : ''}` +
       `${historyMax !== undefined ? `, history-max=${historyMax}` : ''}` +
@@ -177,7 +206,7 @@ export async function startCluster(req) {
   logger.info(`Workspace: ${workspaceDir} (models/, workers/)`);
 
   // Same secret on every node (required by nanobpmn >= 0.16.0 for multi-node).
-  const { secret: clusterSecret, source: secretSource } = resolveClusterSecret({ nodeCount });
+  const { secret: clusterSecret, source: secretSource } = resolveClusterSecret({ nodeCount, ...(remote ? { gen: refuseGeneratedSecret } : {}) });
   if (secretSource === 'generated') logger.info(`Cluster secret: generated (${getClusterSecretFile()}, mode 0600)`);
   else if (secretSource === 'persisted') logger.info(`Cluster secret: ${getClusterSecretFile()}`);
   else if (secretSource === 'env') logger.info('Cluster secret: from exported NANOBPMN_CLUSTER_SECRET');
@@ -188,8 +217,10 @@ export async function startCluster(req) {
   }
 
   const nodes = [];
-  for (let id = 0; id < nodeCount; id++) {
-    const port = ports[id];
+  // Stored before the node can write any data, so its data directory always has an owner.
+  if (remote) writeTopology(remote.topology);
+  for (const [slot, id] of localIds.entries()) {
+    const port = ports[slot];
     const dataDir = join(getDataDir(), `node-${id}`);
     const logFile = join(getLogDir(), `node-${id}.log`);
     if (!inMemory) mkdirSync(dataDir, { recursive: true });
@@ -201,6 +232,7 @@ export async function startCluster(req) {
       workspaceDir, consoleProfile, clusterSecret,
     });
     applyEnvPatch(env, clusterTls.nodeEnv(id));
+    if (remote) env[LISTEN_ENV] = remote.listen;
     // Storage axis: an on-disk journal + read-model under the per-node data dir
     // (default), or a fully in-memory engine (in-memory journal + :memory: read
     // store) when --in-memory is set. In in-memory mode, scrub any inherited
@@ -247,8 +279,8 @@ export async function startCluster(req) {
       process.exit(1);
     }
 
-    nodes.push({ id, port, clusterPort: clusterPorts[id] ?? null, pid: child.pid, url: peers[id], dataDir: inMemory ? null : dataDir, logFile });
-    logger.info(`  node ${id}: pid ${child.pid} → ${peers[id]}${clusterPorts[id] ? ` (cluster port ${clusterPorts[id]})` : ''} (log: ${logFile})`);
+    nodes.push({ id, port, clusterPort: clusterPorts[slot] ?? null, pid: child.pid, url: peers[slot], dataDir: inMemory ? null : dataDir, logFile });
+    logger.info(`  node ${id}: pid ${child.pid} → ${peers[slot]}${clusterPorts[slot] ? ` (cluster port ${clusterPorts[slot]})` : ''} (log: ${logFile})`);
   }
 
   const state = {
@@ -263,6 +295,7 @@ export async function startCluster(req) {
     inMemory,
     historyMax: historyMax ?? null,
     basePort,
+    ...(remote ? { multiHost: { nodeId: remote.nodeId, nodes: remote.nodes, listen: remote.listen, ...(remote.unverifiedAuth ? { authDigest: remote.unverifiedAuth.digest } : {}) } } : { listen: canonicalIp(listenHost) }),
     consoleProfile,
     clusterTls: clusterTls.mode
       ? { mode: clusterTls.mode, source: clusterTls.source, dir: clusterTls.mode === 'files' && clusterTls.source !== 'env-files' ? clusterTls.dir : null, ...(clusterTls.exported ? { exported: clusterTls.exported } : {}), ...(clusterTls.mode === 'files' && tlsConfig.paths ? { toml: { file: tlsConfig.file, paths: tlsConfig.paths } } : {}) }
@@ -314,7 +347,7 @@ export async function startCluster(req) {
 export async function printSummary(state) {
   console.log('');
   console.log(
-    `Nano BPM cluster is up: ${state.nodes.length} node(s), ${state.partitions} partition(s), ` +
+    `Nano BPM ${state.multiHost ? `node ${state.multiHost.nodeId} is up: ${state.multiHost.nodes.length}-node multi-host cluster` : `cluster is up: ${state.nodes.length} node(s)`}, ${state.partitions} partition(s), ` +
       `RF=${state.rf}${state.raft ? ', Raft on' : ''}${state.inMemory ? ', in-memory (no disk)' : ''}`,
   );
   console.log('');
@@ -346,6 +379,7 @@ export async function printSummary(state) {
     console.log(`  Workspace    ${state.workspaceDir} (models/, workers/)`);
   }
   console.log('');
+  if (state.multiHost) console.log('  Peers are not waited for; "c8ctl nano status" shows which are reachable.');
   console.log('  Inspect with: c8ctl nano status');
   console.log('  Stop with:    c8ctl nano stop');
   console.log('');

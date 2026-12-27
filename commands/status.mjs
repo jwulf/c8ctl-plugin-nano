@@ -7,6 +7,8 @@ import { binaryVersion } from '../lib/runtime.mjs';
 import { DEFAULT_BASE_PORT, getDataDir, getLogDir, getStateHome } from '../lib/paths.mjs';
 import { getWorkspaceDir } from '../lib/config.mjs';
 import { CLUSTER_TLS_CERT_ENV, classifyTopology, clusterTlsNodeName, clusterTlsPaths, consoleLinkLabel, effectiveClusterTlsPaths, fetchTopology, formatCertExpiry, isPidAlive, probeHealthy, probePath, readCertExpiry, readState, webConsoleUrl } from '../lib/process.mjs';
+import { readTopology } from '../lib/cluster-topology.mjs';
+import { printPeers } from './multi-host.mjs';
 import { supervisorBlockedStatusLines } from '../lib/supervisor-client.mjs';
 import { proxyStatusLines } from './proxy.mjs';
 
@@ -64,7 +66,7 @@ export function printUnmanagedBuildCaches() {
  */
 export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
   const tls = state?.clusterTls;
-  const nodeCount = Array.isArray(state?.nodes) ? state.nodes.length : 0;
+  const nodeCount = state?.multiHost?.nodes?.length ?? (Array.isArray(state?.nodes) ? state.nodes.length : 0);
   if (nodeCount <= 1) return [];
   if (!tls?.mode) return ['  cluster TLS: unknown (cluster started by an older plugin)'];
   if (tls.mode === 'off') return ['  cluster TLS: off (plaintext peer traffic)'];
@@ -106,10 +108,14 @@ export async function statusCluster(req, { blockedLines = supervisorBlockedStatu
 export async function statusClusterBody(req) {
   try { printUnmanagedBuildCaches(); } catch { /* best effort */ }
   const state = readState();
+  let topology = null;
+  let topologyError = null;
+  try { topology = readTopology(); } catch (err) { topologyError = err.message; }
+  if (topologyError) console.log(`  WARNING: ${topologyError}`);
 
   // Where to look for a live topology: the recorded cluster's nodes if we have
   // them, otherwise a default localhost endpoint (overridable with --port).
-  const probePort = req?.basePort ?? state?.basePort ?? DEFAULT_BASE_PORT;
+  const probePort = req?.basePort ?? state?.basePort ?? topology?.nodes[topology.nodeId].port ?? DEFAULT_BASE_PORT;
   const probeUrls =
     state && Array.isArray(state.nodes) && state.nodes.length > 0
       ? state.nodes.map((n) => n.url)
@@ -134,6 +140,11 @@ export async function statusClusterBody(req) {
         `Nano cluster status: stopped (no cluster recorded by c8ctl; nothing answering at ` +
           `http://127.0.0.1:${probePort}/v2/topology)`,
       );
+      if (topology) {
+        console.log(`  Node ${topology.nodeId} of a multi-host cluster is set up on this host; start it with "c8ctl nano start".`);
+        await printPeers(topology);
+        return;
+      }
       console.log('  Tip: point at a different port with "c8ctl nano status --port <port>".');
       return;
     }
@@ -191,6 +202,8 @@ export async function statusClusterBody(req) {
     );
   }
   console.log('');
+
+  if (state.multiHost) await printPeers(state.multiHost);
 
   // Surface the web IDE again here so it stays discoverable long after the
   // initial `start` scrolled off — probe a healthy node so we only advertise a

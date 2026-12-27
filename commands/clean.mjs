@@ -4,6 +4,7 @@ import { existsSync, rmSync } from 'node:fs';
 import { getDataDir, getLogDir, getLogger } from '../lib/paths.mjs';
 import { getWorkspaceDir } from '../lib/config.mjs';
 import { clearState, liveNodeCount, readState } from '../lib/process.mjs';
+import { getTopologyFile, removeTopology } from '../lib/cluster-topology.mjs';
 import { purgeXmlCache } from './cluster.mjs';
 
 // ---------------------------------------------------------------------------
@@ -40,6 +41,13 @@ export function cleanCluster(req) {
     rmSync(logDir, { recursive: true, force: true });
     logger.info(`Removed logs: ${logDir}`);
     removed++;
+  }
+
+  // The multi-host topology outlives the data: a wiped node rejoins its peers with a plain start.
+  if (req.topology) {
+    if (removeTopology()) logger.info('Forgot the stored multi-host topology.');
+  } else if (existsSync(getTopologyFile())) {
+    logger.info('Multi-host topology kept: a plain "c8ctl nano start" starts the same node again, empty (--topology forgets it).');
   }
 
   if (removed === 0) {

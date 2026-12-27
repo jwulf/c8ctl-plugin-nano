@@ -82,7 +82,8 @@ export function prepareMultiHost(req, { env = process.env } = {}) {
 function checkRemoteAuth(listen, config, env, warnings) {
   const token = (env[API_TOKEN_ENV] ?? '').trim();
   const usable = token.length >= API_TOKEN_MIN && /^[\x21-\x7e]+$/.test(token);
-  if (token && !usable && !config.security) {
+  // The server validates the exported token unless a static-tokens file replaces it.
+  if (token && !usable && !config.staticTokens) {
     throw new Error(`the exported ${API_TOKEN_ENV} is not one the server accepts: it needs at least ${API_TOKEN_MIN} visible ASCII characters and no spaces`);
   }
   if (isLoopbackHost(listen) || (usable && !config.security)) return null;
@@ -93,7 +94,17 @@ function checkRemoteAuth(listen, config, env, warnings) {
     }
     warnings.push(`${why}. No usable one is exported; the node only starts if ${config.file} lets remote callers authenticate.`);
   }
-  const digest = createHash('sha256').update(`${config.file}\0${usable}\0`).update(readFileSync(config.file)).digest('hex');
+  const hash = createHash('sha256').update(`${config.file}\0${usable}\0`).update(readFileSync(config.file));
+  // The replacement must read every referenced authentication file at startup: refuse a missing one
+  // and include their contents, so a changed or deleted file is not proven by the running node.
+  for (const f of config.securityFiles ?? []) {
+    let body;
+    try { body = readFileSync(f); } catch (err) {
+      throw new Error(`cannot read the authentication file ${f} named in ${config.file} (${err.code ?? err.message}); the node would not start with it`);
+    }
+    hash.update(`\0${f}\0${body.length}\0`).update(body);
+  }
+  const digest = hash.digest('hex');
   return { file: config.file, digest };
 }
 

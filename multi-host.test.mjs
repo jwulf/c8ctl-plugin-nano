@@ -144,7 +144,9 @@ test('a server config file counts as remote authentication only when it has secu
   const mtls = '# security\n[cluster.mtls]\nmode = "auto"\n';
   assert.throws(() => start(mtls), /NANOBPM_API_TOKEN[^]*no \[security\] settings/);
   assert.equal(start(mtls, token).unverifiedAuth, null);
-  for (const text of ['[security]\nproviders = ["loopback"]\n', 'security.basic.file = "users.toml"\n', 'security = { basic = { file = "u" } }\n', '[[security.oidc]]\nname = "x"\n', '["security".basic]\nfile = "u"\n']) {
+  const users = join(HOME, 'users.toml');
+  writeFileSync(users, 'alice = "x"\n');
+  for (const text of ['[security]\nproviders = ["loopback"]\n', `security.basic.file = "${users}"\n`, `security = { basic = { file = "${users}" } }\n`, '[[security.oidc]]\nname = "x"\n', `["security".basic]\nfile = "${users}"\n`]) {
     const plan = start(text);
     assert.equal(plan.warnings.length, 1, text);
     assert.equal(start(text, token).warnings.length, 0);
@@ -157,6 +159,16 @@ test('a server config file counts as remote authentication only when it has secu
     checkReplacementAuth(plan, running(undefined, 0)); // nothing runs, so nothing is lost
     checkReplacementAuth(plan, null);
   }
+  // A referenced authentication file is part of the proof: changed means unproven, missing is refused.
+  const basic = `[security.basic]\nfile = "${users}"\n`;
+  const before = start(basic);
+  writeFileSync(users, 'bob = "y"\n');
+  assert.notEqual(start(basic).unverifiedAuth.digest, before.unverifiedAuth.digest);
+  rmSync(users);
+  assert.throws(() => start(basic), /cannot read the authentication file/);
+  // A malformed token is refused unless a static-tokens file replaces it.
+  assert.throws(() => start('[security]\nproviders = ["basic"]\n', { NANOBPM_API_TOKEN: 'short' }), /not one the server accepts/);
+  assert.equal(start('[security.static-tokens]\nenabled = true\n', { NANOBPM_API_TOKEN: 'short' }).warnings.length, 1);
 });
 
 test('the listen address and TLS mode are stored, and flags or env still change them', () => {
@@ -188,7 +200,18 @@ test('files mode needs only this node\'s certificate, and it must name the node\
   const issue = (san) => execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=b.example.com',
     '-addext', `subjectAltName=${san}`, '-keyout', join(nodeDir, 'node-1-key.pem'), '-out', join(nodeDir, 'node-1.pem')], { stdio: 'ignore' });
   issue('DNS:b.example.com,IP:192.0.2.7');
+  const goodCert = readFileSync(join(nodeDir, 'node-1.pem'));
+  // An unrelated CA bundle is refused: peers that trust it could not verify this node.
+  issue('DNS:b.example.com,IP:192.0.2.7');
   writeFileSync(join(tls, 'ca', 'ca.pem'), readFileSync(join(nodeDir, 'node-1.pem')));
+  const goodKeyAfter = readFileSync(join(nodeDir, 'node-1-key.pem'));
+  writeFileSync(join(nodeDir, 'node-1.pem'), goodCert);
+  writeFileSync(join(nodeDir, 'node-1-key.pem'), goodKeyAfter); // key no longer matters: the chain fails first
+  assert.throws(() => prepareMultiHost(req({ ...FLAGS, listen: '0.0.0.0' }), { env: ENV }), /not issued by the CA bundle/);
+  // A bundle holding several CAs is fine as long as one issued the certificate.
+  writeFileSync(join(tls, 'ca', 'ca.pem'), Buffer.concat([readFileSync(join(tls, 'ca', 'ca.pem')), goodCert]));
+  issue('DNS:b.example.com,IP:192.0.2.7');
+  writeFileSync(join(tls, 'ca', 'ca.pem'), Buffer.concat([goodCert, readFileSync(join(nodeDir, 'node-1.pem'))]));
   const start = () => prepareMultiHost(req({ ...FLAGS, listen: '0.0.0.0' }), { env: ENV });
   const plan = start();
   assert.equal(plan.clusterTls.mode, 'files');
@@ -217,8 +240,10 @@ test('files mode needs only this node\'s certificate, and it must name the node\
   const oldKey = join(HOME, 'old-key.pem');
   writeFileSync(oldKey, readFileSync(files.key), { mode: 0o600 });
   issue('DNS:b.example.com');
+  writeFileSync(files.ca, readFileSync(files.cert));
   assert.throws(() => withFiles({ key: oldKey }), /does not belong to the certificate/);
-  issue('DNS:other.example.com'); // the subject still names b.example.com, which peers ignore
+  issue('DNS:other.example.com');
+  writeFileSync(files.ca, readFileSync(files.cert)); // the subject still names b.example.com, which peers ignore
   assert.throws(start, /not valid for "b\.example\.com"[^]*tls issue --node node-1 --san b\.example\.com/);
 });
 
@@ -400,4 +425,21 @@ test('peers are probed directly: up, asking for a token, and down', async () => 
   up.closeAllConnections();
   await new Promise((r) => up.close(r));
   assert.deepEqual(peers.map((p) => [p.id, p.client]), [[1, 'reachable'], [2, 'unreachable']]);
+});
+
+test('a node certificate chains to the CA bundle through intermediates in its own file', { skip: !openssl && 'no openssl' }, () => {
+  const d = join(HOME, 'chain');
+  mkdirSync(d);
+  const f = (n) => join(d, n);
+  const run = (...a) => execFileSync('openssl', a, { stdio: 'ignore' });
+  const ext = f('ext.cnf');
+  writeFileSync(ext, 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n');
+  run('req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=root', '-keyout', f('root.key'), '-out', f('root.pem'));
+  run('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=inter', '-keyout', f('inter.key'), '-out', f('inter.csr'));
+  run('x509', '-req', '-in', f('inter.csr'), '-CA', f('root.pem'), '-CAkey', f('root.key'), '-CAcreateserial', '-extfile', ext, '-days', '30', '-out', f('inter.pem'));
+  run('req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', '/CN=leaf', '-keyout', f('leaf.key'), '-out', f('leaf.csr'));
+  run('x509', '-req', '-in', f('leaf.csr'), '-CA', f('inter.pem'), '-CAkey', f('inter.key'), '-CAcreateserial', '-days', '30', '-out', f('leaf.pem'));
+  writeFileSync(f('chain.pem'), Buffer.concat([readFileSync(f('leaf.pem')), readFileSync(f('inter.pem'))]));
+  assert.equal(tlsFilesError({ cert: f('chain.pem'), key: f('leaf.key'), ca: f('root.pem') }), null);
+  assert.match(tlsFilesError({ cert: f('leaf.pem'), key: f('leaf.key'), ca: f('root.pem') }), /not issued by the CA bundle/);
 });

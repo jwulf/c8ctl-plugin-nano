@@ -108,6 +108,22 @@ never overwrites). `resolveClusterTls` picks the multi-node mode (flag > exporte
 file and `nano status` prints it with cert expiry (`clusterTlsStatusLines`).
 Tests: `cluster-tls.test.mjs`.
 
+## Failover proxy (`nano proxy`, issue #791, `commands/proxy-core.mjs`)
+
+One loopback proxy per client machine in front of an RF>1 cluster. `proxy-core.mjs` is the server,
+`proxy.mjs` the command and the `nano status` lines, `proxy-service.mjs` the LaunchAgent / systemd user
+service (one per port, reusing the builders of `supervisor/js/service.mjs`). Invariants:
+
+- **No replay.** The upstream connection (and TLS handshake) is completed before any request byte is written;
+  only a failure before that tries another node. Never hand a request to an agent or client that retries.
+- A node's answer (4xx, backpressure 503, even to a probe) says nothing about its health.
+- Routing is sticky: only a down node loses the traffic, a returning one never takes it back. Going down
+  destroys every connection to that node.
+- Never log request data, headers or node response bodies.
+
+Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, and `commands/proxy.integration.test.mjs`
+(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped).
+
 ## Runtime APIs
 
 At runtime c8ctl injects `globalThis.c8ctl`. This plugin uses

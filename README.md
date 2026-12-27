@@ -2598,6 +2598,41 @@ restart without it once every node runs the new release. v0.19.0 itself cannot
 be rolled in any mode (it also moved `/cluster` to the port + 1000 listener):
 stop all nodes, upgrade, start all.
 
+## Failover proxy for a cluster (`proxy`)
+
+With RF=3 a cluster survives the loss of a node, but a client that knows only that node's address does not.
+`nano proxy` gives every client on a machine one local address and forwards it to a healthy node. Run one
+per client machine, so that the proxy is not a shared single point of failure:
+
+```bash
+# In the foreground (default port 8070)
+c8ctl nano proxy --nodes https://node-0.example.com,https://node-1.example.com,https://node-2.example.com
+
+# As a user service (LaunchAgent on macOS, systemd --user on Linux). Run it again to change the nodes.
+c8ctl nano proxy install --nodes <url,url,url> --port 8070
+c8ctl nano proxy uninstall --port 8070
+
+# The node in use, and the health of every node (also part of `c8ctl nano status`)
+c8ctl nano proxy status
+```
+
+Then point workers (the c8ctl profile's address), Nano Workforce and other clients at `http://localhost:8070`.
+
+- It carries REST, long polls, streamed responses and WebSocket upgrades (Falcon job streams).
+- Traffic goes to the first healthy node of the list and stays there. The proxy probes `/v2/topology` on every
+  node each second. A node that refuses connections, or that fails three probes in a row (no answer, or a
+  `502`/`504` from a reverse proxy in front of it), is down:
+  the next healthy node takes over, and open connections to the lost node are closed so that clients reconnect.
+  A node that returns does not take the traffic back.
+- **It never sends a request twice.** Another node is tried only when no connection could be made. When a
+  connection breaks later, the node may have acted on the request, so the client gets a `502` and its own retry
+  policy decides. When no node can be reached it gets a `503`. Both carry the header `x-nano-proxy: error`.
+- Whatever a node answers is passed through, including `4xx` and a `503` for backpressure. An answer to a
+  client's request is never a reason to fail over.
+- It listens on loopback only, unless `--host` says otherwise. It adds no authentication: credentials pass
+  through unchanged and are never logged. Certificates of `https` nodes are verified; set
+  `NODE_EXTRA_CA_CERTS` for a private CA (`proxy install` keeps it in the service).
+
 ## Locating the binary
 
 The plugin needs a built `nanobpmn` server binary. Resolution order:
@@ -2650,6 +2685,9 @@ workspace is never removed except by `nano clean --workspace`.
 | Flag           | Applies to | Description                                              |
 |----------------|------------|----------------------------------------------------------|
 | `--port`       | start      | Base HTTP port; node *i* listens on `basePort+i` (8080)  |
+| `--nodes`      | proxy      | Comma-separated node base URLs, in order of preference   |
+| `--port`       | proxy      | Listen port (default `8070`)                             |
+| `--host`       | proxy      | Listen address (default: loopback only)                  |
 | `--partitions` | start      | Total partitions across the cluster (default node count) |
 | `--rf`         | start      | Replication factor; `>1` enables Raft (default `1`)      |
 | `--raft`       | start      | Force Raft on (default: on iff `rf>1`)                   |

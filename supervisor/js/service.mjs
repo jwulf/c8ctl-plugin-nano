@@ -228,9 +228,8 @@ export function launchdQosStatusLines({ platform = osPlatform(), pid, plistPath 
   return lines;
 }
 
-export function buildLaunchAgentPlist({ label, exec, entry, env = {}, stdoutPath, stderrPath }) {
-  const args = [exec, entry, 'nano', 'supervisor', SUPERVISOR_SERVICE_VERB];
-  const argXml = args.map((a) => `    <string>${xmlEscape(a)}</string>`).join('\n');
+export function buildLaunchAgentPlist({ label, exec, entry, args = ['nano', 'supervisor', SUPERVISOR_SERVICE_VERB], env = {}, stdoutPath, stderrPath }) {
+  const argXml = [exec, entry, ...args].map((a) => `    <string>${xmlEscape(a)}</string>`).join('\n');
   const envXml = Object.entries(env)
     .filter(keepServiceEnvEntry)
     .map(([k, v]) => `    <key>${xmlEscape(k)}</key>\n    <string>${xmlEscape(String(v))}</string>`)
@@ -308,14 +307,14 @@ export function systemdEnvLine(k, v) {
  * values are quoted/escaped so paths or values with whitespace or quotes don't
  * make systemd misparse the line and fail to start the service.
  */
-export function buildSystemdUserUnit({ exec, entry, env = {} }) {
-  const cmd = `${systemdQuoteExecArg(exec)} ${systemdQuoteExecArg(entry)} nano supervisor ${SUPERVISOR_SERVICE_VERB}`;
+export function buildSystemdUserUnit({ exec, entry, args = ['nano', 'supervisor', SUPERVISOR_SERVICE_VERB], description = 'c8ctl nano worker supervisor', env = {} }) {
+  const cmd = [exec, entry, ...args].map(systemdQuoteExecArg).join(' ');
   const envLines = Object.entries(env)
     .filter(keepServiceEnvEntry)
     .map(([k, v]) => systemdEnvLine(k, v))
     .join('\n');
   return `[Unit]
-Description=c8ctl nano worker supervisor
+Description=${description}
 After=network-online.target
 Wants=network-online.target
 

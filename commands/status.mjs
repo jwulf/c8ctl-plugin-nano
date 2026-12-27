@@ -10,6 +10,7 @@ import { CLUSTER_TLS_CERT_ENV, classifyTopology, clusterTlsNodeName, clusterTlsP
 import { readTopology } from '../lib/cluster-topology.mjs';
 import { printPeers } from './multi-host.mjs';
 import { supervisorBlockedStatusLines } from '../lib/supervisor-client.mjs';
+import { proxyStatusLines } from './proxy.mjs';
 
 // ---------------------------------------------------------------------------
 // status
@@ -92,13 +93,15 @@ export function clusterTlsStatusLines(state, { now = Date.now() } = {}) {
 
 // #467 review: report blocked workers on EVERY status path (managed, external,
 // remote-engine/no-cluster) — the supervisor runs independently of the cluster.
-export async function statusCluster(req, { blockedLines = supervisorBlockedStatusLines } = {}) {
+export async function statusCluster(req, { blockedLines = supervisorBlockedStatusLines, proxyLines = proxyStatusLines } = {}) {
   try {
     return await statusClusterBody(req);
   } finally {
-    let lines = [];
-    try { lines = await blockedLines(); } catch { lines = []; }
-    for (const line of lines) console.log(line);
+    for (const read of [proxyLines, blockedLines]) {
+      let lines = [];
+      try { lines = await read(); } catch { lines = []; }
+      for (const line of lines) console.log(line);
+    }
   }
 }
 

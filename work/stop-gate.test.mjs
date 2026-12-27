@@ -8,7 +8,7 @@ import { normalizeStopGate, stopGateApplies, installStopGate, mergeStopGateResul
 import { applyStopGateRequest, newStopGateState, startStopGateState, stopGateResultFields, stopGateSocketPath } from './stop-gate-state.mjs';
 import { detectEmptyAgentJob } from './agent-result-resolve.mjs';
 import { sanitizeResultVars } from './agent-result.mjs';
-import { askWorker, evaluateStopGate, runGate, tailOutput } from './stop-gate-hook.mjs';
+import { askWorker, evaluateStopGate, notRunnableLine, runGate, tailOutput } from './stop-gate-hook.mjs';
 import { normalizeTaskEnvelope } from './task-envelope.mjs';
 
 const repo = () => { const d = mkdtempSync(join(tmpdir(), 'sg-')); spawnSync('git', ['init', '-q', d]); return d; };
@@ -63,6 +63,37 @@ test('evaluate: none, pass, fail, exhausted, infra', async () => {
   mkdirSync(join(ws, 'scripts')); writeFileSync(join(ws, 'scripts/check.sh'), 'exit 0\n');
   let argv; await evaluateStopGate(cfg, { ask: async () => ({ run: true }), run: async (a) => { argv = a; return { code: 0 }; } });
   assert.deepEqual(argv, ['bash', 'scripts/check.sh']);
+});
+
+test('exit 126/127 names the command that could not run, for a repo script and for a command', async () => {
+  const friction = async (cfg, result) => {
+    const st = newStopGateState();
+    const r = await evalWith({ maxAttempts: 2, ...cfg }, st, result);
+    assert.equal(r.exit, 0);
+    const { what } = stopGateResultFields(st).friction[0];
+    assert.equal(r.stderr, `stop gate skipped: ${what.replace('stop gate infra error: ', '')}\n`);
+    return what;
+  };
+  const output = '> lint\n> biome check\n\nsh: 1: biome: not found\nsh: 1: tsc: not found\n';
+  const command = { workspaceDir: repo(), command: 'npm test' };
+  assert.equal(await friction(command, { code: 127, output }), 'stop gate infra error: npm test: command not runnable (exit 127): sh: 1: biome: not found');
+  assert.equal(await friction(command, { code: 126, output: '' }), 'stop gate infra error: npm test: command not runnable (exit 126)');
+
+  const ws = repo();
+  mkdirSync(join(ws, 'scripts')); writeFileSync(join(ws, 'scripts/check.sh'), 'nano-no-such-command\n');
+  const inside = (code) => `stop gate infra error: scripts/check.sh: the script exists but a command inside it is not runnable (exit ${code}); are its dependencies installed?`;
+  assert.equal(await friction({ workspaceDir: ws }, { code: 127, output }), `${inside(127)}: sh: 1: biome: not found`);
+  assert.equal(await friction({ workspaceDir: ws }, { code: 126 }), inside(126));
+  // a real run of the script
+  const real = await friction({ workspaceDir: ws }, await runGate(['bash', 'scripts/check.sh'], { cwd: ws, timeoutMs: 10_000 }));
+  assert.ok(real.startsWith(`${inside(127)}: `), real); assert.match(real, /nano-no-such-command: command not found$/);
+});
+
+test('notRunnableLine prefers a not-found line and falls back to other diagnostics', () => {
+  assert.equal(notRunnableLine('cat: x: No such file or directory\nsh: 1: biome: not found\n'), 'sh: 1: biome: not found');
+  assert.equal(notRunnableLine('ok\nbash: ./run: Permission denied\n'), 'bash: ./run: Permission denied');
+  assert.equal(notRunnableLine('all good\n'), null);
+  assert.equal(notRunnableLine(undefined), null);
 });
 
 test('stopGateAttempts counts every executed check; only failures use up maxAttempts', async () => {

@@ -124,6 +124,23 @@ the local node, so its id is not its array index. `status` probes peers directly
 Tests: `multi-host.test.mjs` (stub server lifecycle), `multi-host-e2e.test.mjs` (real server, three state homes;
 skips without a binary, set `NANO_E2E_BINARY`; required in the "Multi-host cluster" CI job).
 
+## Failover proxy (`nano proxy`, issue #791, `commands/proxy-core.mjs`)
+
+One loopback proxy per client machine in front of an RF>1 cluster. `proxy-core.mjs` is the server,
+`proxy.mjs` the command and the `nano status` lines, `proxy-service.mjs` the LaunchAgent / systemd user
+service (one per port, reusing the builders of `supervisor/js/service.mjs`). Invariants:
+
+- **No replay.** The upstream connection (and TLS handshake) is completed before any request byte is written;
+  only a failure before that tries another node. Never hand a request to an agent or client that retries.
+- A node's answer (4xx, backpressure 503, even to a probe) says nothing about its health. Exception: a probe answered
+  502/504 failed, because that is all a reverse proxy in front of a dead node shows.
+- Routing is sticky: only a down node loses the traffic, a returning one never takes it back. Going down
+  destroys every connection to that node.
+- Never log request data, headers or node response bodies.
+
+Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, and `commands/proxy.integration.test.mjs`
+(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped).
+
 ## Runtime APIs
 
 At runtime c8ctl injects `globalThis.c8ctl`. This plugin uses
@@ -239,7 +256,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   touched only through `work/confined-file.mjs` (no symlinked directory is ever followed). The hook (copied 0444 into
   `<res-*>/stop-gate/`) runs `scripts/check.sh` / `.nwf/check.sh`, else `stopGate.command`, else nothing: pass → exit 0;
   fail → exit 2 with the last `tailLines`/`tailBytes` of output; `maxAttempts` failures → exit 0 + `exhausted`; infra error
-  (not runnable, timeout, killed) → exit 0 + `friction`. The hook runs in the harness sandbox and cannot write outside the
+  (not runnable, timeout, killed) → exit 0 + `friction` (126/127 from an existing repo script is reported as a command
+  inside it not being runnable, with the first `not found` output line). The hook runs in the harness sandbox and cannot write outside the
   workspace, so the attempt state lives in the WORKER (`work/stop-gate-state.mjs`), reached over a per-job socket in the
   short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. Every result of an
   installed gate gets `stopGate`/`stopGateAttempts` (every check started, passes included; `maxAttempts` counts failures

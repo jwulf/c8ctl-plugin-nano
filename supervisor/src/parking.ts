@@ -27,6 +27,8 @@ export interface ParkedJob {
   readonly lockDeadlineMs: number;
   /** When it was first parked (ms); preserved by re-park and lease renewal. */
   readonly parkedAtMs: number;
+  /** Being handed back to the engine: never promoted or renewed again, only retried until acknowledged. */
+  readonly returning?: boolean;
 }
 
 const same = (a: ParkedJob, b: ParkedJob): boolean =>
@@ -50,7 +52,7 @@ export function takeValidFor(
   const live = prune(parked, now);
   let idx = -1;
   for (let i = 0; i < live.length; i++) {
-    if (!types.has(live[i]!.job.type)) continue;
+    if (live[i]!.returning || !types.has(live[i]!.job.type)) continue;
     // Oldest first; with a `rank`, the best-ranked type wins (issue #797), oldest among equals.
     if (idx === -1 || (rank && rank(live[i]!.job.type) < rank(live[idx]!.job.type))) idx = i;
     if (!rank) break;
@@ -83,6 +85,8 @@ export interface ParkingLot {
   readonly entries: Effect.Effect<ReadonlyArray<ParkedJob>>;
   /** Record a renewed lease. No-op when the entry has left the lot. */
   renewed(parked: ParkedJob, lockDeadlineMs: number): Effect.Effect<void>;
+  /** Mark this entry as being handed back; `false` when it already left (e.g. promoted meanwhile). */
+  returning(parked: ParkedJob): Effect.Effect<boolean>;
   /** Take this entry out; `false` when it already left (e.g. promoted meanwhile). */
   remove(parked: ParkedJob): Effect.Effect<boolean>;
   /** Current parked count after pruning lapsed entries (telemetry/tests). */
@@ -125,6 +129,11 @@ export const makeParkingLot = (): Effect.Effect<ParkingLot> =>
       ),
       renewed: (parked, lockDeadlineMs) =>
         Ref.update(ref, (lot) => lot.map((p) => (same(p, parked) ? { ...p, lockDeadlineMs } : p))),
+      returning: (parked) =>
+        Ref.modify(ref, (lot) => [
+          lot.some((p) => same(p, parked)),
+          lot.map((p) => (same(p, parked) ? { ...p, returning: true } : p)),
+        ]),
       remove: (parked) =>
         Ref.modify(ref, (lot) => {
           const rest = lot.filter((p) => !same(p, parked));
@@ -163,7 +172,13 @@ const attempt = (call: Effect.Effect<void, SupervisorError>, timeoutMs: number):
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-/** Give parked jobs back to the engine now, retries preserved, so any worker can take them. */
+/**
+ * Give parked jobs back to the engine now, retries preserved, so any worker can take them.
+ * An entry leaves the lot only once the engine answered for good; after a transient failure
+ * it stays, marked as returning, and the next maintenance pass tries again until its lock
+ * lapses. A job without a lease token is not retried: an unfenced repeat could fail a newer
+ * activation of the same job.
+ */
 export const handBackParked = (
   lot: ParkingLot,
   engine: LeaseEngine,
@@ -176,8 +191,8 @@ export const handBackParked = (
     jobs,
     (p) =>
       Effect.gen(function* () {
-        // Leave the lot FIRST, so a job being handed back can never also be promoted.
-        if (!(yield* lot.remove(p))) return;
+        // Mark it FIRST, so a job being handed back can never also be promoted.
+        if (!(yield* lot.returning(p))) return;
         const { job } = p;
         const err = yield* attempt(
           engine.fail(job.jobKey, {
@@ -188,8 +203,11 @@ export const handBackParked = (
           }),
           callTimeoutMs,
         );
+        const terminal = err instanceof SupervisorError && isTerminalRenewalError(err);
+        const retry = err !== null && !terminal && !!job.leaseToken;
+        if (!retry) yield* lot.remove(p);
         if (err === null) logger.info(`[${job.type}] job ${job.jobKey}: parked job handed back — ${why}`);
-        else logger.warn(`[${job.type}] job ${job.jobKey}: could not hand back parked job (its lock will lapse) — ${messageOf(err)}`);
+        else logger.warn(`[${job.type}] job ${job.jobKey}: could not hand back parked job (${retry ? "retrying until its lock lapses" : "its lock will lapse"}) — ${messageOf(err)}`);
       }),
     { concurrency: "unbounded", discard: true },
   );
@@ -210,13 +228,13 @@ export const keepParked = (
   Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
     const parked = yield* lot.entries;
-    const over = draining ? parked : parked.filter((p) => now - p.parkedAtMs >= cfg.maxHoldMs);
+    const over = draining ? parked : parked.filter((p) => p.returning || now - p.parkedAtMs >= cfg.maxHoldMs);
     const due = parked.filter((p) => !over.includes(p) && p.lockDeadlineMs - now <= cfg.lockMs / 2);
-    yield* handBackParked(
+    const handBack = handBackParked(
       lot, engine, over, cfg.callTimeoutMs,
       draining ? "the worker is draining" : `no slot freed within ${cfg.maxHoldMs}ms`, logger,
     );
-    yield* Effect.forEach(
+    const renew = Effect.forEach(
       due,
       (p) =>
         Effect.gen(function* () {
@@ -230,4 +248,6 @@ export const keepParked = (
         }),
       { concurrency: "unbounded", discard: true },
     );
+    // Together: a slow hand-back must not cost the other parked jobs their renewal.
+    yield* Effect.all([handBack, renew], { concurrency: "unbounded", discard: true });
   });

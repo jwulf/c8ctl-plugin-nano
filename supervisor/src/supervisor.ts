@@ -355,6 +355,19 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       );
     });
 
+    // Completes when a round polling `polled` is out of date: a type it does not poll got a
+    // free slot, or a parked job can start. Without it the round could sit behind an idle
+    // type's endless empty long-polls while the freed slot stays unused.
+    const pollSetChanged = (polled: ReadonlySet<string>): Effect.Effect<void> =>
+      Effect.gen(function* () {
+        while (true) {
+          yield* Effect.sleep(Duration.millis(keepIntervalMs));
+          const open = (yield* deps.registry.pollBatch).map((t) => t.type);
+          if (open.some((t) => !polled.has(t))) return;
+          if (yield* parking.peekFor(new Set(open))) return;
+        }
+      });
+
     const tick: Effect.Effect<void> = deps.registry.pollBatch.pipe(
       Effect.flatMap((targets) => {
         if (targets.length === 0) {
@@ -391,33 +404,40 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               }
             }
           });
-        const poll = (types: typeof targets, maxWaitMs?: number): Effect.Effect<void> =>
+        const poll = (types: typeof targets, until?: Effect.Effect<unknown>): Effect.Effect<number> =>
           activateWinner(deps.engine, types, cfg.activation, (type, err, retryInMs) =>
             logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
             fireReadinessOnce,
             mayPoll,
             gatherMs,
-            maxWaitMs,
+            until,
           ).pipe(
-            Effect.flatMap((winners) => dispatchBatch(winners)),
+            Effect.flatMap((winners) => dispatchBatch(winners).pipe(Effect.as(winners.length))),
             Effect.catch((err) =>
-              Effect.sync(() => logger.warn(`activation error — ${err.message}`)),
+              Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return 0; }),
             ),
           );
+        const probe = Effect.sleep(Duration.millis(Math.max(gatherMs, PREFERRED_PROBE_MS)));
         const activate: Effect.Effect<void> = Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           // A served type may still have parked jobs: their wait goes on.
           for (const p of yield* parking.entries) priority.waiting(p.job.type, now);
           const rank = (type: string) => priority.rank(type, now);
           const best = yield* parking.peekFor(typeSet, rank);
-          // Parked work waiting for a slot on another type: keep the round bounded so a
-          // freed slot is noticed instead of idling behind an endless empty long-poll.
-          if (!best) return yield* poll(targets, (yield* parking.entries).length > 0 ? keepIntervalMs : undefined);
+          // A type that waited long enough to be next must not lose the slot again just because
+          // it answers a moment after the gather window: ask it alone first, briefly.
+          const contenders = (best ? targets.filter((t) => rank(t.type) < rank(best.job.type)) : targets).map((t) => t.type);
+          const overdue = contenders.length > 0 ? priority.overdue(contenders, now) : [];
+          if (overdue.length > 0 && (yield* poll(targets.filter((t) => overdue.includes(t.type)), probe)) > 0) return;
+          if (!best) {
+            yield* poll(targets, pollSetChanged(typeSet));
+            return;
+          }
           // A parked job must not take the slot from a better type whose work arrived
           // meanwhile: ask those types first, briefly. The parked job stays in the lot
           // (its lease is renewed there) and takes the slot if none of them answers.
           const better = targets.filter((t) => rank(t.type) < rank(best.job.type));
-          if (better.length > 0) yield* poll(better, Math.max(gatherMs, PREFERRED_PROBE_MS));
+          if (better.length > 0) yield* poll(better, probe);
           const parked = yield* parking.takeFor(typeSet, rank);
           if (!parked) return;
           const worker = yield* deps.registry.claim(parked.job.type);
@@ -475,6 +495,19 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       // would instead let a slow/failing connect stall the roll (only the bounded
       // ready-timeout would rescue it) for a dependency leasing does not have — so
       // we intentionally do NOT do that (#253 review).
+      // A batch that answered after its round ended and that no poll took in time joins the
+      // parking lot like any other job without a slot: renewed, aged, promoted or handed back.
+      const runSync = Effect.runSyncWith(yield* Effect.context<never>());
+      deps.engine.onLateJobs?.((jobs, lockRemainingMs) => {
+        for (const j of jobs) {
+          runSync(
+            Clock.currentTimeMillis.pipe(
+              Effect.tap((now) => Effect.sync(() => priority.waiting(j.type, now))),
+              Effect.andThen(parking.park(j, lockRemainingMs)),
+            ),
+          );
+        }
+      });
       yield* Effect.forkChild(
         Effect.sleep(Duration.millis(keepIntervalMs)).pipe(
           Effect.andThen(deps.registry.quiescing),
@@ -486,7 +519,8 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         Effect.forever,
         // Stopping: give parked jobs back instead of leaving them locked by a dead worker.
         Effect.ensuring(
-          parking.entries.pipe(
+          Effect.sync(() => deps.engine.onLateJobs?.(null)).pipe(
+            Effect.andThen(parking.entries),
             Effect.flatMap((jobs) => handBackParked(parking, deps.engine, jobs, STOP_HAND_BACK_MS, "the worker is stopping", logger)),
           ),
         ),

@@ -117,6 +117,11 @@ export const describePriority = (cfg: PriorityConfig): string =>
  */
 export interface PriorityTracker {
   rank(type: string, now: number): number;
+  /**
+   * The types of `types` that waited so long they now rank ahead of every type the
+   * configured order prefers among them; empty while the configured order still decides.
+   */
+  overdue(types: ReadonlyArray<string>, now: number): ReadonlyArray<string>;
   /** A job of `type` is waiting for a slot. Starts its wait unless one is already running. */
   waiting(type: string, now: number): void;
   /** `type` got a slot: its wait is over. */
@@ -133,6 +138,12 @@ export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
   const rank = (type: string, now: number) => effectiveRank(type, waited(type, now), cfg);
   return {
     rank,
+    overdue: (types, now) => {
+      const top = Math.min(...types.map((t) => rank(t, now)));
+      const bestBase = Math.min(...types.map((t) => baseRank(t, cfg)));
+      const first = types.filter((t) => rank(t, now) === top);
+      return first.some((t) => baseRank(t, cfg) === bestBase) ? [] : first;
+    },
     waiting: (type, now) => {
       if (!waitingSince.has(type)) waitingSince.set(type, now);
     },

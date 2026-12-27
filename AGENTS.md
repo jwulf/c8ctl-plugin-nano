@@ -102,11 +102,16 @@ configured tier order, parking the rest (no activated job is dropped). config.js
 `{ order: [["rebase","fix-ci"],["pr-review",…],["feature"],["*"],["analysis",…]], agingMs, gatherWindowMs }`
 (patterns match the full type or its task segment, trailing `*` = prefix, bare `*` = unlisted types;
 `false` or an empty order = first come, no aging). Aging lifts a type one tier per `agingMs` (default 2 min) while a
-job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. The gather window is
+job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. A type aged past
+every preferred type is asked alone first (`overdue`), so a slow answer cannot cost it the slot. The gather window is
 capped at a third of the initial lock. Before a parked job takes a freed slot, better-ranked types are polled briefly
 (`PREFERRED_PROBE_MS`). `keepParked` (`parking.ts`) renews parked leases and hands a job back (`fail`, retries
-preserved) after `parkMaxHoldMs` (2 min), on drain and on stop, so a long agent run never hoards work another host could take. Capability checks are unchanged. The order is logged at start and every multi-type choice
-logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`.
+preserved) after `parkMaxHoldMs` (2 min), on drain and on stop, so a long agent run never hoards work another host could take; a transiently failed hand-back
+stays in the lot (`returning`, never promoted) and is retried. Jobs that arrive after their poll was interrupted (REST
+pool stash, Falcon buffer) and find no slot within half their lock are parked too (`onLateJobs`, `lib/late-jobs.mjs`).
+A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice
+logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`,
+`supervisor-late-jobs.test.mjs`.
 
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)
 

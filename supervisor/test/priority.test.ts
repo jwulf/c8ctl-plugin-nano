@@ -310,3 +310,65 @@ test("an oversized gather window cannot outlast the leases it collected", async 
       }),
   );
 });
+
+test("a transiently failed hand-back is retried with its lease and the job is never promoted meanwhile", async () => {
+  const base = makeEngine({ activate: () => Effect.never as never });
+  for (const [message, attempts] of [["HTTP 503", 3], ["HTTP 409 lease mismatch", 1]] as const) {
+    const tokens: Array<string | undefined> = [];
+    const engine = {
+      ...base,
+      activate: makeEngine({
+        activate: (() => {
+          const once = onceEach({ feature: 1, "fix-ci": 1 });
+          return (req: ActivateRequest) => once(req).pipe(Effect.map((js) => js.map((j) => ({ ...j, retries: 3, leaseToken: "L" }))));
+        })(),
+      }).activate,
+      fail: (_key: string, o?: { readonly leaseToken?: string }) =>
+        Effect.suspend(() => {
+          tokens.push(o?.leaseToken);
+          return tokens.length < 3 ? failing(message) : Effect.void;
+        }),
+    };
+    // The slot frees up between the first two hand-back attempts.
+    await withSupervisor({ engine, runMs: 124_000, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
+      Effect.gen(function* () {
+        yield* advance(150_000);
+        assert.deepEqual(tokens, Array.from({ length: attempts }, () => "L"), message);
+        assert.equal(yield* parked, 0);
+        assert.deepEqual(ran, ["fix-ci#1"], "a job being handed back is not run");
+      }));
+  }
+});
+
+test("a slot freed after the parked job was handed back is used although another worker's poll stays empty", async () => {
+  let feature = 1;
+  let ci = true;
+  const engine = makeEngine({
+    activate: (req) =>
+      Effect.sleep(Duration.millis(1)).pipe(
+        Effect.andThen(Effect.suspend(() => {
+          if (req.type === "fix-ci" && ci) { ci = false; return Effect.succeed([job("fix-ci#1", "fix-ci")]); }
+          if (req.type === "feature" && feature > 0) return Effect.succeed([job(`feature#${feature--}`, "feature")]);
+          return Effect.never as never;
+        })),
+      ),
+  });
+  await withSupervisor({ engine, runMs: 180_000, types: ["feature", "fix-ci"] }, ({ advance, ran, reg }) =>
+    Effect.gen(function* () {
+      yield* reg.add("w2", ["analysis"], 1);
+      yield* advance(150_000);
+      assert.deepEqual(engine.failed.map((f) => f.jobKey), ["feature#1"], "handed back after the bounded hold");
+      feature = 1; // the engine offers it again
+      yield* advance(45_000);
+      assert.deepEqual(ran, ["fix-ci#1", "feature#1"]);
+    }));
+});
+
+test("overdue: only a type aged past every preferred one, never while the configured order decides", () => {
+  const t = makePriorityTracker({ ...defaultPriorityConfig, agingMs: 1_000 });
+  t.waiting("analysis", 0);
+  assert.deepEqual(t.overdue(["fix-ci", "analysis"], 1_000), []);
+  assert.deepEqual(t.overdue(["fix-ci", "analysis"], 60_000), ["analysis"]);
+  t.served("analysis");
+  assert.deepEqual(t.overdue(["fix-ci", "analysis"], 60_000), []);
+});

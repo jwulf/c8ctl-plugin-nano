@@ -13,7 +13,9 @@
 // The SDK guarantees nothing is delivered after `revoke()` (a job dispatched before the server
 // saw it is left to time out and re-activate). A job that arrives in the instant between the
 // grant and the revoke is BUFFERED and handed out first by the next `activate` of that type,
-// never dropped; the supervisor parks any job it cannot slot, as it does for REST.
+// never dropped; the supervisor parks any job it cannot slot, as it does for REST. A buffered job no
+// `activate` took within half its initial lock goes to the late-jobs handler (`onLateJobs`), which
+// parks it too, instead of expiring here while its type has no free slot (issue #797).
 //
 // Leases: subscriptions use `withLease: true` (SDK issue 1014). A stream whose server does not
 // advertise leased activation is not used (auto → REST, forced falcon → error), because lease
@@ -24,6 +26,7 @@
 // outcome-unknown error is surfaced, never followed by an automatic failJob. `extendLock`
 // (updateJob) has no Falcon frame and uses the REST client.
 import { isOutcomeUnknown } from '../lib/outcome-unknown.mjs';
+import { createLateJobs } from '../lib/late-jobs.mjs';
 import { probeHostSdkInfo } from '../lib/runtime.mjs';
 import { mapActivatedJob } from '../supervisor-engine.mjs';
 
@@ -133,6 +136,27 @@ export function createFalconEngineClient({
     observeFrames();
     const t = sdkFrameAt(stream);
     return now() - (t > lastFrame ? t : lastFrame);
+  };
+
+  const late = createLateJobs((jobKey, failOpts) => client.fail(jobKey, failOpts));
+  const lateTimers = new Set();
+  /** Move buffered jobs nobody asked for within half their lock to the late-jobs handler. */
+  const armLate = (type) => {
+    const lockMs = types.get(type)?.lockMs;
+    if (!(Number.isFinite(lockMs) && lockMs > 0)) return;
+    const timer = setTimeout(() => {
+      lateTimers.delete(timer);
+      const e = types.get(type);
+      if (closed || !e) return;
+      while (e.buffer.length > 0 && Date.now() - e.buffer[0].at >= lockMs / 2) {
+        const { job: raw, at } = e.buffer.shift();
+        const job = mapActivatedJob(raw);
+        remember(job.jobKey, raw, job.leaseToken);
+        late.emit([job], lockMs - (Date.now() - at));
+      }
+    }, Math.ceil(lockMs / 2) + 1);
+    timer.unref?.();
+    lateTimers.add(timer);
   };
 
   /** Unsubscribe a type and drop its buffered jobs (their locks lapse; the engine re-delivers). */
@@ -269,7 +293,7 @@ export function createFalconEngineClient({
     if (e && !e.sub.closed) return e;
     const buffer = e ? e.buffer : [];
     const waiters = e ? e.waiters : new Set();
-    const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); healthy(); buffer.push({ job, at: Date.now() }); for (const w of [...waiters]) w(); } };
+    const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); healthy(); buffer.push({ job, at: Date.now() }); armLate(type); for (const w of [...waiters]) w(); } };
     if (worker) opts.worker = worker;
     if (Number.isFinite(lockMs) && lockMs > 0) opts.timeout = lockMs;
     e = { sub: stream.subscribe(opts), buffer, waiters, lockMs: Number(lockMs) };
@@ -293,6 +317,8 @@ export function createFalconEngineClient({
 
   const client = {
     transport: 'falcon',
+    /** Register the receiver of late activations (the supervisor parks them); `null` removes it. */
+    onLateJobs: late.setHandler,
     /** Issue #680: stream recovery state (consecutive stalls, effective ping timeout). */
     streamHealth: () => ({ stallStreak, persistent: stallStreak >= persistentStalls, pingTimeoutMs: effPingTimeoutMs }),
     async activate(req, signal) {
@@ -372,6 +398,9 @@ export function createFalconEngineClient({
         await ent.raw.fail(failOpts);
         forget(jobKey, ent);
       } catch (err) {
+        // A caller that retries (a parked job being handed back) goes over REST, lease-fenced:
+        // the pushed job may refuse a second settle, or its stream may be gone.
+        forget(jobKey, ent);
         throw settleError('fail', jobKey, err);
       }
     },
@@ -387,6 +416,8 @@ export function createFalconEngineClient({
     close() {
       closed = true;
       if (sweepTimer) clearInterval(sweepTimer);
+      for (const t of lateTimers) clearTimeout(t);
+      lateTimers.clear();
       for (const e of types.values()) for (const w of [...e.waiters]) w();
       try { stream.close(); } catch { /* idempotent */ }
       try { rest.close?.(); } catch { /* best effort */ }

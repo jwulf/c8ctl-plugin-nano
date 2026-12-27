@@ -18,8 +18,8 @@
  * the caller orders the collected jobs by the configured job-type preference
  * (`priority.ts`), dispatches what has a slot and **parks** the rest
  * (promote-on-slot-free, never failed). A poll that resolves after it was
- * interrupted is stashed by the engine adapter's activation pool for the next poll
- * of that type.
+ * interrupted is kept by the engine adapter for the next poll of that type; when no
+ * poll takes it in time it comes back through `EngineClient.onLateJobs` and is parked.
  */
 import { Clock, Deferred, Duration, Effect, Fiber } from "effect";
 import type { ActivatedJob, EngineClient, SupervisorError } from "./ports.ts";
@@ -183,9 +183,10 @@ export const gatherWindowFor = (gatherWindowMs: number, cfg: ActivationConfig): 
  * rest). Polls still pending at the end are interrupted. `targets` MUST be
  * non-empty — the caller gates on capacity and only polls when there is a slot.
  *
- * `maxWaitMs` bounds the wait for the FIRST batch (default: none). The caller uses
- * it to ask preferred types for work while it already holds a parked job; the round
- * then resolves empty when nothing arrived in time.
+ * `until` bounds the wait for the FIRST batch (default: none): when it completes first,
+ * the round resolves empty. The caller passes a short sleep to ask preferred types for
+ * work before a slot goes elsewhere, and a capacity watch to end a round whose poll set
+ * went out of date (a slot freed on a type this round does not poll).
  */
 export const activateWinner = (
   engine: EngineClient,
@@ -195,7 +196,7 @@ export const activateWinner = (
   onPollSuccess: Effect.Effect<void> = Effect.void,
   mayPoll: Effect.Effect<boolean> = Effect.succeed(true),
   gatherWindowMs = 0,
-  maxWaitMs?: number,
+  until?: Effect.Effect<unknown>,
 ): Effect.Effect<ReadonlyArray<ActivatedJob>, SupervisorError> => {
   if (targets.length === 0) {
     return Effect.die(new Error("activateWinner: no serviceable-with-capacity types to poll"));
@@ -221,9 +222,9 @@ export const activateWinner = (
         ),
       );
     }
-    const gotJobs = yield* maxWaitMs === undefined
+    const gotJobs = yield* until === undefined
       ? Deferred.await(first)
-      : Effect.raceFirst(Deferred.await(first), Effect.sleep(Duration.millis(maxWaitMs)).pipe(Effect.as(false)));
+      : Effect.raceFirst(Deferred.await(first), until.pipe(Effect.as(false)));
     if (gotJobs && gatherMs > 0 && targets.length > 1) {
       yield* Effect.sleep(Duration.millis(gatherMs));
     } else if (targets.length > 1) {

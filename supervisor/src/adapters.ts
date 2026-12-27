@@ -29,6 +29,7 @@ import type {
   ActivatedJob,
   EngineClient,
   JobRunner,
+  LateJobsHandler,
   Logger,
   ReconcileReader,
 } from "./ports.ts";
@@ -76,6 +77,8 @@ export interface RawEngineClient {
       leaseToken?: string;
     },
   ): Promise<void>;
+  /** See {@link EngineClient.onLateJobs}. */
+  onLateJobs?(handler: LateJobsHandler | null): void;
 }
 
 /** Lift a plain {@link RawEngineClient} into the Effect {@link EngineClient} port. */
@@ -108,6 +111,9 @@ export const makeEngineClient = (raw: RawEngineClient): EngineClient => ({
       try: () => Promise.resolve(raw.fail(jobKey, opts)).then(() => undefined),
       catch: toSupervisorError(`fail ${jobKey} failed`),
     }),
+  ...(typeof raw.onLateJobs === "function"
+    ? { onLateJobs: (handler: LateJobsHandler | null) => raw.onLateJobs!(handler) }
+    : {}),
 });
 
 /**

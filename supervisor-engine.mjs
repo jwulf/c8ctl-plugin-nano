@@ -66,6 +66,7 @@
  * @typedef {import('./types/c8ctl-sdk.ts').CamundaClient} CamundaClient
  */
 import { createActivationPool } from "./lib/activation-pool.mjs";
+import { createLateJobs } from "./lib/late-jobs.mjs";
 
 /**
  * Normalize a C8 REST base to `<origin>/v2`. The SDK's `restAddress` may or may
@@ -276,8 +277,12 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
   // socket); detach it instead, and let the next poll of that type adopt it or
   // take its stashed batch. `reuseActivations: false` restores the old cancel.
   let pool = null;
+  const late = createLateJobs((jobKey, failOpts) => client.fail(jobKey, failOpts));
 
   const client = {
+    /** Register the receiver of late activations (the supervisor parks them); `null` removes it. */
+    onLateJobs: late.setHandler,
+
     activationStats: () => (pool ? pool.stats() : null),
 
     /** Worker shutdown: abort pooled (detached) activations so none outlives teardown. */
@@ -508,20 +513,8 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
   if (reuseActivations) {
     pool = createActivationPool({
       issue: (req, signal) => client.activateOnce(req, signal),
-      // A late batch no poll took (its type had no free slot): give the jobs back now, retries
-      // preserved, so another worker can take them instead of waiting for the lock to lapse.
-      onStale: (_type, jobs) => {
-        for (const job of jobs) {
-          if (!job?.jobKey) continue;
-          client
-            .fail(job.jobKey, {
-              retries: Math.max(1, Number(job.retries) || 1),
-              errorMessage: "job returned to the queue, not started: no free slot for its type",
-              leaseToken: job.leaseToken,
-            })
-            .catch(() => {});
-        }
-      },
+      // A late batch no poll took (its type had no free slot): park it, or hand it back.
+      onStale: (_type, jobs, lockRemainingMs) => late.emit(jobs, lockRemainingMs),
     });
   }
   return client;

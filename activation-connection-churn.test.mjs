@@ -224,7 +224,7 @@ test("activation pool: a stale stashed batch is handed to onStale, not silently 
   const pool = createActivationPool({
     now: () => t,
     issue: () => new Promise((r) => (release = r)),
-    onStale: (type, jobs) => stale.push([type, jobs.map((j) => j.jobKey)]),
+    onStale: (type, jobs, lockRemainingMs) => stale.push([type, jobs.map((j) => j.jobKey), lockRemainingMs]),
   });
   const ac = new AbortController();
   const p = pool.activate({ type: "feature", lockMs: 1_000 }, ac.signal);
@@ -234,7 +234,8 @@ test("activation pool: a stale stashed batch is handed to onStale, not silently 
   await new Promise((r) => setImmediate(r));
   t = 600; // past half the lock, and the type never polled again
   const other = pool.activate({ type: "fix-ci", lockMs: 1_000 });
-  assert.deepEqual(stale, [["feature", ["9"]]]);
+  assert.deepEqual(stale, [["feature", ["9"], 400]]);
+  await new Promise((r) => setImmediate(r)); // the request is issued a microtask later
   release([]);
   await other;
   pool.close();

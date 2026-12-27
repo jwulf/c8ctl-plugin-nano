@@ -139,7 +139,16 @@ export interface EngineClient {
       readonly leaseToken?: string;
     },
   ): Effect.Effect<void, SupervisorError>;
+  /**
+   * Register the receiver of jobs whose activation answered after its poll was
+   * interrupted and that no later poll took in time (`null` unregisters it).
+   * `lockRemainingMs` is what is left of their initial lock. Called synchronously.
+   * Without a receiver the adapter hands such jobs back to the engine. Optional.
+   */
+  onLateJobs?(handler: LateJobsHandler | null): void;
 }
+
+export type LateJobsHandler = (jobs: ReadonlyArray<ActivatedJob>, lockRemainingMs: number) => void;
 
 /**
  * The deployed-definition reconcile seam (the existing `httpC8RestReader`). A

@@ -180,7 +180,8 @@ test('revokeAll (drain) drops every credit; close settles later jobs over REST',
   assert.equal(log[0][0], 'complete');
 });
 
-// The supervisor's own race (activateWinner) over both transports: K types, S slots.
+// The supervisor's own race (activateWinner) over both transports: K types, S slots. A round keeps every
+// batch that answered (issue #797), so the bound here is S per TYPE; the slot bound is asserted below.
 async function raceRounds({ engineRaw, push, K, S, perType, rt }) {
   const types = Array.from({ length: K }, (_, i) => `t${i}`);
   for (const t of types) push(t, perType);
@@ -191,7 +192,10 @@ async function raceRounds({ engineRaw, push, K, S, perType, rt }) {
   for (let round = 0; round < K * perType * 2 && seen.size < K * perType; round++) {
     const targets = types.map((type) => ({ type, freeSlots: free }));
     const batch = await rt.Effect.runPromise(rt.activateWinner(engine, targets, cfg));
-    assert.ok(batch.length <= S, `round ${round}: batch ${batch.length} exceeds S=${S}`);
+    for (const type of types) {
+      const n = batch.filter((j) => j.type === type).length;
+      assert.ok(n <= S, `round ${round}: ${n} jobs of ${type} exceed S=${S}`);
+    }
     for (const j of batch) {
       assert.ok(!seen.has(j.jobKey), `job ${j.jobKey} delivered twice`);
       seen.add(j.jobKey);
@@ -200,7 +204,45 @@ async function raceRounds({ engineRaw, push, K, S, perType, rt }) {
   return seen.size;
 }
 
-test('supervisor race: S never exceeded per round, every job delivered once (falcon + rest)', async () => {
+// The whole supervisor over a transport: losers of a round are parked, never run beyond S, lost or run twice.
+async function superviseAll({ engineRaw, push, K, S, perType, rt }) {
+  const types = Array.from({ length: K }, (_, i) => `t${i}`);
+  for (const t of types) push(t, perType);
+  const total = K * perType;
+  const { Effect, Fiber } = rt;
+  const ran = [];
+  let running = 0, peak = 0, allRan;
+  const done = new Promise((r) => { allRan = r; });
+  const runner = rt.makeJobRunner({
+    run: async (job) => {
+      ran.push(job.jobKey);
+      peak = Math.max(peak, ++running);
+      await new Promise((r) => setTimeout(r, 5));
+      running--;
+      if (ran.length >= total) allRan();
+    },
+  });
+  const registry = await Effect.runPromise(rt.makeRegistry());
+  await Effect.runPromise(registry.add('w', types, S));
+  const sup = await Effect.runPromise(rt.makeSupervisor({
+    engine: rt.makeEngineClient(engineRaw),
+    runner,
+    registry,
+    reconcileReader: rt.makeReconcileReader({ searchProcessDefinitionKeys: async () => [], getProcessDefinitionXml: async () => '' }),
+    scan: () => [],
+    config: { idleSpacingMs: 10, activation: { requestTimeoutMs: 50, minEmptyPollIntervalMs: 0 } },
+  }));
+  const fiber = Effect.runFork(sup.run);
+  let timer;
+  await Promise.race([done, new Promise((r) => { timer = setTimeout(r, 15_000); })]);
+  clearTimeout(timer);
+  await Effect.runPromise(Fiber.interrupt(fiber));
+  assert.equal(ran.length, total, `ran ${ran.length} of ${total}`);
+  assert.equal(new Set(ran).size, total, 'a job ran twice');
+  assert.ok(peak <= S, `${peak} jobs ran at once with S=${S}`);
+}
+
+test('supervisor race: at most S per type each round, S never exceeded running, every job once (falcon + rest)', async () => {
   const rt = await import('./supervisor.dist.js');
   const K = 4, S = 2, perType = 3;
   // Falcon
@@ -208,6 +250,8 @@ test('supervisor race: S never exceeded per round, every job delivered once (fal
   const falcon = createFalconEngineClient({ stream: f.stream, rest: fakeRest() });
   assert.equal(await raceRounds({ engineRaw: falcon, push: f.push, K, S, perType, rt }), K * perType);
   assert.equal(f.outstanding(), 0);
+  const f2 = fakeStream();
+  await superviseAll({ engineRaw: createFalconEngineClient({ stream: f2.stream, rest: fakeRest() }), push: f2.push, K, S, perType, rt });
   // REST (an in-memory activateJobs)
   const queues = new Map();
   let key = 1;
@@ -226,6 +270,7 @@ test('supervisor race: S never exceeded per round, every job delivered once (fal
   };
   const pushRest = (type, n) => { if (!queues.has(type)) queues.set(type, []); for (let i = 0; i < n; i++) queues.get(type).push({ jobKey: String(key++), type }); };
   assert.equal(await raceRounds({ engineRaw: rest, push: pushRest, K, S, perType, rt }), K * perType);
+  await superviseAll({ engineRaw: rest, push: pushRest, K, S, perType, rt });
 });
 
 test('status: the transport is on the activity marker and in the ENGINE cell', () => {

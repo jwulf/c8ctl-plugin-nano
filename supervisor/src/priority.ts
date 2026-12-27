@@ -112,7 +112,7 @@ export const describePriority = (cfg: PriorityConfig): string =>
 
 /**
  * Tracks since when each type has work waiting, so waiting types age upward.
- * The mark survives a parked job being handed back to the engine (the work still
+ * The mark survives the job being handed back to the engine (the work still
  * waits); if another host then ran it, the type is ahead of its tier at most once.
  */
 export interface PriorityTracker {

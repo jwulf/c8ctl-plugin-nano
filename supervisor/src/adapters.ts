@@ -78,7 +78,7 @@ export interface RawEngineClient {
     },
   ): Promise<void>;
   /** See {@link EngineClient.onLateJobs}. */
-  onLateJobs?(handler: LateJobsHandler | null): void;
+  onLateJobs?(handler: LateJobsHandler): void;
 }
 
 /** Lift a plain {@link RawEngineClient} into the Effect {@link EngineClient} port. */
@@ -112,7 +112,7 @@ export const makeEngineClient = (raw: RawEngineClient): EngineClient => ({
       catch: toSupervisorError(`fail ${jobKey} failed`),
     }),
   ...(typeof raw.onLateJobs === "function"
-    ? { onLateJobs: (handler: LateJobsHandler | null) => raw.onLateJobs!(handler) }
+    ? { onLateJobs: (handler: LateJobsHandler) => raw.onLateJobs!(handler) }
     : {}),
 });
 

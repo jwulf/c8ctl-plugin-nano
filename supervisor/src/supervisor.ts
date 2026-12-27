@@ -1,6 +1,6 @@
 /**
  * The single-owner supervisor runtime — composes the registry, reconcile cache,
- * capacity-gated activation, dispatch/lock lifecycle, parking lot, and agentic
+ * capacity-gated activation, dispatch/lock lifecycle, and agentic
  * connection into one Effect program driven by `Schedule` cadences.
  *
  * This is the architectural fix for the duplicated-polling storm: **one process,
@@ -8,21 +8,18 @@
  * slot accounting is race-free (unlike K separate `--name` processes each with
  * their own process-wide `singleFlight`).
  *
- * Three concurrent loops run under (optionally) one agentic-connection scope:
+ * Two concurrent loops run under (optionally) one agentic-connection scope:
  *  - **reconcile** — once per host on a 30s `Schedule.spaced`, rewriting the
  *    `--auto` worker's serviceable types from the cheap cached crawl;
  *  - **activation/dispatch** — compute the serviceable-with-capacity poll set,
- *    promote a parked job if one fits (after briefly asking the types preferred over
- *    it for work), otherwise race one long-poll per type,
- *    claim a slot for the winner, and fork its dispatch so the loop keeps filling
- *    other free slots while the agent runs;
- *  - **parked leases** — renew the lease of every parked job, and hand back the ones
- *    held too long (see `parking.ts`).
+ *    race one long-poll per type, claim a slot per collected job in preference order,
+ *    and fork its dispatch so the loop keeps filling other free slots while the agent
+ *    runs. A job that gets no slot goes straight back to the engine (`hand-back.ts`).
  */
 import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
 import { activateWinner, defaultActivationConfig, gatherWindowFor, type ActivationConfig } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
-import { handBackParked, makeParkedKeeper, makeParkingLot, type ParkingLot } from "./parking.ts";
+import { makeHandBack } from "./hand-back.ts";
 import { defaultPriorityConfig, describePriority, makePriorityTracker, type PriorityConfig } from "./priority.ts";
 import { DEFAULT_RECONCILE_CONCURRENCY, describeErrorWithCause, emptyCache, isAuthError, reconcile, type ReconcileCache } from "./reconcile.ts";
 
@@ -76,18 +73,13 @@ export interface SupervisorConfig {
   readonly reconcileConcurrency: number;
   /** Job-type preference when a slot frees up (issue #797). */
   readonly priority: PriorityConfig;
-  /** How long an activated job may wait here for a slot before it is handed back to the engine (ms). */
-  readonly parkMaxHoldMs: number;
 }
 
 /**
- * How long a free slot waits for a better-ranked type's answer before a parked job
- * takes it (ms): enough for one engine round trip, short enough not to idle the slot.
+ * How long an overdue type is asked alone before every type is asked (ms): enough
+ * for a slow engine round trip. Paid at most once per wait: no answer ends the wait.
  */
-const PREFERRED_PROBE_MS = 250;
-
-/** Bound on handing parked jobs back while the runtime stops (ms). */
-const STOP_HAND_BACK_MS = 2_000;
+const OVERDUE_PROBE_MS = 1_000;
 
 export const defaultSupervisorConfig: SupervisorConfig = {
   activation: defaultActivationConfig,
@@ -98,7 +90,6 @@ export const defaultSupervisorConfig: SupervisorConfig = {
   scope: "",
   reconcileConcurrency: DEFAULT_RECONCILE_CONCURRENCY,
   priority: defaultPriorityConfig,
-  parkMaxHoldMs: 120_000,
 };
 
 export interface SupervisorDeps {
@@ -155,7 +146,6 @@ export interface Supervisor {
   readonly reconcileOnce: Effect.Effect<void>;
   /** Run both loops until interrupted. */
   readonly run: Effect.Effect<never>;
-  readonly parking: ParkingLot;
   /**
    * The claim registry (issue #158) — the race-free `instance → jobKeys` source
    * of truth that drives the cockpit's `jobKeys` (replacing the fragile
@@ -198,21 +188,17 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       priority: { ...defaultPriorityConfig, ...deps.config?.priority },
       presence: { ...defaultPresenceConfig, ...deps.config?.presence },
     };
-    const parking = yield* makeParkingLot();
     const priority = makePriorityTracker(cfg.priority);
     const preferenceOn = cfg.priority.order.length > 0;
     const gatherMs = preferenceOn ? gatherWindowFor(cfg.priority.gatherWindowMs, cfg.activation) : 0;
-    // Short against the half lock a late activation has left (see `makeParkedKeeper`); a pass
-    // with nothing due costs no engine call.
-    const keepIntervalMs = Math.max(1, Math.min(1_000, Math.floor(cfg.activation.initialLockMs / 15)));
-    const keepParked = makeParkedKeeper(parking, deps.engine, {
-      // At least the lock dispatch sets: a renewal still in flight at promotion must never
-      // shorten a running job's lease below what its heartbeats assume.
-      lockMs: Math.max(cfg.activation.initialLockMs, 2 * cfg.dispatch.extendIntervalMs, cfg.dispatch.recoveryWindowMs),
-      maxHoldMs: cfg.parkMaxHoldMs,
-      intervalMs: keepIntervalMs,
-      callTimeoutMs: Math.max(1, Math.min(5_000, Math.floor(cfg.activation.initialLockMs / 6))),
-    }, logger);
+    /** What a round's jobs have left of their lock at worst: the gather window may have used some. */
+    const roundLockMs = cfg.activation.initialLockMs - gatherMs;
+    // The single owner of every activated job without a slot, however it got here.
+    const handBack = makeHandBack(deps.engine, logger, priority.waiting);
+    const runFork = Effect.runForkWith(yield* Effect.context<never>());
+    deps.engine.onLateJobs?.((jobs, lockRemainingMs) => {
+      runFork(handBack(jobs, lockRemainingMs));
+    });
     logger.info(`job-type preference: ${describePriority(cfg.priority)}`);
     const cacheRef = yield* Ref.make<ReconcileCache>(emptyCache);
 
@@ -359,15 +345,13 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     });
 
     // Completes when a round polling `polled` is out of date: a type it does not poll got a
-    // free slot, or a parked job can start. Without it the round could sit behind an idle
+    // free slot. Without it the round could sit behind an idle
     // type's endless empty long-polls while the freed slot stays unused.
     const pollSetChanged = (polled: ReadonlySet<string>): Effect.Effect<void> =>
       Effect.gen(function* () {
         while (true) {
-          yield* Effect.sleep(Duration.millis(keepIntervalMs));
-          const open = (yield* deps.registry.pollBatch).map((t) => t.type);
-          if (open.some((t) => !polled.has(t))) return;
-          if (yield* parking.peekFor(new Set(open))) return;
+          yield* Effect.sleep(Duration.millis(cfg.idleSpacingMs));
+          if ((yield* deps.registry.pollBatch).some((t) => !polled.has(t.type))) return;
         }
       });
 
@@ -385,14 +369,13 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         }
         const typeSet = new Set(targets.map((t) => t.type));
         // Claim a worker per returned job and fork its dispatch; a job whose slot
-        // was raced away goes to the parking lot (promote-on-slot-free), never failed.
+        // went to another one is handed back at once.
         const dispatchBatch = (jobs: ReadonlyArray<ActivatedJob>): Effect.Effect<void> =>
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             const ordered = priority.order(jobs, (j) => j.type, now);
-            // Types with parked work competed too (a round that polled past them).
-            const types = [...new Set([...jobs, ...(yield* parking.entries).map((p) => p.job)].map((j) => j.type))];
-            if (jobs.length > 0 && types.length > 1 && preferenceOn) {
+            const types = [...new Set(jobs.map((j) => j.type))];
+            if (types.length > 1 && preferenceOn) {
               logger.info(`job-type preference: ${priority.explain(ordered[0]!.type, types, now)}`);
             }
             for (const j of ordered) {
@@ -401,9 +384,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
                 priority.served(j.type);
                 yield* Effect.forkChild(dispatch(dispatchDeps, j, worker));
               } else {
-                priority.waiting(j.type, now);
-                // The gather window may already have used that much of the lock.
-                yield* parking.park(j, cfg.activation.initialLockMs - gatherMs);
+                yield* handBack([j], roundLockMs);
               }
             }
           });
@@ -414,39 +395,26 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
             mayPoll,
             gatherMs,
             until,
+            (jobs) => handBack(jobs, roundLockMs),
           ).pipe(
             Effect.flatMap((winners) => dispatchBatch(winners).pipe(Effect.as(winners.length))),
             Effect.catch((err) =>
               Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return 0; }),
             ),
           );
-        const probe = Effect.sleep(Duration.millis(Math.max(gatherMs, PREFERRED_PROBE_MS)));
+        const probe = Effect.sleep(Duration.millis(Math.max(gatherMs, OVERDUE_PROBE_MS)));
         const activate: Effect.Effect<void> = Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
-          // A served type may still have parked jobs: their wait goes on.
-          for (const p of yield* parking.entries) priority.waiting(p.job.type, now);
-          const rank = (type: string) => priority.rank(type, now);
-          const best = yield* parking.peekFor(typeSet, rank);
           // A type that waited long enough to be next must not lose the slot again just because
           // it answers a moment after the gather window: ask it alone first, briefly.
-          const contenders = (best ? targets.filter((t) => rank(t.type) < rank(best.job.type)) : targets).map((t) => t.type);
-          const overdue = contenders.length > 0 ? priority.overdue(contenders, now) : [];
-          if (overdue.length > 0 && (yield* poll(targets.filter((t) => overdue.includes(t.type)), probe)) > 0) return;
-          if (!best) {
-            yield* poll(targets, pollSetChanged(typeSet));
-            return;
+          const overdue = priority.overdue(targets.map((t) => t.type), now);
+          if (overdue.length > 0) {
+            if ((yield* poll(targets.filter((t) => overdue.includes(t.type)), probe)) > 0) return;
+            // No work any more (another host took it): stop aging it, so the slot does not
+            // sit through this probe again next round.
+            for (const t of overdue) priority.served(t);
           }
-          // A parked job must not take the slot from a better type whose work arrived
-          // meanwhile: ask those types first, briefly. The parked job stays in the lot
-          // (its lease is renewed there) and takes the slot if none of them answers.
-          const better = targets.filter((t) => rank(t.type) < rank(best.job.type));
-          if (better.length > 0) yield* poll(better, probe);
-          const parked = yield* parking.takeFor(typeSet, rank);
-          if (!parked) return;
-          const worker = yield* deps.registry.claim(parked.job.type);
-          if (!worker) return yield* parking.repark(parked);
-          priority.served(parked.job.type);
-          yield* Effect.forkChild(dispatch(dispatchDeps, parked.job, worker));
+          yield* poll(targets, pollSetChanged(typeSet));
         });
         // Readiness is LEASING-gated (#253) AND activation-proven (#340 review):
         // the one-shot handshake fires only after the engine answers an
@@ -498,36 +466,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       // would instead let a slow/failing connect stall the roll (only the bounded
       // ready-timeout would rescue it) for a dependency leasing does not have — so
       // we intentionally do NOT do that (#253 review).
-      // A batch that answered after its round ended and that no poll took in time joins the
-      // parking lot like any other job without a slot: renewed, aged, promoted or handed back.
-      const runSync = Effect.runSyncWith(yield* Effect.context<never>());
-      deps.engine.onLateJobs?.((jobs, lockRemainingMs) => {
-        for (const j of jobs) {
-          runSync(
-            Clock.currentTimeMillis.pipe(
-              Effect.tap((now) => Effect.sync(() => priority.waiting(j.type, now))),
-              Effect.andThen(parking.park(j, lockRemainingMs)),
-            ),
-          );
-        }
-      });
-      yield* Effect.forkChild(
-        Effect.sleep(Duration.millis(keepIntervalMs)).pipe(
-          Effect.andThen(deps.registry.quiescing),
-          Effect.flatMap(keepParked),
-          Effect.forever,
-        ),
-      );
-      return yield* tick.pipe(
-        Effect.forever,
-        // Stopping: give parked jobs back instead of leaving them locked by a dead worker.
-        Effect.ensuring(
-          Effect.sync(() => deps.engine.onLateJobs?.(null)).pipe(
-            Effect.andThen(parking.entries),
-            Effect.flatMap((jobs) => handBackParked(parking, deps.engine, jobs, STOP_HAND_BACK_MS, "the worker is stopping", logger)),
-          ),
-        ),
-      );
+      return yield* tick.pipe(Effect.forever);
     });
 
     const runWithAgentic: Effect.Effect<never> = deps.agenticEndpoint
@@ -562,7 +501,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         ) as Effect.Effect<never>)
       : run;
 
-    return { tick, reconcileOnce: doReconcile, run: runWithAgentic, parking, ownership, steerRouter, transcript: ownershipContext.transcript, presence: presenceSink };
+    return { tick, reconcileOnce: doReconcile, run: runWithAgentic, ownership, steerRouter, transcript: ownershipContext.transcript, presence: presenceSink };
   });
 
 // Re-export the surface a JS consumer (c8ctl-plugin.js) needs.

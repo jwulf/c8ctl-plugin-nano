@@ -406,7 +406,7 @@ test("heterogeneous mix: the winning type pulls up to its own free-slot count; e
   );
 });
 
-test("unplaceable extras go to the parking lot (not failed) and are promoted when a slot frees", async () => {
+test("an unplaceable extra is handed back to the engine at once", async () => {
   await Effect.runPromise(
     Effect.gen(function* () {
       // Over-returns 2 jobs for "x" regardless of the requested batch — models a
@@ -437,19 +437,11 @@ test("unplaceable extras go to the parking lot (not failed) and are promoted whe
 
       const fiber = yield* Effect.forkChild(sup.run);
       yield* TestClock.adjust(Duration.millis(10)); // long-poll resolves with 2 jobs
-      yield* TestClock.adjust(Duration.millis(5)); // dispatch J1, park J2
+      yield* TestClock.adjust(Duration.millis(5)); // dispatch J1, hand J2 back
 
       assert.deepEqual(runner.ran, ["J1"], "J1 dispatched to the one free worker");
-      assert.equal(yield* sup.parking.size, 1, "J2 parked (unplaceable), NOT failed");
-      assert.deepEqual(engine.extended.filter((e) => e.jobKey === "J2"), [], "parked J2 not extended while waiting");
-
-      // Free the busy worker → a later tick promotes the parked J2 onto it.
-      yield* reg.releaseWorker(busyWorker!);
-      yield* TestClock.adjust(Duration.millis(1_000)); // wake the idle-spacing tick → promote J2
-      yield* TestClock.adjust(Duration.millis(5)); // let the promoted dispatch fork run
-
-      assert.deepEqual(runner.ran.slice().sort(), ["J1", "J2"], "parked J2 promoted onto the freed slot");
-      assert.equal(yield* sup.parking.size, 0, "parking lot drained");
+      assert.deepEqual(engine.failed.map((f) => f.jobKey), ["J2"], "J2 handed back");
+      assert.deepEqual(engine.extended.filter((e) => e.jobKey === "J2"), [], "J2's lease is never extended");
 
       yield* Fiber.interrupt(fiber);
     }).pipe(Effect.provide(TestClock.layer())),

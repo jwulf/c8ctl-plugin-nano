@@ -98,17 +98,17 @@ Tests: `supervisor/js/host-memory.test.mjs`.
 
 When several types have work, a round no longer hands the slot to whichever long-poll answered first: it
 collects every batch that arrived (plus a `gatherWindowMs` window, default 50ms) and dispatches by the
-configured tier order, parking the rest (no activated job is dropped). config.json `jobTypePriority`:
+configured tier order. An activated job that gets no slot has one owner and one rule (operator ruling, `supervisor/src/hand-back.ts`):
+hand it back to the engine at once (`fail`, retries preserved: no retry used, no incident) and mark its type as waiting so aging applies.
+That covers round losers, a stop during the gather window, and jobs that arrive after their poll ended (`onLateJobs`, REST pool and Falcon;
+neither keeps a job). Never hold or renew a losing job. A failed hand-back is retried only within the lease left, then the lease expires.
+config.json `jobTypePriority`:
 `{ order: [["rebase","fix-ci"],["pr-review",…],["feature"],["*"],["analysis",…]], agingMs, gatherWindowMs }`
 (patterns match the full type or its task segment, trailing `*` = prefix, bare `*` = unlisted types;
 `false` or an empty order = first come, no aging). Aging lifts a type one tier per `agingMs` (default 2 min) while a
 job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. A type aged past
-every preferred type is asked alone first (`overdue`), so a slow answer cannot cost it the slot. The gather window is
-capped at a third of the initial lock. Before a parked job takes a freed slot, better-ranked types are polled briefly
-(`PREFERRED_PROBE_MS`). `makeParkedKeeper` (`parking.ts`; one engine call per entry, budgeted on the lease that entry has left) renews parked leases and hands a job back (`fail`, retries
-preserved) after `parkMaxHoldMs` (2 min), on drain and on stop, so a long agent run never hoards work another host could take; a transiently failed hand-back
-stays in the lot (`returning`, never promoted) and is retried. Jobs that arrive after their poll was interrupted (REST
-pool stash, Falcon buffer) and find no slot within half their lock are parked too (`onLateJobs`, `lib/late-jobs.mjs`).
+every preferred type is asked alone first (`overdue`, up to 1s; no answer ends its wait), so a slow answer cannot cost it the slot. The gather window is
+capped at a third of the initial lock.
 A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice
 logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`,
 `supervisor-late-jobs.test.mjs`.
@@ -1181,7 +1181,7 @@ every other code path stays Effect-free.
   remainder, so a non-long-polling engine can't cause a hot loop), **dispatch + lock lifecycle** (`dispatch.ts`, short
   lock → extend-winner-before-start → periodic extender; never touch a lapsed job),
   **cached reconcile** (`reconcile.ts`, fetch only new keys, skip the crawl when the
-  key-set hash is unchanged), **parking lot** (`parking.ts`, promote-on-slot-free),
+  key-set hash is unchanged), **hand-back** (`hand-back.ts`, a job without a slot returns to the engine at once),
   **agentic connection** (`agentic.ts`, `acquireRelease` teardown on
   interruption; `superviseAgentic` reconnect-resync), the **claim registry +
   ownership frames** (`ownership.ts`, explicit instance-tagged `register`/`claim`/

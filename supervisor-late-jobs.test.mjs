@@ -2,7 +2,6 @@
 // Issue #797: jobs that reach the client after their poll was interrupted, over both real clients.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createLateJobs } from './lib/late-jobs.mjs';
 import { createRawEngineClient } from './supervisor-engine.mjs';
 import { createFalconEngineClient } from './work/falcon-engine.mjs';
 
@@ -13,10 +12,14 @@ const until = async (ok, ms = 10_000) => { for (let t = 0; t < ms && !ok(); t +=
 function engine({ delays, left }) {
   let n = 0;
   const log = { failed: [], extended: [] };
+  const typeOf = {};
+  // A handed-back job is offered again.
+  const handedBack = (key, retries) => { log.failed.push([typeOf[key], retries]); left[typeOf[key]] += 1; };
   const next = (type) => {
     if (!(left[type] > 0)) return null;
     left[type] -= 1;
-    return { jobKey: `${++n}`, type, retries: 3, jobLeaseToken: `l${n}` };
+    typeOf[++n] = type;
+    return { jobKey: `${n}`, type, retries: 3, jobLeaseToken: `l${n}` };
   };
   const fetchImpl = async (url, init) => {
     const path = new URL(String(url)).pathname;
@@ -27,7 +30,7 @@ function engine({ delays, left }) {
       const job = next(body.type);
       return json({ jobs: job ? [job] : [] });
     }
-    if (path.endsWith('/failure')) log.failed.push(path.split('/').at(-2));
+    if (path.endsWith('/failure')) handedBack(path.split('/').at(-2), body.retries);
     else if (init?.method === 'PATCH') log.extended.push(path.split('/').at(-1));
     return new Response(null, { status: 204 });
   };
@@ -38,7 +41,7 @@ function engine({ delays, left }) {
       subscribe: (o) => ({
         closed: false,
         // Delivered even when revoked meanwhile: the server dispatched it before it saw the revoke.
-        grant: () => { setTimeout(() => { const j = next(o.type); if (j) o.onJob({ ...j, fail: async () => { log.failed.push(j.jobKey); } }); }, delays[o.type]); },
+        grant: () => { setTimeout(() => { const j = next(o.type); if (j) o.onJob({ ...j, fail: async (o) => handedBack(j.jobKey, o.retries) }); }, delays[o.type]); },
         revoke() {}, unsubscribe() {},
       }),
       close() {},
@@ -71,13 +74,12 @@ async function supervise(client, { runMs, agingMs, initialLockMs }, body) {
 }
 
 for (const transport of ['rest', 'falcon']) {
-  test(`${transport}: a job arriving after the gather window is parked and renewed, then run (not lost or handed back)`, async () => {
+  test(`${transport}: a job arriving after the gather window is handed back at once with its retries, then run`, async () => {
     const e = engine({ delays: { 'fix-ci': 1, analysis: 80 }, left: { 'fix-ci': 1, analysis: 1 } });
     await supervise(transport === 'rest' ? e.rest : e.falcon(), { runMs: 1_500, agingMs: 60_000, initialLockMs: 600 }, async (ran) => {
       await until(() => ran.length >= 2);
       assert.deepEqual(ran, ['fix-ci', 'analysis']);
-      assert.ok(e.log.extended.includes('2'), 'its lease was renewed while the slot was busy');
-      assert.deepEqual(e.log.failed, []);
+      assert.deepEqual(e.log.failed, [['analysis', 3]]);
     });
   });
 
@@ -106,14 +108,4 @@ test('falcon: a hand-back the stream rejected is retried over REST with the same
   await c.fail('7', opts);
   assert.deepEqual(calls, [['7', opts]]);
   c.close();
-});
-
-test('without a receiver (or when it throws) late jobs are handed back with their retries and lease', async () => {
-  for (const handler of [null, () => { throw new Error('boom'); }]) {
-    const calls = [];
-    const late = createLateJobs(async (key, o) => { calls.push([key, o.retries, o.leaseToken]); });
-    late.setHandler(handler);
-    late.emit([{ jobKey: '1', retries: 2, leaseToken: 'l' }, {}], 100);
-    assert.deepEqual(calls, [['1', 2, 'l']]);
-  }
 });

@@ -66,7 +66,6 @@
  * @typedef {import('./types/c8ctl-sdk.ts').CamundaClient} CamundaClient
  */
 import { createActivationPool } from "./lib/activation-pool.mjs";
-import { createLateJobs } from "./lib/late-jobs.mjs";
 
 /**
  * Normalize a C8 REST base to `<origin>/v2`. The SDK's `restAddress` may or may
@@ -274,14 +273,15 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
   }
 
   // Issue #551: never abort a losing race poll (that destroys its keep-alive
-  // socket); detach it instead, and let the next poll of that type adopt it or
-  // take its stashed batch. `reuseActivations: false` restores the old cancel.
+  // socket); detach it instead, and let the next poll of that type adopt
+  // it; jobs it returns before that go to the late-jobs receiver. `reuseActivations: false` restores the old cancel.
   let pool = null;
-  const late = createLateJobs((jobKey, failOpts) => client.fail(jobKey, failOpts));
+  /** @type {(jobs: any[], lockRemainingMs: number) => void} */
+  let onLate = () => {};
 
   const client = {
-    /** Register the receiver of late activations (the supervisor parks them); `null` removes it. */
-    onLateJobs: late.setHandler,
+    /** Register the receiver of late activations (the supervisor hands them back to the engine). */
+    onLateJobs: (handler) => { onLate = handler; },
 
     activationStats: () => (pool ? pool.stats() : null),
 
@@ -513,8 +513,7 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
   if (reuseActivations) {
     pool = createActivationPool({
       issue: (req, signal) => client.activateOnce(req, signal),
-      // A late batch no poll took (its type had no free slot): park it, or hand it back.
-      onStale: (_type, jobs, lockRemainingMs) => late.emit(jobs, lockRemainingMs),
+      onLate: (jobs, lockRemainingMs) => onLate(jobs, lockRemainingMs),
     });
   }
   return client;

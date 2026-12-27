@@ -140,12 +140,12 @@ export interface EngineClient {
     },
   ): Effect.Effect<void, SupervisorError>;
   /**
-   * Register the receiver of jobs whose activation answered after its poll was
-   * interrupted and that no later poll took in time (`null` unregisters it).
-   * `lockRemainingMs` is what is left of their initial lock. Called synchronously.
-   * Without a receiver the adapter hands such jobs back to the engine. Optional.
+   * Register the receiver of jobs no poll is waiting for any more: their activation
+   * answered after its poll was interrupted. Called synchronously, as soon as they
+   * arrive; `lockRemainingMs` is what is left of their initial lock. The client keeps
+   * no such job itself. Optional.
    */
-  onLateJobs?(handler: LateJobsHandler | null): void;
+  onLateJobs?(handler: LateJobsHandler): void;
 }
 
 export type LateJobsHandler = (jobs: ReadonlyArray<ActivatedJob>, lockRemainingMs: number) => void;

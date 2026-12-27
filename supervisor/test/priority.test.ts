@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Duration, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
-import type { ActivateRequest, LateJobsHandler } from "../src/ports.ts";
+import type { ActivateRequest, ActivatedJob, LateJobsHandler } from "../src/ports.ts";
 import { noopLogger } from "../src/ports.ts";
 import {
   baseRank,
@@ -73,7 +73,19 @@ test("one free slot with fix-ci, review and feature work waiting takes them in t
   await Effect.runPromise(
     Effect.gen(function* () {
       // feature answers FIRST; review and fix-ci a moment later (inside the gather window).
-      const engine = makeEngine({ activate: onceEach({ feature: 1, "pr-review": 10, "fix-ci": 20 }) });
+      const delays: Record<string, number> = { feature: 1, "pr-review": 10, "fix-ci": 20 };
+      const left = new Set(Object.keys(delays));
+      const engine = {
+        ...makeEngine({
+          activate: (req) =>
+            Effect.gen(function* () {
+              yield* Effect.sleep(Duration.millis(delays[req.type]!));
+              return left.delete(req.type) ? [job(`${req.type}#1`, req.type)] : yield* Effect.never;
+            }),
+        }),
+        // A handed-back job is offered again.
+        fail: (key: string) => Effect.sync(() => { left.add(typeOf(key)); }),
+      };
       const runner = makeRunner(100);
       const reg = yield* makeRegistry();
       yield* reg.add("w1", ["feature", "pr-review", "fix-ci"], 1);
@@ -175,7 +187,6 @@ const withSupervisor = (
     ran: string[];
     reg: Effect.Success<ReturnType<typeof makeRegistry>>;
     stop: Effect.Effect<unknown>;
-    parked: Effect.Effect<number>;
   }) => Effect.Effect<void>,
 ) =>
   Effect.runPromise(
@@ -197,107 +208,14 @@ const withSupervisor = (
         Effect.gen(function* () {
           for (let t = 0; t < ms; t += stepMs) yield* TestClock.adjust(Duration.millis(stepMs));
         });
-      yield* body({ advance, ran: runner.ran, reg, stop: Fiber.interrupt(fiber), parked: sup.parking.size });
+      yield* body({ advance, ran: runner.ran, reg, stop: Fiber.interrupt(fiber) });
       yield* Fiber.interrupt(fiber);
     }).pipe(Effect.provide(TestClock.layer())) as Effect.Effect<void>,
   );
 
-test("a job parked behind a 60s run keeps its lease and is promoted, not lost", async () => {
-  const lock = new Map<string, number>();
-  const engine = makeEngine({
-    activate: onceEach({ feature: 1, "fix-ci": 1 }),
-    extend: (key, ms) => Effect.clockWith((c) => c.currentTimeMillis).pipe(Effect.map((now) => { lock.set(key, now + ms); })),
-  });
-  await withSupervisor({ engine, runMs: 60_000, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
-    Effect.gen(function* () {
-      yield* advance(50_000);
-      assert.deepEqual(ran, ["fix-ci#1"]);
-      assert.equal(yield* parked, 1, "still parked past the 15s initial lock");
-      const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
-      assert.ok(lock.get("feature#1")! > now, "the engine still holds the lease for us");
-      yield* advance(15_000);
-      assert.deepEqual(ran, ["fix-ci#1", "feature#1"]);
-      assert.equal(engine.failed.length, 0);
-    }));
-});
+;
 
-test("a transient renewal failure is retried; a definitive lease loss drops the parked job", async () => {
-  for (const [message, expectRan] of [["HTTP 503", true], ["HTTP 409 lease mismatch", false]] as const) {
-    let calls = 0;
-    const engine = makeEngine({
-      activate: onceEach({ feature: 1, "fix-ci": 1 }),
-      extend: (key) => (key === "feature#1" && ++calls === 1 ? failing(message) : Effect.void),
-    });
-    await withSupervisor({ engine, runMs: 60_000, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
-      Effect.gen(function* () {
-        yield* advance(30_000);
-        assert.equal(yield* parked, expectRan ? 1 : 0, message);
-        yield* advance(35_000);
-        assert.equal(ran.includes("feature#1"), expectRan, message);
-      }));
-  }
-});
-
-test("a parked job is handed back with its retries after the bounded hold, so another host can take it", async () => {
-  const engine = makeEngine({
-    activate: (req) =>
-      onceEach({ feature: 1, "fix-ci": 1 })(req).pipe(Effect.map((js) => js.map((j) => ({ ...j, retries: 3, leaseToken: "L" })))),
-  });
-  await withSupervisor({ engine, runMs: 3_600_000, types: ["feature", "fix-ci"] }, ({ advance, parked }) =>
-    Effect.gen(function* () {
-      yield* advance(110_000);
-      assert.equal(engine.failed.length, 0);
-      yield* advance(20_000);
-      assert.equal(yield* parked, 0);
-      assert.equal(engine.failed.length, 1);
-      const f = engine.failed[0]!;
-      assert.equal(f.jobKey, "feature#1");
-      assert.equal(f.opts?.retries, 3);
-      assert.equal(f.opts?.leaseToken, "L");
-    }));
-});
-
-test("drain and stop hand parked jobs back at once", async () => {
-  for (const how of ["drain", "stop"] as const) {
-    const engine = makeEngine({ activate: onceEach({ feature: 1, "fix-ci": 1 }) });
-    await withSupervisor({ engine, runMs: 3_600_000, types: ["feature", "fix-ci"] }, ({ advance, reg, stop, parked }) =>
-      Effect.gen(function* () {
-        yield* advance(1_000);
-        assert.equal(yield* parked, 1);
-        if (how === "drain") {
-          yield* reg.quiesce();
-          yield* advance(6_000);
-        } else yield* stop;
-        assert.deepEqual(engine.failed.map((f) => f.jobKey), ["feature#1"], how);
-      }));
-  }
-});
-
-test("a better type arriving during the run takes the freed slot before parked work", async () => {
-  const work: Record<string, string[]> = { feature: ["feature#1"], analysis: ["analysis#1"], "fix-ci": [] };
-  const engine = makeEngine({
-    activate: (req) =>
-      Effect.sleep(Duration.millis(20)).pipe(
-        Effect.andThen(Effect.suspend(() => {
-          const key = work[req.type]!.shift();
-          return key ? Effect.succeed([job(key, req.type)]) : (Effect.never as never);
-        })),
-      ),
-  });
-  const log: string[] = [];
-  await withSupervisor({ engine, runMs: 5_000, types: ["feature", "analysis", "fix-ci"], log }, ({ advance, ran }) =>
-    Effect.gen(function* () {
-      yield* advance(2_000);
-      assert.deepEqual(ran, ["feature#1"]);
-      work["fix-ci"]!.push("fix-ci#1");
-      yield* advance(5_000);
-      assert.deepEqual(ran, ["feature#1", "fix-ci#1"]);
-      assert.ok(log.some((m) => /chose fix-ci .* over analysis/.test(m)), log.join("\n"));
-      // Nothing better waits now: the parked job takes the slot after the short probe.
-      yield* advance(7_000);
-      assert.deepEqual(ran, ["feature#1", "fix-ci#1", "analysis#1"]);
-    }));
-});
+;
 
 test("an oversized gather window cannot outlast the leases it collected", async () => {
   const engine = makeEngine({ activate: onceEach({ feature: 1 }) });
@@ -311,93 +229,9 @@ test("an oversized gather window cannot outlast the leases it collected", async 
   );
 });
 
-test("a transiently failed hand-back is retried with its lease and the job is never promoted meanwhile", async () => {
-  const base = makeEngine({ activate: () => Effect.never as never });
-  for (const [message, attempts] of [["HTTP 503", 3], ["HTTP 409 lease mismatch", 1]] as const) {
-    const tokens: Array<string | undefined> = [];
-    const engine = {
-      ...base,
-      activate: makeEngine({
-        activate: (() => {
-          const once = onceEach({ feature: 1, "fix-ci": 1 });
-          return (req: ActivateRequest) => once(req).pipe(Effect.map((js) => js.map((j) => ({ ...j, retries: 3, leaseToken: "L" }))));
-        })(),
-      }).activate,
-      fail: (_key: string, o?: { readonly leaseToken?: string }) =>
-        Effect.suspend(() => {
-          tokens.push(o?.leaseToken);
-          return tokens.length < 3 ? failing(message) : Effect.void;
-        }),
-    };
-    // The slot frees up between the first two hand-back attempts.
-    await withSupervisor({ engine, runMs: 121_500, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
-      Effect.gen(function* () {
-        yield* advance(150_000);
-        assert.deepEqual(tokens, Array.from({ length: attempts }, () => "L"), message);
-        assert.equal(yield* parked, 0);
-        assert.deepEqual(ran, ["fix-ci#1"], "a job being handed back is not run");
-      }));
-  }
-});
+;
 
-test("a late arrival with half its lock left survives a hung renewal, whatever the other entries do", async () => {
-  // Arrival times cover every phase of the maintenance interval.
-  for (const arriveMs of [2_501, 3_000, 3_499, 4_999, 7_501]) {
-    let lateHandler: LateJobsHandler | null = null;
-    const deadline = new Map<string, number>();
-    const calls = new Map<string, number>();
-    const engine = {
-      ...makeEngine({ activate: onceEach({ "fix-ci": 1 }) }),
-      onLateJobs: (h: LateJobsHandler | null) => { lateHandler = h; },
-      extendLock: (key: string, ms: number) =>
-        Effect.gen(function* () {
-          const n = (calls.get(key) ?? 0) + 1;
-          calls.set(key, n);
-          // "stuck" never answers; the late job's first renewal hangs too.
-          if (key === "stuck" || (key === "late" && n === 1)) return yield* Effect.never;
-          const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
-          if (key === "late" && now >= deadline.get(key)!) return yield* failing("HTTP 404 lease lapsed");
-          deadline.set(key, now + ms);
-        }),
-    };
-    await withSupervisor({ engine, runMs: 60_000, types: ["feature", "fix-ci"] }, ({ advance, ran, parked }) =>
-      Effect.gen(function* () {
-        yield* advance(arriveMs - 1_000, 1);
-        lateHandler!([job("stuck", "feature")], 7_499);
-        yield* advance(1_000, 1);
-        deadline.set("late", arriveMs + 7_499);
-        lateHandler!([job("late", "feature")], 7_499);
-        yield* advance(20_000);
-        assert.equal(yield* parked, 1, `arrived at ${arriveMs}: renewed on the retry, not pruned`);
-        yield* advance(40_000);
-        assert.ok(ran.includes("late"), `arrived at ${arriveMs}`);
-      }));
-  }
-});
-
-test("a slot freed after the parked job was handed back is used although another worker's poll stays empty", async () => {
-  let feature = 1;
-  let ci = true;
-  const engine = makeEngine({
-    activate: (req) =>
-      Effect.sleep(Duration.millis(1)).pipe(
-        Effect.andThen(Effect.suspend(() => {
-          if (req.type === "fix-ci" && ci) { ci = false; return Effect.succeed([job("fix-ci#1", "fix-ci")]); }
-          if (req.type === "feature" && feature > 0) return Effect.succeed([job(`feature#${feature--}`, "feature")]);
-          return Effect.never as never;
-        })),
-      ),
-  });
-  await withSupervisor({ engine, runMs: 180_000, types: ["feature", "fix-ci"] }, ({ advance, ran, reg }) =>
-    Effect.gen(function* () {
-      yield* reg.add("w2", ["analysis"], 1);
-      yield* advance(150_000);
-      assert.deepEqual(engine.failed.map((f) => f.jobKey), ["feature#1"], "handed back after the bounded hold");
-      feature = 1; // the engine offers it again
-      yield* advance(45_000);
-      assert.deepEqual(ran, ["fix-ci#1", "feature#1"]);
-    }));
-});
+;
 
 test("overdue: only a type aged past every preferred one, never while the configured order decides", () => {
   const t = makePriorityTracker({ ...defaultPriorityConfig, agingMs: 1_000 });
@@ -406,4 +240,147 @@ test("overdue: only a type aged past every preferred one, never while the config
   assert.deepEqual(t.overdue(["fix-ci", "analysis"], 60_000), ["analysis"]);
   t.served("analysis");
   assert.deepEqual(t.overdue(["fix-ci", "analysis"], 60_000), []);
+});
+
+/** An engine that owns its jobs: a handed-back job is offered again. `offer` adds work; polls answer after 1ms. */
+const queueEngine = () => {
+  const queue: ActivatedJob[] = [];
+  const engine = makeEngine({
+    activate: (req) =>
+      Effect.gen(function* () {
+        while (true) {
+          yield* Effect.sleep(Duration.millis(1));
+          const i = queue.findIndex((j) => j.type === req.type);
+          if (i >= 0) return queue.splice(i, 1);
+          yield* Effect.sleep(Duration.millis(20));
+        }
+      }),
+  });
+  const offer = (key: string) => queue.push({ jobKey: key, type: typeOf(key), retries: 3, leaseToken: "L" });
+  return {
+    queue,
+    offer,
+    engine: {
+      ...engine,
+      fail: (key: string, opts?: Record<string, unknown>) =>
+        engine.fail(key, opts).pipe(Effect.andThen(Effect.sync(() => { offer(key); }))),
+    },
+  };
+};
+
+test("a losing job goes back to the engine at once, never renewed, and runs when the slot frees", async () => {
+  const { engine, offer, queue } = queueEngine();
+  offer("feature#1");
+  offer("fix-ci#1");
+  await withSupervisor({ engine, runMs: 60_000, types: ["feature", "fix-ci"] }, ({ advance, ran }) =>
+    Effect.gen(function* () {
+      yield* advance(200);
+      assert.deepEqual(ran, ["fix-ci#1"]);
+      assert.deepEqual(engine.failed.map((f) => [f.jobKey, f.opts?.retries, f.opts?.leaseToken]), [["feature#1", 3, "L"]]);
+      assert.deepEqual(queue.map((j) => j.jobKey), ["feature#1"], "any other host can take it during the run");
+      yield* advance(50_000);
+      assert.deepEqual(engine.extended.filter((e) => e.jobKey === "feature#1"), [], "not held under a renewed lease");
+      yield* advance(15_000);
+      assert.deepEqual(ran, ["fix-ci#1", "feature#1"]);
+      assert.equal(engine.failed.length, 1);
+    }));
+});
+
+test("a better type arriving during the run takes the freed slot before the job handed back earlier", async () => {
+  const { engine, offer } = queueEngine();
+  offer("feature#1");
+  offer("analysis#1");
+  await withSupervisor({ engine, runMs: 5_000, types: ["feature", "analysis", "fix-ci"] }, ({ advance, ran }) =>
+    Effect.gen(function* () {
+      yield* advance(2_000);
+      offer("fix-ci#1");
+      yield* advance(18_000);
+      assert.deepEqual(ran, ["feature#1", "fix-ci#1", "analysis#1"]);
+    }));
+});
+
+test("a failed hand-back is retried only within the lease that is left, and only while the lease is ours", async () => {
+  for (const [message, token, lockMs, min, max] of [
+    ["HTTP 503", "L", 10_000, 3, 8],
+    ["HTTP 503", "L", 400, 1, 2],
+    ["HTTP 409 lease mismatch", "L", 10_000, 1, 1],
+    ["HTTP 503", undefined, 10_000, 1, 1],
+  ] as const) {
+    let late: LateJobsHandler | undefined;
+    const at: number[] = [];
+    const engine = {
+      ...makeEngine({ activate: () => Effect.never as never }),
+      onLateJobs: (h: LateJobsHandler) => { late = h; },
+      fail: () => Effect.clockWith((c) => c.currentTimeMillis).pipe(Effect.andThen((now) => { at.push(now); return failing(message); })),
+    };
+    await withSupervisor({ engine, runMs: 1, types: ["feature"] }, ({ advance }) =>
+      Effect.gen(function* () {
+        yield* advance(1_000);
+        late!([job("late#1", "feature", token)], lockMs);
+        yield* advance(60_000);
+        assert.ok(at.length >= min && at.length <= max, `${message} ${lockMs}: ${at.length} attempts`);
+        assert.ok(at.every((t) => t < 1_000 + lockMs), `${message}: no attempt after the lease`);
+      }));
+  }
+});
+
+test("a hung hand-back call is cut off in time for another attempt", async () => {
+  let late: LateJobsHandler | undefined;
+  let calls = 0;
+  const engine = {
+    ...makeEngine({ activate: () => Effect.never as never }),
+    onLateJobs: (h: LateJobsHandler) => { late = h; },
+    fail: () => Effect.suspend(() => (++calls === 1 ? (Effect.never as never) : Effect.void)),
+  };
+  await withSupervisor({ engine, runMs: 1, types: ["feature"] }, ({ advance }) =>
+    Effect.gen(function* () {
+      yield* advance(100);
+      late!([job("late#1", "feature", "L")], 3_000);
+      yield* advance(2_900);
+      assert.equal(calls, 2);
+    }));
+});
+
+test("jobs collected when the worker stops during the gather window are handed back", async () => {
+  const engine = makeEngine({ activate: onceEach({ feature: 1 }) });
+  await withSupervisor(
+    { engine, runMs: 1_000, types: ["feature", "fix-ci"], config: { priority: resolvePriorityConfig({ gatherWindowMs: 1_000 }) } },
+    ({ advance, ran, stop }) =>
+      Effect.gen(function* () {
+        yield* advance(500);
+        yield* stop;
+        assert.deepEqual(ran, []);
+        assert.deepEqual(engine.failed.map((f) => f.jobKey), ["feature#1"]);
+      }),
+  );
+});
+
+test("a slot freed while another worker's poll stays empty is used", async () => {
+  const { engine, offer } = queueEngine();
+  offer("feature#1");
+  offer("fix-ci#1");
+  await withSupervisor({ engine, runMs: 30_000, types: ["feature", "fix-ci"] }, ({ advance, ran, reg }) =>
+    Effect.gen(function* () {
+      yield* reg.add("w2", ["analysis"], 1);
+      yield* advance(33_000);
+      assert.deepEqual(ran, ["fix-ci#1", "feature#1"]);
+    }));
+});
+
+test("an overdue type whose work is gone costs one probe, not one per round", async () => {
+  const { engine, offer } = queueEngine();
+  let late: LateJobsHandler | undefined;
+  const withLate = { ...engine, onLateJobs: (h: LateJobsHandler) => { late = h; }, fail: () => Effect.void };
+  await withSupervisor(
+    { engine: withLate, runMs: 100, types: ["fix-ci", "analysis"], config: { idleSpacingMs: 10, priority: { ...defaultPriorityConfig, agingMs: 100 } } },
+    ({ advance, ran }) =>
+      Effect.gen(function* () {
+        yield* advance(50);
+        late!([job("analysis#1", "analysis", "L")], 5_000); // handed back, then taken by another host
+        yield* advance(1_000);
+        for (let i = 0; i < 40; i++) offer(`fix-ci#${i}`);
+        yield* advance(5_000);
+        assert.ok(ran.length >= 15, `slot kept busy (ran ${ran.length})`);
+      }),
+  );
 });

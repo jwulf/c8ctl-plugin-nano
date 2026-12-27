@@ -16,10 +16,9 @@
  * The over-pull bound is **per type** "at most that type's own batch"
  * (`maxBatchPerType`). Since issue #797 no batch a poll handed back is dropped:
  * the caller orders the collected jobs by the configured job-type preference
- * (`priority.ts`), dispatches what has a slot and **parks** the rest
- * (promote-on-slot-free, never failed). A poll that resolves after it was
- * interrupted is kept by the engine adapter for the next poll of that type; when no
- * poll takes it in time it comes back through `EngineClient.onLateJobs` and is parked.
+ * (`priority.ts`), dispatches what has a slot and hands the rest back to the engine
+ * at once (`hand-back.ts`). A poll that resolves with jobs after it was interrupted
+ * comes back through `EngineClient.onLateJobs` and is handed back the same way.
  */
 import { Clock, Deferred, Duration, Effect, Fiber } from "effect";
 import type { ActivatedJob, EngineClient, SupervisorError } from "./ports.ts";
@@ -143,7 +142,7 @@ const activateType = (
       if (jobs.length > 0) {
         // Return a batch WITHOUT suspending (issue #551): the activation pool only keeps a
         // delivered batch recoverable until the end of the tick it resolved in, so the race
-        // must pick its winner (and interrupt the losers) before anything can yield. The
+        // must record it before anything can yield. The
         // readiness hook for a non-empty batch runs in `activateWinner`, after the race.
         return jobs;
       }
@@ -179,14 +178,17 @@ export const gatherWindowFor = (gatherWindowMs: number, cfg: ActivationConfig): 
  * are still collected (issue #797: so a preferred type answering a moment later can
  * be compared). A batch is recorded the instant its poll returns, so two types
  * answering together both reach the caller: an activated job is never dropped
- * because another type won (the caller dispatches by preference and parks the
- * rest). Polls still pending at the end are interrupted. `targets` MUST be
+ * because another type won (the caller dispatches by preference and hands back
+ * the rest). Polls still pending at the end are interrupted. `targets` MUST be
  * non-empty — the caller gates on capacity and only polls when there is a slot.
  *
  * `until` bounds the wait for the FIRST batch (default: none): when it completes first,
  * the round resolves empty. The caller passes a short sleep to ask preferred types for
  * work before a slot goes elsewhere, and a capacity watch to end a round whose poll set
  * went out of date (a slot freed on a type this round does not poll).
+ *
+ * `onInterrupted` receives the jobs already collected when the round itself is
+ * interrupted (the worker stops during the gather window).
  */
 export const activateWinner = (
   engine: EngineClient,
@@ -197,13 +199,14 @@ export const activateWinner = (
   mayPoll: Effect.Effect<boolean> = Effect.succeed(true),
   gatherWindowMs = 0,
   until?: Effect.Effect<unknown>,
+  onInterrupted: (jobs: ReadonlyArray<ActivatedJob>) => Effect.Effect<void> = () => Effect.void,
 ): Effect.Effect<ReadonlyArray<ActivatedJob>, SupervisorError> => {
   if (targets.length === 0) {
     return Effect.die(new Error("activateWinner: no serviceable-with-capacity types to poll"));
   }
   const gatherMs = gatherWindowFor(gatherWindowMs, cfg);
+  const collected: ActivatedJob[] = [];
   return Effect.gen(function* () {
-    const collected: ActivatedJob[] = [];
     const first = yield* Deferred.make<boolean>();
     const fibers = [];
     for (const t of targets) {
@@ -234,5 +237,8 @@ export const activateWinner = (
     }
     yield* Fiber.interruptAll(fibers);
     return collected.slice();
-  }).pipe(Effect.tap((jobs) => (jobs.length > 0 ? onPollSuccess : Effect.void)));
+  }).pipe(
+    Effect.onInterrupt(() => onInterrupted(collected)),
+    Effect.tap((jobs) => (jobs.length > 0 ? onPollSuccess : Effect.void)),
+  );
 };

@@ -117,7 +117,7 @@ test("collision: both types answer together → no activated job is lost; both b
       );
       yield* TestClock.adjust(Duration.millis(10));
       const winners = yield* Fiber.join(fiber);
-      // Every job the engine leased is handed to the caller (which dispatches or parks it).
+      // Every job the engine leased is handed to the caller (which dispatches it or hands it back).
       assert.deepEqual(winners.map((j) => j.jobKey).sort(), ["J-a", "J-b"]);
       assert.deepEqual(engine.leased.slice().sort(), ["J-a", "J-b"]);
       assert.deepEqual(engine.extended, []);

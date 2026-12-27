@@ -11,11 +11,10 @@
 // scheduler decides which types may receive, and never more than their free-slot batch.
 //
 // The SDK guarantees nothing is delivered after `revoke()` (a job dispatched before the server
-// saw it is left to time out and re-activate). A job that arrives in the instant between the
-// grant and the revoke is BUFFERED and handed out first by the next `activate` of that type,
-// never dropped; the supervisor parks any job it cannot slot, as it does for REST. A buffered job no
-// `activate` took within half its initial lock goes to the late-jobs handler (`onLateJobs`), which
-// parks it too, instead of expiring here while its type has no free slot (issue #797).
+// saw it is left to time out and re-activate). A job is buffered only while an `activate` of its
+// type is in progress to take it. Any other one (it arrived between the grant and the revoke, or its
+// `activate` was interrupted) goes to the late-jobs receiver at once (`onLateJobs`), which hands it
+// back to the engine, as for REST (issue #797).
 //
 // Leases: subscriptions use `withLease: true` (SDK issue 1014). A stream whose server does not
 // advertise leased activation is not used (auto → REST, forced falcon → error), because lease
@@ -26,7 +25,7 @@
 // outcome-unknown error is surfaced, never followed by an automatic failJob. `extendLock`
 // (updateJob) has no Falcon frame and uses the REST client.
 import { isOutcomeUnknown } from '../lib/outcome-unknown.mjs';
-import { createLateJobs } from '../lib/late-jobs.mjs';
+import { onLostDelivery } from '../lib/activation-pool.mjs';
 import { probeHostSdkInfo } from '../lib/runtime.mjs';
 import { mapActivatedJob } from '../supervisor-engine.mjs';
 
@@ -138,36 +137,25 @@ export function createFalconEngineClient({
     return now() - (t > lastFrame ? t : lastFrame);
   };
 
-  const late = createLateJobs((jobKey, failOpts) => client.fail(jobKey, failOpts));
-  const lateTimers = new Set();
-  /** Move buffered jobs nobody asked for within half their lock to the late-jobs handler. */
-  const armLate = (type) => {
-    const lockMs = types.get(type)?.lockMs;
-    if (!(Number.isFinite(lockMs) && lockMs > 0)) return;
-    const timer = setTimeout(() => {
-      lateTimers.delete(timer);
-      const e = types.get(type);
-      if (closed || !e) return;
-      while (e.buffer.length > 0 && Date.now() - e.buffer[0].at >= lockMs / 2) {
-        const { job: raw, at } = e.buffer.shift();
-        const job = mapActivatedJob(raw);
-        remember(job.jobKey, raw, job.leaseToken);
-        late.emit([job], lockMs - (Date.now() - at));
-      }
-    }, Math.ceil(lockMs / 2) + 1);
-    timer.unref?.();
-    lateTimers.add(timer);
+  /** @type {(jobs: any[], lockRemainingMs: number) => void} */
+  let onLate = () => {};
+  /** Pass on jobs no `activate` will take. They are not remembered: they settle over REST, lease-fenced. */
+  const emitLate = (entries, lockMs) => {
+    if (closed) return;
+    for (const { job, at } of entries) onLate([mapActivatedJob(job)], (lockMs > 0 ? lockMs : 0) - (Date.now() - at));
   };
 
-  /** Unsubscribe a type and drop its buffered jobs (their locks lapse; the engine re-delivers). */
+  /** Unsubscribe a type and pass on its buffered jobs. */
   const dropType = (type, why) => {
     const e = types.get(type);
     if (!e) return [];
     types.delete(type);
     for (const w of [...e.waiters]) w();
-    const keys = e.buffer.splice(0).map(({ job }) => String(job?.jobKey ?? '?'));
+    const dropped = e.buffer.splice(0);
+    emitLate(dropped, e.lockMs);
+    const keys = dropped.map(({ job }) => String(job?.jobKey ?? '?'));
     try { e.sub.unsubscribe?.(); } catch { /* closed */ }
-    if (keys.length > 0) log(`[falcon] dropped ${keys.length} buffered job(s) of type ${type} (${why}): ${keys.join(', ')}`);
+    if (keys.length > 0) log(`[falcon] handed back ${keys.length} buffered job(s) of type ${type} (${why}): ${keys.join(', ')}`);
     return keys;
   };
   const sweepIdle = (keep) => {
@@ -293,10 +281,12 @@ export function createFalconEngineClient({
     if (e && !e.sub.closed) return e;
     const buffer = e ? e.buffer : [];
     const waiters = e ? e.waiters : new Set();
-    const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); healthy(); buffer.push({ job, at: Date.now() }); armLate(type); for (const w of [...waiters]) w(); } };
+    // `active`: `activate` calls of this type in progress; without one nobody takes the buffer.
+    const state = e ? e.state : { active: 0 };
+    const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); healthy(); const item = { job, at: Date.now() }; if (state.active === 0) return emitLate([item], Number(lockMs)); buffer.push(item); for (const w of [...waiters]) w(); } };
     if (worker) opts.worker = worker;
     if (Number.isFinite(lockMs) && lockMs > 0) opts.timeout = lockMs;
-    e = { sub: stream.subscribe(opts), buffer, waiters, lockMs: Number(lockMs) };
+    e = { sub: stream.subscribe(opts), buffer, waiters, state, lockMs: Number(lockMs) };
     types.set(type, e);
     return e;
   };
@@ -315,65 +305,83 @@ export function createFalconEngineClient({
     return out;
   };
 
+  /** Take up to `max` buffered jobs for a caller; what it is interrupted before receiving is passed on. */
+  const deliver = (e, max, signal) => {
+    const jobs = take(e, max);
+    onLostDelivery(jobs, signal, () => { if (!closed) onLate(jobs, e.lockMs); });
+    return jobs;
+  };
+
+  // A closed stream may reject subscribe()/grant() before the post-activation liveness
+  // check runs: recover (reopen) first so retries never reuse the dead stream.
+  const streamDead = () => stream.closed === true || stream.isOpen === false;
+
+  /** One activation on the type's subscription. */
+  const activateOn = async (e, max, req, signal) => {
+    // Yield one macrotask before taking anything, so a race that another type has already
+    // won interrupts this call first and its jobs go to the late-jobs receiver.
+    const settleTick = () => new Promise((r) => setImmediate(r));
+    if (e.buffer.length > 0) {
+      await settleTick();
+      return signal?.aborted ? [] : deliver(e, max, signal);
+    }
+    if (signal?.aborted) return [];
+    // This request owns the type's credits until it ends. Cleanup runs synchronously and
+    // once, and revokes only while it still owns them: a replacement request that reused
+    // the subscription (after this one was aborted) must keep the credits it granted.
+    const owner = {};
+    await new Promise((resolve, reject) => {
+      let timer;
+      let cleaned = false;
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        clearTimeout(timer);
+        e.waiters.delete(done);
+        if (signal) signal.removeEventListener('abort', done);
+        if (e.creditOwner === owner) {
+          e.creditOwner = null;
+          // No credit outlives the request: the scheduler re-grants on its next round.
+          try { e.sub.revoke(); } catch { /* stream closing */ }
+        }
+      };
+      const done = () => { cleanup(); resolve(); };
+      e.waiters.add(done);
+      if (signal) signal.addEventListener('abort', done, { once: true });
+      const waitMs = Number(req.requestTimeoutMs);
+      timer = setTimeout(done, Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 10_000);
+      e.creditOwner = owner;
+      try { e.sub.grant(max); } catch (err) { cleanup(); reject(err); }
+    }).catch(async (err) => { if (!closed && streamDead()) await checkLiveness(); throw err; });
+    // An interrupted (losing) call returns nothing; what it received is passed on.
+    if (!signal?.aborted) await settleTick();
+    if (signal?.aborted) return [];
+    const jobs = deliver(e, max, signal);
+    if (jobs.length === 0 && !closed) await checkLiveness();
+    return jobs;
+  };
+
   const client = {
     transport: 'falcon',
-    /** Register the receiver of late activations (the supervisor parks them); `null` removes it. */
-    onLateJobs: late.setHandler,
+    /** Register the receiver of late activations (the supervisor hands them back to the engine). */
+    onLateJobs: (handler) => { onLate = handler; },
     /** Issue #680: stream recovery state (consecutive stalls, effective ping timeout). */
     streamHealth: () => ({ stallStreak, persistent: stallStreak >= persistentStalls, pingTimeoutMs: effPingTimeoutMs }),
     async activate(req, signal) {
       if (closed) throw new Error('activate: Falcon stream closed');
       const max = Math.max(1, Math.trunc(Number(req.maxJobsToActivate) || 1));
       sweepIdle(req.type);
-      // A closed stream may reject subscribe()/grant() before the post-activation liveness
-      // check runs: recover (reopen) first so retries never reuse the dead stream.
-      const streamDead = () => stream.closed === true || stream.isOpen === false;
       if (streamDead()) await checkLiveness();
       let e;
       try { e = entryFor(req.type, req.lockMs); } catch (err) { if (!closed && streamDead()) await checkLiveness(); throw err; }
       e.lastAsked = now();
-      // Yield one macrotask before taking anything, so a race that another type has already
-      // won interrupts this call first: its jobs then stay buffered for the next round
-      // instead of being handed to a race that drops them.
-      const settleTick = () => new Promise((r) => setImmediate(r));
-      if (e.buffer.length > 0) {
-        await settleTick();
-        return signal?.aborted ? [] : take(e, max);
+      e.state.active += 1;
+      try {
+        return await activateOn(e, max, req, signal);
+      } finally {
+        e.state.active -= 1;
+        if (e.state.active === 0) emitLate(e.buffer.splice(0), e.lockMs);
       }
-      if (signal?.aborted) return [];
-      // This request owns the type's credits until it ends. Cleanup runs synchronously and
-      // once, and revokes only while it still owns them: a replacement request that reused
-      // the subscription (after this one was aborted) must keep the credits it granted.
-      const owner = {};
-      await new Promise((resolve, reject) => {
-        let timer;
-        let cleaned = false;
-        const cleanup = () => {
-          if (cleaned) return;
-          cleaned = true;
-          clearTimeout(timer);
-          e.waiters.delete(done);
-          if (signal) signal.removeEventListener('abort', done);
-          if (e.creditOwner === owner) {
-            e.creditOwner = null;
-            // No credit outlives the request: the scheduler re-grants on its next round.
-            try { e.sub.revoke(); } catch { /* stream closing */ }
-          }
-        };
-        const done = () => { cleanup(); resolve(); };
-        e.waiters.add(done);
-        if (signal) signal.addEventListener('abort', done, { once: true });
-        const waitMs = Number(req.requestTimeoutMs);
-        timer = setTimeout(done, Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 10_000);
-        e.creditOwner = owner;
-        try { e.sub.grant(max); } catch (err) { cleanup(); reject(err); }
-      }).catch(async (err) => { if (!closed && streamDead()) await checkLiveness(); throw err; });
-      // An interrupted (losing) call returns nothing; what it received stays buffered.
-      if (!signal?.aborted) await settleTick();
-      if (signal?.aborted) return [];
-      const jobs = take(e, max);
-      if (jobs.length === 0 && !closed) await checkLiveness();
-      return jobs;
     },
     /** Drain: drop every outstanding credit (jobs already pushed run to completion). */
     revokeAll() {
@@ -398,7 +406,7 @@ export function createFalconEngineClient({
         await ent.raw.fail(failOpts);
         forget(jobKey, ent);
       } catch (err) {
-        // A caller that retries (a parked job being handed back) goes over REST, lease-fenced:
+        // A caller that retries (a job being handed back) goes over REST, lease-fenced:
         // the pushed job may refuse a second settle, or its stream may be gone.
         forget(jobKey, ent);
         throw settleError('fail', jobKey, err);
@@ -416,8 +424,6 @@ export function createFalconEngineClient({
     close() {
       closed = true;
       if (sweepTimer) clearInterval(sweepTimer);
-      for (const t of lateTimers) clearTimeout(t);
-      lateTimers.clear();
       for (const e of types.values()) for (const w of [...e.waiters]) w();
       try { stream.close(); } catch { /* idempotent */ }
       try { rest.close?.(); } catch { /* best effort */ }

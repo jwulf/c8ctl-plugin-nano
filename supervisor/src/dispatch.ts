@@ -13,7 +13,7 @@
  *      grabbed the job when the short lock lapsed), we DO NOT start: release the
  *      slot and bail. Starting an agent on a job we no longer own is the classic
  *      double-execution / stale 409 bug.
- *  (b) **never touch a parked/lapsed job again** — losers are dropped upstream in
+ *  (b) **never touch a lapsed job again** — losers are dropped upstream in
  *      activation and never reach here, so a late complete/fail can't 409.
  */
 import { Clock, Duration, Effect, Ref } from "effect";

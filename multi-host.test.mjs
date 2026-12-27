@@ -9,6 +9,7 @@ import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { parseRequest } from './lib/args.mjs';
 import { canonicalIp, certHostError, isLoopbackHost, listenError, parseNodeList, readTopology, resolveTopology, tlsFilesError, writeTopology } from './lib/cluster-topology.mjs';
+import { readConfigClusterTlsMode } from './lib/process.mjs';
 import { checkBindable, checkReplacementAuth, heldBindings, prepareMultiHost, probePeers } from './commands/multi-host.mjs';
 
 const HOSTS = 'http://a.example.com:8080,http://b.example.com:8080,http://c.example.com:8080';
@@ -166,9 +167,41 @@ test('a server config file counts as remote authentication only when it has secu
   assert.notEqual(start(basic).unverifiedAuth.digest, before.unverifiedAuth.digest);
   rmSync(users);
   assert.throws(() => start(basic), /cannot read the authentication file/);
-  // A malformed token is refused unless a static-tokens file replaces it.
+  // A malformed token is refused unless a static-tokens file replaces it; the table alone does not.
   assert.throws(() => start('[security]\nproviders = ["basic"]\n', { NANOBPM_API_TOKEN: 'short' }), /not one the server accepts/);
-  assert.equal(start('[security.static-tokens]\nenabled = true\n', { NANOBPM_API_TOKEN: 'short' }).warnings.length, 1);
+  const short = { NANOBPM_API_TOKEN: 'short' };
+  for (const text of ['[security.static-tokens]\n', '[security.static-tokens]\nenabled = true\n', '[security.static-tokens]\nfile = ""\n', '[security]\nstatic-tokens = {}\n']) {
+    assert.throws(() => start(text, short), /not one the server accepts/, text);
+  }
+  writeFileSync(users, 'x');
+  for (const text of [`[security.static-tokens]\nfile = "${users}"\n`, `[security]\nstatic-tokens = { file = '''${users}''' }\n`]) {
+    assert.equal(start(text, short).warnings.length, 1, text);
+  }
+});
+
+test('a multi-line authentication file path names the file the server reads', () => {
+  const toml = join(HOME, 'server.toml');
+  const users = join(HOME, 'users.toml');
+  writeFileSync(users, 'alice = "x"\n');
+  const files = (value) => {
+    writeFileSync(toml, `[security.basic]\nfile = ${value}\n[cluster.mtls]\nmode = "auto"\n`);
+    const { securityFiles, mode } = readConfigClusterTlsMode({ env: { NANOBPM_CONFIG: toml } });
+    assert.equal(mode, 'auto', value);
+    return securityFiles;
+  };
+  const start = () => prepareMultiHost(req({ ...FLAGS, listen: '0.0.0.0' }), { env: { ...ENV, NANOBPM_CONFIG: toml } });
+  for (const value of [`"""${users}"""`, `'''${users}'''`, `"""\n${users}"""`, `'''\r\n${users}'''`, `"""\\\n  ${users}\\  \r\n\n  """`]) {
+    assert.deepEqual(files(value), [users], value);
+    const { digest } = start().unverifiedAuth;
+    writeFileSync(users, `edited ${value}`); // the real file is part of the proof
+    assert.notEqual(start().unverifiedAuth.digest, digest, value);
+  }
+  assert.deepEqual(files(`"""${users}\\u0041"""""`), [`${users}A""`]);
+  // The server does not trim: a newline before the closing delimiter is part of the name.
+  assert.deepEqual(files(`"""${users}\n"""`), [`${users}\n`]);
+  assert.throws(start, /cannot read the authentication file/);
+  files(`'''${users}.missing'''`);
+  assert.throws(start, (e) => e.message.includes(`${users}.missing`));
 });
 
 test('the listen address and TLS mode are stored, and flags or env still change them', () => {
@@ -370,6 +403,7 @@ test('start, restart, status, pause, logs, stop and clean act on the local node 
       [{ binary: broken }, /cannot run the server binary/],
       [{ listen: '0.0.0.0' }, /NANOBPM_API_TOKEN/, { NANOBPM_CONFIG: toml(plain, '[cluster.mtls]\nmode = "auto"\n') }],
       [{ listen: '0.0.0.0' }, /cannot verify that the \[security\] settings/, { NANOBPM_CONFIG: toml(broken, '[security]\nproviders = ["loopback"]\n'), NANOBPM_API_TOKEN: TOKEN }],
+      [{}, /NANOBPM_API_TOKEN is not one the server accepts/, { NANOBPM_CONFIG: toml(join(HOME, 'empty-table'), '[security.static-tokens]\n'), NANOBPM_API_TOKEN: 'short' }],
       [{ 'cluster-tls': 'files' }, /cannot read the certificate/, Object.fromEntries(['CERT', 'KEY', 'CA'].map((k) => [`NANOBPMN_CLUSTER_TLS_${k}`, join(HOME, 'missing.pem')]))],
     ];
     for (const [flags, re, env] of refused) {

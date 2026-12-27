@@ -109,3 +109,22 @@ test('falcon: a hand-back the stream rejected is retried over REST with the same
   assert.deepEqual(calls, [['7', opts, undefined]]);
   c.close();
 });
+
+test('falcon: a hand-back whose stream fail hangs is retried over REST, not on the stuck socket', async () => {
+  const calls = [];
+  let streamFails = 0;
+  const rest = { fail: async (...a) => { calls.push(a); }, close() {} };
+  const stream = {
+    transport: 'falcon', leaseSupported: true,
+    subscribe: (o) => ({ closed: false, grant: () => o.onJob({ jobKey: '8', type: 'a', jobLeaseToken: 'l', fail: () => { streamFails += 1; return new Promise(() => {}); } }), revoke() {} }),
+    close() {},
+  };
+  const c = createFalconEngineClient({ stream, rest });
+  const [j] = await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 100, lockMs: 1_000 });
+  const opts = { retries: 1, leaseToken: j.leaseToken };
+  void c.fail('8', opts); // hangs (the supervisor's timeout abandons it)
+  await c.fail('8', opts);
+  assert.equal(streamFails, 1);
+  assert.deepEqual(calls, [['8', opts, undefined]]);
+  c.close();
+});

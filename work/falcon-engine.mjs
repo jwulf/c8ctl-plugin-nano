@@ -402,13 +402,13 @@ export function createFalconEngineClient({
       const { leaseToken, ...failOpts } = opts || {};
       const ent = closed ? null : entryOf(jobKey, leaseToken);
       if (!ent || typeof ent.raw.fail !== 'function') return rest.fail(jobKey, opts, signal);
+      // Forget the cached job BEFORE the socket call: a caller that gives up on a hung
+      // call and retries (a job being handed back) must go over REST, lease-fenced,
+      // never back onto the stuck socket.
+      forget(jobKey, ent);
       try {
         await ent.raw.fail(failOpts);
-        forget(jobKey, ent);
       } catch (err) {
-        // A caller that retries (a job being handed back) goes over REST, lease-fenced:
-        // the pushed job may refuse a second settle, or its stream may be gone.
-        forget(jobKey, ent);
         throw settleError('fail', jobKey, err);
       }
     },

@@ -443,3 +443,36 @@ test('a node certificate chains to the CA bundle through intermediates in its ow
   assert.equal(tlsFilesError({ cert: f('chain.pem'), key: f('leaf.key'), ca: f('root.pem') }), null);
   assert.match(tlsFilesError({ cert: f('leaf.pem'), key: f('leaf.key'), ca: f('root.pem') }), /not issued by the CA bundle/);
 });
+
+test('a certificate chain is followed through every intermediate and every cross-signed path', { skip: !openssl && 'no openssl' }, () => {
+  const d = join(HOME, 'long-chain');
+  mkdirSync(d);
+  const f = (n) => join(d, n);
+  const run = (...a) => execFileSync('openssl', a, { stdio: 'ignore' });
+  writeFileSync(f('ext.cnf'), 'basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n');
+  const keyed = (name, ...out) => run('req', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:P-256', '-nodes', '-subj', `/CN=${name}`, '-keyout', f(`${name}.key`), ...out);
+  const root = (name) => keyed(name, '-x509', '-out', f(`${name}.pem`));
+  const sign = (name, issuer, out = name) => run('x509', '-req', '-in', f(`${name}.csr`), '-CA', f(`${issuer}.pem`), '-CAkey', f(`${issuer}.key`), '-CAcreateserial', '-extfile', f('ext.cnf'), '-days', '30', '-out', f(`${out}.pem`));
+  root('root');
+  root('other');
+  let issuer = 'root';
+  for (const name of ['i4', 'i3', 'i2', 'i1', 'leaf']) {
+    keyed(name, '-new', '-out', f(`${name}.csr`));
+    sign(name, issuer);
+    issuer = name;
+  }
+  const check = (ca, ...names) => {
+    writeFileSync(f('chain.pem'), Buffer.concat(['leaf', ...names].map((n) => readFileSync(f(`${n}.pem`)))));
+    return tlsFilesError({ cert: f('chain.pem'), key: f('leaf.key'), ca: f(`${ca}.pem`) });
+  };
+  assert.equal(check('i2', 'i1'), null);
+  assert.equal(check('i3', 'i1', 'i2'), null, 'two intermediates');
+  assert.equal(check('root', 'i1', 'i2', 'i3', 'i4'), null, 'four intermediates');
+  assert.equal(check('root', 'i4', 'i2', 'i3', 'i1'), null, 'in any order');
+  assert.match(check('root', 'i1', 'i2', 'i4'), /not issued by the CA bundle/, 'a missing link');
+  assert.match(check('other', 'i1', 'i2', 'i3', 'i4'), /not issued by the CA bundle/, 'an unrelated root');
+  // i1 again, same name and key, issued by the other root: both paths must be tried.
+  sign('i1', 'other', 'i1-cross');
+  assert.equal(check('i3', 'i1-cross', 'i1', 'i2'), null, 'the cross-signed twin first');
+  assert.equal(check('other', 'i1', 'i1-cross', 'i2'), null, 'the cross-signed twin last');
+});

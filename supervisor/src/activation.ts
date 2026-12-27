@@ -166,6 +166,13 @@ export const batchSizeFor = (freeSlots: number, cfg: ActivationConfig): number =
   Math.min(Math.max(1, freeSlots), Math.max(1, cfg.maxBatchPerType));
 
 /**
+ * The gather window actually used: at most a third of the initial lock, so waiting
+ * for other types never costs the jobs already collected their lease.
+ */
+export const gatherWindowFor = (gatherWindowMs: number, cfg: ActivationConfig): number =>
+  Math.max(0, Math.min(gatherWindowMs, Math.floor(cfg.initialLockMs / 3)));
+
+/**
  * Hold one long-poll per serviceable-with-capacity target and race them. Resolves
  * with **every batch collected** by the round: the first type to answer with jobs
  * ends the round, after an optional `gatherWindowMs` in which other types' answers
@@ -175,6 +182,10 @@ export const batchSizeFor = (freeSlots: number, cfg: ActivationConfig): number =
  * because another type won (the caller dispatches by preference and parks the
  * rest). Polls still pending at the end are interrupted. `targets` MUST be
  * non-empty — the caller gates on capacity and only polls when there is a slot.
+ *
+ * `maxWaitMs` bounds the wait for the FIRST batch (default: none). The caller uses
+ * it to ask preferred types for work while it already holds a parked job; the round
+ * then resolves empty when nothing arrived in time.
  */
 export const activateWinner = (
   engine: EngineClient,
@@ -184,10 +195,12 @@ export const activateWinner = (
   onPollSuccess: Effect.Effect<void> = Effect.void,
   mayPoll: Effect.Effect<boolean> = Effect.succeed(true),
   gatherWindowMs = 0,
+  maxWaitMs?: number,
 ): Effect.Effect<ReadonlyArray<ActivatedJob>, SupervisorError> => {
   if (targets.length === 0) {
     return Effect.die(new Error("activateWinner: no serviceable-with-capacity types to poll"));
   }
+  const gatherMs = gatherWindowFor(gatherWindowMs, cfg);
   return Effect.gen(function* () {
     const collected: ActivatedJob[] = [];
     const first = yield* Deferred.make<boolean>();
@@ -208,9 +221,11 @@ export const activateWinner = (
         ),
       );
     }
-    const gotJobs = yield* Deferred.await(first);
-    if (gotJobs && gatherWindowMs > 0 && targets.length > 1) {
-      yield* Effect.sleep(Duration.millis(gatherWindowMs));
+    const gotJobs = yield* maxWaitMs === undefined
+      ? Deferred.await(first)
+      : Effect.raceFirst(Deferred.await(first), Effect.sleep(Duration.millis(maxWaitMs)).pipe(Effect.as(false)));
+    if (gotJobs && gatherMs > 0 && targets.length > 1) {
+      yield* Effect.sleep(Duration.millis(gatherMs));
     } else if (targets.length > 1) {
       // Let polls that answered in the same instant record their batch before the
       // rest are interrupted, so two types answering together both reach us.

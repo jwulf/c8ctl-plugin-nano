@@ -7,9 +7,9 @@ import { job } from "./fakes.ts";
 
 test("takeValidFor picks the oldest live parked job for a serviceable type and prunes expired", () => {
   const parked = [
-    { job: job("J1", "a"), lockDeadlineMs: 100 },
-    { job: job("J2", "b"), lockDeadlineMs: 50 },
-    { job: job("J3", "a"), lockDeadlineMs: 200 },
+    { job: job("J1", "a"), lockDeadlineMs: 100, parkedAtMs: 0 },
+    { job: job("J2", "b"), lockDeadlineMs: 50, parkedAtMs: 0 },
+    { job: job("J3", "a"), lockDeadlineMs: 200, parkedAtMs: 0 },
   ];
   // At now=60, J2 (deadline 50) has lapsed and is pruned.
   const r1 = takeValidFor(parked, new Set(["a"]), 60);
@@ -23,8 +23,8 @@ test("takeValidFor picks the oldest live parked job for a serviceable type and p
 
 test("prune drops entries whose lock lapsed at now", () => {
   const parked = [
-    { job: job("J1", "a"), lockDeadlineMs: 100 },
-    { job: job("J2", "a"), lockDeadlineMs: 300 },
+    { job: job("J1", "a"), lockDeadlineMs: 100, parkedAtMs: 0 },
+    { job: job("J2", "a"), lockDeadlineMs: 300, parkedAtMs: 0 },
   ];
   assert.deepEqual(prune(parked, 200).map((p) => p.job.jobKey), ["J2"]);
 });

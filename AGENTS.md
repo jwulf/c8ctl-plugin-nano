@@ -101,8 +101,11 @@ collects every batch that arrived (plus a `gatherWindowMs` window, default 50ms)
 configured tier order, parking the rest (no activated job is dropped). config.json `jobTypePriority`:
 `{ order: [["rebase","fix-ci"],["pr-review",…],["feature"],["*"],["analysis",…]], agingMs, gatherWindowMs }`
 (patterns match the full type or its task segment, trailing `*` = prefix, bare `*` = unlisted types;
-`false` = first come). Aging lifts a waiting type one tier per `agingMs` (default 2 min) so low types are
-not starved. Capability checks are unchanged. The order is logged at start and every multi-type choice
+`false` or an empty order = first come, no aging). Aging lifts a type one tier per `agingMs` (default 2 min) while a
+job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. The gather window is
+capped at a third of the initial lock. Before a parked job takes a freed slot, better-ranked types are polled briefly
+(`PREFERRED_PROBE_MS`). `keepParked` (`parking.ts`) renews parked leases and hands a job back (`fail`, retries
+preserved) after `parkMaxHoldMs` (2 min), on drain and on stop, so a long agent run never hoards work another host could take. Capability checks are unchanged. The order is logged at start and every multi-type choice
 logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`.
 
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)

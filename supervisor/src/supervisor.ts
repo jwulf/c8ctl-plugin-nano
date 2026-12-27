@@ -8,18 +8,21 @@
  * slot accounting is race-free (unlike K separate `--name` processes each with
  * their own process-wide `singleFlight`).
  *
- * Two concurrent loops run under (optionally) one agentic-connection scope:
+ * Three concurrent loops run under (optionally) one agentic-connection scope:
  *  - **reconcile** — once per host on a 30s `Schedule.spaced`, rewriting the
  *    `--auto` worker's serviceable types from the cheap cached crawl;
  *  - **activation/dispatch** — compute the serviceable-with-capacity poll set,
- *    promote a parked job if one fits, otherwise race one long-poll per type,
+ *    promote a parked job if one fits (after briefly asking the types preferred over
+ *    it for work), otherwise race one long-poll per type,
  *    claim a slot for the winner, and fork its dispatch so the loop keeps filling
- *    other free slots while the agent runs.
+ *    other free slots while the agent runs;
+ *  - **parked leases** — renew the lease of every parked job, and hand back the ones
+ *    held too long (see `parking.ts`).
  */
 import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
-import { activateWinner, defaultActivationConfig, type ActivationConfig } from "./activation.ts";
+import { activateWinner, defaultActivationConfig, gatherWindowFor, type ActivationConfig } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
-import { makeParkingLot, type ParkingLot } from "./parking.ts";
+import { handBackParked, keepParked, makeParkingLot, type ParkingLot } from "./parking.ts";
 import { defaultPriorityConfig, describePriority, makePriorityTracker, type PriorityConfig } from "./priority.ts";
 import { DEFAULT_RECONCILE_CONCURRENCY, describeErrorWithCause, emptyCache, isAuthError, reconcile, type ReconcileCache } from "./reconcile.ts";
 
@@ -73,7 +76,18 @@ export interface SupervisorConfig {
   readonly reconcileConcurrency: number;
   /** Job-type preference when a slot frees up (issue #797). */
   readonly priority: PriorityConfig;
+  /** How long an activated job may wait here for a slot before it is handed back to the engine (ms). */
+  readonly parkMaxHoldMs: number;
 }
+
+/**
+ * How long a free slot waits for a better-ranked type's answer before a parked job
+ * takes it (ms): enough for one engine round trip, short enough not to idle the slot.
+ */
+const PREFERRED_PROBE_MS = 250;
+
+/** Bound on handing parked jobs back while the runtime stops (ms). */
+const STOP_HAND_BACK_MS = 2_000;
 
 export const defaultSupervisorConfig: SupervisorConfig = {
   activation: defaultActivationConfig,
@@ -84,6 +98,7 @@ export const defaultSupervisorConfig: SupervisorConfig = {
   scope: "",
   reconcileConcurrency: DEFAULT_RECONCILE_CONCURRENCY,
   priority: defaultPriorityConfig,
+  parkMaxHoldMs: 120_000,
 };
 
 export interface SupervisorDeps {
@@ -185,6 +200,14 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     };
     const parking = yield* makeParkingLot();
     const priority = makePriorityTracker(cfg.priority);
+    const preferenceOn = cfg.priority.order.length > 0;
+    const gatherMs = preferenceOn ? gatherWindowFor(cfg.priority.gatherWindowMs, cfg.activation) : 0;
+    const keepIntervalMs = Math.max(1, Math.min(5_000, Math.floor(cfg.activation.initialLockMs / 3)));
+    const keepParkedConfig = {
+      lockMs: Math.max(cfg.activation.initialLockMs, 2 * cfg.dispatch.extendIntervalMs),
+      maxHoldMs: cfg.parkMaxHoldMs,
+      callTimeoutMs: keepIntervalMs,
+    };
     logger.info(`job-type preference: ${describePriority(cfg.priority)}`);
     const cacheRef = yield* Ref.make<ReconcileCache>(emptyCache);
 
@@ -349,48 +372,55 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             const ordered = priority.order(jobs, (j) => j.type, now);
-            const types = [...new Set(jobs.map((j) => j.type))];
-            if (types.length > 1) {
+            // Types with parked work competed too (a round that polled past them).
+            const types = [...new Set([...jobs, ...(yield* parking.entries).map((p) => p.job)].map((j) => j.type))];
+            if (jobs.length > 0 && types.length > 1 && preferenceOn) {
               logger.info(`job-type preference: ${priority.explain(ordered[0]!.type, types, now)}`);
             }
             for (const j of ordered) {
               const worker = yield* deps.registry.claim(j.type);
               if (worker) {
-                priority.served(j.type, now);
+                priority.served(j.type);
                 yield* Effect.forkChild(dispatch(dispatchDeps, j, worker));
               } else {
-                yield* parking.park(j, cfg.activation.initialLockMs);
+                priority.waiting(j.type, now);
+                // The gather window may already have used that much of the lock.
+                yield* parking.park(j, cfg.activation.initialLockMs - gatherMs);
               }
             }
           });
-        const activate: Effect.Effect<void> = Clock.currentTimeMillis.pipe(
-          Effect.flatMap((now) => parking.takeFor(typeSet, (type) => priority.rank(type, now)).pipe(Effect.map((parked) => ({ parked, now })))),
-          Effect.flatMap(({ parked, now }) => {
-            if (parked) {
-              return deps.registry.claim(parked.job.type).pipe(
-                Effect.flatMap((worker) =>
-                  worker
-                    ? Effect.sync(() => priority.served(parked.job.type, now)).pipe(
-                        Effect.andThen(Effect.forkChild(dispatch(dispatchDeps, parked.job, worker))),
-                        Effect.asVoid,
-                      )
-                    : parking.repark(parked),
-                ),
-              );
-            }
-            return activateWinner(deps.engine, targets, cfg.activation, (type, err, retryInMs) =>
-              logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
-              fireReadinessOnce,
-              mayPoll,
-              cfg.priority.order.length > 0 ? cfg.priority.gatherWindowMs : 0,
-            ).pipe(
-              Effect.flatMap((winners) => dispatchBatch(winners)),
-              Effect.catch((err) =>
-                Effect.sync(() => logger.warn(`activation error — ${err.message}`)),
-              ),
-            );
-          }),
-        );
+        const poll = (types: typeof targets, maxWaitMs?: number): Effect.Effect<void> =>
+          activateWinner(deps.engine, types, cfg.activation, (type, err, retryInMs) =>
+            logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
+            fireReadinessOnce,
+            mayPoll,
+            gatherMs,
+            maxWaitMs,
+          ).pipe(
+            Effect.flatMap((winners) => dispatchBatch(winners)),
+            Effect.catch((err) =>
+              Effect.sync(() => logger.warn(`activation error — ${err.message}`)),
+            ),
+          );
+        const activate: Effect.Effect<void> = Effect.gen(function* () {
+          const now = yield* Clock.currentTimeMillis;
+          // A served type may still have parked jobs: their wait goes on.
+          for (const p of yield* parking.entries) priority.waiting(p.job.type, now);
+          const rank = (type: string) => priority.rank(type, now);
+          const best = yield* parking.peekFor(typeSet, rank);
+          if (!best) return yield* poll(targets);
+          // A parked job must not take the slot from a better type whose work arrived
+          // meanwhile: ask those types first, briefly. The parked job stays in the lot
+          // (its lease is renewed there) and takes the slot if none of them answers.
+          const better = targets.filter((t) => rank(t.type) < rank(best.job.type));
+          if (better.length > 0) yield* poll(better, Math.max(gatherMs, PREFERRED_PROBE_MS));
+          const parked = yield* parking.takeFor(typeSet, rank);
+          if (!parked) return;
+          const worker = yield* deps.registry.claim(parked.job.type);
+          if (!worker) return yield* parking.repark(parked);
+          priority.served(parked.job.type);
+          yield* Effect.forkChild(dispatch(dispatchDeps, parked.job, worker));
+        });
         // Readiness is LEASING-gated (#253) AND activation-proven (#340 review):
         // the one-shot handshake fires only after the engine answers an
         // activation request successfully (an empty batch counts), via
@@ -441,7 +471,22 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       // would instead let a slow/failing connect stall the roll (only the bounded
       // ready-timeout would rescue it) for a dependency leasing does not have — so
       // we intentionally do NOT do that (#253 review).
-      return yield* tick.pipe(Effect.forever);
+      yield* Effect.forkChild(
+        Effect.sleep(Duration.millis(keepIntervalMs)).pipe(
+          Effect.andThen(deps.registry.quiescing),
+          Effect.flatMap((draining) => keepParked(parking, deps.engine, keepParkedConfig, draining, logger)),
+          Effect.forever,
+        ),
+      );
+      return yield* tick.pipe(
+        Effect.forever,
+        // Stopping: give parked jobs back instead of leaving them locked by a dead worker.
+        Effect.ensuring(
+          parking.entries.pipe(
+            Effect.flatMap((jobs) => handBackParked(parking, deps.engine, jobs, STOP_HAND_BACK_MS, "the worker is stopping", logger)),
+          ),
+        ),
+      );
     });
 
     const runWithAgentic: Effect.Effect<never> = deps.agenticEndpoint

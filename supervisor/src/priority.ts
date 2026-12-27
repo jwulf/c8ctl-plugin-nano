@@ -13,20 +13,23 @@
  *   unlisted types share one tier after every listed one. With an empty order
  *   every type has the same rank: today's first-come behaviour.
  * - Starvation guard (aging): a type's rank improves by one tier for every
- *   `agingMs` it has waited since it was last served, so a low type under
- *   constant higher load still moves up and is served.
+ *   `agingMs` its work has been waiting (a job of that type was activated but
+ *   lost the slot), so a low type under constant higher load still moves up and is
+ *   served. A type with no known waiting work does not age: a quiet hour must not
+ *   let the next background job overtake open work.
  */
 
 export interface PriorityConfig {
   /** Tiers, best first. Each tier is a list of type patterns. */
   readonly order: ReadonlyArray<ReadonlyArray<string>>;
-  /** A waiting type moves up one tier per this many ms since it was last served. <= 0 disables aging. */
+  /** A waiting type moves up one tier per this many ms its work has waited. <= 0 (or an empty order) disables aging. */
   readonly agingMs: number;
   /**
    * How long a round keeps collecting other types' answers after the first
    * non-empty batch before it interrupts the remaining polls (ms). Lets a
    * higher type that answers a moment later still be compared. 0 = only what
-   * already arrived.
+   * already arrived. Capped at a third of the initial job lock, so the jobs
+   * already collected keep their lease.
    */
   readonly gatherWindowMs: number;
 }
@@ -76,7 +79,8 @@ export const baseRank = (type: string, cfg: PriorityConfig): number => {
 /** Rank after aging: one tier better per `agingMs` waited. Pure. */
 export const effectiveRank = (type: string, waitedMs: number, cfg: PriorityConfig): number => {
   const base = baseRank(type, cfg);
-  if (cfg.agingMs <= 0 || waitedMs <= 0) return base;
+  // An empty order is first come, first served: aging would reorder arrivals.
+  if (cfg.order.length === 0 || cfg.agingMs <= 0 || waitedMs <= 0) return base;
   return base - Math.floor(waitedMs / cfg.agingMs);
 };
 
@@ -107,12 +111,16 @@ export const describePriority = (cfg: PriorityConfig): string =>
     : `${cfg.order.map((t) => t.join("|")).join(" > ")}${cfg.order.some((t) => t.includes("*")) ? "" : " > (unlisted)"}; aging ${cfg.agingMs}ms/tier`;
 
 /**
- * Tracks when each type was last served, so waiting types age upward. The
- * first time a type is seen counts as the start of its wait.
+ * Tracks since when each type has work waiting, so waiting types age upward.
+ * The mark survives a parked job being handed back to the engine (the work still
+ * waits); if another host then ran it, the type is ahead of its tier at most once.
  */
 export interface PriorityTracker {
   rank(type: string, now: number): number;
-  served(type: string, now: number): void;
+  /** A job of `type` is waiting for a slot. Starts its wait unless one is already running. */
+  waiting(type: string, now: number): void;
+  /** `type` got a slot: its wait is over. */
+  served(type: string): void;
   /** Stable sort of `items` by effective rank (best first). */
   order<T>(items: ReadonlyArray<T>, typeOf: (t: T) => string, now: number): T[];
   /** Why `type` was chosen over `others`, for the log. */
@@ -120,16 +128,16 @@ export interface PriorityTracker {
 }
 
 export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
-  const lastServed = new Map<string, number>();
-  const waited = (type: string, now: number): number => {
-    if (!lastServed.has(type)) lastServed.set(type, now);
-    return now - lastServed.get(type)!;
-  };
+  const waitingSince = new Map<string, number>();
+  const waited = (type: string, now: number): number => now - (waitingSince.get(type) ?? now);
   const rank = (type: string, now: number) => effectiveRank(type, waited(type, now), cfg);
   return {
     rank,
-    served: (type, now) => {
-      lastServed.set(type, now);
+    waiting: (type, now) => {
+      if (!waitingSince.has(type)) waitingSince.set(type, now);
+    },
+    served: (type) => {
+      waitingSince.delete(type);
     },
     order: (items, typeOf, now) =>
       items

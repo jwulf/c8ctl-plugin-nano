@@ -1,10 +1,11 @@
 // One node of a cluster whose peers run on other hosts (`nano start --node-id --nodes`, issue #790):
 // everything that can be checked before a running node is stopped, and the peer part of `nano status`.
 
-import { connect, createServer } from 'node:net';
+import { connect, createServer, isIP } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { HEALTH_TIMEOUT_MS, getDataDir } from '../lib/paths.mjs';
-import { CLUSTER_PORT_OFFSET, CLUSTER_SECRET_ENV, CLUSTER_TLS_ENV, LISTEN_ENV, clusterTlsConfigConflict, clusterTlsNodeName, effectiveClusterTlsPaths, getClusterSecretFile, readConfigClusterTlsMode, resolveClusterSecret, resolveClusterTls } from '../lib/process.mjs';
-import { GROW_SINGLE_NODE_ISSUE, certHostError, existingNodeData, isLoopbackHost, listenError, readTopology, resolveTopology } from '../lib/cluster-topology.mjs';
+import { CLUSTER_PORT_OFFSET, CLUSTER_SECRET_ENV, CLUSTER_TLS_ENV, LISTEN_ENV, clusterTlsConfigConflict, clusterTlsNodeName, effectiveClusterTlsPaths, getClusterSecretFile, isPidAlive, readConfigClusterTlsMode, resolveClusterSecret, resolveClusterTls } from '../lib/process.mjs';
+import { GROW_SINGLE_NODE_ISSUE, canonicalIp, certHostError, existingNodeData, isLoopbackHost, listenError, readTopology, resolveTopology, tlsFilesError } from '../lib/cluster-topology.mjs';
 
 const API_TOKEN_ENV = 'NANOBPM_API_TOKEN';
 const API_TOKEN_MIN = 32;
@@ -36,7 +37,7 @@ export function prepareMultiHost(req, { env = process.env } = {}) {
     }
   }
 
-  const listen = String(req.raw?.listen ?? (env[LISTEN_ENV]?.trim() || stored?.listen || '127.0.0.1')).trim();
+  const listen = canonicalIp(String(req.raw?.listen ?? (env[LISTEN_ENV]?.trim() || stored?.listen || '127.0.0.1')).trim());
   const badListen = listenError(own.host, listen);
   if (badListen) throw new Error(badListen);
   const warnings = [];
@@ -54,10 +55,13 @@ export function prepareMultiHost(req, { env = process.env } = {}) {
   const clusterTls = resolveClusterTls({ flag, nodeCount: nodes.length, nodeIds: [nodeId], env });
   if (clusterTls.error) throw new Error(clusterTls.error);
   const tlsConfig = readConfigClusterTlsMode({ env });
+  if (tlsConfig.error) throw new Error(`cannot read the server config ${tlsConfig.file} (from NANOBPM_CONFIG): ${tlsConfig.error}`);
   const conflict = clusterTlsConfigConflict(clusterTls.mode, tlsConfig);
   if (conflict) throw new Error(conflict);
-  const cert = effectiveClusterTlsPaths(clusterTls, nodeId, tlsConfig)?.cert;
-  const badCert = cert ? certHostError(cert, own.host) : null;
+  const tlsFiles = effectiveClusterTlsPaths(clusterTls, nodeId, tlsConfig);
+  const badFiles = tlsFiles && tlsFilesError(tlsFiles);
+  if (badFiles) throw new Error(badFiles);
+  const badCert = tlsFiles && certHostError(tlsFiles.cert, own.host);
   if (badCert) {
     throw new Error(`${badCert}. Issue one that is, e.g. "c8ctl nano tls issue --node ${clusterTlsNodeName(nodeId)} --san ${own.host.replace(/^\[|\]$/g, '')}"`);
   }
@@ -80,13 +84,52 @@ function bindError(host, port) {
   });
 }
 
-/** Throw unless the node's client port and internal cluster port can both be bound. */
-export async function checkBindable({ listen, port, clusterPort }) {
-  const wanted = [[listen, port, 'client port'], [listen, clusterPort, `internal cluster port (client port + ${CLUSTER_PORT_OFFSET})`]];
-  // The server also serves local clients on loopback when it listens on one specific address.
-  if (!isLoopbackHost(listen) && !['0.0.0.0', '::'].includes(listen)) wanted.push(['127.0.0.1', port, 'client port']);
-  for (const [host, p, what] of wanted) {
-    const code = await bindError(host, p);
+/** Every `[host, port, what]` the server binds. */
+function bindings({ listen, port, clusterPort }) {
+  const out = [[listen, port, 'client port']];
+  if (clusterPort) out.push([listen, clusterPort, `internal cluster port (client port + ${CLUSTER_PORT_OFFSET})`]);
+  // The server's own clients dial 127.0.0.1, so it also binds that when `listen` does not accept it
+  // (`::1`, 127.0.0.2, one interface address).
+  if (!['127.0.0.1', '0.0.0.0', '::'].includes(listen)) out.push(['127.0.0.1', port, 'client port']);
+  return out;
+}
+
+/** What the running nodes in `state` hold, and so give back when they stop: `[host, port]`. */
+export function heldBindings(state) {
+  // A local cluster does not record its listen address; `::` stands for "any address".
+  return (state?.nodes ?? []).filter((n) => isPidAlive(n.pid))
+    .flatMap((n) => bindings({ listen: state.multiHost?.listen ?? '::', port: n.port, clusterPort: n.clusterPort }));
+}
+
+/** This host's addresses that a listener on the wildcard `host` also takes. */
+function wildcardAddresses(host) {
+  return Object.entries(networkInterfaces()).flatMap(([name, list]) => (list ?? [])
+    .filter((a) => host === '::' || isIP(a.address) === 4)
+    .map((a) => (a.scopeid ? `${a.address}%${name}` : a.address)));
+}
+
+/** bindError(), but a conflict with only the `held` bindings (`[host, port]`) is no error. */
+async function bindErrorBesides(held, host, port) {
+  const code = await bindError(host, port);
+  const holders = held.filter(([, p]) => p === port).map(([h]) => h);
+  if (code !== 'EADDRINUSE' || !holders.length) return code;
+  const isHeld = (h) => holders.some((o) => o === h || o === '::' || (o === '0.0.0.0' && isIP(h) === 4));
+  if (isHeld(host)) return null;
+  if (!['0.0.0.0', '::'].includes(host)) return code;
+  // A wildcard conflicts with our own listener on one address; look for others on the rest.
+  for (const address of wildcardAddresses(host)) {
+    if (!isHeld(address) && (await bindError(address, port)) === 'EADDRINUSE') return code;
+  }
+  return null;
+}
+
+/**
+ * Throw unless every address the node needs can be bound. `held` (from `heldBindings`) lets this run
+ * while the node to be replaced is still up.
+ */
+export async function checkBindable(plan, held = []) {
+  for (const [host, p, what] of bindings(plan)) {
+    const code = await bindErrorBesides(held, host, p);
     if (!code) continue;
     const why = { EADDRINUSE: 'it is already in use', EADDRNOTAVAIL: 'that address does not belong to this host', EACCES: 'permission denied' }[code] ?? code;
     throw new Error(`cannot bind the ${what} ${p} on ${host}: ${why}`);

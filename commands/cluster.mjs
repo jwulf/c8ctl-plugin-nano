@@ -5,7 +5,7 @@ import { existsSync, mkdirSync, openSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DEFAULT_BASE_PORT, READINESS_POLL_MS, STOP_GRACE_MS, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
 import { ensureWorkspace, launcherEnvMarkers, resolveBinary } from '../lib/config.mjs';
-import { checkBindable, prepareMultiHost, refuseGeneratedSecret } from './multi-host.mjs';
+import { checkBindable, heldBindings, prepareMultiHost, refuseGeneratedSecret } from './multi-host.mjs';
 import { writeTopology } from '../lib/cluster-topology.mjs';
 import { formatElapsed, resolveStartTimeoutMs, stillStartingLines, waitForNodes } from '../lib/startup-wait.mjs';
 import { CLUSTER_PORT_OFFSET, CLUSTER_TLS_CERT_ENV, CLUSTER_TLS_ENV, INTERNAL_ADDR_ENV, LISTEN_ENV, applyEnvPatch, buildNodeEnv, clearState, clusterListenHost, clusterTlsConfigConflict, consoleLinkLabel, getClusterSecretFile, identifyEndpoint, isPidAlive, isPortBindable, liveNodeCount, planClusterPorts, probeHealthy, probePath, readConfigClusterTlsMode, readState, resolveClusterSecret, resolveClusterTls, webConsoleUrl, writeState } from '../lib/process.mjs';
@@ -34,9 +34,17 @@ export function resolveConsoleProfile(reqConsole) {
   return profile;
 }
 
+/** Everything else that could refuse a multi-host start, checked while the old node still runs. */
+async function checkReplacement(remote, req) {
+  if (!remote) return;
+  resolveBinary(req);
+  resolveConsoleProfile(req.console);
+  await checkBindable(remote, heldBindings(readState()));
+}
+
 /** `nano restart`. A multi-host node is checked first, so a refused start never leaves it stopped. */
 export async function restartCluster(req) {
-  if (prepareMultiHost(req)) resolveBinary(req);
+  await checkReplacement(prepareMultiHost(req), req);
   await stopCluster({ purge: req.purge });
   await startCluster({ ...req, force: true });
 }
@@ -56,6 +64,7 @@ export async function startCluster(req) {
       logger.info('or "c8ctl nano start ... --force" to stop it and start fresh.');
       return;
     }
+    await checkReplacement(remote, req);
     logger.info('Stopping existing cluster before starting a new one (--force)...');
     await stopCluster({ purge: false });
   } else if (existing) {

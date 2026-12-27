@@ -5,10 +5,11 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
+import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { parseRequest } from './lib/args.mjs';
-import { certHostError, isLoopbackHost, listenError, parseNodeList, readTopology, resolveTopology, writeTopology } from './lib/cluster-topology.mjs';
-import { checkBindable, prepareMultiHost, probePeers } from './commands/multi-host.mjs';
+import { canonicalIp, certHostError, isLoopbackHost, listenError, parseNodeList, readTopology, resolveTopology, tlsFilesError, writeTopology } from './lib/cluster-topology.mjs';
+import { checkBindable, heldBindings, prepareMultiHost, probePeers } from './commands/multi-host.mjs';
 
 const HOSTS = 'http://a.example.com:8080,http://b.example.com:8080,http://c.example.com:8080';
 const LOCAL = 'http://127.0.0.1:18080,http://127.0.0.1:18081,http://127.0.0.1:18082';
@@ -62,6 +63,11 @@ test('peer lists that cannot work are refused', () => {
   ];
   for (const [raw, re] of bad) assert.throws(() => parseNodeList(raw), re, raw);
   assert.throws(() => parseNodeList('http://u:hunter2@a.example.com,http://b.example.com'), (e) => /credentials/.test(e.message) && !e.message.includes('hunter2'));
+  // A malformed entry is never echoed either: the parser cannot tell where its credentials are.
+  const user = 'user:hunter2@';
+  for (const entry of [`http://${user}a.example.com:65536`, `http://${user}`, `${user}a.example.com:8080`, `http:/${user}a b:1`, 'http://a.example.com/?token=hunter2', 'http://a.example.com/hunter2']) {
+    assert.throws(() => parseNodeList(`http://b.example.com,${entry}`), (e) => /--nodes: entry 1/.test(e.message) && !e.message.includes('hunter2'), entry);
+  }
   assert.deepEqual(parseNodeList('http://a.example.com,https://b.example.com').map((n) => n.port), [80, 443]);
 });
 
@@ -116,6 +122,9 @@ test('a loopback listen address is refused when the peers are on other hosts', (
   assert.equal(start({ listen: '0.0.0.0' }).listen, '0.0.0.0');
   assert.equal(start({}, { ...ENV, NANOBPM_LISTEN: '0.0.0.0' }).listen, '0.0.0.0');
   assert.throws(() => start({ listen: '0.0.0.0' }, { NANOBPMN_CLUSTER_SECRET: SECRET }), /NANOBPM_API_TOKEN/);
+  assert.throws(() => start({ listen: 'fe80::1%eth0' }), /not an IP address/);
+  assert.equal(start({ listen: '0:0:0:0:0:0:0:0' }).listen, '::');
+  assert.equal(canonicalIp('0:0:0:0:0:0:0:1'), '::1');
   assert.equal(listenError('localhost', '127.0.0.1'), null);
   assert.ok(['127.0.1.1', '[::1]', '[::ffff:127.0.0.1]', '::ffff:7f00:1', 'LOCALHOST'].every(isLoopbackHost));
   assert.ok(!['a.example.com', '192.0.2.1', '127.example.com'].some(isLoopbackHost));
@@ -156,12 +165,36 @@ test('files mode needs only this node\'s certificate, and it must name the node\
   assert.equal(plan.clusterTls.mode, 'files');
   assert.equal(plan.nodesEnv, HOSTS.replaceAll('http:', 'https:'));
   assert.equal(certHostError(join(nodeDir, 'node-1.pem'), '192.0.2.7'), null);
+  // Exported paths: every one of the three files must be usable, not only the certificate.
+  const files = { cert: join(nodeDir, 'node-1.pem'), key: join(nodeDir, 'node-1-key.pem'), ca: join(tls, 'ca', 'ca.pem') };
+  const withFiles = (patch, env = {}) => {
+    const f = { ...files, ...patch };
+    return prepareMultiHost(req({ ...FLAGS, listen: '0.0.0.0' }), { env: { ...ENV, NANOBPMN_CLUSTER_TLS_CERT: f.cert, NANOBPMN_CLUSTER_TLS_KEY: f.key, NANOBPMN_CLUSTER_TLS_CA: f.ca, ...env } });
+  };
+  assert.equal(withFiles({}).clusterTls.source, 'env-files');
+  const missing = join(HOME, 'missing.pem');
+  const junk = join(HOME, 'junk.pem');
+  writeFileSync(junk, 'junk');
+  for (const path of [missing, junk]) {
+    assert.throws(() => withFiles({ cert: path }), /cannot read the certificate/);
+    assert.throws(() => withFiles({ key: path }), /cannot read the private key/);
+    assert.throws(() => withFiles({ ca: path }), /cannot read the CA certificate/);
+  }
+  const toml = join(HOME, 'server.toml');
+  assert.throws(() => withFiles({}, { NANOBPM_CONFIG: toml }), /cannot read the server config/);
+  writeFileSync(toml, `[cluster.mtls]\nmode = "files"\ncert = "${files.cert}"\n`);
+  assert.throws(() => withFiles({}, { NANOBPM_CONFIG: toml }), /needs a private key/);
+  assert.match(tlsFilesError(files, Date.now() + 90 * 86_400_000), /expired or not yet valid/);
+  const oldKey = join(HOME, 'old-key.pem');
+  writeFileSync(oldKey, readFileSync(files.key), { mode: 0o600 });
+  issue('DNS:b.example.com');
+  assert.throws(() => withFiles({ key: oldKey }), /does not belong to the certificate/);
   issue('DNS:other.example.com'); // the subject still names b.example.com, which peers ignore
   assert.throws(start, /not valid for "b\.example\.com"[^]*tls issue --node node-1 --san b\.example\.com/);
 });
 
 test('both the client port and the internal port must be bindable', async () => {
-  const srv = createServer();
+  const srv = createServer().unref(); // a failed assertion must not keep the test process alive
   await new Promise((r) => srv.listen(0, '127.0.0.1', r));
   const { port } = srv.address();
   const free = createServer();
@@ -171,7 +204,36 @@ test('both the client port and the internal port must be bindable', async () => 
   await assert.rejects(checkBindable({ listen: '127.0.0.1', port, clusterPort: other }), /client port \d+ on 127.0.0.1: it is already in use/);
   await assert.rejects(checkBindable({ listen: '127.0.0.1', port: other, clusterPort: port }), /internal cluster port.*already in use/);
   await assert.rejects(checkBindable({ listen: '192.0.2.1', port: other, clusterPort: other + 1 }), /does not belong to this host/);
+  // The server also needs 127.0.0.1 when it listens on any other single address.
+  if (process.platform === 'linux') await assert.rejects(checkBindable({ listen: '127.0.0.2', port, clusterPort: other }), /client port \d+ on 127.0.0.1: it is already in use/);
+  if (Object.values(networkInterfaces()).flat().some((a) => a.address === '::1')) {
+    await assert.rejects(checkBindable({ listen: '::1', port, clusterPort: other }), /client port \d+ on 127.0.0.1: it is already in use/);
+  }
   await new Promise((r) => srv.close(r));
+});
+
+test('ports the running node gives back do not count as taken, but those of others do', { skip: process.platform !== 'linux' && 'needs 127.0.0.2 and Linux bind rules' }, async () => {
+  const listenOn = async (host, port = 0) => { const s = createServer().unref(); await new Promise((r, no) => { s.once('error', no); s.listen(port, host, r); }); return s; };
+  const close = (s) => new Promise((r) => s.close(r));
+  const own = await listenOn('127.0.0.1');
+  const { port } = own.address();
+  const state = (listen, pid = process.pid) => ({ ...(listen ? { multiHost: { listen } } : {}), nodes: [{ pid, port, clusterPort: null }] });
+  const check = (listen, st, p = port) => checkBindable({ listen, port: p, clusterPort: null }, heldBindings(st));
+  try {
+    for (const listen of ['127.0.0.1', '0.0.0.0', '127.0.0.2']) await check(listen, state('127.0.0.1'));
+    await check('127.0.0.1', state(null)); // a local cluster: its listen address is unknown
+    await check('127.0.0.1', state('0.0.0.0'));
+    await assert.rejects(check('192.0.2.1', state('0.0.0.0')), /does not belong to this host/);
+    await assert.rejects(check('127.0.0.1', state('127.0.0.1', 0)), /already in use/); // that node is gone
+    const other = await listenOn('127.0.0.2', port);
+    await assert.rejects(check('127.0.0.2', state('127.0.0.1')), /on 127.0.0.2: it is already in use/);
+    await close(other);
+  } finally { await close(own); }
+  // Our node holds one address and somebody else 127.0.0.1: a wildcard would not fit after a stop.
+  const foreign = await listenOn('127.0.0.1');
+  const mine = { multiHost: { listen: '127.0.0.2' }, nodes: [{ pid: process.pid, port: 1, clusterPort: foreign.address().port }] };
+  await assert.rejects(checkBindable({ listen: '0.0.0.0', port: foreign.address().port, clusterPort: null }, heldBindings(mine)), /already in use/);
+  await close(foreign);
 });
 
 // The real start/restart/status/stop/clean code against a stub server that logs its environment.
@@ -227,6 +289,21 @@ test('start, restart, status, pause, logs, stop and clean act on the local node 
     r = nano(['restart'], { binary: bin }, {});
     assert.equal(r.code, 1);
     assert.match(r.out, /needs the cluster secret/);
+    // The same for `start --force`, and for what is only found out by binding or reading files.
+    const refused = [
+      [{ listen: '192.0.2.1' }, /does not belong to this host/, { NANOBPM_API_TOKEN: TOKEN }],
+      [{ console: 'nope' }, /invalid console profile/],
+      [{ binary: join(HOME, 'no-such-binary') }, /Binary not found/],
+      [{ 'cluster-tls': 'files' }, /cannot read the certificate/, Object.fromEntries(['CERT', 'KEY', 'CA'].map((k) => [`NANOBPMN_CLUSTER_TLS_${k}`, join(HOME, 'missing.pem')]))],
+    ];
+    for (const [flags, re, env] of refused) {
+      for (const [args, extra] of [[['restart'], {}], [['start'], { force: true }]]) {
+        r = nano(args, { binary: bin, ...flags, ...extra }, { NANOBPMN_CLUSTER_SECRET: SECRET, ...env });
+        assert.equal(r.code, 1, r.out);
+        assert.match(r.out, re);
+        assert.doesNotMatch(r.out, /Stopping/);
+      }
+    }
     assert.equal(state().nodes[0].pid, pid);
     process.kill(pid, 0);
 

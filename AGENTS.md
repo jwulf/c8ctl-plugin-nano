@@ -114,8 +114,9 @@ Tests: `cluster-tls.test.mjs`.
 `resolveTopology` parses the flags strictly and compares them with `<stateHome>/cluster-topology.json`
 (kept apart from `cluster.json`, which `stop` clears); a plain start uses the stored one, a conflict is
 refused, a damaged file is an error. `prepareMultiHost` makes every check without side effects (existing
-data, listen address, API token, secret, TLS certificate host), so `restartCluster` and `start --force` call
-it BEFORE stopping anything. Never generate a cluster secret here (`refuseGeneratedSecret`) and never touch
+data, listen address, API token, secret, TLS files), and `checkReplacement` adds the binary, console profile and
+port checks (`checkBindable` with `heldBindings`, the ports the running node gives back); `restartCluster` and
+`start --force` run both BEFORE stopping anything. Never echo a `--nodes` entry in an error (it can hold credentials). Never generate a cluster secret here (`refuseGeneratedSecret`) and never touch
 data that has no stored topology. State carries `multiHost: { nodeId, nodes, listen }` and `nodes` holds only
 the local node, so its id is not its array index. `status` probes peers directly (`probePeers`): the engine's
 `/v2/topology` reports dead peers as healthy. Only `clean --topology` removes the file.

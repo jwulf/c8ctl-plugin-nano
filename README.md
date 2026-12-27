@@ -2513,7 +2513,8 @@ Before the first start, on every host:
 
    Copy `ca/ca.pem` and `nodes/node-<i>/` to `<state home>/cluster-tls/` on host
    `<i>`. Keep `ca-key.pem` where it is. Use the same TLS mode on every host.
-   `nano start` refuses a certificate that does not name this node's host.
+   `nano start` refuses a certificate that does not name this node's host, and a
+   missing, unreadable or mismatched certificate, key or CA file.
 
 A node is ready when it answers locally; it does not wait for its peers, so the
 hosts can be started in any order. Work starts once a majority is up.

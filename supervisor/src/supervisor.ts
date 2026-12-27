@@ -370,8 +370,11 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         const typeSet = new Set(targets.map((t) => t.type));
         // Claim a worker per returned job and fork its dispatch; a job whose slot
         // went to another one is handed back at once.
+        // The whole hand-off is uninterruptible: a stop arriving between claims must not leave the
+        // rest of the batch neither dispatched nor handed back. Each dispatch itself stays
+        // interruptible (`restore`), and a hand-back is bounded by the lease left.
         const dispatchBatch = (jobs: ReadonlyArray<ActivatedJob>): Effect.Effect<void> =>
-          Effect.gen(function* () {
+          Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
             const ordered = priority.order(jobs, (j) => j.type, now);
             const types = [...new Set(jobs.map((j) => j.type))];
@@ -382,12 +385,12 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               const worker = yield* deps.registry.claim(j.type);
               if (worker) {
                 priority.served(j.type);
-                yield* Effect.forkChild(dispatch(dispatchDeps, j, worker));
+                yield* Effect.forkChild(restore(dispatch(dispatchDeps, j, worker)));
               } else {
                 yield* handBack([j], roundLockMs);
               }
             }
-          });
+          }));
         const poll = (types: typeof targets, until?: Effect.Effect<unknown>): Effect.Effect<number> =>
           activateWinner(deps.engine, types, cfg.activation, (type, err, retryInMs) =>
             logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
@@ -402,7 +405,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return 0; }),
             ),
           );
-        const probe = Effect.sleep(Duration.millis(Math.max(gatherMs, OVERDUE_PROBE_MS)));
+        const probe = Effect.sleep(Duration.millis(OVERDUE_PROBE_MS));
         const activate: Effect.Effect<void> = Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
           // A type that waited long enough to be next must not lose the slot again just because

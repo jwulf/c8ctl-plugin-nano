@@ -202,9 +202,11 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     const priority = makePriorityTracker(cfg.priority);
     const preferenceOn = cfg.priority.order.length > 0;
     const gatherMs = preferenceOn ? gatherWindowFor(cfg.priority.gatherWindowMs, cfg.activation) : 0;
-    const keepIntervalMs = Math.max(1, Math.min(5_000, Math.floor(cfg.activation.initialLockMs / 3)));
+    const keepIntervalMs = Math.max(1, Math.min(5_000, Math.floor(cfg.activation.initialLockMs / 6)));
     const keepParkedConfig = {
-      lockMs: Math.max(cfg.activation.initialLockMs, 2 * cfg.dispatch.extendIntervalMs),
+      // At least the lock dispatch sets: a renewal still in flight at promotion must never
+      // shorten a running job's lease below what its heartbeats assume.
+      lockMs: Math.max(cfg.activation.initialLockMs, 2 * cfg.dispatch.extendIntervalMs, cfg.dispatch.recoveryWindowMs),
       maxHoldMs: cfg.parkMaxHoldMs,
       callTimeoutMs: keepIntervalMs,
     };
@@ -408,7 +410,9 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           for (const p of yield* parking.entries) priority.waiting(p.job.type, now);
           const rank = (type: string) => priority.rank(type, now);
           const best = yield* parking.peekFor(typeSet, rank);
-          if (!best) return yield* poll(targets);
+          // Parked work waiting for a slot on another type: keep the round bounded so a
+          // freed slot is noticed instead of idling behind an endless empty long-poll.
+          if (!best) return yield* poll(targets, (yield* parking.entries).length > 0 ? keepIntervalMs : undefined);
           // A parked job must not take the slot from a better type whose work arrived
           // meanwhile: ask those types first, briefly. The parked job stays in the lot
           // (its lease is renewed there) and takes the slot if none of them answers.

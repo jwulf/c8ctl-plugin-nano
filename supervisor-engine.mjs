@@ -505,6 +505,24 @@ export function createRawEngineClient(opts = /** @type {any} */ ({})) {
       }
     },
   };
-  if (reuseActivations) pool = createActivationPool({ issue: (req, signal) => client.activateOnce(req, signal) });
+  if (reuseActivations) {
+    pool = createActivationPool({
+      issue: (req, signal) => client.activateOnce(req, signal),
+      // A late batch no poll took (its type had no free slot): give the jobs back now, retries
+      // preserved, so another worker can take them instead of waiting for the lock to lapse.
+      onStale: (_type, jobs) => {
+        for (const job of jobs) {
+          if (!job?.jobKey) continue;
+          client
+            .fail(job.jobKey, {
+              retries: Math.max(1, Number(job.retries) || 1),
+              errorMessage: "job returned to the queue, not started: no free slot for its type",
+              leaseToken: job.leaseToken,
+            })
+            .catch(() => {});
+        }
+      },
+    });
+  }
   return client;
 }

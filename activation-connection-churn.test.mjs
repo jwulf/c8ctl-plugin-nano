@@ -217,6 +217,29 @@ test("activation pool: a detached batch is stashed for the next poll, and droppe
   assert.deepEqual(await next, []);
 });
 
+test("activation pool: a stale stashed batch is handed to onStale, not silently dropped (issue #797)", async () => {
+  let t = 0;
+  let release;
+  const stale = [];
+  const pool = createActivationPool({
+    now: () => t,
+    issue: () => new Promise((r) => (release = r)),
+    onStale: (type, jobs) => stale.push([type, jobs.map((j) => j.jobKey)]),
+  });
+  const ac = new AbortController();
+  const p = pool.activate({ type: "feature", lockMs: 1_000 }, ac.signal);
+  ac.abort();
+  await assert.rejects(p);
+  release([{ jobKey: "9" }]);
+  await new Promise((r) => setImmediate(r));
+  t = 600; // past half the lock, and the type never polled again
+  const other = pool.activate({ type: "fix-ci", lockMs: 1_000 });
+  assert.deepEqual(stale, [["feature", ["9"]]]);
+  release([]);
+  await other;
+  pool.close();
+});
+
 test("activation pool: an adopted or stashed batch is capped at the caller's maxJobsToActivate", async () => {
   let issued = 0;
   let release;

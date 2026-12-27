@@ -35,7 +35,8 @@ export function controlNode(req, { signal, verb, paused }) {
 
   const nodeIds = state.nodes.map((n) => n.id).join(', ');
   const exampleId = state.nodes[0].id;
-  const idArg = req.positional[0];
+  // A multi-host cluster has exactly one node on this host.
+  const idArg = req.positional[0] ?? (state.multiHost ? String(exampleId) : undefined);
   if (idArg === undefined) {
     logger.error(`Specify a node id, e.g. "c8ctl nano ${verb} ${exampleId}". Running nodes: [${nodeIds}]`);
     process.exit(1);

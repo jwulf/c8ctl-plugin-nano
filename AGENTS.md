@@ -122,6 +122,39 @@ never overwrites). `resolveClusterTls` picks the multi-node mode (flag > exporte
 file and `nano status` prints it with cert expiry (`clusterTlsStatusLines`).
 Tests: `cluster-tls.test.mjs`.
 
+## Multi-host cluster node (issue #790, `lib/cluster-topology.mjs`, `commands/multi-host.mjs`)
+
+`nano start --node-id <i> --nodes <url>,<url>,...` runs ONE node whose peers are on other hosts.
+`resolveTopology` parses the flags strictly and compares them with `<stateHome>/cluster-topology.json`
+(kept apart from `cluster.json`, which `stop` clears); a plain start uses the stored one, a conflict is
+refused, a damaged file is an error. `prepareMultiHost` makes every check without side effects (existing
+data, listen address, API token, secret, TLS files), and `checkReplacement` adds the binary (`--version` must run), console profile,
+remote-auth (`checkReplacementAuth`: `[security]` TOML settings are unverifiable, so only the running node's `authDigest` proves them) and
+port checks (`checkBindable` with `heldBindings`, the ports the running node gives back); `restartCluster` and
+`start --force` run both BEFORE stopping anything. Never echo a `--nodes` entry in an error (it can hold credentials). Never generate a cluster secret here (`refuseGeneratedSecret`) and never touch
+data that has no stored topology. State carries `multiHost: { nodeId, nodes, listen }` and `nodes` holds only
+the local node, so its id is not its array index. `status` probes peers directly (`probePeers`): the engine's
+`/v2/topology` reports dead peers as healthy. Only `clean --topology` removes the file.
+Tests: `multi-host.test.mjs` (stub server lifecycle), `multi-host-e2e.test.mjs` (real server, three state homes;
+skips without a binary, set `NANO_E2E_BINARY`; required in the "Multi-host cluster" CI job).
+
+## Failover proxy (`nano proxy`, issue #791, `commands/proxy-core.mjs`)
+
+One loopback proxy per client machine in front of an RF>1 cluster. `proxy-core.mjs` is the server,
+`proxy.mjs` the command and the `nano status` lines, `proxy-service.mjs` the LaunchAgent / systemd user
+service (one per port, reusing the builders of `supervisor/js/service.mjs`). Invariants:
+
+- **No replay.** The upstream connection (and TLS handshake) is completed before any request byte is written;
+  only a failure before that tries another node. Never hand a request to an agent or client that retries.
+- A node's answer (4xx, backpressure 503, even to a probe) says nothing about its health. Exception: a probe answered
+  502/504 failed, because that is all a reverse proxy in front of a dead node shows.
+- Routing is sticky: only a down node loses the traffic, a returning one never takes it back. Going down
+  destroys every connection to that node.
+- Never log request data, headers or node response bodies.
+
+Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, and `commands/proxy.integration.test.mjs`
+(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped).
+
 ## Runtime APIs
 
 At runtime c8ctl injects `globalThis.c8ctl`. This plugin uses

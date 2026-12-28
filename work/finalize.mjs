@@ -17,7 +17,8 @@ import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { buildRunOwnership, pushCreatedBranch, scanRunCommits } from './run-ownership.mjs';
 import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
 import { listStashEntries, stashInternalCommits, uncoveredStashes } from './stash-strays.mjs';
-import { scanPushForSecretsSteps, pushSecretScanEnabled } from './push-secret-scan.mjs';
+import { scanPushForSecretsSteps, pushSecretScanEnabled, hydrateFetchArgs } from './push-secret-scan.mjs';
+import { NO_HAVES_ARGS, NO_HAVES_CONFIG, gitStderrText } from '../lib/partial-clone.mjs';
 import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
 
 /**
@@ -111,8 +112,8 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
           const audited = audit();
           if (audited) res = { status: 1, stdout: '', stderr: `git (nano): hydration refused — ${audited}\n` };
           else {
-            const fetchArgs = ['fetch', ...HOST_FETCH_ARGS, '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', hydrateRemote || h.remote, ...h.oids];
-            const fetchEnv = (e) => (e.NANO_SSH_ONLY_REPO ? { ...e, NANO_SSH_GATE_SERVICE: 'git-upload-pack' } : e);
+            const fetchArgs = [...NO_HAVES_ARGS, 'fetch', ...HOST_FETCH_ARGS, ...hydrateFetchArgs(h, hydrateRemote || h.remote)];
+            const fetchEnv = (e) => ({ ...e, LC_ALL: 'C', ...(e.NANO_SSH_ONLY_REPO ? { NANO_SSH_GATE_SERVICE: 'git-upload-pack' } : {}) }); // #803: the scan reads git's English errors
             const hTimeout = timeoutMs();
             res = yield { args: [...credArgs(gitEnv), ...fetchArgs], opts: { cwd: workspaceDir, env: fetchEnv(gitEnv), timeoutMs: hTimeout } };
             if (res.status !== 0 && credentialSource === 'gh-cache' && isGitAuthFailure(describeGitFailure('git fetch', res, { token, timeoutMs: hTimeout }))) {
@@ -126,6 +127,11 @@ export function* pushWithAuthRecovery({ pushArgs, workspaceDir, gitEnv, token, c
                   : yield { args: [...credArgs(gitEnv), ...fetchArgs], opts: { cwd: workspaceDir, env: fetchEnv(gitEnv), timeoutMs: timeoutMs() } };
               }
             }
+          }
+          // #803: the complete error, for the worker log (the refusal goes to the agent).
+          if (res.status !== 0) {
+            res = { ...res, stderr: redactToken(res.stderr || '', token) };
+            log?.warn?.(`${label}: ${h.refs ? `unfiltered fetch of ${h.refs.join(', ')}` : `hydrating ${h.oids.length} missing blob(s)`} failed — ${gitStderrText(res)} (exit ${res.status ?? 'null'})`);
           }
         } else res = yield s.value;
         s = gen.next(res);
@@ -191,7 +197,7 @@ export function brokeredAgentPush(opts) {
 // connection goes: every raw URL of the destination is rewritten (`url.<target>.insteadOf` /
 // `pushInsteadOf` = the raw URL, the longest possible match) to the validated repo's URL carrying a
 // per-push nonce username, at which the transport/proxy/TLS config is pinned.
-export async function brokeredAgentPushOnce({ protectedBranches = null, verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, secretValues = [], trustedTips = null, onFetchedTips = null, _runner = null, _remoteUrl = null, _hostCa = null }) {
+export async function brokeredAgentPushOnce({ protectedBranches = null, verb = 'push', pushArgs, signal, trackingRemote = 'origin', remote = null, rawUrls = null, workspaceDir, gitEnv, token, credentialSource, repo = null, transport = 'https', logger = null, label = 'brokered git push', timeoutMs = 300_000, secretValues = [], trustedTips = null, baseBranch = null, noHaves = false, onFetchedTips = null, _runner = null, _remoteUrl = null, _hostCa = null }) {
   const runner = _runner || ((args, opts) => runGitAsyncForPush(args, { ...opts, signal }));
   const baseEnv = gitEnv || process.env;
   const refuse = (m) => ({ status: 1, stdout: '', stderr: `git (nano broker): refused — ${m}\n` });
@@ -246,7 +252,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     if (clash) return refuse('a configured remote is named like the push URL; remove it');
   }
   const ca = _hostCa || (url.startsWith('https://') ? hostGitHttp(url, baseEnv) : {});
-  const pins = [...brokerPushUrlConfig(url, ca), ...(verb === 'fetch' ? [['fetch.all', 'false']] : [])]; // #505 r4: no fan-out to other remotes
+  const pins = [...brokerPushUrlConfig(url, ca), ...(verb === 'fetch' ? [['fetch.all', 'false']] : []), ...(verb === 'fetch' && noHaves ? [[...NO_HAVES_CONFIG]] : [])]; // #505 r4: no fan-out to other remotes; #803: blob-id fetches
   for (const raw of raws) if (raw !== url) pins.push([`url.${url}.insteadOf`, raw], [`url.${url}.pushInsteadOf`, raw]);
   if (trackingRemote) pins.push([`remote.${trackingRemote}.proxy`, ca.hostProxy || '']);
   if (trackingRemote && protectedBranches?.length) pins.push([`remote.${trackingRemote}.mirror`, 'false']); // #523: pin the audited mirror=false so a later config change can't enable it
@@ -329,7 +335,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     // is never cached, so a retry scans — and hydrates — again (issue #715).
     let scanned; // undefined = no clean scan yet
     const pushScan = () => (scanned === null ? null : (function* () {
-      const v = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
+      const v = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, baseBranch, pushRemote: trackingRemote, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
       if (v == null) scanned = null;
       return v;
     })());
@@ -894,7 +900,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
           pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `${ownTipSha || `refs/heads/${workingBranch}`}:refs/heads/${workingBranch}`], // #549: push the exact tip the ownership scan read; --no-follow-tags: tag objects are never scanned (#439)
           workspaceDir, gitEnv: { ...finPushEnv, LC_ALL: 'C' }, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`, // #549 R9043: branchCreatedByPush reads git's English '[new branch]' line
           hydrateRemote: 'origin', hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: Math.min(5000, netTimeoutMs()) }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
-          prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', ownTipSha || `refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
+          prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `${ownTipSha || `refs/heads/${workingBranch}`}:refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], baseBranch: effectiveBase, timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
         }), (args, opts) => (opts?.scan ? runGit(args, opts) : pushGit(args, opts)));
     } finally {
       if (finGuardDir) try { rmSync(finGuardDir, { recursive: true, force: true }); } catch { /* best effort */ }

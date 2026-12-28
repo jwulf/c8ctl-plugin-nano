@@ -173,6 +173,20 @@ test('measureDirs reports disk usage', { skip: process.platform === 'win32' }, a
   assert.equal(await measureDirs([]), null);
 });
 
+test('a measurement settles when the tool closes its output before it exits', { skip: process.platform === 'win32' }, (t) => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, 'du'), '#!/bin/sh\necho "2048 x"\nexec >&- 2>&-\nsleep 0.5\n', { mode: 0o755 });
+  writeFileSync(join(dir, 'engine'), '#!/bin/sh\necho 4096\nexec >&- 2>&-\nsleep 0.5\n', { mode: 0o755 });
+  const module = JSON.stringify(new URL('./disk-admission.mjs', import.meta.url).href);
+  // A process of its own: nothing else may keep its event loop alive.
+  for (const [call, expected] of [["measureDirs(['x'])", 2048 * 1024], [`measureContainer(${JSON.stringify(join(dir, 'engine'))}, 'c')`, 4096]]) {
+    const res = spawnSync(process.execPath, ['--input-type=module', '-e', `import { measureContainer, measureDirs } from ${module}; console.log(await ${call});`], {
+      encoding: 'utf8', timeout: 30_000, env: { ...process.env, PATH: `${dir}:${process.env.PATH}` },
+    });
+    assert.deepEqual([res.status, res.stdout.trim()], [0, String(expected)], `${call}: ${res.stderr}`);
+  }
+});
+
 test('the gate pauses below the floor, logs once each way, and resumes', () => {
   let free = 10; let tick = null; const log = []; const paused = [];
   const gate = createDiskGate({

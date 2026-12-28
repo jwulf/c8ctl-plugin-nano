@@ -128,6 +128,9 @@ export function readReservations(dir, { liveness = incarnationLiveness } = {}) {
   return out;
 }
 
+// Neither child is unref'ed: when a tool closes its output before it exits, the event loop could end
+// with the promise pending. `release()` aborts a running measurement, so none outlives its job.
+
 /** Bytes the directories use on their own filesystem (`du`), or null when unknown. */
 export function measureDirs(dirs, { signal } = {}) {
   return new Promise((resolve) => {
@@ -141,7 +144,6 @@ export function measureDirs(dirs, { signal } = {}) {
       const sizes = out.split('\n').map((l) => /^(\d+)\s/.exec(l)).filter(Boolean).map((m) => Number(m[1]) * 1024);
       resolve(sizes.length ? sizes.reduce((a, b) => a + b, 0) : null);
     });
-    child.unref();
   });
 }
 
@@ -149,11 +151,10 @@ export function measureDirs(dirs, { signal } = {}) {
 export function measureContainer(engine, name, { signal } = {}) {
   return new Promise((resolve) => {
     // The engine walks the layer to size it, which can take a while.
-    const child = execFile(engine, ['container', 'inspect', '--size', '--format', '{{.SizeRw}}', name], { encoding: 'utf8', timeout: 120_000, signal }, (err, stdout) => {
+    execFile(engine, ['container', 'inspect', '--size', '--format', '{{.SizeRw}}', name], { encoding: 'utf8', timeout: 120_000, signal }, (err, stdout) => {
       const size = String(stdout ?? '').trim();
       resolve(!err && /^\d+$/.test(size) ? Number(size) : null);
     });
-    child.unref();
   });
 }
 

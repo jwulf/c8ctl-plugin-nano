@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brokeredAgentPush } from './work/finalize.mjs';
 import { brokeredFetchAndHydrate, gitStderrText } from './lib/partial-clone.mjs';
-import { hydrateFetchArgs, pushDestBranches } from './work/push-secret-scan.mjs';
+import { hydrateFetchArgs, pushDestRefs } from './work/push-secret-scan.mjs';
 import { brokerPushEnv } from './gh-broker.mjs';
 
 const skip = process.platform === 'win32';
@@ -140,10 +140,74 @@ test('#803: the fallback scan still refuses a secret; a failed fallback refuses 
 });
 
 test('#803: pure helpers', () => {
-  assert.deepEqual(pushDestBranches(['-u', 'origin', 'HEAD:refs/heads/a', '+b', 'x:refs/tags/t']), ['a', 'b']);
-  assert.deepEqual(pushDestBranches(['origin']), ['HEAD']);
-  assert.deepEqual(pushDestBranches([]), ['HEAD']);
   assert.deepEqual(hydrateFetchArgs({ oids: ['a1'] }, 'fork').slice(-2), ['fork', 'a1']);
   assert.equal(gitStderrText({ status: 3, stderr: '' }), 'exit 3');
   assert.equal(gitStderrText({ timedOut: true }), 'timed out');
+});
+
+/** feat/x merges remote branch `shared` (blobs never downloaded), which main does not contain. */
+function sharedFixture() {
+  const f = fixture();
+  git(f.up, 'checkout', '-q', '-b', 'shared');
+  writeFileSync(join(f.up, 'shared.txt'), 'only on shared\n'); git(f.up, 'add', '.'); git(f.up, 'commit', '-q', '-m', 'shared');
+  git(f.up, 'checkout', '-q', 'main');
+  git(f.ws, 'fetch', '-q', '--no-tags', 'origin', '+refs/heads/shared:refs/remotes/origin/shared');
+  const tree = git(f.ws, 'merge-tree', '--write-tree', 'HEAD', 'origin/shared').split('\n')[0];
+  git(f.ws, 'update-ref', 'refs/heads/feat/x', git(f.ws, 'commit-tree', tree, '-p', 'HEAD', '-p', 'origin/shared', '-m', 'merge shared'));
+  assert.ok(missingBlobs(f.ws).length > 0, 'precondition: merged blobs are missing');
+  return f;
+}
+const fallbackRefs = (fallbacks) => fallbacks.map((a) => a.slice(a.indexOf('origin') + 1));
+
+test('#803: the fallback drops only the destination branch the remote lacks', { skip }, async () => {
+  const f = sharedFixture();
+  try {
+    const fallbacks = [];
+    const r = await push(f, { pushArgs: ['origin', 'feat/x:new1', 'feat/x:shared', 'feat/x:new2'], baseBranch: 'main', _runner: failingHydration(fallbacks, 'fatal: nope\n') });
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(fallbackRefs(fallbacks).at(-1), ['refs/heads/main', 'refs/heads/shared']);
+    assert.equal(git(f.up, 'rev-parse', 'shared'), git(f.ws, 'rev-parse', 'HEAD'));
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+for (const [name, config] of [
+  ['push.default=upstream', [['push.default', 'upstream'], ['branch.feat/x.remote', 'origin'], ['branch.feat/x.merge', 'refs/heads/shared']]],
+  ['remote.<r>.push', [['remote.origin.push', 'refs/heads/feat/x:refs/heads/shared']]],
+]) {
+  test(`#803: the fallback of a refspec-less push fetches the destination of ${name}`, { skip }, async () => {
+    const f = sharedFixture();
+    try {
+      for (const [k, v] of config) git(f.ws, 'config', k, v);
+      const fallbacks = [];
+      const r = await push(f, { pushArgs: [], baseBranch: 'main', _runner: failingHydration(fallbacks, 'fatal: nope\n') });
+      assert.equal(r.status, 0, r.stderr);
+      assert.deepEqual(fallbackRefs(fallbacks), [['refs/heads/main', 'refs/heads/shared']]);
+      assert.equal(git(f.up, 'rev-parse', 'shared'), git(f.ws, 'rev-parse', 'HEAD'));
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  });
+}
+
+test('#803: push destinations are resolved as git does', () => {
+  const ctx = { current: 'x', branches: ['x', 'y'] };
+  const up = [['push.default', 'upstream'], ['branch.x.merge', 'refs/heads/up']];
+  const cases = [
+    [['-u', 'origin', 'HEAD:refs/heads/a', '+b', 'x:refs/tags/t', ':gone'], [], ['a', 'b']],
+    [['origin', 'HEAD'], [], ['x']],
+    [['origin', '@'], up, ['x']],
+    [[], [], ['x']],
+    [['origin'], [['branch.x.merge', 'refs/heads/up']], ['x']],
+    [[], up, ['up']],
+    [['origin', 'x', 'y'], up, ['up', 'y']],
+    [[], [['push.default', 'matching']], ['x', 'y']],
+    [['origin', ':'], [], ['x', 'y']],
+    [['--all'], [], ['x', 'y']],
+    [['origin', '--delete', 'x'], [], []],
+    [['origin'], [['remote.origin.push', '+refs/heads/*:refs/heads/me/*']], ['me/x', 'me/y']],
+    [['origin', 'y'], [['remote.origin.push', 'refs/heads/*:refs/heads/me/*']], ['me/y']],
+    [['origin'], [['remote.origin.push', 'HEAD'], ['remote.fork.push', 'x:no']], ['x']],
+    [['origin', 'refs/tags/v1'], [], []],
+  ];
+  for (const [args, config, want] of cases) assert.deepEqual(pushDestRefs(args, { ...ctx, config }), want.map((b) => `refs/heads/${b}`), JSON.stringify([args, config]));
+  assert.deepEqual(pushDestRefs(['fork'], { ...ctx, remote: 'fork', config: [['remote.fork.push', 'x:z']] }), ['refs/heads/z']);
+  assert.deepEqual(pushDestRefs([], { current: null }), []);
 });

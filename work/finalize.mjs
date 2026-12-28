@@ -335,7 +335,7 @@ export async function brokeredAgentPushOnce({ protectedBranches = null, verb = '
     // is never cached, so a retry scans — and hydrates — again (issue #715).
     let scanned; // undefined = no clean scan yet
     const pushScan = () => (scanned === null ? null : (function* () {
-      const v = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, baseBranch, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
+      const v = yield* scanPushForSecretsSteps({ workspaceDir, gitEnv: baseEnv, pushArgs, trustedTips, baseBranch, pushRemote: trackingRemote, timeoutMs: () => timeoutMs, onCoverage: coverageFile ? (c) => writeFileSync(coverageFile, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] });
       if (v == null) scanned = null;
       return v;
     })());

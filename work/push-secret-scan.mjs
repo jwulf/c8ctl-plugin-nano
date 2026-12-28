@@ -142,20 +142,63 @@ export function hydrateFetchArgs({ oids = [], refs = null }, remote) {
     ...(refs ? ['--no-filter', '--refetch', '--no-auto-maintenance', '--refmap='] : []), remote, ...(refs || oids)];
 }
 
-/** Pure: the remote branches push argv updates (`HEAD` = the current branch, also when no refspec is given). */
-export function pushDestBranches(pushArgs = []) {
+/**
+ * Pure: the remote branches (`refs/heads/…`) a push updates, resolved as git does: explicit refspecs,
+ * else `remote.<r>.push`, else `push.default`. `current`: the checked-out branch (null when detached);
+ * `branches`: every local branch; `config`: `[key, value]` pairs with git's key spelling.
+ */
+export function pushDestRefs(pushArgs = [], { remote = 'origin', current = null, branches = [], config = [] } = {}) {
   const pos = [];
+  const flags = [];
   let endOpts = false;
   for (let i = 0; i < pushArgs.length; i++) {
     const a = String(pushArgs[i]);
     if (!endOpts && a === '--') { endOpts = true; continue; }
-    if (!endOpts && a.startsWith('-')) { if (PUSH_VALUE_OPTS.has(a)) i++; continue; }
+    if (!endOpts && a.startsWith('-')) { flags.push(a); if (PUSH_VALUE_OPTS.has(a)) i++; continue; }
     pos.push(a);
   }
+  if (flags.some((f) => f === '--delete' || f === '-d')) return []; // no objects are pushed
+  const values = (key) => config.filter(([k]) => k === key).map(([, v]) => v);
+  const strip = (r) => r.replace(/^refs\/heads\//, '');
+  const upstream = ['upstream', 'tracking'].includes(values('push.default').at(-1));
+  const out = new Set();
+  const add = (dst) => {
+    if (isRefName(dst) && (dst.startsWith('refs/heads/') || !dst.startsWith('refs/'))) out.add(`refs/heads/${strip(dst)}`);
+  };
+  const splitSpec = (raw) => { const t = raw.replace(/^\+/, ''); const c = t.indexOf(':'); return c < 0 ? [t, null] : [t.slice(0, c), t.slice(c + 1)]; };
+  /** The destination a pattern refspec gives local branch `b`, or null. */
+  const expand = (src, dst, b) => {
+    const [pre, post = ''] = src.split('*');
+    const full = `refs/heads/${b}`;
+    if (full.length < pre.length + post.length || !full.startsWith(pre) || !full.endsWith(post)) return null;
+    return (dst ?? src).replace('*', () => full.slice(pre.length, full.length - post.length));
+  };
+  const configured = values(`remote.${remote}.push`);
+  /** A branch named without a destination: git maps it by `remote.<r>.push`, then `push.default=upstream`. */
+  const addMapped = (b) => {
+    for (const [src, dst] of configured.map(splitSpec)) {
+      const to = src.includes('*') ? expand(src, dst, b) : (dst && strip(src) === b ? dst : null);
+      if (to) { add(to); return; }
+    }
+    const merge = upstream ? values(`branch.${b}.merge`) : [];
+    if (merge.length) merge.forEach(add); else add(b);
+  };
+  const addSpec = (raw, map) => {
+    const [src, dst] = splitSpec(raw);
+    if (!src && dst === '') branches.forEach(add); // `:` = matching
+    else if (!src) return; // a deletion
+    else if (src.includes('*')) { for (const b of branches) { const to = expand(src, dst, b); if (to) add(to); } }
+    else if (dst || src === 'HEAD' || src === '@') { const to = dst || 'HEAD'; if (to !== 'HEAD' && to !== '@') add(to); else if (current) add(current); }
+    else if (map && !(src.startsWith('refs/') && !src.startsWith('refs/heads/'))) addMapped(strip(src));
+    else add(src);
+  };
   const specs = pos.slice(1);
-  if (!specs.length) return ['HEAD'];
-  const names = specs.map((x) => { const t = x.replace(/^\+/, ''); return (t.includes(':') ? t.slice(t.indexOf(':') + 1) : t).replace(/^refs\/heads\//, ''); });
-  return [...new Set(names.filter((n) => isRefName(n) && !n.startsWith('refs/')))];
+  if (flags.some((f) => ['--all', '--branches', '--mirror'].includes(f))) branches.forEach(add);
+  else if (specs.length) for (const x of specs) addSpec(x, true);
+  else if (configured.length) for (const x of configured) addSpec(x, false);
+  else if (values('push.default').at(-1) === 'matching') branches.forEach(add);
+  else if (current) addMapped(current);
+  return [...out];
 }
 
 /** Env for an uncredentialed hydrate fetch (the sync driver); the push driver substitutes its own. */
@@ -195,9 +238,10 @@ export function pushSources(pushArgs = []) {
  * agent-writable ref namespace). Remote-tracking refs are agent-writable, so they are only
  * trusted when the caller has no host-recorded tip.
  *
- * `baseBranch`: the base branch name, downloaded with the pushed branch when hydration fails (#803).
+ * `baseBranch`: the base branch name, downloaded with the pushed branches when hydration fails (#803).
+ * `pushRemote`: the remote the caller resolved, when the push argv may not name it.
  */
-export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, baseBranch = null, timeoutMs = null, onCoverage = null } = {}) {
+export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, baseBranch = null, pushRemote = null, timeoutMs = null, onCoverage = null } = {}) {
   if (!pushSecretScanEnabled(env) || !workspaceDir) return null;
   // Recording coverage (a file write in production) must never throw out of finalization: a
   // failure there refuses the push, so the normal failed-push path preserves the clone.
@@ -250,7 +294,7 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   // first and download them in batched explicit fetches (`hydrate` steps: the push driver runs
   // them with its credentials). The scan itself stays lazy-fetch-free and still fails closed.
   let hydrateNote = ''; // #715 r3: the first failed hydration's reason, named if the scan then fails
-  const remote = pushRemoteOf(pushArgs);
+  const remote = pushRemote || pushRemoteOf(pushArgs);
   const hydrate = function* (h) {
     const r = yield { args: [...NO_HAVES_ARGS, 'fetch', ...hydrateFetchArgs(h, remote)], opts: { cwd: workspaceDir, env: hydrateEnv(gitEnv), timeoutMs: budget(120_000), hydrate: { remote, ...h } } };
     return r && r.status !== 0 ? gitStderrText(r) : '';
@@ -297,22 +341,22 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   const ctx = Math.max(3, ...normalizeSecretValues(secretValues).map((v) => v.split('\n').length));
   const logStep = () => step(['-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
   let r = yield logStep();
-  // Issue #803: blobs are still missing. Download the base and the pushed branch without the filter
-  // (what agents did by hand), then scan once more. A branch the remote lacks fails the whole fetch
-  // before any download, so the base is then fetched alone.
+  // Issue #803: blobs are still missing. Download the base and the pushed branches without the filter
+  // (what agents did by hand), then scan once more. A ref the remote lacks (a new branch) fails the
+  // whole fetch before any download and git names it, so drop just that ref and ask again.
   if (partial && r.status !== 0 && !r.timedOut && (hydrateNote || /promisor remote|missing|unable to read/i.test(String(r.stderr || '')))) {
-    const base = isRefName(baseBranch) ? `refs/heads/${baseBranch}` : 'HEAD'; // the remote's default branch
-    const refs = new Set([base]);
-    for (const b of pushDestBranches(pushArgs)) {
-      let name = b;
-      if (b === 'HEAD') {
-        const cur = yield step(['symbolic-ref', '--quiet', '--short', 'HEAD'], 10_000);
-        name = cur.status === 0 ? String(cur.stdout || '').trim() : '';
-      }
-      if (isRefName(name)) refs.add(`refs/heads/${name}`);
-    }
+    const cur = yield step(['symbolic-ref', '--quiet', '--short', 'HEAD'], 10_000);
+    const heads = yield step(['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads/'], 10_000);
+    const cfg = yield step(['config', '-z', '--get-regexp', '^(push\\.default|remote\\..*\\.push|branch\\..*\\.merge)$'], 10_000);
+    const refs = new Set([isRefName(baseBranch) ? `refs/heads/${baseBranch}` : 'HEAD', // HEAD = the remote's default branch
+      ...pushDestRefs(pushArgs, {
+        remote,
+        current: cur.status === 0 ? String(cur.stdout || '').trim() : null,
+        branches: String(heads.stdout || '').split('\n').filter(Boolean),
+        config: String(cfg.stdout || '').split('\0').filter((x) => x.includes('\n')).map((x) => [x.slice(0, x.indexOf('\n')), x.slice(x.indexOf('\n') + 1)]),
+      })]);
     let why = yield* hydrate({ oids: [], refs: [...refs] });
-    if (/couldn't find remote ref/i.test(why) && refs.size > 1) why = yield* hydrate({ oids: [], refs: [base] });
+    for (let m; refs.size > 1 && (m = /couldn't find remote ref (\S+)/i.exec(why)) && refs.delete(m[1]);) why = yield* hydrate({ oids: [], refs: [...refs] });
     if (why) hydrateNote = `${hydrateNote ? `${hydrateNote}; ` : ''}the unfiltered fetch failed too: ${why}`;
     else r = yield logStep();
   }

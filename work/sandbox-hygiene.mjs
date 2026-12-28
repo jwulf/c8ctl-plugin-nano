@@ -39,18 +39,21 @@ const ENGINE_ROOT_RETRY_MS = 60_000;
 /**
  * #801: `(launchEnv) => path | null`: the local data root of the daemon a launch with that env uses.
  * null = unknown: a remote daemon (its path would name an unrelated disk here), one inside a VM (the
- * path does not exist here), or one that did not answer. Asking blocks, so every daemon selection is
- * asked once, and one that failed at most once a minute.
+ * path does not exist here), or one that did not answer. Asking blocks, so an answer (or a failure) is
+ * reused for ENGINE_ROOT_RETRY_MS. It then expires, because `docker context use` moves new containers to
+ * another daemon without changing the env. A unix:// socket needs no endpoint check, unless DOCKER_CONTEXT
+ * is set too: the CLI may follow either, so both must name the same local daemon.
  */
 export function createEngineRootLookup(engine, { ask = dockerRootDir, now = Date.now, exists = existsSync } = {}) {
   const known = new Map(); // daemon selection -> { root, askedAt }
   return (launchEnv) => {
     const socket = (engine === 'podman' && launchEnv.CONTAINER_HOST) || launchEnv.DOCKER_HOST || '';
-    if (!socket.trim().startsWith('unix://') && containerEndpoint({ engine, env: launchEnv }) === 'unknown') return null;
+    const contextToo = engine === 'docker' && String(launchEnv.DOCKER_CONTEXT ?? '').trim() !== '';
+    if ((contextToo || !socket.trim().startsWith('unix://')) && containerEndpoint({ engine, env: launchEnv }) === 'unknown') return null;
     const daemonEnv = containerDaemonEnv(launchEnv);
     const key = JSON.stringify(daemonEnv);
     let entry = known.get(key);
-    if (!entry || (!entry.root && now() - entry.askedAt > ENGINE_ROOT_RETRY_MS)) {
+    if (!entry || now() - entry.askedAt >= ENGINE_ROOT_RETRY_MS) {
       entry = { root: ask(engine, { env: containerCommandEnv(daemonEnv) }), askedAt: now() };
       known.set(key, entry);
     }

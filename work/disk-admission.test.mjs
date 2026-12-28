@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDiskAdmission, createDiskGate, defaultDiskFloorBytes, evaluateDisk, measureContainer, measureDirs, readReservations, resolveJobReserveBytes, serverDiskReserveBytes } from './disk-admission.mjs';
@@ -201,6 +202,45 @@ test('the data root is looked up per daemon, and only for a local one', () => {
   assert.deepEqual([at('unix:///c.sock'), at('unix:///c.sock'), asked.length], [null, null, 4]);
   down = false; now = 60_001;
   assert.equal(at('unix:///c.sock'), '/data/c.sock');
+});
+
+// A Docker CLI config directory with the named contexts ({ name: endpoint }).
+function dockerConfigDir(t, contexts) {
+  const dir = tempDir(t);
+  for (const [name, Host] of Object.entries(contexts)) {
+    const meta = join(dir, 'contexts', 'meta', createHash('sha256').update(name).digest('hex'));
+    mkdirSync(meta, { recursive: true });
+    writeFileSync(join(meta, 'meta.json'), JSON.stringify({ Name: name, Endpoints: { docker: { Host } } }));
+  }
+  return dir;
+}
+
+test('a docker context switch is picked up after the retry interval, with no lookup in between', (t) => {
+  const DOCKER_CONFIG = dockerConfigDir(t, { rootless: 'unix:///run/user/1000/docker.sock' });
+  const config = join(DOCKER_CONFIG, 'config.json');
+  const use = (currentContext) => writeFileSync(config, JSON.stringify({ currentContext }));
+  let now = 0; let asked = 0;
+  const ask = () => { asked += 1; return `/data/${JSON.parse(readFileSync(config, 'utf8')).currentContext}`; };
+  const root = createEngineRootLookup('docker', { ask, now: () => now, exists: () => true });
+  const env = { HOME: '/h', DOCKER_CONFIG };
+  use('default');
+  assert.deepEqual([root(env), root(env), asked], ['/data/default', '/data/default', 1]);
+  use('rootless');
+  now = 59_999;
+  assert.deepEqual([root(env), asked], ['/data/default', 1]);
+  now = 60_000;
+  assert.deepEqual([root(env), root(env), asked], ['/data/rootless', '/data/rootless', 2]);
+  now = 119_999;
+  assert.deepEqual([root(env), asked], ['/data/rootless', 2]);
+});
+
+test('a local DOCKER_HOST does not hide a remote DOCKER_CONTEXT', (t) => {
+  const DOCKER_CONFIG = dockerConfigDir(t, { far: 'tcp://daemon.example.com:2376' });
+  let asked = 0;
+  const root = createEngineRootLookup('docker', { ask: () => { asked += 1; return '/data'; }, now: () => 0, exists: () => true });
+  const env = { HOME: '/h', DOCKER_CONFIG, DOCKER_HOST: 'unix:///a.sock' };
+  assert.deepEqual([root({ ...env, DOCKER_CONTEXT: 'far' }), asked], [null, 0]);
+  assert.deepEqual([root(env), asked], ['/data', 1]);
 });
 
 test('an installed supervisor service keeps the disk controls', () => {

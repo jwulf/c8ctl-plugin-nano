@@ -293,20 +293,28 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the supervisor's own push. `ownsBranch` (all branch commits are run commits, head included, branch
   created by this push) fails closed, e.g. when the agent pushed the branch itself.
   Tests: `work/run-ownership.test.mjs`.
-- **Per-job TMPDIR + temp-space shed (issue #336).** Every HOST job's harness gets
+- **Per-job TMPDIR (issue #336).** Every HOST job's harness gets
   `TMPDIR`/`TMP`/`TEMP` (`jobTmpEnv`) pointing at a private dir inside its run dir
   (`jobTmpDirFor`: `<clone>/.git/nano-tmp` — inside the sandbox-writable workspace
   but never in the worktree — else `<cwd>/.nano-tmp`, else `<res-*>/tmp`), layered
   under profile/setup env (operator override wins) and deleted when the job is reaped
   (even when the run dir is preserved for recovery). Containers keep their own `/tmp`.
-  Before a host job starts, `hostTempBudget` checks free space on `os.tmpdir()` and
-  the agent-runs dir against `--min-free-mb` (default 1024); below it the job is shed
-  (retryable fail, 30s backoff) with a log line naming the short path. Fail-open on
-  stat errors. A per-job TMPDIR longer than `JOB_TMP_MAX_PATH` (measured in bytes) is
+  A per-job TMPDIR longer than `JOB_TMP_MAX_PATH` (measured in bytes) is
   exposed via a short `nj-<hex>` symlink (`boundJobTmpPath`) so AF_UNIX socket binds fit:
   under `<os.tmpdir()>`, falling back to `/tmp` (non-Windows) when that base is itself too
   long; if no candidate alias fits in bytes it fails open and keeps the long path. The
   alias is removed in the job finally.
+- **Disk admission (issue #801, `work/disk-admission.mjs`).** A job needs `free >= floor + outstanding reservations +
+  expected size` on the agent-runs disk (container: the engine data root); `os.tmpdir()` on another disk needs its floor.
+  Floor: `--min-free-mb` > `NANO_MIN_FREE_MB` > `defaultDiskFloorBytes` (the server's disk-pressure reserve,
+  `serverDiskReserveBytes`, plus a margin; keep it above that); `0` = off. Expected size: config.json `jobDiskReserveMb` /
+  `NANO_JOB_DISK_RESERVE_MB` (env wins), default 10 GiB or 10% of a small disk; decide workers reserve nothing. One file per
+  running job in `<stateHome>/disk-reservations` (`NANO_DISK_RESERVATIONS_DIR` to share across state homes), usage refreshed
+  by `du` each minute; a file whose worker is dead (pid + start token) is removed. `createDiskGate` runs in `admitPoll` and shares the
+  registry's quiesce latch with the secret preflight (`holdLeasing`: open only when neither holds it), re-checks every 30s and
+  sets `blocked: { kind: 'disk' }` on the activity marker. `reserve()` after a claim is the backstop: check and reserve under
+  one host lock, a shed uses no retry. Everything fails open. `test-support/hermetic-service.mjs` sets the floor to 0, so tests do not
+  depend on the machine's disk. Tests: `work/disk-admission.test.mjs`, `disk-gate-wiring.test.mjs`.
 - **Result file inside the sandbox (issue #335, `work/agent-result-path.mjs`).** nano-coder >= 1.30
   confines writes to the job workspace, so a host job's `$AGENT_RESULT_FILE` is
   `<clone>/.git/nano-result/result.json` (outside the worktree; `<cwd>/.nano-result/` for a

@@ -1,10 +1,10 @@
-// Container disk hygiene and per-job TMPDIR budgeting. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
+// Container disk hygiene and the per-job TMPDIR. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { statSync, symlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 
 // ---- Disk hygiene (container sandboxes only) -------------------------------
 export const CONTAINER_LABEL = 'nano.managed=1';
@@ -30,23 +30,7 @@ export function dockerRootDir(engine) {
   return null;
 }
 
-// Fail-open disk-budget check: shed work when free space on the engine's data
-// root drops below the configured floor (mirrors nano's admission-shed pattern).
-export function diskBudgetOk(engine, minFreeBytes) {
-  if (!minFreeBytes || minFreeBytes <= 0) return { ok: true, free: null };
-  try {
-    if (typeof statfsSync !== 'function') return { ok: true, free: null };
-    const root = dockerRootDir(engine);
-    if (!root) return { ok: true, free: null }; // can't resolve the real root → fail open
-    const st = statfsSync(root);
-    const free = st.bavail * st.bsize;
-    return { ok: free >= minFreeBytes, free };
-  } catch {
-    return { ok: true, free: null }; // never block work on a stat failure
-  }
-}
-
-// Issue #336: per-job temp directory + host temp-filesystem admission check.
+// Issue #336: per-job temp directory.
 // Agent jobs (and the test suites they run) leak temp files into the shared
 // `/tmp`; on a quota'd tmpfs that eventually breaks EVERY shell on the host. Each
 // host job gets its own TMPDIR inside its run directory, deleted with the job.
@@ -104,28 +88,6 @@ export function goModCacheRwEnv(existing = '') {
 export function jobTmpEnv(dir) {
   if (!dir) return {};
   return Object.fromEntries(JOB_TMP_ENV_KEYS.map((k) => [k, dir]));
-}
-
-// Fail-open free-space check over the host paths a host job writes to (the OS
-// temp dir and the agent-runs dir). Returns the FIRST path below the floor so the
-// shed message can say exactly why the worker stopped taking work.
-export function hostTempBudget({ paths = [], minFreeBytes = 0, statfs = statfsSync } = {}) {
-  if (!minFreeBytes || minFreeBytes <= 0 || typeof statfs !== 'function') return { ok: true, path: null, free: null };
-  const seen = new Set();
-  for (const raw of paths) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    let free;
-    try {
-      // The agent-runs dir may not exist yet: stat its nearest existing ancestor.
-      let probe = raw;
-      while (!existsSync(probe) && dirname(probe) !== probe) probe = dirname(probe);
-      const st = statfs(probe);
-      free = Number(st.bavail) * Number(st.bsize);
-    } catch { continue; } // never block work on a stat failure
-    if (Number.isFinite(free) && free < minFreeBytes) return { ok: false, path: raw, free };
-  }
-  return { ok: true, path: null, free: null };
 }
 
 // Reap our own leaked/finished containers. Label-scoped (never touches anything

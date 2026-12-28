@@ -1,0 +1,144 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { hostname, tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createDiskAdmission, createDiskGate, defaultDiskFloorBytes, evaluateDisk, measureDirs, readReservations, resolveJobReserveBytes, serverDiskReserveBytes } from './disk-admission.mjs';
+import { supervisorBlockedLines } from '../lib/supervisor-client.mjs';
+import { summarizeSupervisorWorker } from '../supervisor/js/status.mjs';
+
+const GIB = 1024 ** 3;
+const disk = (freeGib, totalGib = 200) => () => ({ bavail: freeGib * 1024, blocks: totalGib * 1024, bsize: 1024 ** 2 });
+const quiet = { info() {}, warn() {} };
+
+function tempDir(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'nano-disk-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+const worker = (dir, opts = {}) => createDiskAdmission({
+  dir: join(dir, 'reservations'), paths: () => [], jobPath: () => dir, devOf: () => 1, logger: quiet, measure: async () => null, ...opts,
+});
+
+test('the default floor scales with the disk and stays above the server threshold', () => {
+  assert.equal(defaultDiskFloorBytes(200 * GIB), 30 * GIB);
+  for (const total of [1, 4, 10, 20, 50, 100, 200, 1000, 8000]) {
+    const floor = defaultDiskFloorBytes(total * GIB);
+    assert.ok(floor > serverDiskReserveBytes(total * GIB), `${total} GiB`);
+    assert.ok(floor <= total * GIB * 0.6 + 1, `${total} GiB`);
+  }
+});
+
+test('an idle small disk can still take a job', () => {
+  for (const total of [1, 4, 10, 20]) {
+    assert.equal(evaluateDisk({ jobPath: '/', statfs: disk(total * 0.95, total) }).ok, true, `${total} GiB`);
+  }
+  assert.equal(evaluateDisk({ jobPath: '/', statfs: disk(3, 20) }).ok, false);
+});
+
+test('--min-free-mb overrides the floor and 0 turns the check off', () => {
+  assert.equal(evaluateDisk({ jobPath: '/', statfs: disk(25) }).ok, false);
+  assert.equal(evaluateDisk({ jobPath: '/', floorBytes: GIB, statfs: disk(25) }).ok, true);
+  assert.equal(evaluateDisk({ jobPath: '/', floorBytes: 0, statfs: disk(0) }).ok, true);
+});
+
+test('an unreadable filesystem never blocks work', async (t) => {
+  const statfs = () => { throw new Error('EACCES'); };
+  assert.equal(evaluateDisk({ paths: ['/'], jobPath: '/', statfs }).ok, true);
+  assert.equal((await worker(tempDir(t), { statfs }).reserve()).ok, true);
+});
+
+test('a second filesystem needs its floor, but no room for the job', () => {
+  const statfs = (p) => (p === '/' ? disk(5, 20)() : disk(150)());
+  const devOf = (p) => (p === '/' ? 2 : 1);
+  assert.equal(evaluateDisk({ paths: ['/'], jobPath: tmpdir(), statfs, devOf }).ok, true);
+  const low = evaluateDisk({ paths: ['/'], jobPath: tmpdir(), floorBytes: 6 * GIB, statfs, devOf });
+  assert.deepEqual([low.ok, low.path, low.expected], [false, '/', 0]);
+});
+
+test('the reservation per job: env over config, 0 and off allowed', () => {
+  assert.equal(resolveJobReserveBytes(undefined, {}), null);
+  assert.equal(resolveJobReserveBytes(2048, {}), 2 * GIB);
+  assert.equal(resolveJobReserveBytes(2048, { NANO_JOB_DISK_RESERVE_MB: '1024' }), GIB);
+  assert.equal(resolveJobReserveBytes(2048, { NANO_JOB_DISK_RESERVE_MB: 'off' }), 0);
+  assert.equal(resolveJobReserveBytes('junk', {}), null);
+});
+
+test('of two workers that would together go below the floor only one starts', async (t) => {
+  const dir = tempDir(t);
+  const statfs = disk(45); // floor 30 + one job of 10 fits, two do not
+  const results = await Promise.all([worker(dir, { statfs }).reserve(), worker(dir, { statfs }).reserve()]);
+  assert.deepEqual(results.map((r) => r.ok).sort(), [false, true]);
+  const third = worker(dir, { statfs });
+  assert.equal(third.check().ok, false);
+  results.find((r) => r.ok).release();
+  assert.equal(third.check().ok, true);
+});
+
+test('a reservation shrinks by what the workspace uses, and release is final', async (t) => {
+  const dir = tempDir(t);
+  const statfs = disk(45);
+  const job = await worker(dir, { statfs, measure: async () => 6 * GIB }).reserve();
+  assert.equal(worker(dir, { statfs }).check().ok, false);
+  await job.refresh();
+  assert.equal(worker(dir, { statfs }).check().ok, true); // 4 GiB still outstanding
+  job.release();
+  await job.refresh();
+  assert.deepEqual(readReservations(join(dir, 'reservations')), []);
+});
+
+test("a dead worker's reservation is ignored and removed", (t) => {
+  const dir = tempDir(t);
+  const store = join(dir, 'reservations');
+  mkdirSync(store);
+  const { pid } = spawnSync(process.execPath, ['-e', '0']);
+  const file = join(store, 'dead.json');
+  writeFileSync(file, JSON.stringify({ pid, pidStart: null, host: hostname(), dev: 1, expectedBytes: 100 * GIB, usedBytes: 0 }));
+  writeFileSync(join(store, 'damaged.json'), '{');
+  assert.equal(worker(dir, { statfs: disk(45) }).check().ok, true);
+  assert.equal(existsSync(file), false);
+});
+
+test('without a usable reservation directory jobs still run', async (t) => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, 'file'), '');
+  const res = await worker(dir, { dir: join(dir, 'file', 'sub'), statfs: disk(100) }).reserve();
+  assert.equal(res.ok, true);
+  res.release();
+});
+
+test('measureDirs reports disk usage', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = tempDir(t);
+  writeFileSync(join(dir, 'f'), Buffer.alloc(3 * 1024 ** 2, 1));
+  assert.ok(await measureDirs([dir]) >= 2 * 1024 ** 2);
+  assert.equal(await measureDirs([]), null);
+});
+
+test('the gate pauses below the floor, logs once each way, and resumes', () => {
+  let free = 10; let tick = null; const log = []; const paused = [];
+  const gate = createDiskGate({
+    check: () => evaluateDisk({ jobPath: '/', statfs: disk(free) }),
+    setPaused: (on) => paused.push(on), setTimer: (fn) => { tick = fn; return 1; }, clearTimer() {}, now: () => 5,
+    logger: { info: (m) => log.push(m), warn: (m) => log.push(m) },
+  });
+  assert.equal(gate.admit(), false);
+  free = 12; tick();
+  assert.equal(gate.admit(), false);
+  assert.equal(log.length, 1);
+  assert.match(gate.state().reason, /low disk on \/: 12\.0 GiB free, floor 30\.0 GiB/);
+  assert.equal(gate.state().sinceMs, 5);
+  free = 100; tick();
+  assert.equal(gate.admit(), true);
+  assert.deepEqual([paused, log.length, gate.state().blocked], [[true, false], 2, false]);
+});
+
+test('supervisor status shows the disk pause', () => {
+  const blocked = { reason: 'low disk on /data: 12.0 GiB free, floor 30.0 GiB', sinceMs: Date.now(), kind: 'disk' };
+  const row = summarizeSupervisorWorker(
+    { id: 'w1', pid: process.pid, args: [], startedAt: new Date().toISOString() }, Date.now(),
+    { readActivity: () => ({ pid: process.pid, updatedAt: Date.now(), jobs: [], blocked }) },
+  );
+  assert.equal(row.blocked.kind, 'disk');
+  assert.match(supervisorBlockedLines([{ ...row, state: 'running' }]).join('\n'), /w1 paused for disk.*\/data: 12\.0 GiB free, floor 30\.0 GiB/);
+});

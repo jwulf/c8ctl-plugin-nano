@@ -376,7 +376,8 @@ export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, re
     pid,
     // #467: { reason, sinceMs } while the secret preflight holds the activation
     // loop shut (a required secret is unresolvable); null otherwise.
-    blocked: blocked && blocked.blocked ? { reason: String(blocked.reason || ''), sinceMs: Number.isFinite(blocked.sinceMs) ? blocked.sinceMs : null } : null,
+    // #801: `kind: 'disk'` while the disk gate holds it.
+    blocked: blocked && blocked.blocked ? { reason: String(blocked.reason || ''), sinceMs: Number.isFinite(blocked.sinceMs) ? blocked.sinceMs : null, ...(blocked.kind === 'disk' ? { kind: 'disk' } : {}) } : null,
     // #543: engine reachability { state: 'reachable'|'unreachable', sinceMs,
     // consecutiveFailures, lastSuccessAt, lastError }; null when not tracked.
     engineHealth: engineHealth && typeof engineHealth === 'object' ? engineHealth : null,

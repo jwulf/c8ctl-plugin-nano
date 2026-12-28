@@ -137,8 +137,8 @@ import { AGENT_TASK_AUTO_SUBSCRIBE_PROP, AGENT_TASK_PROTOCOL_PROP, externalAgent
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, bindJobSettle, createAgenticEndpoint, isLeaseLostSettleError, loadSupervisorRuntime, pruneActivationGuard, withSettlementPendingMarker } from './work/job-settle.mjs';
 import { createFileSecretResolver, createHostSecretResolver, failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, readSecretsFileMaps, sanitizeJobErrorMessage, snapshotSecretResolver } from './work/secrets.mjs';
 export { readSecretsFileMaps } from './work/secrets.mjs';
-import { CONTAINER_LABEL, boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './work/sandbox-hygiene.mjs';
-export { JOB_TMP_ENV_KEYS, JOB_TMP_MAX_PATH, boundJobTmpPath, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv } from './work/sandbox-hygiene.mjs';
+import { CONTAINER_LABEL, boundJobTmpPath, containerEngineAvailable, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './work/sandbox-hygiene.mjs';
+export { JOB_TMP_ENV_KEYS, JOB_TMP_MAX_PATH, boundJobTmpPath, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv } from './work/sandbox-hygiene.mjs';
 import { ASKPASS_JS_SOURCE, ProvisionError, authUrl, boundGitOutput, brokerProtectedBranches, brokerPushQueues, brokeredPushFailureSummary, credArgs, describeGitFailure, gitErrorDetail, hostGitHttp, isSshRemoteUrl, isTransientPushDisconnect, oneLineLog, redactToken, runGit, runGitAsyncForPush, runPushAsync, runPushSync, settleRunError, writeAskpass } from './work/git-exec.mjs';
 import { GH_AUTH_READ_FAILED, GH_AUTH_TOKEN_MAX_DEFER_MS, GH_AUTH_TOKEN_TTL_MS, GH_AUTH_TOKEN_UNSET, GH_NONINTERACTIVE_ENV, classifyGhAuthRead, describeGhAuthReadOutcome, describeGhAuthToken, ghAuthCacheGeneration, ghAuthLastReadFailure, ghAuthLastReadFailureReason, ghAuthTokenCache, ghAuthTokenInfo, ghAuthTokenReader, ghTokenFingerprint, ghTokenScopes, ghTokenScopesAsync, primedGhAuthTokenValue, readGhAuthTokenAsync, readGhAuthTokenDefault, resetGhAuthTokenReader, setGhAuthTokenReader, writeGhAuthCache } from './work/gh-auth.mjs';
 export { primedGhAuthTokenValue } from './work/gh-auth.mjs';
@@ -315,7 +315,6 @@ export {
   shQuote,
   buildAgentCommandLine,
   reapAgentContainers,
-  diskBudgetOk,
   containerEngineAvailable,
   runAgentJob,
   spawnCapturePty,
@@ -733,7 +732,7 @@ export const commands = {
       'secret-resolver': { type: 'string', description: 'work: secret resolver for task secretRefs (host = process env + <stateHome>/secrets.env; file or file:<path> = dotenv/JSON file; default host)' },
       'reap-age': { type: 'string', description: 'work: age in ms before a finished agent container or job workspace is reaped (default 3600000)' },
       'reap-interval': { type: 'string', description: 'work: how often to sweep finished agent containers and job workspaces in ms (default 300000)' },
-      'min-free-mb': { type: 'string', description: 'work: shed jobs when the engine data root (container) or the host temp/agent-runs filesystem (host) has less than this many MB free (default 1024)' },
+      'min-free-mb': { type: 'string', description: 'work: pause (take no jobs) while the engine data root (container) or the host temp/agent-runs filesystem (host) would drop below this many MB free, counting space reserved for running jobs. Default scales with the disk (about 15%, always above the Nano server disk-pressure threshold); 0 turns the check off' },
       'clone-timeout': { type: 'string', description: 'work: max time in ms for cloning a task repository on the host (default 120000; 300000 for blobless or single-branch clones)' },
       transport: { type: 'string', description: 'work: job transport rest|auto|falcon (default auto: Falcon push when the engine offers it, else REST; or profile transport / NANO_WORKER_TRANSPORT)' },
       'on-engine-unreachable': { type: 'string', description: 'work: shell command run (rate-limited) when this worker turns engine-unreachable, e.g. a tunnel restart (or profile engine.unreachableHook)' },

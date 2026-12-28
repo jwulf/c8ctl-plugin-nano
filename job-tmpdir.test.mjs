@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { jobTmpDirFor, jobTmpEnv, hostTempBudget, JOB_TMP_ENV_KEYS, runAgentJob } from './c8ctl-plugin.js';
+import { jobTmpDirFor, jobTmpEnv, JOB_TMP_ENV_KEYS, runAgentJob } from './c8ctl-plugin.js';
 
 test('jobTmpDirFor places TMPDIR inside .git of a clone, else in the run dir', () => {
   const root = mkdtempSync(join(tmpdir(), 'nano-tmpdir-test-'));
@@ -23,16 +23,6 @@ test('jobTmpEnv sets TMPDIR/TMP/TEMP', () => {
   assert.deepEqual(jobTmpEnv(null), {});
   const env = jobTmpEnv('/x');
   for (const k of JOB_TMP_ENV_KEYS) assert.equal(env[k], '/x');
-});
-
-test('hostTempBudget reports the first path below the floor and fails open', () => {
-  const statfs = (p) => ({ bavail: p === '/' ? 10 : 1_000_000, bsize: 1024 });
-  assert.deepEqual(hostTempBudget({ paths: ['/'], minFreeBytes: 0, statfs }).ok, true);
-  const low = hostTempBudget({ paths: [tmpdir(), '/'], minFreeBytes: 1_000_000, statfs });
-  assert.equal(low.ok, false);
-  assert.equal(low.path, '/');
-  assert.equal(low.free, 10240);
-  assert.equal(hostTempBudget({ paths: ['/'], minFreeBytes: 1, statfs: () => { throw new Error('x'); } }).ok, true);
 });
 
 test('runAgentJob (host) hands the harness the per-job TMPDIR', { skip: process.platform === 'win32' }, async () => {

@@ -8,6 +8,7 @@ import { join } from 'node:path';
 
 // ---- Disk hygiene (container sandboxes only) -------------------------------
 export const CONTAINER_LABEL = 'nano.managed=1';
+export const agentContainerName = (runId) => `nano-${runId}`;
 
 export function containerEngineAvailable(engine) {
   try {

@@ -4,8 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createDiskAdmission, createDiskGate, defaultDiskFloorBytes, evaluateDisk, measureDirs, readReservations, resolveJobReserveBytes, serverDiskReserveBytes } from './disk-admission.mjs';
+import { createDiskAdmission, createDiskGate, defaultDiskFloorBytes, evaluateDisk, measureContainer, measureDirs, readReservations, resolveJobReserveBytes, serverDiskReserveBytes } from './disk-admission.mjs';
 import { supervisorBlockedLines } from '../lib/supervisor-client.mjs';
+import { supervisorServiceEnv } from '../supervisor/js/lifecycle.mjs';
 import { summarizeSupervisorWorker } from '../supervisor/js/status.mjs';
 
 const GIB = 1024 ** 3;
@@ -65,6 +66,13 @@ test('the reservation per job: env over config, 0 and off allowed', () => {
   assert.equal(resolveJobReserveBytes('junk', {}), null);
 });
 
+test('a configured job size is not cut down to a small disk', () => {
+  const opts = { jobPath: '/', floorBytes: 3 * GIB, jobReserveBytes: 20 * GIB };
+  const res = evaluateDisk({ ...opts, statfs: disk(18, 20) });
+  assert.deepEqual([res.ok, res.expected], [false, 20 * GIB]);
+  assert.equal(evaluateDisk({ ...opts, jobReserveBytes: 14 * GIB, statfs: disk(18, 20) }).job.expectedBytes, 14 * GIB);
+});
+
 test('of two workers that would together go below the floor only one starts', async (t) => {
   const dir = tempDir(t);
   const statfs = disk(45); // floor 30 + one job of 10 fits, two do not
@@ -86,6 +94,56 @@ test('a reservation shrinks by what the workspace uses, and release is final', a
   job.release();
   await job.refresh();
   assert.deepEqual(readReservations(join(dir, 'reservations')), []);
+});
+
+test('usage on another filesystem does not shrink the reservation', async (t) => {
+  const dir = tempDir(t);
+  const statfs = disk(49);
+  const measured = [];
+  const devOf = (p) => { if (p === '/gone') throw new Error('ENOENT'); return p === '/other' ? 2 : 1; };
+  const measure = async (dirs) => { measured.push(dirs); return dirs.length ? GIB : null; };
+  const job = await worker(dir, { statfs, devOf, measure }).reserve({ runDirs: () => ['/other', '/gone'] });
+  await job.refresh();
+  assert.deepEqual(measured, [[]]);
+  assert.equal(worker(dir, { statfs }).check().ok, false);
+  job.release();
+});
+
+test("a container's writable layer shrinks its reservation", async (t) => {
+  const dir = tempDir(t);
+  const statfs = disk(45);
+  let layer = null; let container = null;
+  const job = await worker(dir, { statfs, measureLayer: async (engine, name) => { assert.deepEqual([engine, name], ['docker', 'nano-1']); return layer; } })
+    .reserve({ container: () => container });
+  const used = () => readReservations(join(dir, 'reservations'))[0].usedBytes;
+  await job.refresh();
+  container = { engine: 'docker', name: 'nano-1' };
+  await job.refresh();
+  assert.equal(used(), 0);
+  layer = 10 * GIB;
+  await job.refresh();
+  assert.equal(worker(dir, { statfs }).check().ok, true);
+  layer = null; // unreadable for a moment: the last figure stays
+  await job.refresh();
+  assert.equal(used(), 10 * GIB);
+  job.release();
+});
+
+test('measureContainer reads SizeRw from the engine', { skip: process.platform === 'win32' }, async (t) => {
+  const engine = join(tempDir(t), 'engine');
+  const stub = (body) => writeFileSync(engine, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  stub('[ "$*" = "container inspect --size --format {{.SizeRw}} nano-1" ] && echo 4096');
+  assert.equal(await measureContainer(engine, 'nano-1'), 4096);
+  assert.equal(await measureContainer(engine, 'nano-2'), null);
+  stub('echo "<nil>"');
+  assert.equal(await measureContainer(engine, 'nano-1'), null);
+  assert.equal(await measureContainer(`${engine}-missing`, 'nano-1'), null);
+});
+
+test('an installed supervisor service keeps the disk controls', () => {
+  const set = { NANO_MIN_FREE_MB: '0', NANO_JOB_DISK_RESERVE_MB: '2048', NANO_DISK_RESERVATIONS_DIR: '/srv/reservations' };
+  const env = supervisorServiceEnv({ PATH: '/bin', ...set });
+  for (const [k, v] of Object.entries(set)) assert.equal(env[k], v, k);
 });
 
 test("a dead worker's reservation is ignored and removed", (t) => {

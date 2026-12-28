@@ -10,7 +10,7 @@
 //     workers cannot both take the last free space.
 //
 // Anything that cannot be read fails OPEN. Nothing here stops a job or deletes a workspace.
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
@@ -26,7 +26,7 @@ export const DISK_RECHECK_MS = 30_000;
 export const DISK_USAGE_INTERVAL_MS = 60_000;
 /** Expected size of one job's workspace, unless configured; on a small disk 10% of it. */
 export const DEFAULT_JOB_RESERVE_BYTES = 10 * GIB;
-// The floor plus one job never asks for more than this share of the disk, so an idle disk can satisfy it.
+// The default floor plus one default job never asks for more than this share of the disk, so an idle disk can satisfy it.
 const MAX_REQUIRED_SHARE = 0.9;
 
 /** The free space below which a Nano server rejects new instances: 10% of the volume, at least 2 GiB, at most half. */
@@ -92,9 +92,11 @@ export function evaluateDisk({ paths = [], jobPath = null, floorBytes = null, jo
   const jobFs = jobPath ? read(jobPath) : null;
   let job = null;
   if (jobFs) {
-    const wanted = jobReserveBytes ?? (jobFs.total > 0 ? Math.min(DEFAULT_JOB_RESERVE_BYTES, jobFs.total * 0.1) : DEFAULT_JOB_RESERVE_BYTES);
-    const room = jobFs.total > 0 ? Math.max(0, jobFs.total * MAX_REQUIRED_SHARE - jobFs.floor) : wanted;
-    job = { dev: jobFs.dev, expectedBytes: Math.round(Math.min(wanted, room)) };
+    // Only the default is fitted to a small disk; a configured size is what the operator's jobs need.
+    const fitted = jobFs.total > 0
+      ? Math.min(DEFAULT_JOB_RESERVE_BYTES, jobFs.total * 0.1, Math.max(0, jobFs.total * MAX_REQUIRED_SHARE - jobFs.floor))
+      : DEFAULT_JOB_RESERVE_BYTES;
+    job = { dev: jobFs.dev, expectedBytes: Math.round(jobReserveBytes ?? fitted) };
   }
   if (floorBytes === 0) return { ok: true, job };
   const seen = new Set();
@@ -143,12 +145,24 @@ export function measureDirs(dirs, { signal } = {}) {
   });
 }
 
+/** Bytes a container wrote to its writable layer (on the engine's data root), or null when unknown. */
+export function measureContainer(engine, name, { signal } = {}) {
+  return new Promise((resolve) => {
+    // The engine walks the layer to size it, which can take a while.
+    const child = execFile(engine, ['container', 'inspect', '--size', '--format', '{{.SizeRw}}', name], { encoding: 'utf8', timeout: 120_000, signal }, (err, stdout) => {
+      const size = String(stdout ?? '').trim();
+      resolve(!err && /^\d+$/.test(size) ? Number(size) : null);
+    });
+    child.unref();
+  });
+}
+
 /**
  * The checks of one worker process.
  * @param {Record<string, any>} opts `dir` = shared reservation directory; `paths()` / `jobPath()` are
  *   read on every check; a null `jobPath()` = unknown, not checked
  */
-export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jobReserveBytes = null, logger = console, pid = process.pid, pidStart = pidStartToken(pid), liveness = incarnationLiveness, statfs = statfsSync, devOf = deviceOf, measure = measureDirs, usageIntervalMs = DISK_USAGE_INTERVAL_MS }) {
+export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jobReserveBytes = null, logger = console, pid = process.pid, pidStart = pidStartToken(pid), liveness = incarnationLiveness, statfs = statfsSync, devOf = deviceOf, measure = measureDirs, measureLayer = measureContainer, usageIntervalMs = DISK_USAGE_INTERVAL_MS }) {
   let warned = false;
   const warnOnce = (msg) => { if (!warned) { warned = true; logger.warn?.(msg); } };
   const check = () => evaluateDisk({
@@ -156,7 +170,16 @@ export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jo
     reservations: floorBytes === 0 ? [] : readReservations(dir, { liveness }),
   });
 
-  const publish = (job, runDirs) => {
+  // Only what sits on the reserved filesystem fills the reservation.
+  const usedOn = async (dev, runDirs, container, signal) => {
+    const dirs = runDirs().filter((d) => { try { return devOf(d) === dev; } catch { return false; } });
+    const target = container();
+    const [inDirs, inLayer] = await Promise.all([measure(dirs, { signal }), target ? measureLayer(target.engine, target.name, { signal }) : null]);
+    if (target && inLayer == null) return null; // keep the last figure
+    return inDirs == null && inLayer == null ? null : (inDirs ?? 0) + (inLayer ?? 0);
+  };
+
+  const publish = (job, runDirs, container) => {
     const file = join(dir, `${pid}-${randomBytes(6).toString('hex')}.json`);
     const record = { pid, pidStart, host: hostname(), dev: job.dev, expectedBytes: job.expectedBytes, usedBytes: 0 };
     const write = () => {
@@ -172,7 +195,7 @@ export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jo
       if (measuring || stop.signal.aborted) return;
       measuring = true;
       try {
-        const used = await measure(runDirs(), { signal: stop.signal });
+        const used = await usedOn(job.dev, runDirs, container, stop.signal);
         // Checked in the same step as the write: a released file must not come back.
         if (used != null && !stop.signal.aborted) { record.usedBytes = used; write(); }
       } catch { /* keep the last figure */ } finally { measuring = false; }
@@ -193,15 +216,16 @@ export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jo
   return {
     check,
     /**
-     * @param {{ runDirs?: () => string[], signal?: AbortSignal }} [opts]
+     * @param {{ runDirs?: () => string[], container?: () => ({ engine: string, name: string } | null), signal?: AbortSignal }} [opts]
      * Check again and reserve in one step. `ok: false` = the job does not fit (nothing reserved);
-     * otherwise call `release()` when the job ends. `runDirs()` lists the job's directories.
+     * otherwise call `release()` when the job ends. `runDirs()` lists the job's directories and
+     * `container()` names its container once there is one.
      */
-    async reserve({ runDirs = () => [], signal } = {}) {
+    async reserve({ runDirs = () => [], container = () => null, signal } = {}) {
       const attempt = () => {
         const res = check();
         if (!res.ok || !res.job || res.job.expectedBytes <= 0) return { ...res, release() {}, async refresh() {} };
-        try { return { ...res, ...publish(res.job, runDirs) }; } catch (err) {
+        try { return { ...res, ...publish(res.job, runDirs, container) }; } catch (err) {
           warnOnce(`could not record a disk reservation in ${dir}: ${err?.message || err}; other workers will not count this worker's jobs`);
           return { ...res, release() {}, async refresh() {} };
         }

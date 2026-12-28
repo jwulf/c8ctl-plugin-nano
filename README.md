@@ -1475,8 +1475,9 @@ job workspaces and of the OS temp dir; for a container job, the engine's data ro
   `--min-free-mb <MB>` or `NANO_MIN_FREE_MB` (the flag wins); `0` turns the check off. If you raised the server's
   `NANOBPMN_HISTORY_RESERVE_MB`, set a higher floor here too.
 - **Space per job.** Each running job reserves 10 GiB (10% of a disk smaller than 100 GiB), less what its
-  workspace already uses. Change it with `jobDiskReserveMb` in `config.json` or `NANO_JOB_DISK_RESERVE_MB` (env
-  wins; `0` reserves nothing). The default floor and one job never need more than 90% of a disk together.
+  workspace (for a container job, the container's writable layer) already uses. Change it with `jobDiskReserveMb` in `config.json` or `NANO_JOB_DISK_RESERVE_MB` (env
+  wins; `0` reserves nothing). The defaults for the floor and one job never need more than 90% of a
+  disk together; a size you set is used as is, so one that cannot fit keeps the worker paused.
 - **Shared by all workers of a state home**, through `<state home>/disk-reservations/`. The reservation of a worker
   that died does not count. Workers with different state homes see each other's jobs only when
   `NANO_DISK_RESERVATIONS_DIR` names the same directory for all of them.

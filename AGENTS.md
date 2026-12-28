@@ -308,9 +308,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   expected size` on the agent-runs disk (container: the engine data root); `os.tmpdir()` on another disk needs its floor.
   Floor: `--min-free-mb` > `NANO_MIN_FREE_MB` > `defaultDiskFloorBytes` (the server's disk-pressure reserve,
   `serverDiskReserveBytes`, plus a margin; keep it above that); `0` = off. Expected size: config.json `jobDiskReserveMb` /
-  `NANO_JOB_DISK_RESERVE_MB` (env wins), default 10 GiB or 10% of a small disk; decide workers reserve nothing. One file per
+  `NANO_JOB_DISK_RESERVE_MB` (env wins), default 10 GiB or 10% of a small disk (a configured size is never capped); decide workers reserve nothing. One file per
   running job in `<stateHome>/disk-reservations` (`NANO_DISK_RESERVATIONS_DIR` to share across state homes), usage refreshed
-  by `du` each minute; a file whose worker is dead (pid + start token) is removed. `createDiskGate` runs in `admitPoll` and shares the
+  by `du` each minute (container: plus the writable layer, `container inspect --size`; only dirs on the reserved filesystem count); a file whose worker is dead (pid + start token) is removed. `createDiskGate` runs in `admitPoll` and shares the
   registry's quiesce latch with the secret preflight (`holdLeasing`: open only when neither holds it), re-checks every 30s and
   sets `blocked: { kind: 'disk' }` on the activity marker. `reserve()` after a claim is the backstop: check and reserve under
   one host lock, a shed uses no retry. Everything fails open. `test-support/hermetic-service.mjs` sets the floor to 0, so tests do not

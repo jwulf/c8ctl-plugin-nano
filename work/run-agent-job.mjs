@@ -13,7 +13,7 @@ import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
 import { buildAgentCommandLine } from './agent-command.mjs';
 import { killTreeFor } from './liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, EDITOR_NOOP_ENV } from './agent-result.mjs';
-import { CONTAINER_LABEL } from './sandbox-hygiene.mjs';
+import { CONTAINER_LABEL, agentContainerName } from './sandbox-hygiene.mjs';
 import { ghCredentialEnvName } from './git-identity.mjs';
 import { ptyAvailable } from './harness-shell.mjs';
 import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
@@ -402,7 +402,7 @@ export function runAgentJob(profile, job, opts = {}) {
 
   const onSpawn = onSpawnOpt;
   const engine = sandbox;
-  const containerName = `nano-${runId}`;
+  const containerName = agentContainerName(runId);
   // #110: ACP-in-container is deferred for this slice — a container sandbox runs
   // the harness over the pipe path below regardless of `protocol`, so container
   // pipe mode is never regressed. Host ACP (above) is the minimal-mode surface.

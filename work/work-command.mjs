@@ -49,7 +49,7 @@ import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, 
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { DISK_RECHECK_MS, createDiskAdmission, createDiskGate, describeDiskShortage, resolveJobReserveBytes } from './disk-admission.mjs';
-import { boundJobTmpPath, containerEngineAvailable, dockerRootDir, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
+import { agentContainerName, boundJobTmpPath, containerEngineAvailable, dockerRootDir, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
 import { checkoutProblem, provisioningFailureMessage, leaseCappedClone, guaranteedLeaseMs } from './provision-failure.mjs';
 import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
 import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
@@ -1628,6 +1628,7 @@ export async function workAgent(req, flags, ctx) {
       // marker, never a same-key newer runner's; the guard is then pruned with a time
       // bound + hard ceiling so a never-resolving settle cannot pin it forever.
       let diskReservation = null;
+      let jobContainer = /** @type {{ engine: string, name: string } | null} */ (null); // #801: its writable layer fills the reservation
       const settleMark = markSettleInFlight(String(job.jobKey));
       recordJobStart(job, jobType);
       // Bind the settler to THIS activation's lease token, captured from the job
@@ -1655,7 +1656,7 @@ export async function workAgent(req, flags, ctx) {
         // that filled during a long poll and two workers claiming at once, and reserves the space
         // the job is expected to use. The harness never ran, so no retry is used.
         const dirsBefore = new Set(liveRunDirs);
-        const disk = await diskAdmission.reserve({ runDirs: () => [...liveRunDirs].filter((d) => !dirsBefore.has(d)), signal: abortSignal });
+        const disk = await diskAdmission.reserve({ runDirs: () => [...liveRunDirs].filter((d) => !dirsBefore.has(d)), container: () => jobContainer, signal: abortSignal });
         diskReservation = disk;
         if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
         if (!disk.ok) {
@@ -1866,7 +1867,7 @@ export async function workAgent(req, flags, ctx) {
         const runId = randomUUID();
         const brokerFetchedTips = new Set(); // #549: supervisor-owned record of brokered-fetch tips
         let brokerFetchIncomplete = false; // #549: a successful brokered fetch whose tips could not all be read
-        if (isContainer) liveRunIds.add(runId);
+        if (isContainer) { liveRunIds.add(runId); jobContainer = { engine: sandbox, name: agentContainerName(runId) }; }
 
         // #222: setup-abort gate (stage: agent-instance). The prompt fetch above
         // awaited the broker, so a lock-loss race may have won during it. Stop

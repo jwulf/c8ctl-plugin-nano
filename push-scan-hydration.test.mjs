@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { brokeredAgentPush } from './work/finalize.mjs';
 import { brokeredFetchAndHydrate, gitStderrText } from './lib/partial-clone.mjs';
-import { hydrateFetchArgs, pushDestRefs } from './work/push-secret-scan.mjs';
+import { hydrateFetchArgs, pushDestRefs, scanPushForSecrets } from './work/push-secret-scan.mjs';
 import { brokerPushEnv } from './gh-broker.mjs';
 
 const skip = process.platform === 'win32';
@@ -187,6 +187,24 @@ for (const [name, config] of [
   });
 }
 
+test('#803: the fallback finds the configured upstream when a tag has the branch name', { skip }, () => {
+  const f = fixture();
+  try {
+    mergeUnhydratedBase(f);
+    git(f.ws, 'tag', 'feat/x', f.start);
+    git(f.ws, 'config', 'push.default', 'upstream');
+    git(f.ws, 'config', 'branch.feat/x.merge', 'refs/heads/shared');
+    const fallbacks = [];
+    const _runGit = (args, opts) => {
+      if (!isFetch(args)) return run(opts.cwd, args, opts.env);
+      if (args.includes('--refetch')) fallbacks.push(args);
+      return { status: 1, stdout: '', stderr: 'fatal: nope\n' };
+    };
+    assert.match(scanPushForSecrets({ workspaceDir: f.ws, gitEnv: ENV, env: {}, pushArgs: [], trustedTips: [f.start], baseBranch: 'main', _runGit }), /could not complete/);
+    assert.deepEqual(fallbackRefs(fallbacks), [['refs/heads/main', 'refs/heads/shared']]);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('#803: push destinations are resolved as git does', () => {
   const ctx = { current: 'x', branches: ['x', 'y'] };
   const up = [['push.default', 'upstream'], ['branch.x.merge', 'refs/heads/up']];
@@ -206,6 +224,8 @@ test('#803: push destinations are resolved as git does', () => {
     [['origin', 'y'], [['remote.origin.push', 'refs/heads/*:refs/heads/me/*']], ['me/y']],
     [['origin'], [['remote.origin.push', 'HEAD'], ['remote.fork.push', 'x:no']], ['x']],
     [['origin', 'refs/tags/v1'], [], []],
+    [['origin', 'heads/x'], up, ['up']], // the short form git prints when a tag is also named x
+    [['origin', 'y:heads/x', 'refs/heads/heads/z'], [], ['x', 'heads/z']],
   ];
   for (const [args, config, want] of cases) assert.deepEqual(pushDestRefs(args, { ...ctx, config }), want.map((b) => `refs/heads/${b}`), JSON.stringify([args, config]));
   assert.deepEqual(pushDestRefs(['fork'], { ...ctx, remote: 'fork', config: [['remote.fork.push', 'x:z']] }), ['refs/heads/z']);

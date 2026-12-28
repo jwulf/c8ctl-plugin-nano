@@ -165,13 +165,15 @@ export function pushDestRefs(pushArgs = [], { remote = 'origin', current = null,
   const add = (dst) => {
     if (isRefName(dst) && (dst.startsWith('refs/heads/') || !dst.startsWith('refs/'))) out.add(`refs/heads/${strip(dst)}`);
   };
-  const splitSpec = (raw) => { const t = raw.replace(/^\+/, ''); const c = t.indexOf(':'); return c < 0 ? [t, null] : [t.slice(0, c), t.slice(c + 1)]; };
+  // `heads/<b>` is git's short form of a branch that shares its name with a tag.
+  const full = (r) => r.replace(/^heads\//, 'refs/heads/');
+  const splitSpec = (raw) => { const t = raw.replace(/^\+/, ''); const c = t.indexOf(':'); return c < 0 ? [full(t), null] : [full(t.slice(0, c)), full(t.slice(c + 1))]; };
   /** The destination a pattern refspec gives local branch `b`, or null. */
   const expand = (src, dst, b) => {
     const [pre, post = ''] = src.split('*');
-    const full = `refs/heads/${b}`;
-    if (full.length < pre.length + post.length || !full.startsWith(pre) || !full.endsWith(post)) return null;
-    return (dst ?? src).replace('*', () => full.slice(pre.length, full.length - post.length));
+    const ref = `refs/heads/${b}`;
+    if (ref.length < pre.length + post.length || !ref.startsWith(pre) || !ref.endsWith(post)) return null;
+    return (dst ?? src).replace('*', () => ref.slice(pre.length, ref.length - post.length));
   };
   const configured = values(`remote.${remote}.push`);
   /** A branch named without a destination: git maps it by `remote.<r>.push`, then `push.default=upstream`. */
@@ -345,13 +347,15 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   // (what agents did by hand), then scan once more. A ref the remote lacks (a new branch) fails the
   // whole fetch before any download and git names it, so drop just that ref and ask again.
   if (partial && r.status !== 0 && !r.timedOut && (hydrateNote || /promisor remote|missing|unable to read/i.test(String(r.stderr || '')))) {
-    const cur = yield step(['symbolic-ref', '--quiet', '--short', 'HEAD'], 10_000);
+    // Full ref, not `--short`: a tag named like the branch makes `--short` answer `heads/<b>`.
+    const cur = yield step(['symbolic-ref', '--quiet', 'HEAD'], 10_000);
+    const curRef = cur.status === 0 ? String(cur.stdout || '').trim() : '';
     const heads = yield step(['for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads/'], 10_000);
     const cfg = yield step(['config', '-z', '--get-regexp', '^(push\\.default|remote\\..*\\.push|branch\\..*\\.merge)$'], 10_000);
     const refs = new Set([isRefName(baseBranch) ? `refs/heads/${baseBranch}` : 'HEAD', // HEAD = the remote's default branch
       ...pushDestRefs(pushArgs, {
         remote,
-        current: cur.status === 0 ? String(cur.stdout || '').trim() : null,
+        current: curRef.startsWith('refs/heads/') ? curRef.slice('refs/heads/'.length) : null,
         branches: String(heads.stdout || '').split('\n').filter(Boolean),
         config: String(cfg.stdout || '').split('\0').filter((x) => x.includes('\n')).map((x) => [x.slice(0, x.indexOf('\n')), x.slice(x.indexOf('\n') + 1)]),
       })]);

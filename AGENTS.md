@@ -312,7 +312,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   running job in `<stateHome>/disk-reservations` (`NANO_DISK_RESERVATIONS_DIR` to share across state homes), usage refreshed
   by `du` each minute (container: plus the writable layer, `container inspect --size` against the launch's daemon; only dirs on the reserved filesystem count); a file whose worker is dead (pid + start token) is removed. `createDiskGate` runs in `admitPoll` and shares the
   registry's quiesce latch with the secret preflight (`holdLeasing`: open only when neither holds it), re-checks every 30s and
-  sets `blocked: { kind: 'disk' }` on the activity marker. `reserve()` after a claim is the backstop: check and reserve under
+  sets `blocked: { kind: 'disk' }` on the activity marker. `reserve()` after a claim is the backstop, on the disk of the daemon THIS launch uses (setup env and secrets merged; a remote daemon is not checked): check and reserve under
   one host lock, a shed uses no retry. Everything fails open. `test-support/hermetic-service.mjs` sets the floor to 0, so tests do not
   depend on the machine's disk. Tests: `work/disk-admission.test.mjs`, `disk-gate-wiring.test.mjs`.
 - **Result file inside the sandbox (issue #335, `work/agent-result-path.mjs`).** nano-coder >= 1.30

@@ -6,7 +6,7 @@ import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDiskAdmission, createDiskGate, defaultDiskFloorBytes, evaluateDisk, measureContainer, measureDirs, readReservations, resolveJobReserveBytes, serverDiskReserveBytes } from './disk-admission.mjs';
 import { runAgentJob } from './run-agent-job.mjs';
-import { dockerRootDir } from './sandbox-hygiene.mjs';
+import { createEngineRootLookup, dockerRootDir } from './sandbox-hygiene.mjs';
 import { supervisorBlockedLines } from '../lib/supervisor-client.mjs';
 import { supervisorServiceEnv } from '../supervisor/js/lifecycle.mjs';
 import { summarizeSupervisorWorker } from '../supervisor/js/status.mjs';
@@ -167,6 +167,40 @@ case "$1" in container) echo 4096 ;; info) echo /data-b ;; run) cat >/dev/null ;
   assert.equal(await measureContainer('docker', launched.name, launched), 4096);
   assert.equal(dockerRootDir('docker'), null);
   assert.equal(dockerRootDir('docker', { env: { ...process.env, ...launched.daemonEnv } }), '/data-b');
+});
+
+test('a job is checked and reserved on the disk it writes to', async (t) => {
+  const dir = tempDir(t);
+  const other = join(dir, 'other');
+  mkdirSync(other);
+  let otherFree = 5;
+  const opts = { statfs: (p) => disk(p === other ? otherFree : 49)(), devOf: (p) => (p === other ? 2 : 1) };
+  const low = await worker(dir, opts).reserve({ jobPath: other });
+  assert.deepEqual([low.ok, low.path], [false, other]);
+  otherFree = 49;
+  const job = await worker(dir, opts).reserve({ jobPath: other });
+  assert.equal(readReservations(join(dir, 'reservations'))[0].dev, 2);
+  assert.equal((await worker(dir, opts).reserve({ jobPath: other })).ok, false);
+  assert.equal(worker(dir, opts).check().ok, true); // the default disk is not charged
+  job.release();
+  // Unknown is not the default disk.
+  assert.deepEqual([(await worker(dir, { statfs: disk(5) }).reserve({ jobPath: null })).ok, worker(dir, { statfs: disk(5) }).check().ok], [true, false]);
+});
+
+test('the data root is looked up per daemon, and only for a local one', () => {
+  let now = 0; let down = false; const asked = [];
+  const ask = (engine, { env }) => { asked.push(env.DOCKER_HOST); return down ? null : `/data${env.DOCKER_HOST.slice(7)}`; };
+  const root = createEngineRootLookup('docker', { ask, now: () => now, exists: (p) => p !== '/data/vm.sock' });
+  const at = (DOCKER_HOST, more = {}) => root({ HOME: '/h', DOCKER_HOST, ...more });
+  assert.deepEqual([at('unix:///a.sock'), at('unix:///b.sock'), at('unix:///a.sock', { OTHER: 'x' })], ['/data/a.sock', '/data/b.sock', '/data/a.sock']);
+  assert.equal(asked.length, 2);
+  assert.equal(at('unix:///vm.sock'), null);
+  for (const remote of ['tcp://daemon.example.com:2376', 'ssh://daemon.example.com']) assert.equal(at(remote), null);
+  assert.equal(asked.length, 3);
+  down = true;
+  assert.deepEqual([at('unix:///c.sock'), at('unix:///c.sock'), asked.length], [null, null, 4]);
+  down = false; now = 60_001;
+  assert.equal(at('unix:///c.sock'), '/data/c.sock');
 });
 
 test('an installed supervisor service keeps the disk controls', () => {

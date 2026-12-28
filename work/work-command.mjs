@@ -32,7 +32,7 @@ import { getConfigFile, pluginPackage, readConfig } from '../lib/config.mjs';
 import { testConcurrencyEnv } from '../lib/test-concurrency.mjs';
 import { agentEngineEnv } from '../lib/engine-isolation.mjs';
 import { agentMemoryEnv } from '../lib/agent-memory.mjs';
-import { containerCommandEnv, createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
+import { createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
 import { derivePollTimeoutMs } from '../lib/args.mjs';
 import { CONTAINER_SANDBOXES, PERMISSION_MODES, PROTOCOLS, SANDBOXES, coerceBool, hasValuelessArg, normalizeArgList, normalizeEnvMap, normalizeStoredProfile, readHires, readHiresStrict } from '../lib/hires.mjs';
 import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identity.mjs';
@@ -49,7 +49,7 @@ import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, 
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { DISK_RECHECK_MS, createDiskAdmission, createDiskGate, describeDiskShortage, resolveJobReserveBytes } from './disk-admission.mjs';
-import { boundJobTmpPath, containerEngineAvailable, dockerRootDir, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
+import { boundJobTmpPath, containerEngineAvailable, createEngineRootLookup, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
 import { checkoutProblem, provisioningFailureMessage, leaseCappedClone, guaranteedLeaseMs } from './provision-failure.mjs';
 import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
 import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
@@ -1155,19 +1155,13 @@ export async function workAgent(req, flags, ctx) {
   // #801: `diskGate` pauses leasing while the disk has no room for another job. A container job
   // writes to the engine's data root, a host job to the agent-runs dir and the OS temp dir.
   let diskGate = null;
-  let engineRoot = /** @type {string | null} */ (null);
-  let engineRootAskedAt = 0;
-  // Asking the engine blocks, so an engine that is down is asked at most once a minute.
-  const diskJobPath = () => {
-    if (!isContainer) return agentRunsRoot();
-    if (!engineRoot && Date.now() - engineRootAskedAt > 60_000) { engineRootAskedAt = Date.now(); engineRoot = dockerRootDir(sandbox, { env: containerCommandEnv({ ...process.env, ...normalizeEnvMap(profileEnv) }) }); }
-    // Inside a VM (Docker Desktop) that path does not exist here: nothing to measure.
-    return engineRoot && existsSync(engineRoot) ? engineRoot : null;
-  };
+  const engineRootOf = createEngineRootLookup(sandbox);
+  // `jobEnv` = what one job adds to the launch env: it can pick another daemon, on another disk.
+  const diskJobPath = (jobEnv = {}) => (isContainer ? engineRootOf({ ...process.env, ...normalizeEnvMap(profileEnv), ...jobEnv }) : agentRunsRoot());
   const diskAdmission = createDiskAdmission({
     dir: process.env.NANO_DISK_RESERVATIONS_DIR || join(getStateHome(), 'disk-reservations'),
     paths: () => (isContainer ? [] : [tmpdir()]),
-    jobPath: diskJobPath,
+    jobPath: () => diskJobPath(),
     floorBytes: minFreeBytes,
     // A decision run has no workspace.
     jobReserveBytes: roleProtocol === 'decide' ? 0 : resolveJobReserveBytes(readConfig().jobDiskReserveMb),
@@ -1648,23 +1642,10 @@ export async function workAgent(req, flags, ctx) {
         // repo provisioning, or the first transcript event. Return WITHOUT settling
         // (the lease is lost / the job is being yielded), so no husk is created.
         // This gate sits AHEAD of every pre-setup failure/settlement branch (the
-        // disk-budget shed below included): an already-aborted run must return
+        // memory shed below included): an already-aborted run must return
         // without settling rather than race the force-stop yield with a fail-settle.
         if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
 
-        // #801: disk backstop. The gate below keeps a full host from polling; this catches a disk
-        // that filled during a long poll and two workers claiming at once, and reserves the space
-        // the job is expected to use. The harness never ran, so no retry is used.
-        const dirsBefore = new Set(liveRunDirs);
-        const disk = await diskAdmission.reserve({ runDirs: () => [...liveRunDirs].filter((d) => !dirsBefore.has(d)), container: () => jobContainer, signal: abortSignal });
-        diskReservation = disk;
-        if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
-        if (!disk.ok) {
-          diskGate?.recheck();
-          const retries = Math.max(1, Number(job.retries) || 1);
-          logger.warn(`[${jobType}] job ${job.jobKey} shed — ${describeDiskShortage(disk)}; retries left ${retries}`);
-          return await failProvisioningJob(settleJob, { errorMessage: describeDiskShortage(disk), retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
-        }
         {
           // #565: memory admission — don't start a job while the agent pool is nearly full.
           const mem = memoryLimiter.admit();
@@ -1759,6 +1740,20 @@ export async function workAgent(req, flags, ctx) {
           return failProvisioningJob(settleJob, { errorMessage: msg, retries }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
         }
 
+        // #801: disk backstop. The gate below keeps a full host from polling; this catches a disk
+        // that filled during a long poll and two workers claiming at once, and reserves the space
+        // the job is expected to use. It needs the resolved launch env: setup env or a secret can pick
+        // the container daemon, and so the disk. The harness never ran, so no retry is used.
+        const dirsBefore = new Set(liveRunDirs);
+        const disk = await diskAdmission.reserve({ jobPath: diskJobPath({ ...normalizeEnvMap(envelope?.setup?.env), ...resolved }), runDirs: () => [...liveRunDirs].filter((d) => !dirsBefore.has(d)), container: () => jobContainer, signal: abortSignal });
+        diskReservation = disk;
+        if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'disk', logger })) return;
+        if (!disk.ok) {
+          diskGate?.recheck();
+          const retries = Math.max(1, Number(job.retries) || 1);
+          logger.warn(`[${jobType}] job ${job.jobKey} shed — ${describeDiskShortage(disk)}; retries left ${retries}`);
+          return await failProvisioningJob(settleJob, { errorMessage: describeDiskShortage(disk), retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+        }
         // #130: per-task liveness overrides. Precedence: envelope override →
         // worker-flag default → built-in default, each clamped to a sane max so
         // a task can't request an unbounded window. Absent envelope fields leave

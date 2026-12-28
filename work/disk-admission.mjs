@@ -171,8 +171,8 @@ export function measureContainer(engine, name, { daemonEnv = null, signal } = {}
 export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jobReserveBytes = null, logger = console, pid = process.pid, pidStart = pidStartToken(pid), liveness = incarnationLiveness, statfs = statfsSync, devOf = deviceOf, measure = measureDirs, measureLayer = measureContainer, usageIntervalMs = DISK_USAGE_INTERVAL_MS }) {
   let warned = false;
   const warnOnce = (msg) => { if (!warned) { warned = true; logger.warn?.(msg); } };
-  const check = () => evaluateDisk({
-    paths: paths(), jobPath: jobPath(), floorBytes, jobReserveBytes, statfs, devOf,
+  const check = (path = jobPath()) => evaluateDisk({
+    paths: paths(), jobPath: path, floorBytes, jobReserveBytes, statfs, devOf,
     reservations: floorBytes === 0 ? [] : readReservations(dir, { liveness }),
   });
 
@@ -222,14 +222,15 @@ export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jo
   return {
     check,
     /**
-     * @param {{ runDirs?: () => string[], container?: () => ({ engine: string, name: string, daemonEnv?: Record<string, string> } | null), signal?: AbortSignal }} [opts]
+     * @param {{ jobPath?: string | null, runDirs?: () => string[], container?: () => ({ engine: string, name: string, daemonEnv?: Record<string, string> } | null), signal?: AbortSignal }} [opts]
      * Check again and reserve in one step. `ok: false` = the job does not fit (nothing reserved);
      * otherwise call `release()` when the job ends. `runDirs()` lists the job's directories and
-     * `container()` names its container once there is one.
+     * `container()` names its container once there is one. `jobPath` = where this job writes, when
+     * that can differ from the worker's default (null = unknown, not checked).
      */
-    async reserve({ runDirs = () => [], container = () => null, signal } = {}) {
+    async reserve({ jobPath: path, runDirs = () => [], container = () => null, signal } = {}) {
       const attempt = () => {
-        const res = check();
+        const res = check(path);
         if (!res.ok || !res.job || res.job.expectedBytes <= 0) return { ...res, release() {}, async refresh() {} };
         try { return { ...res, ...publish(res.job, runDirs, container) }; } catch (err) {
           warnOnce(`could not record a disk reservation in ${dir}: ${err?.message || err}; other workers will not count this worker's jobs`);

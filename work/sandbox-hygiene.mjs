@@ -1,10 +1,12 @@
 // Container disk hygiene and the per-job TMPDIR. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { spawnSync } from 'node:child_process';
-import { statSync, symlinkSync } from 'node:fs';
+import { existsSync, statSync, symlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { containerEndpoint } from '../lib/cpu-affinity.mjs';
+import { containerCommandEnv, containerDaemonEnv } from '../lib/memory-limits.mjs';
 
 // ---- Disk hygiene (container sandboxes only) -------------------------------
 export const CONTAINER_LABEL = 'nano.managed=1';
@@ -30,6 +32,30 @@ export function dockerRootDir(engine, { env = process.env } = {}) {
     if (r.status === 0 && dir) return dir;
   } catch { /* fall through */ }
   return null;
+}
+
+const ENGINE_ROOT_RETRY_MS = 60_000;
+
+/**
+ * #801: `(launchEnv) => path | null`: the local data root of the daemon a launch with that env uses.
+ * null = unknown: a remote daemon (its path would name an unrelated disk here), one inside a VM (the
+ * path does not exist here), or one that did not answer. Asking blocks, so every daemon selection is
+ * asked once, and one that failed at most once a minute.
+ */
+export function createEngineRootLookup(engine, { ask = dockerRootDir, now = Date.now, exists = existsSync } = {}) {
+  const known = new Map(); // daemon selection -> { root, askedAt }
+  return (launchEnv) => {
+    const socket = (engine === 'podman' && launchEnv.CONTAINER_HOST) || launchEnv.DOCKER_HOST || '';
+    if (!socket.trim().startsWith('unix://') && containerEndpoint({ engine, env: launchEnv }) === 'unknown') return null;
+    const daemonEnv = containerDaemonEnv(launchEnv);
+    const key = JSON.stringify(daemonEnv);
+    let entry = known.get(key);
+    if (!entry || (!entry.root && now() - entry.askedAt > ENGINE_ROOT_RETRY_MS)) {
+      entry = { root: ask(engine, { env: containerCommandEnv(daemonEnv) }), askedAt: now() };
+      known.set(key, entry);
+    }
+    return entry.root && exists(entry.root) ? entry.root : null;
+  };
 }
 
 // Issue #336: per-job temp directory.

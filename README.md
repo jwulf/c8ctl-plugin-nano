@@ -1465,7 +1465,8 @@ touches containers it didn't create and never `system prune`s.
 #### Disk space
 
 A worker takes a job only when the disk has room for it. For a host job that is the disk of the
-job workspaces and of the OS temp dir; for a container job, the engine's data root. The disk must have
+job workspaces and of the OS temp dir; for a container job, the data root of the engine it runs on (not
+checked when that engine is remote). The disk must have
 
     free space >= floor + space reserved for running jobs + space for the new job
 

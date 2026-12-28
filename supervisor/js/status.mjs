@@ -318,7 +318,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
       drainStartedAtMs = Number.isFinite(act.drainStartedAt) ? act.drainStartedAt : null;
       // #467: secret-preflight block (untrusted marker → coerce).
       blocked = act.blocked && typeof act.blocked === 'object' && typeof act.blocked.reason === 'string'
-        ? { reason: act.blocked.reason.replace(/[<>]/g, '').slice(0, 300), sinceMs: Number.isFinite(act.blocked.sinceMs) ? act.blocked.sinceMs : null }
+        ? { reason: act.blocked.reason.replace(/[<>]/g, '').slice(0, 300), sinceMs: Number.isFinite(act.blocked.sinceMs) ? act.blocked.sinceMs : null, ...(act.blocked.kind === 'disk' ? { kind: 'disk' } : {}) }
         : null;
       agentic = act.agentic && typeof act.agentic === 'object' ? act.agentic : null;
       // #333 (untrusted marker → coerce to string arrays).
@@ -479,7 +479,7 @@ export function supervisorJobCell(w) {
   // #467: a worker whose secret preflight holds leasing shut is not idle.
   if (w.blocked && typeof w.blocked === 'object' && w.blocked.reason) {
     const running = Array.isArray(w.activity?.jobs) ? w.activity.jobs.filter((j) => j && !j.settlementPending) : [];
-    if (running.length === 0) return `blocked: ${w.blocked.reason}`;
+    if (running.length === 0) return `${w.blocked.kind === 'disk' ? 'paused' : 'blocked'}: ${w.blocked.reason}`;
   }
   const a = w.activity;
   if (!a) return '?'; // alive but not reporting (older worker / marker not yet written)
@@ -876,7 +876,7 @@ export function formatSupervisorStatus(status) {
     // visibly distinguishable from an ordinary down/crashed worker the daemon is
     // still restart-backing-off — thread 4118745101. The latch is cleared on any
     // fresh (re)start, so this only shows while the worker is genuinely down.
-    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state) === 'running' && w.blocked && w.blocked.reason ? 'blocked' : String(w.state) === 'running' && w.engineHealth?.state === 'unreachable' ? 'engine-unreachable' : String(w.state) === 'running' && w.engineHealth?.state === 'auth-rejected' ? 'auth-rejected' : String(w.state),
+    state: String(w.state) === 'down' && w.configFailed === true ? 'down (config)' : String(w.state) === 'running' && w.blocked && w.blocked.reason ? (w.blocked.kind === 'disk' ? 'paused (disk)' : 'blocked') : String(w.state) === 'running' && w.engineHealth?.state === 'unreachable' ? 'engine-unreachable' : String(w.state) === 'running' && w.engineHealth?.state === 'auth-rejected' ? 'auth-rejected' : String(w.state),
     engine: supervisorEngineCell(w),
     engineAuth: supervisorEngineAuthCell(w),
     agentic: supervisorAgenticCell(w),

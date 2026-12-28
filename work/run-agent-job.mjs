@@ -13,13 +13,13 @@ import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
 import { buildAgentCommandLine } from './agent-command.mjs';
 import { killTreeFor } from './liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, EDITOR_NOOP_ENV } from './agent-result.mjs';
-import { CONTAINER_LABEL } from './sandbox-hygiene.mjs';
+import { CONTAINER_LABEL, agentContainerName } from './sandbox-hygiene.mjs';
 import { ghCredentialEnvName } from './git-identity.mjs';
 import { ptyAvailable } from './harness-shell.mjs';
 import { baseAgentEnv, buildAgentStdin } from './agent-payload.mjs';
 import { withIpv4FirstNodeOptions } from './engine-network.mjs';
 import { containerCpusetArgs } from '../lib/cpu-affinity.mjs';
-import { applyMemoryVerdict, containerMemoryArgs, containerOomVerdict } from '../lib/memory-limits.mjs';
+import { applyMemoryVerdict, containerDaemonEnv, containerMemoryArgs, containerOomVerdict } from '../lib/memory-limits.mjs';
 import { credentialValuesFor } from './job-secrets.mjs';
 import { ensureAcpFlag, spawnCaptureAcp } from './capture/acp.mjs';
 import { spawnCaptureOneShot, spawnCapturePty } from './capture/pipe.mjs';
@@ -175,7 +175,7 @@ export function netguardLine(line, env, logger, logPrefix = '', script = undefin
 
 export function runAgentJob(profile, job, opts = {}) {
   const memFallbackId = `job-${job.jobKey}-${randomUUID()}`;
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null, logger = null, engineGuardRoot } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, onContainer = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null, logger = null, engineGuardRoot } = opts;
   const logPrefix = `[job ${job.jobKey}]`;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
@@ -402,7 +402,7 @@ export function runAgentJob(profile, job, opts = {}) {
 
   const onSpawn = onSpawnOpt;
   const engine = sandbox;
-  const containerName = `nano-${runId}`;
+  const containerName = agentContainerName(runId);
   // #110: ACP-in-container is deferred for this slice — a container sandbox runs
   // the harness over the pipe path below regardless of `protocol`, so container
   // pipe mode is never regressed. Host ACP (above) is the minimal-mode surface.
@@ -485,6 +485,8 @@ export function runAgentJob(profile, job, opts = {}) {
   // memory-capped container we did not time out) becomes the OOM failure here.
   // #565: account the container in the shared pool (across workers), not only its own ceiling.
   const memContainer = memoryLimiter?.trackContainer ? memoryLimiter.trackContainer(runId || containerName, { engine, name: containerName, env: containerEnv }) : null;
+  // #801: whoever measures the container must ask the daemon this launch uses.
+  onContainer?.({ engine, name: containerName, daemonEnv: containerDaemonEnv(containerEnv) });
   return spawnCaptureOneShot({
     command: engine,
     args,

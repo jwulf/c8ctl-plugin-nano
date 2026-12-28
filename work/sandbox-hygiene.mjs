@@ -1,13 +1,16 @@
-// Container disk hygiene and per-job TMPDIR budgeting. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
+// Container disk hygiene and the per-job TMPDIR. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { spawnSync } from 'node:child_process';
-import { existsSync, statSync, statfsSync, symlinkSync } from 'node:fs';
+import { existsSync, statSync, symlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
+import { containerEndpoint } from '../lib/cpu-affinity.mjs';
+import { containerCommandEnv, containerDaemonEnv } from '../lib/memory-limits.mjs';
 
 // ---- Disk hygiene (container sandboxes only) -------------------------------
 export const CONTAINER_LABEL = 'nano.managed=1';
+export const agentContainerName = (runId) => `nano-${runId}`;
 
 export function containerEngineAvailable(engine) {
   try {
@@ -21,32 +24,44 @@ export function containerEngineAvailable(engine) {
 // Resolve the container engine's data root. Returns null when it can't be
 // determined so the caller can fail OPEN (never fall back to an unrelated path
 // like the OS temp dir, which would shed on the wrong filesystem's free space).
-export function dockerRootDir(engine) {
+// `env` selects the daemon, as for the launch.
+export function dockerRootDir(engine, { env = process.env } = {}) {
   try {
-    const r = spawnSync(engine, ['info', '-f', '{{.DockerRootDir}}'], { encoding: 'utf8', timeout: 10_000 });
+    const r = spawnSync(engine, ['info', '-f', '{{.DockerRootDir}}'], { encoding: 'utf8', timeout: 10_000, env });
     const dir = (r.stdout || '').trim();
     if (r.status === 0 && dir) return dir;
   } catch { /* fall through */ }
   return null;
 }
 
-// Fail-open disk-budget check: shed work when free space on the engine's data
-// root drops below the configured floor (mirrors nano's admission-shed pattern).
-export function diskBudgetOk(engine, minFreeBytes) {
-  if (!minFreeBytes || minFreeBytes <= 0) return { ok: true, free: null };
-  try {
-    if (typeof statfsSync !== 'function') return { ok: true, free: null };
-    const root = dockerRootDir(engine);
-    if (!root) return { ok: true, free: null }; // can't resolve the real root → fail open
-    const st = statfsSync(root);
-    const free = st.bavail * st.bsize;
-    return { ok: free >= minFreeBytes, free };
-  } catch {
-    return { ok: true, free: null }; // never block work on a stat failure
-  }
+const ENGINE_ROOT_RETRY_MS = 60_000;
+
+/**
+ * #801: `(launchEnv) => path | null`: the local data root of the daemon a launch with that env uses.
+ * null = unknown: a remote daemon (its path would name an unrelated disk here), one inside a VM (the
+ * path does not exist here), or one that did not answer. Asking blocks, so an answer (or a failure) is
+ * reused for ENGINE_ROOT_RETRY_MS. It then expires, because `docker context use` moves new containers to
+ * another daemon without changing the env. A unix:// socket needs no endpoint check, unless DOCKER_CONTEXT
+ * is set too: the CLI may follow either, so both must name the same local daemon.
+ */
+export function createEngineRootLookup(engine, { ask = dockerRootDir, now = Date.now, exists = existsSync } = {}) {
+  const known = new Map(); // daemon selection -> { root, askedAt }
+  return (launchEnv) => {
+    const socket = (engine === 'podman' && launchEnv.CONTAINER_HOST) || launchEnv.DOCKER_HOST || '';
+    const contextToo = engine === 'docker' && String(launchEnv.DOCKER_CONTEXT ?? '').trim() !== '';
+    if ((contextToo || !socket.trim().startsWith('unix://')) && containerEndpoint({ engine, env: launchEnv }) === 'unknown') return null;
+    const daemonEnv = containerDaemonEnv(launchEnv);
+    const key = JSON.stringify(daemonEnv);
+    let entry = known.get(key);
+    if (!entry || now() - entry.askedAt >= ENGINE_ROOT_RETRY_MS) {
+      entry = { root: ask(engine, { env: containerCommandEnv(daemonEnv) }), askedAt: now() };
+      known.set(key, entry);
+    }
+    return entry.root && exists(entry.root) ? entry.root : null;
+  };
 }
 
-// Issue #336: per-job temp directory + host temp-filesystem admission check.
+// Issue #336: per-job temp directory.
 // Agent jobs (and the test suites they run) leak temp files into the shared
 // `/tmp`; on a quota'd tmpfs that eventually breaks EVERY shell on the host. Each
 // host job gets its own TMPDIR inside its run directory, deleted with the job.
@@ -104,28 +119,6 @@ export function goModCacheRwEnv(existing = '') {
 export function jobTmpEnv(dir) {
   if (!dir) return {};
   return Object.fromEntries(JOB_TMP_ENV_KEYS.map((k) => [k, dir]));
-}
-
-// Fail-open free-space check over the host paths a host job writes to (the OS
-// temp dir and the agent-runs dir). Returns the FIRST path below the floor so the
-// shed message can say exactly why the worker stopped taking work.
-export function hostTempBudget({ paths = [], minFreeBytes = 0, statfs = statfsSync } = {}) {
-  if (!minFreeBytes || minFreeBytes <= 0 || typeof statfs !== 'function') return { ok: true, path: null, free: null };
-  const seen = new Set();
-  for (const raw of paths) {
-    if (!raw || seen.has(raw)) continue;
-    seen.add(raw);
-    let free;
-    try {
-      // The agent-runs dir may not exist yet: stat its nearest existing ancestor.
-      let probe = raw;
-      while (!existsSync(probe) && dirname(probe) !== probe) probe = dirname(probe);
-      const st = statfs(probe);
-      free = Number(st.bavail) * Number(st.bsize);
-    } catch { continue; } // never block work on a stat failure
-    if (Number.isFinite(free) && free < minFreeBytes) return { ok: false, path: raw, free };
-  }
-  return { ok: true, path: null, free: null };
 }
 
 // Reap our own leaked/finished containers. Label-scoped (never touches anything

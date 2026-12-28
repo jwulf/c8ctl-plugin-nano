@@ -1461,9 +1461,34 @@ For container sandboxes a **label-scoped** reaper runs at worker startup
 and on an interval (`--reap-interval`, **milliseconds**, default `300000` = 5m),
 removing finished/`exited` containers older than `--reap-age` (**milliseconds**,
 default `3600000` = 1h) while **skipping any run still in flight** — it never
-touches containers it didn't create and never `system prune`s. A **disk-budget
-admission shed** fails (retryable) new jobs when the engine data root has less
-than `--min-free-mb` MB free (default `1024`).
+touches containers it didn't create and never `system prune`s. 
+#### Disk space
+
+A worker takes a job only when the disk has room for it. For a host job that is the disk of the
+job workspaces and of the OS temp dir; for a container job, the data root of the engine it runs on (not
+checked when that engine is remote). The disk must have
+
+    free space >= floor + space reserved for running jobs + space for the new job
+
+- **Floor.** The default scales with the disk: the free space at which a Nano server on that disk starts
+  rejecting new process instances (10% of the disk, at least 2 GiB, at most half), plus 5% (1 to 10 GiB, and
+  at most 10% of a small disk). That is 30 GiB on a 200 GiB disk and 3 GiB on a 20 GiB disk. Set your own with
+  `--min-free-mb <MB>` or `NANO_MIN_FREE_MB` (the flag wins); `0` turns the check off. If you raised the server's
+  `NANOBPMN_HISTORY_RESERVE_MB`, set a higher floor here too.
+- **Space per job.** Each running job reserves 10 GiB (10% of a disk smaller than 100 GiB), less what its
+  workspace (for a container job, the container's writable layer) already uses. Change it with `jobDiskReserveMb` in `config.json` or `NANO_JOB_DISK_RESERVE_MB` (env
+  wins; `0` reserves nothing). The defaults for the floor and one job never need more than 90% of a
+  disk together; a size you set is used as is, so one that cannot fit keeps the worker paused.
+- **Shared by all workers of a state home**, through `<state home>/disk-reservations/`. The reservation of a worker
+  that died does not count. Workers with different state homes see each other's jobs only when
+  `NANO_DISK_RESERVATIONS_DIR` names the same directory for all of them.
+
+While there is no room the worker stops asking for work, checks again every 30 seconds and resumes on its own. It
+logs one line when it pauses and one when it resumes, and `c8ctl nano supervisor status` shows it as
+`paused (disk)` with the path, the free space and the floor. A job that was already handed over when the disk ran
+short goes back without using a retry. Running jobs are never stopped, and a disk that cannot be read never
+pauses a worker. A rolling `supervisor reload` needs the replacement worker to take work, so it stops at a worker
+that is paused for disk and leaves the old one running.
 
 #### Graceful cancel and the job process sweep
 

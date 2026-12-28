@@ -23,6 +23,8 @@ import { randomBytes } from 'node:crypto';
 
 for (const k of ['SSH_CONNECTION', 'SSH_CLIENT', 'SSH_TTY']) delete process.env[k];
 process.env.C8CTL_NANO_NO_LAUNCHD = '1';
+// Issue #801: a worker under test must take jobs however full the test machine's disk is.
+process.env.NANO_MIN_FREE_MB = '0';
 const serviceDir = mkdtempSync(join(tmpdir(), 'c8ctl-nano-svc-'));
 process.env.C8CTL_NANO_SERVICE_DIR = serviceDir;
 

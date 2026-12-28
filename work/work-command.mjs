@@ -48,7 +48,8 @@ import { defaultXmlCacheRoot, isEngineAuthError, resolveAutoRestConfig, resolveP
 import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, createUnreachableHook, decorateConnectWithHealth, engineHealthPayload, engineHealthTransitionLine, resolveEngineHealthConfig } from './engine-health.mjs';
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
-import { boundJobTmpPath, containerEngineAvailable, diskBudgetOk, goModCacheRwEnv, hostTempBudget, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
+import { DISK_RECHECK_MS, createDiskAdmission, createDiskGate, describeDiskShortage, resolveJobReserveBytes } from './disk-admission.mjs';
+import { boundJobTmpPath, containerEngineAvailable, createEngineRootLookup, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
 import { checkoutProblem, provisioningFailureMessage, leaseCappedClone, guaranteedLeaseMs } from './provision-failure.mjs';
 import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
 import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
@@ -426,9 +427,10 @@ export async function workAgent(req, flags, ctx) {
   // free-space admission floor mirror nano's own disk-budget/reaper patterns.
   const reapAgeMs = intFlag(flags?.['reap-age'], 60 * 60_000); // 1h
   const reapIntervalMs = intFlag(flags?.['reap-interval'], 5 * 60_000); // 5m
-  const minFreeBytes = flags?.['min-free-mb'] != null
-    ? Math.max(0, intFlag(flags['min-free-mb'], 0)) * 1_048_576
-    : 1_073_741_824; // 1 GiB default floor
+  // #801: --min-free-mb, else NANO_MIN_FREE_MB. null = the default floor, which scales with each
+  // disk; 0 = no disk check.
+  const minFreeMb = flags?.['min-free-mb'] ?? (process.env.NANO_MIN_FREE_MB || null);
+  const minFreeBytes = minFreeMb != null ? Math.max(0, intFlag(minFreeMb, 0)) * 1_048_576 : null;
 
   // Git provisioning knobs (increment 2a — host harness with a repository).
   // #706: unset → resolveCloneTimeoutMs picks a per-repo default (longer for scoped clones).
@@ -1150,6 +1152,21 @@ export async function workAgent(req, flags, ctx) {
   // secret is unresolvable; `onMissingSecrets` lets the job runner report one.
   let secretPreflight = null;
   let onMissingSecrets = null;
+  // #801: `diskGate` pauses leasing while the disk has no room for another job. A container job
+  // writes to the engine's data root, a host job to the agent-runs dir and the OS temp dir.
+  let diskGate = null;
+  const engineRootOf = createEngineRootLookup(sandbox);
+  // `jobEnv` = what one job adds to the launch env: it can pick another daemon, on another disk.
+  const diskJobPath = (jobEnv = {}) => (isContainer ? engineRootOf({ ...process.env, ...normalizeEnvMap(profileEnv), ...jobEnv }) : agentRunsRoot());
+  const diskAdmission = createDiskAdmission({
+    dir: process.env.NANO_DISK_RESERVATIONS_DIR || join(getStateHome(), 'disk-reservations'),
+    paths: () => (isContainer ? [] : [tmpdir()]),
+    jobPath: () => diskJobPath(),
+    floorBytes: minFreeBytes,
+    // A decision run has no workspace.
+    jobReserveBytes: roleProtocol === 'decide' ? 0 : resolveJobReserveBytes(readConfig().jobDiskReserveMb),
+    logger,
+  });
   // #309 review: set once the SIGUSR2 (drain/retarget) handler is installed.
   let signalReadyAt = null;
   const markSignalReady = () => { signalReadyAt = Date.now(); };
@@ -1195,7 +1212,7 @@ export async function workAgent(req, flags, ctx) {
     // #293: publish the cached gh token's identity (fingerprint/scopes/age —
     // never the value) so `supervisor status` can answer "is this worker holding
     // a stale token?" in one line.
-    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: secretPreflight ? secretPreflight.state() : null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport, servingNothing: servingChecker ? servingChecker.state() : null });
+    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: [secretPreflight, diskGate].map((g) => g?.state()).find((s) => s?.blocked) ?? null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport, servingNothing: servingChecker ? servingChecker.state() : null });
     const tmp = `${activityFile}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(activityFile), { recursive: true });
@@ -1604,6 +1621,8 @@ export async function workAgent(req, flags, ctx) {
       // returned per-activation handle, so an older runner's clear removes only ITS
       // marker, never a same-key newer runner's; the guard is then pruned with a time
       // bound + hard ceiling so a never-resolving settle cannot pin it forever.
+      let diskReservation = null;
+      let jobContainer = /** @type {{ engine: string, name: string, daemonEnv: Record<string, string> } | null} */ (null); // #801: its writable layer fills the reservation
       const settleMark = markSettleInFlight(String(job.jobKey));
       recordJobStart(job, jobType);
       // Bind the settler to THIS activation's lease token, captured from the job
@@ -1623,30 +1642,10 @@ export async function workAgent(req, flags, ctx) {
         // repo provisioning, or the first transcript event. Return WITHOUT settling
         // (the lease is lost / the job is being yielded), so no husk is created.
         // This gate sits AHEAD of every pre-setup failure/settlement branch (the
-        // disk-budget shed below included): an already-aborted run must return
+        // memory shed below included): an already-aborted run must return
         // without settling rather than race the force-stop yield with a fail-settle.
         if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
 
-        // Disk-budget admission shed: if the engine data root is below the free
-        // floor, don't start a container — fail (retryable) so work sheds until
-        // the reaper/host frees space.
-        if (!isContainer) {
-          // #336: a host job writes to the OS temp dir and the agent-runs dir. When
-          // either filesystem is nearly full every shell in the job fails, so stop
-          // taking work (retryable shed) and say which path is short instead of
-          // handing the job to a broken shell.
-          const tmpBudget = hostTempBudget({ paths: [tmpdir(), agentRunsRoot()], minFreeBytes });
-          if (!tmpBudget.ok) {
-            const freeMb = Math.round(tmpBudget.free / 1_048_576);
-            // Infrastructure-only shed: the harness never ran, so do NOT consume a
-            // retry (a last-retry job would otherwise raise an incident instead of
-            // resuming once space is freed).
-            const retries = Math.max(1, Number(job.retries) || 1);
-            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
-            logger.warn(`[${jobType}] job ${job.jobKey} shed — low disk on ${tmpBudget.path} (${freeMb}MB free, floor ${Math.round(minFreeBytes / 1_048_576)}MB); not taking work until space is freed; retries left ${retries}`);
-            return await failProvisioningJob(settleJob, { errorMessage: `host temp space exhausted: ${tmpBudget.path} has only ${freeMb}MB free`, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
-          }
-        }
         {
           // #565: memory admission — don't start a job while the agent pool is nearly full.
           const mem = memoryLimiter.admit();
@@ -1656,21 +1655,6 @@ export async function workAgent(req, flags, ctx) {
             const freeMb = Math.round(mem.free / 1_048_576);
             logger.warn(`[${jobType}] job ${job.jobKey} shed — agent memory pool has ${freeMb}MB free (floor ${Math.round(mem.floor / 1_048_576)}MB); retries left ${retries}`);
             return await failProvisioningJob(settleJob, { errorMessage: `agent memory pool exhausted: ${freeMb}MB free`, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
-          }
-        }
-        if (isContainer) {
-          const budget = diskBudgetOk(sandbox, minFreeBytes);
-          if (!budget.ok) {
-            const freeMb = budget.free != null ? Math.round(budget.free / 1_048_576) : '?';
-            const retries = Math.max(0, (Number(job.retries) || 1) - 1);
-            // #222: diskBudgetOk() runs synchronous Docker probes for container jobs
-            // (including a 10s spawnSync), so the abort can flip WHILE we were checking
-            // disk. Recheck before the low-disk fail-settle: an already-lost lease must
-            // return WITHOUT settling (yield the job) rather than be clobbered into a
-            // retryable provisioning failure that races the force-stop yield.
-            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'prompt', logger })) return;
-            logger.warn(`[${jobType}] job ${job.jobKey} shed — low disk (${freeMb}MB free); retries left ${retries}`);
-            return await failProvisioningJob(settleJob, { errorMessage: `disk budget exceeded (only ${freeMb}MB free)`, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }
         }
 
@@ -1756,6 +1740,20 @@ export async function workAgent(req, flags, ctx) {
           return failProvisioningJob(settleJob, { errorMessage: msg, retries }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
         }
 
+        // #801: disk backstop. The gate below keeps a full host from polling; this catches a disk
+        // that filled during a long poll and two workers claiming at once, and reserves the space
+        // the job is expected to use. It needs the resolved launch env: setup env or a secret can pick
+        // the container daemon, and so the disk. The harness never ran, so no retry is used.
+        const dirsBefore = new Set(liveRunDirs);
+        const disk = await diskAdmission.reserve({ jobPath: diskJobPath({ ...normalizeEnvMap(envelope?.setup?.env), ...resolved }), runDirs: () => [...liveRunDirs].filter((d) => !dirsBefore.has(d)), container: () => jobContainer, signal: abortSignal });
+        diskReservation = disk;
+        if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'disk', logger })) return;
+        if (!disk.ok) {
+          diskGate?.recheck();
+          const retries = Math.max(1, Number(job.retries) || 1);
+          logger.warn(`[${jobType}] job ${job.jobKey} shed — ${describeDiskShortage(disk)}; retries left ${retries}`);
+          return await failProvisioningJob(settleJob, { errorMessage: describeDiskShortage(disk), retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+        }
         // #130: per-task liveness overrides. Precedence: envelope override →
         // worker-flag default → built-in default, each clamped to a sane max so
         // a task can't request an unbounded window. Absent envelope fields leave
@@ -2629,6 +2627,7 @@ export async function workAgent(req, flags, ctx) {
             // the in-flight job marker so cross-process orphan reclamation can tell
             // a still-running orphaned harness from a genuinely abandoned namespace.
             onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); },
+            onContainer: (c) => { jobContainer = c; },
             // #202: the supervisor fiber's interruption AbortSignal (a
             // `stop --force`/abort). runAgentJob wires it to killTree the harness
             // process group so an abort CANCELS the work instead of orphaning the
@@ -3542,6 +3541,7 @@ export async function workAgent(req, flags, ctx) {
           jobType, jobKey: job.jobKey, retries, logger: jobLogger, secretMasker: jobMasker, // #509: catch path masked too (message masked before truncation)
         });
       } finally {
+        diskReservation?.release();
         clearSettleInFlight(settleMark);
         recordJobEnd(job);
       }
@@ -3583,7 +3583,8 @@ export async function workAgent(req, flags, ctx) {
     // Best-effort — a marker write never fails the worker.
     onFirstActivation: () => { readyAt = Date.now(); writeActivity(); },
     // #467: the secret preflight's pre-activation check (before EVERY poll).
-    admitPoll: () => (secretPreflight ? secretPreflight.admit() : true),
+    // #801: and the disk gate's.
+    admitPoll: () => (secretPreflight ? secretPreflight.admit() : true) && (diskGate ? diskGate.admit() : true),
     engineHealth,
     transport: workerTransportMode,
     config: {
@@ -3629,12 +3630,28 @@ export async function workAgent(req, flags, ctx) {
   // (or a secret a job reported missing) is unresolvable the registry is
   // quiesced — no activateJobs — and the activity marker carries the reason.
   let preflightDraining = /** @type {boolean} */ (false);
+  // Two gates share the registry's one latch: it opens only when neither holds it, never in a drain.
+  const holds = new Set();
+  const holdLeasing = (gate) => (on) => {
+    if (on) holds.add(gate); else holds.delete(gate);
+    if (on || (holds.size === 0 && !preflightDraining)) SupervisorEffect.runSync(workerRegistry.quiesce(on));
+  };
+  if (minFreeBytes !== 0) {
+    diskGate = createDiskGate({
+      check: diskAdmission.check,
+      setPaused: holdLeasing('disk'),
+      onChange: () => { try { writeActivity(); } catch { /* best effort */ } },
+      logger,
+      recheckMs: Number(process.env.NANO_DISK_RECHECK_MS) > 0 ? Number(process.env.NANO_DISK_RECHECK_MS) : DISK_RECHECK_MS,
+    });
+    diskGate.recheck();
+  }
   if (secretPreflightEnabled() && roleProtocol !== 'decide' && !isContainer) {
     secretPreflight = createSecretPreflight({
       names: requiredPreflightSecrets(),
       check: (names, strict) => checkWorkerSecrets(secretResolver, names, { strict }),
       quickCheck: (names, strict) => quickCheckWorkerSecrets(secretResolver, names, { strict }),
-      setPaused: (on) => SupervisorEffect.runSync(workerRegistry.quiesce(on)),
+      setPaused: holdLeasing('secrets'),
       isDraining: () => preflightDraining,
       onChange: () => { try { writeActivity(); } catch { /* best effort */ } },
       logger,
@@ -3818,6 +3835,7 @@ export async function workAgent(req, flags, ctx) {
         draining = true;
         preflightDraining = true;
         if (secretPreflight) secretPreflight.stop();
+        diskGate?.stop();
         drainQuiesced = true;
         if (drainStartedAt == null) drainStartedAt = Date.now();
         try { writeActivity(); } catch { /* best effort */ }
@@ -3856,6 +3874,7 @@ export async function workAgent(req, flags, ctx) {
         draining = true;
         preflightDraining = true;
         if (secretPreflight) secretPreflight.stop();
+        diskGate?.stop();
         // #351 review: quiesce admission FIRST so no job is leased during the
         // bounded pre-abort checkpoint wait (it would escape the yield snapshot).
         try { SupervisorEffect.runSync(workerRegistry.quiesce()); } catch { /* best effort */ }

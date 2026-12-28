@@ -81,7 +81,7 @@ export function printUsage() {
   console.log('  --secret-resolver <r> work: secret resolver for task secretRefs (host, file, or file:<path>; default host)');
   console.log('  --reap-age <ms>      work: age before a finished agent container/workspace is reaped (default 3600000)');
   console.log('  --reap-interval <ms> work: how often to sweep finished agent containers/workspaces (default 300000)');
-  console.log('  --min-free-mb <n>    work: shed jobs when the engine data root / host temp dir has < this many MB free (default 1024)');
+  console.log('  --min-free-mb <n>    work: pause while the job disk would drop below this many MB free, counting space reserved for running jobs (default: scales with the disk, about 15%; 0 = off)');
   console.log('  --clone-timeout <ms> work: max time to clone a task repository on the host (default 120000; 300000 for blobless or single-branch clones)');
   console.log('  --on-engine-unreachable <cmd> work: run <cmd> once (rate-limited) when the worker cannot reach its engine');
   console.log('  --keep-runs          work: keep per-job workspaces instead of deleting them (debug)');

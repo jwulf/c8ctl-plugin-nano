@@ -15,6 +15,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, statfsSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { dirname, join } from 'node:path';
+import { containerCommandEnv } from '../lib/memory-limits.mjs';
 import { pidStartToken } from '../lib/process-identity.mjs';
 import { incarnationLiveness } from '../lib/worker-namespace.mjs';
 import { withHostLock } from '../toolchain-provision.mjs';
@@ -147,11 +148,15 @@ export function measureDirs(dirs, { signal } = {}) {
   });
 }
 
-/** Bytes a container wrote to its writable layer (on the engine's data root), or null when unknown. */
-export function measureContainer(engine, name, { signal } = {}) {
+/**
+ * Bytes a container wrote to its writable layer (on the engine's data root), or null when unknown.
+ * `daemonEnv` = the launch's daemon selection: profile or setup env can pick another daemon.
+ * @param {{ daemonEnv?: Record<string, string> | null, signal?: AbortSignal }} [opts]
+ */
+export function measureContainer(engine, name, { daemonEnv = null, signal } = {}) {
   return new Promise((resolve) => {
     // The engine walks the layer to size it, which can take a while.
-    execFile(engine, ['container', 'inspect', '--size', '--format', '{{.SizeRw}}', name], { encoding: 'utf8', timeout: 120_000, signal }, (err, stdout) => {
+    execFile(engine, ['container', 'inspect', '--size', '--format', '{{.SizeRw}}', name], { encoding: 'utf8', timeout: 120_000, env: containerCommandEnv(daemonEnv), signal }, (err, stdout) => {
       const size = String(stdout ?? '').trim();
       resolve(!err && /^\d+$/.test(size) ? Number(size) : null);
     });
@@ -175,7 +180,7 @@ export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jo
   const usedOn = async (dev, runDirs, container, signal) => {
     const dirs = runDirs().filter((d) => { try { return devOf(d) === dev; } catch { return false; } });
     const target = container();
-    const [inDirs, inLayer] = await Promise.all([measure(dirs, { signal }), target ? measureLayer(target.engine, target.name, { signal }) : null]);
+    const [inDirs, inLayer] = await Promise.all([measure(dirs, { signal }), target ? measureLayer(target.engine, target.name, { daemonEnv: target.daemonEnv, signal }) : null]);
     if (target && inLayer == null) return null; // keep the last figure
     return inDirs == null && inLayer == null ? null : (inDirs ?? 0) + (inLayer ?? 0);
   };
@@ -217,7 +222,7 @@ export function createDiskAdmission({ dir, paths, jobPath, floorBytes = null, jo
   return {
     check,
     /**
-     * @param {{ runDirs?: () => string[], container?: () => ({ engine: string, name: string } | null), signal?: AbortSignal }} [opts]
+     * @param {{ runDirs?: () => string[], container?: () => ({ engine: string, name: string, daemonEnv?: Record<string, string> } | null), signal?: AbortSignal }} [opts]
      * Check again and reserve in one step. `ok: false` = the job does not fit (nothing reserved);
      * otherwise call `release()` when the job ends. `runDirs()` lists the job's directories and
      * `container()` names its container once there is one.

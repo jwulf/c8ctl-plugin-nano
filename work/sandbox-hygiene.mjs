@@ -22,9 +22,10 @@ export function containerEngineAvailable(engine) {
 // Resolve the container engine's data root. Returns null when it can't be
 // determined so the caller can fail OPEN (never fall back to an unrelated path
 // like the OS temp dir, which would shed on the wrong filesystem's free space).
-export function dockerRootDir(engine) {
+// `env` selects the daemon, as for the launch.
+export function dockerRootDir(engine, { env = process.env } = {}) {
   try {
-    const r = spawnSync(engine, ['info', '-f', '{{.DockerRootDir}}'], { encoding: 'utf8', timeout: 10_000 });
+    const r = spawnSync(engine, ['info', '-f', '{{.DockerRootDir}}'], { encoding: 'utf8', timeout: 10_000, env });
     const dir = (r.stdout || '').trim();
     if (r.status === 0 && dir) return dir;
   } catch { /* fall through */ }

@@ -5,6 +5,8 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createDiskAdmission, createDiskGate, defaultDiskFloorBytes, evaluateDisk, measureContainer, measureDirs, readReservations, resolveJobReserveBytes, serverDiskReserveBytes } from './disk-admission.mjs';
+import { runAgentJob } from './run-agent-job.mjs';
+import { dockerRootDir } from './sandbox-hygiene.mjs';
 import { supervisorBlockedLines } from '../lib/supervisor-client.mjs';
 import { supervisorServiceEnv } from '../supervisor/js/lifecycle.mjs';
 import { summarizeSupervisorWorker } from '../supervisor/js/status.mjs';
@@ -113,11 +115,11 @@ test("a container's writable layer shrinks its reservation", async (t) => {
   const dir = tempDir(t);
   const statfs = disk(45);
   let layer = null; let container = null;
-  const job = await worker(dir, { statfs, measureLayer: async (engine, name) => { assert.deepEqual([engine, name], ['docker', 'nano-1']); return layer; } })
+  const job = await worker(dir, { statfs, measureLayer: async (engine, name, { daemonEnv }) => { assert.deepEqual([engine, name, daemonEnv], ['docker', 'nano-1', { DOCKER_CONTEXT: 'b' }]); return layer; } })
     .reserve({ container: () => container });
   const used = () => readReservations(join(dir, 'reservations'))[0].usedBytes;
   await job.refresh();
-  container = { engine: 'docker', name: 'nano-1' };
+  container = { engine: 'docker', name: 'nano-1', daemonEnv: { DOCKER_CONTEXT: 'b' } };
   await job.refresh();
   assert.equal(used(), 0);
   layer = 10 * GIB;
@@ -138,6 +140,33 @@ test('measureContainer reads SizeRw from the engine', { skip: process.platform =
   stub('echo "<nil>"');
   assert.equal(await measureContainer(engine, 'nano-1'), null);
   assert.equal(await measureContainer(`${engine}-missing`, 'nano-1'), null);
+});
+
+test('the disk probes ask the daemon the job was launched on', { skip: process.platform === 'win32' }, async (t) => {
+  const dir = tempDir(t);
+  const engine = join(dir, 'docker');
+  // One daemon per DOCKER_HOST/HOME pair: only the launch's knows the container.
+  writeFileSync(engine, `#!/bin/sh
+[ "$DOCKER_HOST|$HOME" = "unix:///b.sock|/launch-home" ] || exit 1
+case "$1" in container) echo 4096 ;; info) echo /data-b ;; run) cat >/dev/null ;; *) exit 1 ;; esac
+`, { mode: 0o755 });
+  const saved = { PATH: process.env.PATH, DOCKER_HOST: process.env.DOCKER_HOST };
+  t.after(() => { for (const [k, v] of Object.entries(saved)) if (v === undefined) delete process.env[k]; else process.env[k] = v; });
+  process.env.PATH = `${dir}:${saved.PATH}`;
+  process.env.DOCKER_HOST = 'unix:///a.sock';
+  let launched = null;
+  // The profile picks the config home, the job's setup the daemon.
+  const res = await runAgentJob({ name: 'w', command: 'true' }, { jobKey: '1', variables: {} }, {
+    sandbox: 'docker', image: 'img:1', runId: 'r1', timeoutMs: 10_000, onContainer: (c) => { launched = c; },
+    profileEnv: { HOME: '/launch-home', DOCKER_HOST: 'unix:///c.sock' }, envelope: { setup: { env: { DOCKER_HOST: 'unix:///b.sock', OTHER: 'x' } } },
+  });
+  assert.equal(res.ok, true, res.error);
+  assert.equal(launched.name, 'nano-r1');
+  assert.equal(launched.daemonEnv.OTHER, undefined);
+  assert.equal(await measureContainer('docker', launched.name), null);
+  assert.equal(await measureContainer('docker', launched.name, launched), 4096);
+  assert.equal(dockerRootDir('docker'), null);
+  assert.equal(dockerRootDir('docker', { env: { ...process.env, ...launched.daemonEnv } }), '/data-b');
 });
 
 test('an installed supervisor service keeps the disk controls', () => {

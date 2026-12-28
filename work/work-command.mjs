@@ -32,7 +32,7 @@ import { getConfigFile, pluginPackage, readConfig } from '../lib/config.mjs';
 import { testConcurrencyEnv } from '../lib/test-concurrency.mjs';
 import { agentEngineEnv } from '../lib/engine-isolation.mjs';
 import { agentMemoryEnv } from '../lib/agent-memory.mjs';
-import { createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
+import { containerCommandEnv, createMemoryLimiter, resolveMemoryLimitsConfig } from '../lib/memory-limits.mjs';
 import { derivePollTimeoutMs } from '../lib/args.mjs';
 import { CONTAINER_SANDBOXES, PERMISSION_MODES, PROTOCOLS, SANDBOXES, coerceBool, hasValuelessArg, normalizeArgList, normalizeEnvMap, normalizeStoredProfile, readHires, readHiresStrict } from '../lib/hires.mjs';
 import { installParentDeathWatchdog, pidStartToken } from '../lib/process-identity.mjs';
@@ -49,7 +49,7 @@ import { c8ctlProfileFingerprint, createEngineHealth, createProfileChangeWatch, 
 import { MAX_SETTLE_IN_FLIGHT_PER_KEY, createAgenticEndpoint, pruneActivationGuard } from './job-settle.mjs';
 import { failProvisioningJob, formatMissingSecretsMessage, makeSecretResolver, quickCheckWorkerSecrets, snapshotSecretResolver } from './secrets.mjs';
 import { DISK_RECHECK_MS, createDiskAdmission, createDiskGate, describeDiskShortage, resolveJobReserveBytes } from './disk-admission.mjs';
-import { agentContainerName, boundJobTmpPath, containerEngineAvailable, dockerRootDir, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
+import { boundJobTmpPath, containerEngineAvailable, dockerRootDir, goModCacheRwEnv, jobTmpDirFor, jobTmpEnv, reapAgentContainers } from './sandbox-hygiene.mjs';
 import { checkoutProblem, provisioningFailureMessage, leaseCappedClone, guaranteedLeaseMs } from './provision-failure.mjs';
 import { ProvisionError, brokerProtectedBranches, brokerPushQueues, isSshRemoteUrl, oneLineLog, redactToken, runGitAsyncForPush, settleRunError } from './git-exec.mjs';
 import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial-clone.mjs';
@@ -1160,7 +1160,7 @@ export async function workAgent(req, flags, ctx) {
   // Asking the engine blocks, so an engine that is down is asked at most once a minute.
   const diskJobPath = () => {
     if (!isContainer) return agentRunsRoot();
-    if (!engineRoot && Date.now() - engineRootAskedAt > 60_000) { engineRootAskedAt = Date.now(); engineRoot = dockerRootDir(sandbox); }
+    if (!engineRoot && Date.now() - engineRootAskedAt > 60_000) { engineRootAskedAt = Date.now(); engineRoot = dockerRootDir(sandbox, { env: containerCommandEnv({ ...process.env, ...normalizeEnvMap(profileEnv) }) }); }
     // Inside a VM (Docker Desktop) that path does not exist here: nothing to measure.
     return engineRoot && existsSync(engineRoot) ? engineRoot : null;
   };
@@ -1628,7 +1628,7 @@ export async function workAgent(req, flags, ctx) {
       // marker, never a same-key newer runner's; the guard is then pruned with a time
       // bound + hard ceiling so a never-resolving settle cannot pin it forever.
       let diskReservation = null;
-      let jobContainer = /** @type {{ engine: string, name: string } | null} */ (null); // #801: its writable layer fills the reservation
+      let jobContainer = /** @type {{ engine: string, name: string, daemonEnv: Record<string, string> } | null} */ (null); // #801: its writable layer fills the reservation
       const settleMark = markSettleInFlight(String(job.jobKey));
       recordJobStart(job, jobType);
       // Bind the settler to THIS activation's lease token, captured from the job
@@ -1867,7 +1867,7 @@ export async function workAgent(req, flags, ctx) {
         const runId = randomUUID();
         const brokerFetchedTips = new Set(); // #549: supervisor-owned record of brokered-fetch tips
         let brokerFetchIncomplete = false; // #549: a successful brokered fetch whose tips could not all be read
-        if (isContainer) { liveRunIds.add(runId); jobContainer = { engine: sandbox, name: agentContainerName(runId) }; }
+        if (isContainer) liveRunIds.add(runId);
 
         // #222: setup-abort gate (stage: agent-instance). The prompt fetch above
         // awaited the broker, so a lock-loss race may have won during it. Stop
@@ -2632,6 +2632,7 @@ export async function workAgent(req, flags, ctx) {
             // the in-flight job marker so cross-process orphan reclamation can tell
             // a still-running orphaned harness from a genuinely abandoned namespace.
             onSpawn: (pid) => { recordHarnessPid(workerNsDir, job.jobKey, pid); recordLiveHarnessPid(jobLiveMarker, pid); },
+            onContainer: (c) => { jobContainer = c; },
             // #202: the supervisor fiber's interruption AbortSignal (a
             // `stop --force`/abort). runAgentJob wires it to killTree the harness
             // process group so an abort CANCELS the work instead of orphaning the

@@ -11,6 +11,7 @@ import { SECRET_CONTENT_PATTERNS, normalizeSecretValues } from '../agent-checkpo
 import { brokerPushEnv, findSecretLeaks, GH_TOKEN_ENV_NAMES } from '../gh-broker.mjs';
 import { randomBytes } from 'node:crypto';
 import { runGit } from './git-exec.mjs';
+import { NO_HAVES_ARGS, gitStderrText, isRefName } from '../lib/partial-clone.mjs';
 
 export const PUSH_SCAN_MAX_BUFFER = 64 * 1024 * 1024;
 const PATTERN_NAMES = ['private key', 'GitHub token', 'GitHub fine-grained token', 'AWS access key', 'Slack token', 'API key (sk-)', 'Google API key', 'npm token'];
@@ -128,20 +129,40 @@ export function pushRemoteOf(pushArgs = []) {
   return 'origin';
 }
 
-/** Env for an uncredentialed hydrate fetch (the sync driver); the push driver substitutes its own. */
 /** Blob ids per batched presence check (bounded argv). */
 const PRESENCE_BATCH = 500;
 
+/**
+ * Pure: the `git fetch` arguments (after the host's own options) of a hydrate step: the missing blobs
+ * (`oids`), or the issue #803 fallback: a full, unfiltered download of `refs`. `--refmap=` keeps the
+ * fallback from moving a remote-tracking ref, which an agent's `--force-with-lease` relies on.
+ */
+export function hydrateFetchArgs({ oids = [], refs = null }, remote) {
+  return ['--no-tags', '--no-write-fetch-head', '--recurse-submodules=no',
+    ...(refs ? ['--no-filter', '--refetch', '--no-auto-maintenance', '--refmap='] : []), remote, ...(refs || oids)];
+}
+
+/** Pure: the remote branches push argv updates (`HEAD` = the current branch, also when no refspec is given). */
+export function pushDestBranches(pushArgs = []) {
+  const pos = [];
+  let endOpts = false;
+  for (let i = 0; i < pushArgs.length; i++) {
+    const a = String(pushArgs[i]);
+    if (!endOpts && a === '--') { endOpts = true; continue; }
+    if (!endOpts && a.startsWith('-')) { if (PUSH_VALUE_OPTS.has(a)) i++; continue; }
+    pos.push(a);
+  }
+  const specs = pos.slice(1);
+  if (!specs.length) return ['HEAD'];
+  const names = specs.map((x) => { const t = x.replace(/^\+/, ''); return (t.includes(':') ? t.slice(t.indexOf(':') + 1) : t).replace(/^refs\/heads\//, ''); });
+  return [...new Set(names.filter((n) => isRefName(n) && !n.startsWith('refs/')))];
+}
+
+/** Env for an uncredentialed hydrate fetch (the sync driver); the push driver substitutes its own. */
 function hydrateEnv(gitEnv) {
   const e = { ...(gitEnv || process.env) };
   delete e.GIT_NO_LAZY_FETCH;
   return e;
-}
-
-/** The last non-empty stderr line of a git result, userinfo-redacted and bounded. */
-function gitStderrLine(r) {
-  const lines = String(r?.stderr || '').split('\n').map((l) => l.trim()).filter(Boolean);
-  return (lines[lines.length - 1] || '').replace(/(\w+:\/\/)[^/@\s]*@/g, '$1').slice(0, 200);
 }
 
 const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo', '--receive-pack', '--exec']);
@@ -173,8 +194,10 @@ export function pushSources(pushArgs = []) {
  * Excluded as already published: `trustedTips` (host-recorded at provisioning, outside the
  * agent-writable ref namespace). Remote-tracking refs are agent-writable, so they are only
  * trusted when the caller has no host-recorded tip.
+ *
+ * `baseBranch`: the base branch name, downloaded with the pushed branch when hydration fails (#803).
  */
-export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, timeoutMs = null, onCoverage = null } = {}) {
+export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, secretValues = [], env = process.env, pushArgs = [], trustedTips = null, baseBranch = null, timeoutMs = null, onCoverage = null } = {}) {
   if (!pushSecretScanEnabled(env) || !workspaceDir) return null;
   // Recording coverage (a file write in production) must never throw out of finalization: a
   // failure there refuses the push, so the normal failed-push path preserves the clone.
@@ -227,8 +250,14 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
   // first and download them in batched explicit fetches (`hydrate` steps: the push driver runs
   // them with its credentials). The scan itself stays lazy-fetch-free and still fails closed.
   let hydrateNote = ''; // #715 r3: the first failed hydration's reason, named if the scan then fails
+  const remote = pushRemoteOf(pushArgs);
+  const hydrate = function* (h) {
+    const r = yield { args: [...NO_HAVES_ARGS, 'fetch', ...hydrateFetchArgs(h, remote)], opts: { cwd: workspaceDir, env: hydrateEnv(gitEnv), timeoutMs: budget(120_000), hydrate: { remote, ...h } } };
+    return r && r.status !== 0 ? gitStderrText(r) : '';
+  };
   const promisor = yield step(['config', '--get', 'remote.origin.promisor'], 10_000);
-  if (promisor.status === 0 && String(promisor.stdout || '').trim().toLowerCase() === 'true') {
+  const partial = promisor.status === 0 && String(promisor.stdout || '').trim().toLowerCase() === 'true';
+  if (partial) {
     const ml = yield step(['rev-list', '--objects', '--no-object-names', '--missing=print', ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
     const missing = ml.status === 0 ? [...new Set(String(ml.stdout || '').split('\n').map((l) => l.trim()).filter((l) => /^\?[0-9a-f]{40,64}$/.test(l)).map((l) => l.slice(1)))] : [];
     // #715 r7/r10: `git log -p` diffs each walked commit against EVERY parent, and a pre-image blob
@@ -257,20 +286,38 @@ export function* scanPushForSecretsSteps({ workspaceDir, gitEnv = process.env, s
         for (const o of batch) if (!present.has(o)) missing.push(o);
       }
     }
-    const remote = pushRemoteOf(pushArgs);
     for (let i = 0; i < missing.length; i += HYDRATE_BATCH) {
-      const oids = missing.slice(i, i + HYDRATE_BATCH);
-      // A failed hydrate is not fatal here: the scan below then fails closed and names the cause.
-      const hr = yield { args: ['fetch', '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no', remote, ...oids], opts: { cwd: workspaceDir, env: hydrateEnv(gitEnv), timeoutMs: budget(120_000), hydrate: { remote, oids } } };
-      if (hr && hr.status !== 0 && !hydrateNote) hydrateNote = gitStderrLine(hr) || `git fetch exited ${hr.status ?? 'null'}${hr.timedOut ? ', timed out' : ''}`;
+      // A failed hydrate is not fatal here: the scan below then fails, falls back, or names the cause.
+      const why = yield* hydrate({ oids: missing.slice(i, i + HYDRATE_BATCH) });
+      hydrateNote ||= why;
     }
   }
   const nonce = randomBytes(12).toString('hex');
   // Enough context that every line of a multi-line known value adjoining an addition is visible.
   const ctx = Math.max(3, ...normalizeSecretValues(secretValues).map((v) => v.split('\n').length));
-  const r = yield step(['-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+  const logStep = () => step(['-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.outputIndicatorNew=+', '-c', 'diff.outputIndicatorOld=-', '-c', 'diff.outputIndicatorContext= ', 'log', '-p', `-U${ctx}`, '--diff-merges=separate', '--root', '--text', '--no-show-signature', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', `--format=%x1enano-commit-${nonce} %H%n%B%n%x1enano-patch-${nonce}`, ...tips, ...(exclude.length ? ['--not', ...exclude] : []), '--'], 60_000, { maxBuffer: PUSH_SCAN_MAX_BUFFER });
+  let r = yield logStep();
+  // Issue #803: blobs are still missing. Download the base and the pushed branch without the filter
+  // (what agents did by hand), then scan once more. A branch the remote lacks fails the whole fetch
+  // before any download, so the base is then fetched alone.
+  if (partial && r.status !== 0 && !r.timedOut && (hydrateNote || /promisor remote|missing|unable to read/i.test(String(r.stderr || '')))) {
+    const base = isRefName(baseBranch) ? `refs/heads/${baseBranch}` : 'HEAD'; // the remote's default branch
+    const refs = new Set([base]);
+    for (const b of pushDestBranches(pushArgs)) {
+      let name = b;
+      if (b === 'HEAD') {
+        const cur = yield step(['symbolic-ref', '--quiet', '--short', 'HEAD'], 10_000);
+        name = cur.status === 0 ? String(cur.stdout || '').trim() : '';
+      }
+      if (isRefName(name)) refs.add(`refs/heads/${name}`);
+    }
+    let why = yield* hydrate({ oids: [], refs: [...refs] });
+    if (/couldn't find remote ref/i.test(why) && refs.size > 1) why = yield* hydrate({ oids: [], refs: [base] });
+    if (why) hydrateNote = `${hydrateNote ? `${hydrateNote}; ` : ''}the unfiltered fetch failed too: ${why}`;
+    else r = yield logStep();
+  }
   if (r.status !== 0) {
-    const why = gitStderrLine(r);
+    const why = String(r.stderr || '').trim() ? gitStderrText({ stderr: r.stderr }) : '';
     return `the pre-push secret scan could not complete (git log exited ${r.status ?? 'null'}${r.timedOut ? ', timed out' : ''}${why ? `: ${why}` : ''}${hydrateNote ? `; hydrating missing blobs failed: ${hydrateNote}` : ''}); refusing to publish unscanned commits`;
   }
   // A commit declaring an `encoding` header has its message recoded by %B, which could hide a

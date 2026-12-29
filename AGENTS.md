@@ -266,7 +266,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   work branch to the stray tip (`adoptRebasedStray`) only when it is unambiguous: exactly one stray tip, no
   rebase/merge in progress, the tip contains `origin/<base>` while the old work branch does not, and every
   work-branch commit is in the tip by patch-id (`git cherry`). It then pushes with `--force-with-lease` against
-  the old `origin/<branch>` when needed and records `adoptedStray`. Anything else keeps the refuse-and-preserve
+  the old `origin/<branch>` when needed (never for a base branch) and records `adoptedStray`. Anything else keeps the refuse-and-preserve
   path. Host jobs also get a "Stay on your work branch" prompt note (`withWorkBranchNote`).
   Tests: `work/adopt-rebase.test.mjs`.
 - **Superseded commits (issue #805, `work/superseded-commits.mjs`).** A stray that was part of the work branch's own

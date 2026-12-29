@@ -563,6 +563,8 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // work branch behind. When exactly one stray tip is an unambiguous rebase (or
   // fast-forward) of the work branch, adopt it instead of refusing the push.
   let adoptLeaseSha = null;
+  // No push below may overwrite a base branch, so neither lease (adoption, supersession) is taken on one.
+  const mayLease = !brokerProtectedBranches({ baseBranch: effectiveBase }, envelope).includes(workingBranch);
   const inspectWork = (strays) => inspectWorkBranch({ git: (args) => runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() }), workingBranch, startSha, strays });
   if (workingBranch && !noCommitYet && !scanFailed && offBranchStray.length > 0 && coerceBool(envelope.branch?.push, true)) {
     // Credential-free, hook-free runner: the workspace is agent-writable (see adoptionGitEnv).
@@ -577,9 +579,9 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       if (rest.length && rest.length < offBranchStray.length) adopt = tryAdopt(rest);
     }
     if (adopt.adopted) {
-      adoptLeaseSha = adopt.leaseSha;
-      out.adoptedStray = { from: adopt.from, to: adopt.to, kind: adopt.kind, forced: !!adopt.leaseSha };
-      log.warn?.(`finalizeGit${cs}: the harness left ${adopt.kind === 'rebase' ? 'a rebase' : 'commits'} of '${workingBranch}' off the branch — moved '${workingBranch}' ${adopt.from.slice(0, 12)} -> ${adopt.to.slice(0, 12)} (${adopt.kind})${adopt.leaseSha ? ', pushing with --force-with-lease' : ''}`);
+      adoptLeaseSha = mayLease ? adopt.leaseSha : null;
+      out.adoptedStray = { from: adopt.from, to: adopt.to, kind: adopt.kind, forced: !!adoptLeaseSha };
+      log.warn?.(`finalizeGit${cs}: the harness left ${adopt.kind === 'rebase' ? 'a rebase' : 'commits'} of '${workingBranch}' off the branch — moved '${workingBranch}' ${adopt.from.slice(0, 12)} -> ${adopt.to.slice(0, 12)} (${adopt.kind})${adoptLeaseSha ? ', pushing with --force-with-lease' : ''}`);
       // Re-scan: the superseded pre-rebase commits (reachable from the old tip) are not strays.
       const rescan = (extra) => runGit(['rev-list', extra, '--not', '--remotes', `refs/heads/${workingBranch}`, adopt.from], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
       const b = rescan('--branches'); const r = rescan('--reflog');
@@ -612,8 +614,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       supersededCommits = offBranchStray.filter((c) => seen.history.has(c));
       offBranchStray = offBranchStray.filter((c) => !seen.history.has(c));
       // The remote work branch holds commits this branch replaced: overwrite exactly that tip.
-      // A base branch is never overwritten.
-      if (!adoptLeaseSha && seen.leaseSha && !brokerProtectedBranches({ baseBranch: effectiveBase }, envelope).includes(workingBranch)) {
+      if (!adoptLeaseSha && seen.leaseSha && mayLease) {
         supersedeLeaseSha = seen.leaseSha;
         supersededCommits = [...new Set([...supersededCommits, ...seen.replacedRemote])];
       }

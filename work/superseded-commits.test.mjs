@@ -174,6 +174,36 @@ run('a rebase of an existing remote branch goes out with a lease', ({ ws, finali
   pushed(finalize(), [old]);
 }, { existing: true });
 
+// PR #806 review: a lease never overwrites a base branch, however the envelope names it.
+for (const base of ['feat/work', 'refs/heads/feat/work']) {
+  for (const [field, opts] of [
+    ['the effective base', { baseBranch: base }],
+    ['branch.base', { envelope: { branch: { base, push: true }, repository: {}, task: { allowPr: false } } }],
+    ['repository.baseRef', { envelope: { branch: { base: 'main', push: true }, repository: { baseRef: base }, task: { allowPr: false } } }],
+  ]) {
+    run(`an amend never overwrites the work branch when ${field} is '${base}'`, ({ ws, finalize, remote }) => {
+      const before = remote();
+      commit(ws, 'old.txt', 'new\n', '--amend');
+      const out = finalize(opts);
+      assert.equal(remote(), before);
+      assert.equal(out.pushFailed, true, JSON.stringify(out));
+      assert.equal(shouldPreserveRunDir(out), true);
+    }, { existing: true });
+  }
+  run(`an adopted rebase never overwrites the work branch when repository.baseRef is '${base}'`, ({ ws, finalize, moveBase, remote }) => {
+    const before = remote();
+    moveBase();
+    g(['checkout', '-q', '-b', 'scratch'], ws);
+    g(['rebase', '-q', 'origin/main'], ws);
+    g(['checkout', '-q', 'feat/work'], ws);
+    const out = finalize({ envelope: { branch: { base: 'main', push: true }, repository: { baseRef: base }, task: { allowPr: false } } });
+    assert.equal(out.adoptedStray?.forced, false, JSON.stringify(out));
+    assert.equal(remote(), before);
+    assert.equal(out.pushFailed, true);
+    assert.equal(shouldPreserveRunDir(out), true);
+  }, { existing: true });
+}
+
 const theirPush = (src, origin) => { g(['checkout', '-q', 'feat/work'], src); const sha = commit(src, 'theirs.txt', '1\n'); g(['push', '-q', origin, 'feat/work'], src); return sha; };
 
 run('the lease refuses when someone else moved the remote branch', ({ ws, src, origin, finalize, remote }) => {

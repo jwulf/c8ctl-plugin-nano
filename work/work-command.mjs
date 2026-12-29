@@ -3098,6 +3098,7 @@ export async function workAgent(req, flags, ctx) {
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 runId, // #549: names the run in the ownership marker
+                supersededDir: join(getStateHome(), 'superseded-commits'), // #805: bundles of replaced commits
                 provenanceUnverified: !!(checkpointing?.restored || checkpointing?.delivered || brokerFetchIncomplete), // #549: checkpoint commits / unreadable fetch tips carry no run provenance
                 importedTips: brokerFetchedTips, // #549: every tip a brokered fetch imported (supervisor-owned, survives FETCH_HEAD rewrites)
                 startSha: provisioned.startSha,
@@ -3314,8 +3315,10 @@ export async function workAgent(req, flags, ctx) {
             const reason = bm
               ? (bm.offBranch
                   ? 'push refused — commits left on another local branch'
+                  : bm.dropped
+                  ? 'push refused — commits were dropped from the work branch, which has no new commits'
                   : `push refused — HEAD left the work branch (now on '${bm.actual || 'detached HEAD'}')`)
-              : (gitResult?.pushFailed ? 'push failed' : 'stash entries hold changes not in the pushed commits');
+              : (gitResult?.pushFailed ? 'push failed' : gitResult?.leftoverStashes?.length ? 'stash entries hold changes not in the pushed commits' : 'replaced commits could not be saved to a bundle');
             logger.error(`[${jobType}] job ${job.jobKey} (${corr}): preserving workspace '${runDir}' (${reason}) so the stranded commit(s) remain recoverable — copy them out before the reaper ages it away`);
           }
           if (runDir) { const rd = runDir; afterJsDepsInstaller(() => liveRunDirs.delete(rd)); }
@@ -3394,7 +3397,7 @@ export async function workAgent(req, flags, ctx) {
             // Fall back to the work branch for a plain (non-mismatch) push failure.
             const strandedRef = gitResult.branchMismatch
               ? (gitResult.branchMismatch.actual
-                  || (gitResult.branchMismatch.offBranch ? '(another local branch)' : '(detached)'))
+                  || (gitResult.branchMismatch.offBranch ? '(another local branch)' : gitResult.branchMismatch.dropped ? '(dropped from the work branch)' : '(detached)'))
               : gitResult.branch;
             // A branch-mismatch strand is a UNION of commits on two different refs:
             // the ones the harness left off the work branch (on `strandedRef`) AND
@@ -3423,6 +3426,8 @@ export async function workAgent(req, flags, ctx) {
               || (gitResult.branchMismatch
                 ? (gitResult.branchMismatch.offBranch
                     ? `commits were left on another local branch (HEAD returned to work branch '${gitResult.branchMismatch.expected}') — refused to push stale work`
+                    : gitResult.branchMismatch.dropped
+                    ? `commits were dropped from work branch '${gitResult.branchMismatch.expected}', which ends with no new commits — refused to push`
                     : `HEAD moved to '${gitResult.branchMismatch.actual || '(detached)'}' off work branch '${gitResult.branchMismatch.expected}' — refused to push stale work`)
                 : 'push not attempted');
             logger.error(`[${jobType}] job ${job.jobKey} (${corr}): branch push FAILED${shaNote} — ${failDetail}`);

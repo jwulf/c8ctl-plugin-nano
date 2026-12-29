@@ -148,6 +148,8 @@ export function buildResultEnvelope(result, { sandbox, image, git, result: agent
     if (git.adoptedStray) env.adoptedStray = git.adoptedStray;
     // #787: stash entries whose changes are not in the pushed branch (workspace kept for them).
     if (git.leftoverStashes && git.leftoverStashes.length) env.leftoverStashes = git.leftoverStashes;
+    // #805: commits the agent replaced on the work branch (amend, in-place rebase, squash).
+    if (git.supersededCommits && git.supersededCommits.length) env.supersededCommits = git.supersededCommits;
     if (git.pr) env.pr = git.pr;
     if (git.error) env.gitError = git.error;
     // #295: a durable recovery ref (refs/nano/recovered/<eik>) an SLA-cancelled or

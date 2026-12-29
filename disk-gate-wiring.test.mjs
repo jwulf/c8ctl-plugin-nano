@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -17,7 +17,7 @@ async function until(fn, what, ms = 20_000) {
 }
 
 /** The real worker with one hired agent against a fake engine that hands out job 9001 `maxJobs` times. */
-async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1 }) {
+async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1, flags = {} }) {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-disk-gate-'));
   let child = null; let exited = null;
   t.after(async () => {
@@ -75,7 +75,7 @@ async function startWorker(t, { prepare, hire = {}, variables = () => ({}), work
       getLogger: () => ({ info: log, warn: log, error: log, debug() {}, output: log }),
     };
     const mod = await import(${JSON.stringify(pluginUrl)});
-    await mod.workAgent({ positional: ['faker'] }, {});
+    await mod.workAgent({ positional: ['faker'] }, ${JSON.stringify(flags)});
   `);
   const env = { ...process.env, C8CTL_NANO_HOME: HOME, NANO_AGENTIC: 'off', NANO_SECRET_PREFLIGHT: 'off', NANO_DISK_RECHECK_MS: '100',
     NANO_SUPERVISOR_ACTIVITY_FILE: activity, NANO_SUPERVISOR_DAEMON_PID: String(process.pid), ...workerEnv(HOME) };
@@ -139,4 +139,27 @@ esac
   writeFileSync(join(HOME, 'b', 'free-gib'), '100');
   await until(() => existsSync(join(HOME, 'ran')), () => `job never ran:\n${seen.out}`);
   assert.equal(readFileSync(join(HOME, 'ran'), 'utf8').split('\n')[0], join(HOME, 'b'));
+});
+
+// Issue #805: a bundle can hold a secret an amend removed, so its expiry must not wait for a later
+// job that supersedes commits. Lives here for `startWorker`.
+test('the worker prunes expired superseded-commit bundles at startup and on its reap, whatever fails', { skip: process.platform === 'win32' }, async (t) => {
+  const bundle = (home, n) => join(home, 'superseded-commits', n);
+  const { HOME, seen } = await startWorker(t, {
+    flags: { 'reap-interval': '200' },
+    prepare(home) {
+      writeFileSync(join(home, 'free-gib'), '100');
+      mkdirSync(bundle(home, 'stuck.bundle'), { recursive: true }); // a directory: removing it as a file fails
+      for (const n of ['old.bundle', 'new.bundle']) writeFileSync(bundle(home, n), '');
+      for (const n of ['old.bundle', 'stuck.bundle']) utimesSync(bundle(home, n), 1, 1);
+    },
+  });
+  assert.equal(existsSync(bundle(HOME, 'old.bundle')), false, seen.out); // gone before the first poll
+  await until(() => seen.completed === 1, () => `job never completed:\n${seen.out}`);
+  assert.match(seen.out, /bundle prune warning/);
+  assert.deepEqual(seen.failures, []);
+  assert.equal(existsSync(bundle(HOME, 'new.bundle')), true);
+
+  utimesSync(bundle(HOME, 'new.bundle'), 1, 1); // it expires while the worker runs
+  await until(() => !existsSync(bundle(HOME, 'new.bundle')), () => `the periodic reap kept it:\n${seen.out}`);
 });

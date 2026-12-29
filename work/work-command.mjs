@@ -19,6 +19,7 @@ import { brokerGhEnv, brokerSetupBlocked, brokerTokenStripNames, buildGhScope, g
 import { c8ctlTamperMessage, checkC8ctlTamper, fingerprintC8ctlState, hostC8ctlDataDir, jobC8ctlDataDirFor, prepareJobC8ctlDataDir, prepareJobC8ctlDataDirAsync } from '../c8ctl-isolation.mjs';
 import { createSecretPreflight, requiredPreflightSecrets, secretPreflightEnabled } from '../secret-preflight.mjs';
 import { withWorkBranchNote } from './adopt-rebase.mjs';
+import { pruneSupersededBundles } from './superseded-commits.mjs';
 import { ensureJsDeps, resolveJsDepsConfig, withJsDepsNote } from '../js-deps.mjs';
 import { buildJobEnv, checkSharedDirs, effectiveCacheDirs, jobBuildDirFor, killSccacheServersFor, liveJobsSince, readRecordedCaches, recordEffectiveCaches, recordLiveHarnessPid, resolveBuildEnvConfig, unrecordLiveHarnessPid, sccacheBinary, sccacheCleanupSupported, sccacheLifecycleEnv, sccacheStopTimeoutMs, stopJobSccache, sweepSharedCaches, sweepTargets, waitSccacheServersExit } from '../build-env.mjs';
 import { alireEnv, alireProvisionEnabled, provisionAlire, withAlireNote } from '../alire-provision.mjs';
@@ -555,13 +556,21 @@ export async function workAgent(req, flags, ctx) {
     buildEnvTimer = setInterval(sweep, reapIntervalMs);
     if (typeof buildEnvTimer.unref === 'function') buildEnvTimer.unref();
   }
+  const supersededDir = join(getStateHome(), 'superseded-commits'); // #805: bundles of replaced commits
+  const pruneBundles = () => {
+    const r = pruneSupersededBundles({ dir: supersededDir });
+    if (r.removed > 0) logger.info(`Reaper removed ${r.removed} expired bundle(s) of superseded commits.`);
+    if (r.error) logger.warn(`Superseded-commit bundle prune warning: ${r.error}`);
+  };
   {
+    pruneBundles();
     const initialRuns = reapOwnedNamespace(workerNsDir, { maxAgeMs: reapAgeMs, liveRunDirs, logger, incarnation: workerIncarnation });
     if (initialRuns.reaped > 0) logger.info(`Reaped ${initialRuns.reaped} leftover job workspace(s) in this worker's namespace at startup.`);
     if (initialRuns.error) logger.warn(`Startup workspace reap warning: ${initialRuns.error}`);
     const reclaimStartup = reclaimOrphanNamespaces({ selfIncarnation: workerIncarnation, minAgeMs: reapAgeMs, logger });
     if (reclaimStartup.reclaimed.length > 0) logger.info(`Reclaimed ${reclaimStartup.reclaimed.length} abandoned worker namespace(s) at startup.`);
     runDirTimer = setInterval(() => {
+      pruneBundles();
       const r = reapOwnedNamespace(workerNsDir, { maxAgeMs: reapAgeMs, liveRunDirs, logger, incarnation: workerIncarnation });
       if (r.reaped > 0) logger.info(`Reaper removed ${r.reaped} aged, not-in-flight job workspace(s) from this worker's namespace.`);
       if (r.error) logger.warn(`Workspace reaper warning: ${r.error}`);
@@ -3098,7 +3107,7 @@ export async function workAgent(req, flags, ctx) {
                 // #431: hooks run by finalization (pre-push tests) see the private dir too.
                 gitEnv: { ...provisioned.gitEnv, ...jobC8ctlEnv },
                 runId, // #549: names the run in the ownership marker
-                supersededDir: join(getStateHome(), 'superseded-commits'), // #805: bundles of replaced commits
+                supersededDir, // #805
                 provenanceUnverified: !!(checkpointing?.restored || checkpointing?.delivered || brokerFetchIncomplete), // #549: checkpoint commits / unreadable fetch tips carry no run provenance
                 importedTips: brokerFetchedTips, // #549: every tip a brokered fetch imported (supervisor-owned, survives FETCH_HEAD rewrites)
                 startSha: provisioned.startSha,

@@ -122,6 +122,28 @@ export function inspectWorkBranch({ git, workingBranch, startSha = null, strays 
 }
 
 /**
+ * Remove the bundles in `dir` that are past their age (and the `.lock` file a killed `git bundle`
+ * leaves). A bundle can hold a secret an amend removed, so the worker also calls this at startup
+ * and on its periodic reap: expiry must not depend on a later job superseding something. Never throws.
+ * @param {{ dir: string|null, now?: number }} o
+ * @returns {{ removed: number, error: string|null }}
+ */
+export function pruneSupersededBundles({ dir, now = Date.now() }) {
+  const out = { removed: 0, error: null };
+  if (!dir) return out;
+  // ENOENT: no bundle was ever made here, or a concurrent worker removed it first.
+  const failed = (e) => { if (e?.code !== 'ENOENT') out.error ??= e?.message || String(e); };
+  let names = [];
+  try { names = readdirSync(dir); } catch (e) { failed(e); }
+  for (const n of names) {
+    if (!/\.bundle(?:\.lock)?$/.test(n)) continue;
+    const p = join(dir, n);
+    try { if (now - statSync(p).mtimeMs > BUNDLE_MAX_AGE_MS) { rmSync(p); out.removed += 1; } } catch (e) { failed(e); }
+  }
+  return out;
+}
+
+/**
  * Keep superseded commits recoverable after the workspace is reaped: write them to a git bundle
  * in `dir` on this host. They are not pushed: an amend is also how a secret is taken out of a
  * commit. Returns the bundle path, or null (the caller then keeps the workspace instead).
@@ -135,11 +157,7 @@ export function bundleSuperseded({ git, dir, name, commits, baseShas = [], now =
   const file = join(dir, `${String(name).replace(/[^\w.-]/g, '_')}.bundle`);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    for (const n of readdirSync(dir)) {
-      if (!n.endsWith('.bundle')) continue;
-      const p = join(dir, n);
-      try { if (now - statSync(p).mtimeMs > BUNDLE_MAX_AGE_MS) rmSync(p, { force: true }); } catch { /* a concurrent worker removed it */ }
-    }
+    pruneSupersededBundles({ dir, now });
     // A bundle can only name refs; the refs also keep the objects alive in a kept workspace.
     const prefix = 'refs/nano/superseded/';
     for (const c of commits) if (git(['update-ref', `${prefix}${c}`, c]).status !== 0) return null;

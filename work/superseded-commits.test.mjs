@@ -12,7 +12,7 @@ import { provisionRepo } from './provision.mjs';
 import { finalizeGit } from './finalize.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { buildResultEnvelope } from './agent-payload.mjs';
-import { bundleSuperseded, rebaseStepCommits, wasWrittenHere } from './superseded-commits.mjs';
+import { bundleSuperseded, pruneSupersededBundles, rebaseStepCommits, wasWrittenHere } from './superseded-commits.mjs';
 
 const skip = spawnSync('git', ['--version']).status !== 0;
 const g = (args, cwd, env = {}) => {
@@ -79,6 +79,24 @@ run('an amend is pushed; the old commit is listed and restorable from the bundle
   g(['fetch', '-q', out.supersededBundle, 'refs/nano/superseded/*:refs/nano/superseded/*'], src);
   assert.equal(g(['show', `${old}:a.txt`], src), '1');
   assert.equal(out.runOwnership.ownsBranch, true);
+});
+
+test('pruning removes only expired bundles and reports a failure instead of throwing', () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-prune-'));
+  try {
+    const day = 24 * 60 * 60; const now = Date.now();
+    const file = (n, days) => { const p = join(root, n); writeFileSync(p, ''); utimesSync(p, now / 1000 - days * day, now / 1000 - days * day); return p; };
+    const gone = [file('old.bundle', 8), file('killed.bundle.lock', 8)];
+    const kept = [file('new.bundle', 6), file('other.txt', 8)];
+    mkdirSync(join(root, 'a.bundle')); utimesSync(join(root, 'a.bundle'), 1, 1); // cannot be removed as a file
+    const r = pruneSupersededBundles({ dir: root, now });
+    assert.equal(r.removed, 2);
+    assert.ok(r.error);
+    assert.deepEqual([...gone, ...kept].map((p) => existsSync(p)), [false, false, true, true]);
+    assert.ok(pruneSupersededBundles({ dir: kept[1] }).error, 'an unreadable directory is reported');
+    assert.deepEqual(pruneSupersededBundles({ dir: join(root, 'missing') }), { removed: 0, error: null });
+    assert.deepEqual(pruneSupersededBundles({ dir: null }), { removed: 0, error: null });
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
 run('without a bundle the workspace is kept', ({ ws, finalize, pushed }) => {

@@ -1241,7 +1241,9 @@ whose workspace is preserved best-effort so its
 branch itself** (`git commit --amend`, an in-place `git rebase`, a squash) do not
 block the push while the branch has new commits of its own: they are listed in
 `supersededCommits`, and after the push saved on the worker host as
-`<state home>/superseded-commits/<run id>.bundle` for 7 days (restore with
+`<state home>/superseded-commits/<run id>.bundle` for 7 days (expired bundles are
+removed at worker startup and on every `--reap-interval`, so on a host where no worker runs they stay until one
+starts; restore with
 `git fetch <file> 'refs/nano/superseded/*:refs/nano/superseded/*'` in any clone that has the base
 branch). If the remote work branch
 held a replaced tip, it is overwritten with `--force-with-lease` on exactly that

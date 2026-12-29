@@ -43,6 +43,16 @@ export function rebaseStepCommits(entries, branch) {
   return out;
 }
 
+// Reflog subjects of the commands that WRITE a commit. A reset, checkout or fast-forward only moves
+// to a commit that already existed, wherever it came from.
+const WRITES_COMMIT = /^(?:(?:commit|cherry-pick|revert|am)\b|(?:rebase|pull)\b[^(]*\((?:pick|reword|edit|squash|fixup|merge|continue)\):|(?:merge|pull)\b.*: Merge made by )/;
+const MOVES_ONLY = /^(?:cherry-pick|rebase|pull|merge)\b.*: fast-forward$/i;
+
+/** True when one of the reflog `entries` shows `sha` being written in this workspace. */
+export function wasWrittenHere(entries, sha) {
+  return entries.some((e) => e.sha === sha && WRITES_COMMIT.test(e.subject) && !MOVES_ONLY.test(e.subject));
+}
+
 /**
  * Split `strays` by whether they were part of the work branch's own history.
  * @param {object} o
@@ -52,7 +62,9 @@ export function rebaseStepCommits(entries, branch) {
  * @param {string[]} [o.strays]
  * @returns {{ ok: boolean, history: Set<string>, hasOwnCommits: boolean, leaseSha: string|null, replacedRemote: string[] }}
  *   `history`: the strays that were on the work branch (or are steps of its rebases).
- *   `hasOwnCommits`: the branch ends with commits of this run.
+ *   `hasOwnCommits`: the branch ends with a commit this run wrote. That needs positive evidence
+ *   in the reflog: fetched history the branch was reset or fast-forwarded to never counts, also
+ *   when it left no ref behind (FETCH_HEAD, `git fetch <url>`).
  *   `leaseSha`: the remote work-branch tip a push must replace, set only when that tip was part
  *   of the work branch's history (never for commits that were merely fetched).
  *   `replacedRemote`: the commits such a push removes from the remote branch.
@@ -83,7 +95,7 @@ export function inspectWorkBranch({ git, workingBranch, startSha = null, strays 
   }
   const own = git(['rev-list', '--max-count=1', work, '--not', ...(startSha ? [startSha] : []), ...foreign, ...otherRemotes]);
   if (own.status !== 0) return none;
-  const hasOwnCommits = lines(own).length > 0;
+  const hasOwnCommits = lines(own).length > 0 && wasWrittenHere([...workLog, ...headLog], workLog[0].sha);
 
   const history = new Set();
   if (strays.length) {
@@ -113,9 +125,12 @@ export function inspectWorkBranch({ git, workingBranch, startSha = null, strays 
  * Keep superseded commits recoverable after the workspace is reaped: write them to a git bundle
  * in `dir` on this host. They are not pushed: an amend is also how a secret is taken out of a
  * commit. Returns the bundle path, or null (the caller then keeps the workspace instead).
- * @param {{ git: (args: string[]) => {status:number|null, stdout?:string}, dir: string|null, name: string, commits: string[], workingBranch: string, now?: number }} o
+ * The bundle leaves out only history reachable from `baseShas` (tips of the base branch, which is
+ * never rewritten). The work branch and other remote branches can be squashed or force-pushed
+ * later, so whatever the commits need from those is included.
+ * @param {{ git: (args: string[]) => {status:number|null, stdout?:string}, dir: string|null, name: string, commits: string[], baseShas?: (string|null)[], now?: number }} o
  */
-export function bundleSuperseded({ git, dir, name, commits, workingBranch, now = Date.now() }) {
+export function bundleSuperseded({ git, dir, name, commits, baseShas = [], now = Date.now() }) {
   if (!dir || !commits.length) return null;
   const file = join(dir, `${String(name).replace(/[^\w.-]/g, '_')}.bundle`);
   try {
@@ -128,7 +143,8 @@ export function bundleSuperseded({ git, dir, name, commits, workingBranch, now =
     // A bundle can only name refs; the refs also keep the objects alive in a kept workspace.
     const prefix = 'refs/nano/superseded/';
     for (const c of commits) if (git(['update-ref', `${prefix}${c}`, c]).status !== 0) return null;
-    const r = git(['bundle', 'create', '--quiet', file, `--glob=${prefix}*`, '--not', `refs/heads/${workingBranch}`, `--exclude=origin/${workingBranch}`, '--remotes']);
+    const bases = [...new Set(baseShas.filter(Boolean))];
+    const r = git(['bundle', 'create', '--quiet', file, `--glob=${prefix}*`, ...(bases.length ? ['--not', ...bases] : [])]);
     if (r.status !== 0) { rmSync(file, { force: true }); return null; }
     chmodSync(file, 0o600);
     return file;

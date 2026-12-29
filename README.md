@@ -1242,9 +1242,10 @@ branch itself** (`git commit --amend`, an in-place `git rebase`, a squash) do no
 block the push while the branch has new commits of its own: they are listed in
 `supersededCommits`, and after the push saved on the worker host as
 `<state home>/superseded-commits/<run id>.bundle` for 7 days (restore with
-`git fetch <file> 'refs/nano/superseded/*:refs/nano/superseded/*'`). If the remote work branch
+`git fetch <file> 'refs/nano/superseded/*:refs/nano/superseded/*'` in any clone that has the base
+branch). If the remote work branch
 held a replaced tip, it is overwritten with `--force-with-lease` on exactly that
-tip. A branch whose work was dropped (a hard reset) is still refused, with
+tip. A branch whose work was dropped (a hard reset, also one to a fetched commit) is still refused, with
 `branchMismatch.dropped`. The preservation of a refused run is still age-gated by the
 reaper and cleared on worker shutdown, so recover the SHAs promptly.
 

@@ -12,7 +12,7 @@ import { provisionRepo } from './provision.mjs';
 import { finalizeGit } from './finalize.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { buildResultEnvelope } from './agent-payload.mjs';
-import { rebaseStepCommits } from './superseded-commits.mjs';
+import { bundleSuperseded, rebaseStepCommits, wasWrittenHere } from './superseded-commits.mjs';
 
 const skip = spawnSync('git', ['--version']).status !== 0;
 const g = (args, cwd, env = {}) => {
@@ -171,6 +171,70 @@ run('work dropped by a reset to someone else\'s remote tip is refused', ({ ws, s
   refused(finalize(), mine);
 }, { existing: true });
 
+// Issue #805 review: fetched history must not pass for the run's own work, whatever ref it left.
+for (const [name, fetch] of [
+  ['FETCH_HEAD', (ws, origin) => { g(['fetch', '-q', origin, 'refs/pull/9/head'], ws); return 'FETCH_HEAD'; }],
+  ['a FETCH_HEAD a later fetch replaced', (ws, origin) => { g(['fetch', '-q', origin, 'refs/pull/9/head'], ws); const x = tip(ws, 'FETCH_HEAD'); g(['fetch', '-q', origin, 'main'], ws); return x; }],
+  ['a local branch', (ws, origin) => { g(['fetch', '-q', origin, 'refs/pull/9/head:pr9'], ws); return 'pr9'; }],
+]) {
+  run(`work dropped by a reset to history fetched into ${name} is refused`, ({ ws, src, origin, finalize, refused }) => {
+    const mine = commit(ws, 'mine.txt', '1\n');
+    g(['checkout', '-q', '-b', 'pr'], src); commit(src, 'theirs.txt', '1\n');
+    g(['push', '-q', origin, 'pr:refs/pull/9/head'], src);
+    g(['reset', '-q', '--hard', fetch(ws, origin)], ws);
+    refused(finalize(), mine);
+  });
+}
+
+run('work dropped by a reset to fetched commits on top of a pushed commit is refused', ({ root, ws, origin, finalize, refused }) => {
+  commit(ws, 'a.txt', '1\n');
+  g(['push', '-q', 'origin', 'feat/work'], ws);
+  const mine = commit(ws, 'mine.txt', '1\n');
+  const other = join(root, 'other');
+  g(['clone', '-q', '-b', 'feat/work', origin, other], root);
+  commit(other, 'theirs.txt', '1\n');
+  g(['push', '-q', 'origin', 'HEAD:refs/pull/9/head'], other);
+  g(['fetch', '-q', origin, 'refs/pull/9/head'], ws);
+  g(['reset', '-q', '--hard', 'FETCH_HEAD'], ws);
+  refused(finalize(), mine);
+});
+
+run('an amend is still pushed after the agent pushed and fetched its own tip', ({ ws, finalize, pushed }) => {
+  const old = commit(ws, 'a.txt', '1\n');
+  commit(ws, 'a.txt', '2\n', '--amend');
+  g(['push', '-q', 'origin', 'feat/work'], ws);
+  g(['fetch', '-q', 'origin', 'feat/work'], ws);
+  pushed(finalize(), [old]);
+});
+
+for (const existing of [false, true]) {
+  run(`the bundle restores a replaced commit without the work branch (${existing ? 'existing' : 'new'} branch)`, ({ root, ws, origin, finalize, pushed }) => {
+    commit(ws, 'a.txt', '1\n');
+    const old = commit(ws, 'b.txt', '1\n');
+    commit(ws, 'b.txt', '2\n', '--amend');
+    const out = finalize();
+    pushed(out, [old]);
+    const fresh = join(root, 'fresh');
+    g(['clone', '-q', '--single-branch', '-b', 'main', `file://${origin}`, fresh], root);
+    g(['fetch', '-q', out.supersededBundle, 'refs/nano/superseded/*:refs/nano/superseded/*'], fresh);
+    assert.equal(g(['show', `${old}:b.txt`], fresh), '1');
+    assert.equal(g(['show', `${old}~1:a.txt`], fresh), '1');
+  }, { existing });
+}
+
+run('no bundle is made when a partial clone lacks an object it needs', ({ root, src, origin, bundles }) => {
+  const base = tip(src);
+  g(['checkout', '-q', '-b', 'old'], src);
+  commit(src, 'f.txt', '1\n'); const last = commit(src, 'f.txt', '2\n');
+  g(['push', '-q', origin, 'old'], src);
+  g(['config', 'uploadpack.allowFilter', 'true'], origin);
+  const partial = join(root, 'partial');
+  g(['clone', '-q', '--filter=blob:none', '-b', 'old', `file://${origin}`, partial], root);
+  const git = (args) => spawnSync('git', args, { cwd: partial, encoding: 'utf8', env: { ...process.env, GIT_NO_LAZY_FETCH: '1' } });
+  assert.equal(bundleSuperseded({ git, dir: bundles, name: 'p', commits: [last], baseShas: [base] }), null);
+  assert.equal(existsSync(join(bundles, 'p.bundle')), false);
+});
+
 run('a commit on another branch is refused, also after an amend', ({ ws, logs, finalize, refused }) => {
   const old = commit(ws, 'a.txt', '1\n');
   commit(ws, 'a.txt', '2\n', '--amend');
@@ -226,6 +290,16 @@ test('rebaseStepCommits: only finished or aborted rebases of the branch count', 
   assert.deepEqual(steps(start, 'checkout: moving from x to y', 'commit: b', done), []);
   assert.deepEqual(steps(start, 'rebase (pick): a'), []);
   assert.deepEqual(steps('commit: rebase (start): checkout x', 'commit: b', done), []);
+});
+
+test('wasWrittenHere: only commands that write a commit count', () => {
+  const written = (subject) => wasWrittenHere([{ sha: 'x', subject }], 'x');
+  for (const s of ['commit: a', 'commit (amend): a', 'commit (initial): a', 'commit (merge): a', 'commit: fast-forward', 'cherry-pick: a', 'revert: a', 'am: a',
+    'rebase (pick): a', 'rebase -i (fixup): a', 'rebase (continue): a', 'pull --rebase origin main (pick): a',
+    "merge side: Merge made by the 'ort' strategy.", "pull https://example.com/r.git: Merge made by the 'ort' strategy."]) assert.equal(written(s), true, s);
+  for (const s of ['reset: moving to FETCH_HEAD', 'checkout: moving from a to b', 'merge FETCH_HEAD: Fast-forward', 'pull origin x: Fast-forward', 'cherry-pick: fast-forward',
+    'rebase (pick): fast-forward', 'rebase (start): checkout origin/main', 'rebase (finish): refs/heads/w onto abc', 'branch: Created from HEAD', '']) assert.equal(written(s), false, s);
+  assert.equal(wasWrittenHere([{ sha: 'y', subject: 'commit: a' }], 'x'), false);
 });
 
 test('supersededCommits is forwarded into io.nanobpm.agentResult', () => {

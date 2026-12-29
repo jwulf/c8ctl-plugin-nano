@@ -1105,7 +1105,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       }
     }
     if (out.pushed && supersededCommits.length) {
-      const bundle = bundleSuperseded({ git: (args) => runGit(args, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: netTimeoutMs() }), dir: supersededDir, name: runId || out.headSha, commits: supersededCommits, workingBranch });
+      const bundle = bundleSuperseded({ git: (args) => runGit(args, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: netTimeoutMs() }), dir: supersededDir, name: runId || out.headSha, commits: supersededCommits, baseShas: effectiveBase && effectiveBase !== workingBranch ? [baseCloneSha, fetchedBaseSha] : [] });
       if (bundle) out.supersededBundle = bundle;
       log.info?.(`finalizeGit${cs}: pushed '${workingBranch}'${supersedeLeaseSha ? ` over ${supersedeLeaseSha.slice(0, 12)} (--force-with-lease)` : ''}; ${supersededCommits.length} commit(s) replaced on the branch are superseded, not stranded (${supersededCommits.map((c) => c.slice(0, 12)).join(', ')}) — ${bundle ? `kept in ${bundle}` : 'keeping the workspace for them'}`);
     }

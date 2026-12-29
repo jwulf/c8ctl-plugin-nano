@@ -5,14 +5,20 @@ import '../test-support/hermetic-state-home.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, mkdirSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { appendGitConfigEnv } from '../lib/host-git-env.mjs';
 import { provisionRepo } from './provision.mjs';
 import { finalizeGit } from './finalize.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { buildResultEnvelope } from './agent-payload.mjs';
 import { bundleSuperseded, pruneSupersededBundles, rebaseStepCommits, wasWrittenHere } from './superseded-commits.mjs';
+
+// A fetch, commit, rebase or merge starts `git maintenance run --auto --detach`. With two packs it
+// repacks in the background, and the cleanup of the test then fails with ENOTEMPTY. process.env, not
+// the env of `g`: provisionRepo and finalizeGit run git here too.
+Object.assign(process.env, appendGitConfigEnv(process.env, [['maintenance.auto', 'false'], ['gc.auto', '0']]));
 
 const skip = spawnSync('git', ['--version']).status !== 0;
 const g = (args, cwd, env = {}) => {
@@ -26,12 +32,15 @@ const commit = (dir, file, text, ...extra) => { writeFileSync(join(dir, file), t
 function run(name, body, { existing = false } = {}) {
   test(name, { skip }, () => {
     const root = mkdtempSync(join(tmpdir(), 'nano-superseded-'));
+    const trace = join(root, 'git-trace'); const priorTrace = process.env.GIT_TRACE;
+    process.env.GIT_TRACE = trace;
     try {
       const src = join(root, 'src'); mkdirSync(src);
       g(['init', '-q', '-b', 'main', src]);
       commit(src, 'README.md', '# seed\n');
       const origin = join(root, 'origin.git');
       g(['clone', '-q', '--bare', src, origin]);
+      g(['config', 'receive.autogc', 'false'], origin); // git drops GIT_CONFIG_* for the receiving side of a local push
       if (existing) { g(['checkout', '-q', '-b', 'feat/work'], src); commit(src, 'old.txt', 'old\n'); g(['push', '-q', origin, 'feat/work'], src); g(['checkout', '-q', 'main'], src); }
       const envelope = {
         schemaVersion: 1,
@@ -62,7 +71,12 @@ function run(name, body, { existing = false } = {}) {
         assert.equal(shouldPreserveRunDir(out), true);
       };
       body({ root, src, origin, ws, bundles, logs, finalize, moveBase, remote, pushed, refused });
-    } finally { rmSync(root, { recursive: true, force: true }); }
+      const background = readFileSync(trace, 'utf8').split('\n').filter((l) => /run_command:.* (?:maintenance run|gc --auto)/.test(l));
+      assert.deepEqual(background, [], 'no git command may leave maintenance running in a repository the test deletes');
+    } finally {
+      if (priorTrace === undefined) delete process.env.GIT_TRACE; else process.env.GIT_TRACE = priorTrace;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 }
 

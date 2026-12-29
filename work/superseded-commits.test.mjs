@@ -181,6 +181,40 @@ run('commits that were fetched but never on the work branch are not overwritten'
   assert.equal(remote(), theirs);
 }, { existing: true });
 
+// PR #806 review: visiting someone else's commit does not make it this branch's to replace.
+const fetchTheirs = (ws, src, origin) => {
+  const theirs = theirPush(src, origin);
+  g(['fetch', '-q', 'origin', '+refs/heads/feat/work:refs/remotes/origin/feat/work'], ws);
+  return theirs;
+};
+for (const [name, visit] of [
+  ['a reset', (ws, theirs) => g(['reset', '-q', '--hard', theirs], ws)],
+  ['a fast-forward', (ws, theirs) => { g(['reset', '-q', '--hard', 'HEAD@{1}'], ws); g(['merge', '-q', '--ff-only', theirs], ws); }],
+  ['a commit pushed on top of it', (ws, theirs) => { g(['reset', '-q', '--hard', theirs], ws); commit(ws, 'top.txt', '1\n'); g(['push', '-q', 'origin', 'feat/work'], ws); }],
+]) {
+  run(`someone else's remote commit visited by ${name} is not overwritten`, ({ ws, src, origin, finalize, remote }) => {
+    const mine = commit(ws, 'old.txt', 'new\n', '--amend');
+    visit(ws, fetchTheirs(ws, src, origin));
+    const before = remote();
+    g(['reset', '-q', '--hard', mine], ws);
+    const out = finalize();
+    assert.equal(out.pushFailed, true, JSON.stringify(out));
+    assert.ok(out.pushError);
+    assert.equal(remote(), before);
+    assert.equal(shouldPreserveRunDir(out), true);
+  }, { existing: true });
+}
+
+run('someone else\'s remote commit that a rebase carried over goes out with a lease', ({ ws, src, origin, finalize, moveBase, pushed }) => {
+  const old = tip(ws);
+  const theirs = fetchTheirs(ws, src, origin);
+  g(['merge', '-q', '--ff-only', theirs], ws);
+  g(['checkout', '-q', 'main'], src);
+  moveBase();
+  g(['rebase', '-q', 'origin/main'], ws);
+  pushed(finalize(), [old, theirs]);
+}, { existing: true });
+
 run('work dropped by a reset to someone else\'s remote tip is refused', ({ ws, src, origin, finalize, refused }) => {
   const mine = commit(ws, 'mine.txt', '1\n');
   theirPush(src, origin);

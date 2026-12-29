@@ -272,8 +272,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
 - **Superseded commits (issue #805, `work/superseded-commits.mjs`).** A stray that was part of the work branch's own
   reflog history (or a detached-HEAD step of a rebase of that branch) is superseded, not stranded, when HEAD ended on the
   work branch and its tip is a commit the reflog shows this run WROTE (`wasWrittenHere`; a reset or fast-forward to fetched history is not): `finalizeGit` pushes and lists it in `supersededCommits`. If
-  `origin/<branch>` holds a replaced tip, the push uses `--force-with-lease` on that tip, never for a tip that was only
-  fetched and never for a base branch. After the push the commits go to `<stateHome>/superseded-commits/<runId>.bundle`
+  `origin/<branch>` holds a replaced tip, the push uses `--force-with-lease` on that tip, only when every commit it removes
+  was there at clone time, was written by this run or is carried by patch-id (never another author's commit that was only fetched or visited by a reset), and never for a base branch. After the push the commits go to `<stateHome>/superseded-commits/<runId>.bundle`
   (host only, never pushed: an amend may have removed a secret; pruned after 7 days by `pruneSupersededBundles`, at worker startup, on every `--reap-interval` and before a new bundle; self-contained except for base-branch history); with no bundle the workspace is kept.
   A failed scan leaves them strays. A branch with nothing new (hard reset) is refused with `branchMismatch.dropped`.
   Tests: `work/superseded-commits.test.mjs`, `disk-gate-wiring.test.mjs` (the worker's prune).

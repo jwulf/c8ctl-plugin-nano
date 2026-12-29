@@ -1247,7 +1247,8 @@ starts; restore with
 `git fetch <file> 'refs/nano/superseded/*:refs/nano/superseded/*'` in any clone that has the base
 branch). If the remote work branch
 held a replaced tip, it is overwritten with `--force-with-lease` on exactly that
-tip. A branch whose work was dropped (a hard reset, also one to a fetched commit) is still refused, with
+tip. Another author's commit that the branch does not carry is never overwritten; that push
+is rejected and the workspace kept. A branch whose work was dropped (a hard reset, also one to a fetched commit) is still refused, with
 `branchMismatch.dropped`. The preservation of a refused run is still age-gated by the
 reaper and cleared on worker shutdown, so recover the SHAs promptly.
 

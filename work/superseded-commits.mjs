@@ -66,7 +66,9 @@ export function wasWrittenHere(entries, sha) {
  *   in the reflog: fetched history the branch was reset or fast-forwarded to never counts, also
  *   when it left no ref behind (FETCH_HEAD, `git fetch <url>`).
  *   `leaseSha`: the remote work-branch tip a push must replace, set only when that tip was part
- *   of the work branch's history (never for commits that were merely fetched).
+ *   of the work branch's history AND every commit the push removes was there at clone time, was
+ *   written by this run, or is carried by the branch with the same patch. Another author's commit
+ *   that was only fetched, or only visited (a reset or fast-forward to it), never qualifies.
  *   `replacedRemote`: the commits such a push removes from the remote branch.
  */
 export function inspectWorkBranch({ git, workingBranch, startSha = null, strays = [] }) {
@@ -111,7 +113,16 @@ export function inspectWorkBranch({ git, workingBranch, startSha = null, strays 
     const gone = git(['rev-list', remoteTip, '--not', work]);
     const unseen = git(['rev-list', '--max-count=1', remoteTip, '--not', ...roots]);
     if (gone.status !== 0 || unseen.status !== 0) return none;
-    if (lines(gone).length && !lines(unseen).length) {
+    const mayReplace = () => {
+      const added = git(['rev-list', remoteTip, '--not', work, ...(startSha ? [startSha] : [])]);
+      if (added.status !== 0) return false;
+      const theirs = lines(added).filter((c) => !wasWrittenHere([...workLog, ...headLog], c));
+      if (!theirs.length) return true;
+      const cherry = git(['cherry', work, remoteTip]); // '- <sha>': the work branch has the same patch
+      const carried = new Set(cherry.status === 0 ? lines(cherry).filter((l) => l.startsWith('- ')).map((l) => l.slice(2)) : []);
+      return theirs.every((c) => carried.has(c));
+    };
+    if (lines(gone).length && !lines(unseen).length && mayReplace()) {
       leaseSha = remoteTip;
       const r = git(['rev-list', remoteTip, '--not', work, ...otherRemotes]);
       if (r.status !== 0) return none;

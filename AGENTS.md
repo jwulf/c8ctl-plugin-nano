@@ -1310,6 +1310,8 @@ under `repos/effect`:
 - A JSON state file (`cluster.json`) records `{ nodes:[{id,port,pid,url,dataDir,logFile}], partitions, rf, raft, binary, workspaceDir, ... }`.
 - Persistent user settings live in `config.json` (`binary`, `workspaceDir`),
   set via `nano set bin|model-dir` and shown via `nano config`.
+  `binaryOverride` (`lib/config.mjs`) reports an override (`set bin` / `NANOBPMN_BINARY`) and whether its file
+  exists; a missing one is never reported as "not installed". Tests: `commands/binary-override.test.mjs`.
 - Health is the binary's always-on `GET /v2/topology` (200 == reachable).
 - Liveness is `process.kill(pid, 0)` (ESRCH == dead, EPERM == alive).
 - Stop is SIGTERM → grace window → SIGKILL stragglers.

@@ -6,7 +6,7 @@ import { platform as osPlatform } from 'node:os';
 import { join, sep } from 'node:path';
 import { binaryVersion, pluginDir, readBundledBinaryInfo } from '../lib/runtime.mjs';
 import { getLogger } from '../lib/paths.mjs';
-import { findBinary, pluginPackage } from '../lib/config.mjs';
+import { binaryOverride, findBinary, pluginPackage } from '../lib/config.mjs';
 
 // ---------------------------------------------------------------------------
 // update — pull a new nanobpmn release onto a machine with an existing install.
@@ -354,7 +354,11 @@ export async function updatePlugin(req) {
   // The nano server binary ships with the plugin as its platform package
   // (an optionalDependency pinned to the plugin version), so a plugin update is
   // what delivers a new server. Surface the resolved binary's version, and flag
-  // it when the platform package isn't installed for this host.
+  // it when the platform package isn't installed for this host. An override
+  // ("nano set bin" / NANOBPMN_BINARY) pointing at a missing file is a different
+  // fault: it wins over the platform package, so no reinstall or update fixes it.
+  const override = binaryOverride({});
+  const missingOverride = override && !override.exists ? override : null;
   let nanoBin = null;
   try {
     nanoBin = findBinary({});
@@ -365,11 +369,18 @@ export async function updatePlugin(req) {
   const nanoVer = nanoBin ? binaryVersion(nanoBin) : null;
   const nanoNote = nanoBin
     ? `  (nano server ${nanoVer ?? bundled?.version ?? 'present'})`
-    : '  (nano server: not installed for this platform)';
+    : missingOverride
+      ? '  (nano server: configured binary not found)'
+      : '  (nano server: not installed for this platform)';
   const info = pluginInstallInfo();
   const manual = manualUpdateCommand(name, info);
 
   logger.info(`Installed: ${name} v${current ?? '?'}${nanoNote}`);
+  if (missingOverride) {
+    // Before the npm lookup, so it is reported whatever the lookup's outcome.
+    logger.warn(`Binary not found at ${missingOverride.path} (from ${missingOverride.from})`);
+    logger.warn(missingOverride.remedy);
+  }
 
   let latest;
   try {
@@ -384,6 +395,10 @@ export async function updatePlugin(req) {
   logger.info('');
 
   if (current && compareSemver(current, latest) >= 0) {
+    if (missingOverride) {
+      logger.info('Plugin is current, but the configured nano server binary is missing (see above).');
+      return;
+    }
     if (!nanoBin) {
       // Plugin is current but npm never fetched the matching server binary.
       logger.info('Plugin is current, but the nano server binary is not installed for this platform.');
@@ -441,6 +456,13 @@ export async function updatePlugin(req) {
     logger.info(`Updated to v${latest}. The new plugin and bundled nano server load on your next c8ctl command.`);
   } else {
     logger.info(`Updated to v${latest}.`);
+  }
+  if (missingOverride) {
+    logger.warn(`The configured nano server binary is still missing: ${missingOverride.path}`);
+    logger.warn(missingOverride.remedy);
+    logger.info('Then restart any running cluster:');
+    logger.info('  c8ctl nano restart');
+    return;
   }
   logger.info('Restart any running cluster to use the new server binary:');
   logger.info('  c8ctl nano restart');

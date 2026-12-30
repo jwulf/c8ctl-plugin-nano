@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, resolve as resolvePath } from 'node:path';
 import { readBundledBinaryInfo } from '../lib/runtime.mjs';
 import { expandHome, getDataDir, getLogDir, getLogger, getStateHome } from '../lib/paths.mjs';
-import { ensureWorkspace, getConfigFile, getWorkspaceDir, readConfig, resolveBinary, writeConfig } from '../lib/config.mjs';
+import { binaryOverride, ensureWorkspace, getConfigFile, getWorkspaceDir, readConfig, resolveBinary, writeConfig } from '../lib/config.mjs';
 import { liveNodeCount, readState } from '../lib/process.mjs';
 
 // ---------------------------------------------------------------------------
@@ -107,7 +107,10 @@ export function unsetConfig(req) {
       }
     } catch (err) {
       logger.warn(`No binary resolves now: ${err instanceof Error ? err.message : err}`);
-      logger.info('Reinstall the plugin to fetch the managed platform binary, or set one again with "c8ctl nano set bin <path>".');
+      // Still overridden by a missing NANOBPMN_BINARY: a reinstall would not help.
+      const override = binaryOverride({});
+      if (override) logger.info(override.remedy);
+      else logger.info('Reinstall the plugin to fetch the managed platform binary, or set one again with "c8ctl nano set bin <path>".');
     }
   } else if (field === 'workspaceDir') {
     logger.info(`Workspace is now the default: ${getWorkspaceDir()}.`);
@@ -124,6 +127,11 @@ export function showConfig() {
   console.log('');
   console.log(`  state home   ${getStateHome()}`);
   console.log(`  binary       ${cfg.binary || '(auto-detect: $NANOBPMN_BINARY, managed platform package, or repo build)'}`);
+  const override = binaryOverride({});
+  if (override && !override.exists) {
+    console.log(`               MISSING: no file at ${override.path} (from ${override.from})`);
+    console.log(`               ${override.remedy}`);
+  }
   const bundled = readBundledBinaryInfo();
   if (bundled) {
     const at = bundled.commit && bundled.commit !== 'unknown' ? ` (${bundled.commit})` : '';

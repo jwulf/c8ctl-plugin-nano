@@ -16,6 +16,8 @@ import { commitMessagesOf, ownBranchCommitsOf, openRecoveredPr, postAgentAttribu
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { buildRunOwnership, pushCreatedBranch, scanRunCommits } from './run-ownership.mjs';
 import { adoptRebasedStray, adoptionGitEnv } from './adopt-rebase.mjs';
+import { bundleSuperseded, inspectWorkBranch } from './superseded-commits.mjs';
+import { brokerProtectedBranches } from '../lib/broker-protected-branches.mjs';
 import { listStashEntries, stashInternalCommits, uncoveredStashes } from './stash-strays.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled, hydrateFetchArgs } from './push-secret-scan.mjs';
 import { NO_HAVES_ARGS, NO_HAVES_CONFIG, gitStderrText } from '../lib/partial-clone.mjs';
@@ -392,7 +394,7 @@ export function isolatedHostFetch(git, args, { cwd, env, timeoutMs }) {
 /**
  * @param {Record<string, any>} [opts]
  */
-export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [], runId = null, provenanceUnverified = false, importedTips = null }) {
+export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, baseBranch: effectiveBase, baseCloneSha = null, baseBaselineUnknown = false, hasPrBranch, envelope, token, logger = null, corr = '', budgetMs = 0, provisioned = false, keepRuns = false, credentialSource = null, _runGit = null, _pushGit = null, _reconcilePr = null, _postAttribution = null, prCreateAttempt = null, agentReport = null, agentHarnessOk = true, _openPr = null, secretValues = [], runId = null, provenanceUnverified = false, importedTips = null, supersededDir = null }) {
   // Issue #684: pin repo-controlled program config for every host git call below.
   gitEnv = hostGitEnv(gitEnv || process.env);
   // Issue #684: a remote helper on origin runs a program no pack override stops — never contact it.
@@ -561,15 +563,25 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   // work branch behind. When exactly one stray tip is an unambiguous rebase (or
   // fast-forward) of the work branch, adopt it instead of refusing the push.
   let adoptLeaseSha = null;
+  // No push below may overwrite a base branch, so neither lease (adoption, supersession) is taken on one.
+  const mayLease = !brokerProtectedBranches({ baseBranch: effectiveBase }, envelope).includes(workingBranch);
+  const inspectWork = (strays) => inspectWorkBranch({ git: (args) => runGit(args, { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() }), workingBranch, startSha, strays });
   if (workingBranch && !noCommitYet && !scanFailed && offBranchStray.length > 0 && coerceBool(envelope.branch?.push, true)) {
     // Credential-free, hook-free runner: the workspace is agent-writable (see adoptionGitEnv).
     const adoptEnv = adoptionGitEnv(gitEnv);
     const git = (args) => runGit(args, { cwd: workspaceDir, env: adoptEnv, timeoutMs: netTimeoutMs() });
-    const adopt = adoptRebasedStray({ workspaceDir, workingBranch, baseBranch: String(effectiveBase || envelope.branch?.base || ''), strays: offBranchStray, git });
+    const tryAdopt = (strays) => adoptRebasedStray({ workspaceDir, workingBranch, baseBranch: String(effectiveBase || envelope.branch?.base || ''), strays, git });
+    let adopt = tryAdopt(offBranchStray);
+    if (!adopt.adopted) {
+      // #805: commits replaced on the work branch itself must not make the stray tip ambiguous.
+      const seen = inspectWork(offBranchStray);
+      const rest = seen.hasOwnCommits ? offBranchStray.filter((c) => !seen.history.has(c)) : offBranchStray;
+      if (rest.length && rest.length < offBranchStray.length) adopt = tryAdopt(rest);
+    }
     if (adopt.adopted) {
-      adoptLeaseSha = adopt.leaseSha;
-      out.adoptedStray = { from: adopt.from, to: adopt.to, kind: adopt.kind, forced: !!adopt.leaseSha };
-      log.warn?.(`finalizeGit${cs}: the harness left ${adopt.kind === 'rebase' ? 'a rebase' : 'commits'} of '${workingBranch}' off the branch — moved '${workingBranch}' ${adopt.from.slice(0, 12)} -> ${adopt.to.slice(0, 12)} (${adopt.kind})${adopt.leaseSha ? ', pushing with --force-with-lease' : ''}`);
+      adoptLeaseSha = mayLease ? adopt.leaseSha : null;
+      out.adoptedStray = { from: adopt.from, to: adopt.to, kind: adopt.kind, forced: !!adoptLeaseSha };
+      log.warn?.(`finalizeGit${cs}: the harness left ${adopt.kind === 'rebase' ? 'a rebase' : 'commits'} of '${workingBranch}' off the branch — moved '${workingBranch}' ${adopt.from.slice(0, 12)} -> ${adopt.to.slice(0, 12)} (${adopt.kind})${adoptLeaseSha ? ', pushing with --force-with-lease' : ''}`);
       // Re-scan: the superseded pre-rebase commits (reachable from the old tip) are not strays.
       const rescan = (extra) => runGit(['rev-list', extra, '--not', '--remotes', `refs/heads/${workingBranch}`, adopt.from], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
       const b = rescan('--branches'); const r = rescan('--reflog');
@@ -588,6 +600,26 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
     } else {
       log.debug?.(`finalizeGit${cs}: not adopting stray commits for '${workingBranch}': ${adopt.reason}`);
     }
+  }
+
+  // Issue #805: commits the agent replaced on the work branch itself (amend, in-place rebase,
+  // squash) are superseded, not stranded, as long as the branch ends with new commits of its own.
+  let supersededCommits = [];
+  let droppedFromBranch = 0; // strays that were on the work branch, which ends with nothing new
+  let supersedeLeaseSha = null;
+  if (workingBranch && !noCommitYet && !scanFailed && coerceBool(envelope.branch?.push, true) && (offBranchStray.length > 0 || branchCommits.length > 0)) {
+    const seen = inspectWork(offBranchStray);
+    if (!seen.ok) log.debug?.(`finalizeGit${cs}: could not read the history of '${workingBranch}' (HEAD off the branch, no reflog, or a failed scan); replaced commits count as stranded`);
+    if (seen.hasOwnCommits) {
+      supersededCommits = offBranchStray.filter((c) => seen.history.has(c));
+      offBranchStray = offBranchStray.filter((c) => !seen.history.has(c));
+      // The remote work branch holds commits this branch replaced: overwrite exactly that tip.
+      if (!adoptLeaseSha && seen.leaseSha && mayLease) {
+        supersedeLeaseSha = seen.leaseSha;
+        supersededCommits = [...new Set([...supersededCommits, ...seen.replacedRemote])];
+      }
+    } else droppedFromBranch = seen.history.size;
+    if (supersededCommits.length) out.supersededCommits = supersededCommits;
   }
 
   // Stash coverage is judged against the FINAL work ref, i.e. after a rebase adoption moved it.
@@ -719,11 +751,16 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
       const strandedOnBranch = unpushedBranchCommits.filter((c) => strays.indexOf(c) === -1).length;
       out.branchMismatch = movedOff
         ? { expected: workingBranch, actual: currentBranch || null, strandedOnBranch }
-        : { expected: workingBranch, actual: null, offBranch: true, strandedOnBranch };
+        : { expected: workingBranch, actual: null, ...(droppedFromBranch < offBranchStray.length ? { offBranch: true } : {}), ...(droppedFromBranch ? { dropped: droppedFromBranch } : {}), strandedOnBranch };
+      // #805: name the real reason, so a dropped commit is not reported as left on another branch.
+      const elsewhere = offBranchStray.length - droppedFromBranch;
       const where = movedOff
-        ? `HEAD is on '${currentBranch || '(detached)'}'`
-        : `HEAD is back on '${workingBranch}' but ${offBranchStray.length} commit(s) were left on another local branch or an abandoned detached HEAD`;
-      log.warn?.(`finalizeGit${cs}: ${where} — the harness moved HEAD off the provisioned work branch; refusing to push '${workingBranch}' (it would publish stale work and strand the ${out.strandedCommits.length} new commit(s)). Preserving workspace for recovery.`);
+        ? `HEAD is on '${currentBranch || '(detached)'}' — the harness moved HEAD off the provisioned work branch`
+        : [
+          droppedFromBranch ? `${droppedFromBranch} commit(s) were dropped from '${workingBranch}' (e.g. by a hard reset), which ends with no new commits of its own` : '',
+          elsewhere ? `HEAD is on '${workingBranch}' but ${elsewhere} commit(s) that were never part of it were left on another local branch or an abandoned detached HEAD` : '',
+        ].filter(Boolean).join('; ');
+      log.warn?.(`finalizeGit${cs}: ${where}; refusing to push '${workingBranch}' (it would strand ${out.strandedCommits.length} new commit(s)). Preserving workspace for recovery.`);
       // If either remote-reachability FILTER above (movedStray / unpushedBranchCommits)
       // did NOT complete, `strandedCommits` is a best-effort union that may include
       // already-published commits — surface that via `scanError` so a consumer can tell
@@ -897,7 +934,7 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         : finPushEnv === null
         ? { push: { status: 1, stdout: '', stderr: 'git (nano): push refused — could not install the secret-scan coverage guard\n', refused: 'could not install the secret-scan coverage guard' }, gitEnv, token, pushFailureToken: token, pushFailureTimeout: 0 }
         : runPushSync(pushWithAuthRecovery({
-          pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha}`] : []), 'origin', `${ownTipSha || `refs/heads/${workingBranch}`}:refs/heads/${workingBranch}`], // #549: push the exact tip the ownership scan read; --no-follow-tags: tag objects are never scanned (#439)
+          pushArgs: ['--set-upstream', '--no-follow-tags', ...(adoptLeaseSha || supersedeLeaseSha ? [`--force-with-lease=refs/heads/${workingBranch}:${adoptLeaseSha || supersedeLeaseSha}`] : []), 'origin', `${ownTipSha || `refs/heads/${workingBranch}`}:refs/heads/${workingBranch}`], // #549: push the exact tip the ownership scan read; --no-follow-tags: tag objects are never scanned (#439)
           workspaceDir, gitEnv: { ...finPushEnv, LC_ALL: 'C' }, token, credentialSource, timeoutMs: netTimeoutMs, log, label: `finalizeGit${cs}`, // #549 R9043: branchCreatedByPush reads git's English '[new branch]' line
           hydrateRemote: 'origin', hydrateRefusal: () => hydrateStoreRefusal(workspaceDir) || brokerRemoteConfigRefusal((args) => runGit(args, { cwd: workspaceDir, env: brokerPushEnv(gitEnv), timeoutMs: Math.min(5000, netTimeoutMs()) }), { verb: 'fetch', trackingRemote: 'origin', dest: 'origin' }),
           prePushCheck: () => scanPushForSecretsSteps({ workspaceDir, gitEnv, pushArgs: ['origin', `${ownTipSha || `refs/heads/${workingBranch}`}:refs/heads/${workingBranch}`], trustedTips: [startSha, baseCloneSha], baseBranch: effectiveBase, timeoutMs: netTimeoutMs, onCoverage: finCoverage ? (c) => writeFileSync(finCoverage, JSON.stringify(c), { mode: 0o600 }) : null, secretValues: [token, ...(typeof secretValues === 'function' ? secretValues() : secretValues || [])] }), // #439
@@ -1067,6 +1104,11 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
             : `${n} commit(s) are unpushed and will be LOST (no PR branch, and the run workspace is reaped — re-run with --keep-runs to retain them)`);
         log.error?.(`git finalize: push of branch '${workingBranch}' FAILED — ${lossNote}: ${oneLineLog(out.pushError)}${cs}`);
       }
+    }
+    if (out.pushed && supersededCommits.length) {
+      const bundle = bundleSuperseded({ git: (args) => runGit(args, { cwd: workspaceDir, env: { ...gitEnv, GIT_NO_LAZY_FETCH: '1' }, timeoutMs: netTimeoutMs() }), dir: supersededDir, name: runId || out.headSha, commits: supersededCommits, baseShas: effectiveBase && effectiveBase !== workingBranch ? [baseCloneSha, fetchedBaseSha] : [] });
+      if (bundle) out.supersededBundle = bundle;
+      log.info?.(`finalizeGit${cs}: pushed '${workingBranch}'${supersedeLeaseSha ? ` over ${supersedeLeaseSha.slice(0, 12)} (--force-with-lease)` : ''}; ${supersededCommits.length} commit(s) replaced on the branch are superseded, not stranded (${supersededCommits.map((c) => c.slice(0, 12)).join(', ')}) — ${bundle ? `kept in ${bundle}` : 'keeping the workspace for them'}`);
     }
     } // end HEAD-on-workingBranch else
   }

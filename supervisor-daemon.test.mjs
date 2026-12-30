@@ -200,7 +200,13 @@ function writeShim(shimPath, { recordArgv = false, workArgvDir = null, ignoreSig
       `  setInterval(() => {}, 1 << 30);`,
     );
   } else {
-    if (ignoreSigterm) lines.push(`  process.on('SIGTERM', () => {}); // force the SIGKILL path on restart`);
+    if (ignoreSigterm) {
+      lines.push(
+        `  process.on('SIGTERM', () => {}); // force the SIGKILL path on restart`,
+        // #810: tell the test the trap is armed (pid-stamped).
+        `  { const { writeFileSync: twf } = await import('node:fs'); twf(${JSON.stringify(join(dirname(shimPath), 'sigterm-trapped'))}, String(process.pid)); }`,
+      );
+    }
     lines.push(
       `  const { installParentDeathWatchdog } = await import(${JSON.stringify(pluginUrl)});`,
       `  const dp = Number.parseInt(process.env.NANO_SUPERVISOR_DAEMON_PID ?? '', 10);`,
@@ -650,6 +656,16 @@ test('supervisor daemon: restart swaps the child without a spurious restart bump
     await sleep(100);
   }
   assert.ok(first, 'worker should be running before restart');
+
+  // #810: `running` only means "spawned". Wait until the stand-in has armed its
+  // SIGTERM trap, otherwise SIGTERM's default action kills it at once and the
+  // SIGKILL backstop (longer than a plain request deadline) is never exercised.
+  let trapped = false;
+  for (let i = 0; i < 200 && !trapped; i++) {
+    try { trapped = Number(readFileSync(join(HOME, 'sigterm-trapped'), 'utf8')) === first; } catch { /* not yet */ }
+    if (!trapped) await sleep(50);
+  }
+  assert.ok(trapped, 'worker should be ignoring SIGTERM before restart');
 
   await mod.supervisorRequest({ op: 'restart', target: 'steady' });
 

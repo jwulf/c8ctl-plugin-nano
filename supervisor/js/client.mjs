@@ -4,14 +4,14 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync } from 'node:fs';
 import { platform as osPlatform } from 'node:os';
 import { createInterface as createReadline } from 'node:readline';
-import { FORCE_STOP_DAEMON_GRACE_MS, WORKER_FORCE_STOP_BACKSTOP_MS, getLogger } from '../../lib/paths.mjs';
+import { FORCE_STOP_DAEMON_GRACE_MS, getLogger } from '../../lib/paths.mjs';
 import { getSupervisorLogDir, getSupervisorSocketPath, getSupervisorUpgradeProgressFile, parseReloadSurge, supervisorUpgradeCliWaitBudgetMs } from '../../lib/supervisor-state.mjs';
 import { clearQuiesceProgress, createQuiesceDeadline, readQuiesceProgress, trackQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
 import { pluginPackage } from '../../lib/config.mjs';
 import { isPidAlive } from '../../lib/process.mjs';
 import { formatDuration } from '../../lib/format.mjs';
 import { coerceBool, normalizeArgList } from '../../lib/hires.mjs';
-import { SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, readSupervisorState, runningSupervisor, stateFromStatus, supervisorConnect, supervisorRequest, writeSupervisorState } from '../../lib/supervisor-client.mjs';
+import { SUPERVISOR_MUTATION_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, mutationResponseTimeoutMs, readSupervisorState, runningSupervisor, stateFromStatus, supervisorConnect, supervisorRequest, writeSupervisorState } from '../../lib/supervisor-client.mjs';
 import { LAUNCHD_QOS_RESTART_HINT, launchdQosStatusLines, migrateLaunchAgentProcessType, supervisorServiceInstalled } from './service.mjs';
 import { SUPERVISOR_ANCHOR_SPAWN_TIMEOUT_MS, chooseUpgradeHandover, installedServiceUsesAnchor, readSupervisorServiceAnchor, upgradeRefusalMessage } from './service-anchor.mjs';
 import { SUPERVISOR_LIVE_TICK_MS, createSupervisorLiveView, extractInstancesFlag, extractNameFlag, parseInstancesCount, printSupervisorStatus, reconstructWorkArgs, withConnectionProfileArg } from './status.mjs';
@@ -127,23 +127,9 @@ function printLaunchdQos(logger, pid) {
   for (const l of lines) logger.info(l);
 }
 
-/**
- * #333: response budget for add/remove. A force-remove waits for the worker's
- * stop backstop (grace + recovery), which outlasts the default 15s socket
- * deadline — the CLI used to report failure while the daemon finished the job.
- */
-export const SUPERVISOR_MUTATION_TIMEOUT_MS = Math.max(15_000, WORKER_FORCE_STOP_BACKSTOP_MS + 30_000);
+export { SUPERVISOR_MUTATION_TIMEOUT_MS };
 
-/**
- * #333: the daemon removes matching workers SEQUENTIALLY, each up to its stop
- * backstop, so the response budget scales with the number of target workers.
- */
-export function removeResponseTimeoutMs(count) {
-  const n = Number.isInteger(count) && count > 1 ? count : 1;
-  return Math.max(15_000, n * WORKER_FORCE_STOP_BACKSTOP_MS + 30_000);
-}
-
-/** #333: how many live workers a remove `target` (id | profile | all) matches. */
+/** #333: how many live workers a remove/restart `target` (id | profile | all) matches. */
 export function countRemoveTargets(target, workers) {
   const list = Array.isArray(workers) ? workers.filter(Boolean) : [];
   const t = String(target || '').trim();
@@ -280,7 +266,7 @@ export async function supervisorRemoveCmd(req, flags) {
   let targets = 1;
   try { const snap = await fetchSupervisorWorkers(); targets = countRemoveTargets(target, snap?.workers); } catch { /* fall back to one */ }
   try {
-    res = await supervisorRequest(request, { responseTimeoutMs: removeResponseTimeoutMs(targets) });
+    res = await supervisorRequest(request, { responseTimeoutMs: mutationResponseTimeoutMs(targets) });
   } catch (err) {
     logger.warn(`No reply from the supervisor yet (${err?.message || err}); the removal may still complete — check \`c8ctl nano supervisor status\`.`);
     process.exit(1);
@@ -299,7 +285,16 @@ export async function supervisorRestartCmd(req) {
   const target = req.positional[1];
   if (!target) { logger.error('Usage: c8ctl nano supervisor restart <id|profile|all>'); process.exit(1); }
   if (!await liveSupervisor()) { logger.error('Supervisor is not running.'); process.exit(1); }
-  const res = await supervisorRequest({ op: 'restart', target });
+  // #810: like remove, each target worker can take the whole stop backstop, sequentially.
+  let targets = 1;
+  try { const snap = await fetchSupervisorWorkers(); targets = countRemoveTargets(target, snap?.workers); } catch { /* fall back to one */ }
+  let res;
+  try {
+    res = await supervisorRequest({ op: 'restart', target }, { responseTimeoutMs: mutationResponseTimeoutMs(targets) });
+  } catch (err) {
+    logger.warn(`No reply from the supervisor yet (${err?.message || err}); the restart may still complete — check \`c8ctl nano supervisor status\`.`);
+    process.exit(1);
+  }
   if (res.ok && res.restarted.length > 0) logger.info(`Restarted worker(s): ${res.restarted.join(', ')}.`);
   else if (res.ok) { logger.warn(`No worker matched "${target}".`); }
   else { logger.error(res.error); process.exit(1); }

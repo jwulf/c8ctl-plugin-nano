@@ -87,13 +87,14 @@ test('scanAgentTaskLeaves includeOptOuts keeps autoSubscribe=false leaves', asyn
 });
 
 test('remove budget scales with the number of target workers', async () => {
-  const { removeResponseTimeoutMs, countRemoveTargets } = await import('../supervisor/js/client.mjs');
+  const { countRemoveTargets } = await import('../supervisor/js/client.mjs');
+  const { mutationResponseTimeoutMs } = await import('../lib/supervisor-client.mjs');
   const ws = [{ id: 'a-1', profile: 'a' }, { id: 'a-2', profile: 'a' }, { id: 'b-1', profile: 'b' }];
   assert.equal(countRemoveTargets('all', ws), 3);
   assert.equal(countRemoveTargets('a', ws), 2);
   assert.equal(countRemoveTargets('b-1', ws), 1);
-  assert.ok(removeResponseTimeoutMs(2) >= 2 * WORKER_FORCE_STOP_BACKSTOP_MS);
-  assert.equal(removeResponseTimeoutMs(0), removeResponseTimeoutMs(1));
+  assert.ok(mutationResponseTimeoutMs(2) >= 2 * WORKER_FORCE_STOP_BACKSTOP_MS);
+  assert.equal(mutationResponseTimeoutMs(0), mutationResponseTimeoutMs(1));
 });
 
 test('checker republishes when unmatched subscription details change', async () => {
@@ -114,4 +115,10 @@ test('serving check reads the poll engine, token only same-origin', async () => 
   const { resolvePollEngineRestConfig } = await import('./engine-fetch.mjs');
   assert.deepEqual(resolvePollEngineRestConfig({ baseUrl: 'http://other.example.com', token: 't' }, 'http://localhost:8080'), { baseUrl: 'http://localhost:8080', token: '' });
   assert.deepEqual(resolvePollEngineRestConfig({ baseUrl: 'http://localhost:8080/v2', token: 't' }, 'http://localhost:8080'), { baseUrl: 'http://localhost:8080', token: 't' });
+});
+
+test('#810: every worker mutation op gets a default deadline above the force-stop backstop', async () => {
+  const { defaultResponseTimeoutMs, SUPERVISOR_RESPONSE_TIMEOUT_MS } = await import('../lib/supervisor-client.mjs');
+  for (const op of ['add', 'remove', 'restart']) assert.ok(defaultResponseTimeoutMs({ op }) > WORKER_FORCE_STOP_BACKSTOP_MS, op);
+  assert.equal(defaultResponseTimeoutMs({ op: 'status' }), SUPERVISOR_RESPONSE_TIMEOUT_MS);
 });

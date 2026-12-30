@@ -2300,6 +2300,7 @@ Persistent settings are stored in `<state home>/config.json`:
 | Workspace directory | `NANOBPMN_WORKSPACE_DIR` | `c8ctl nano set model-dir <path>` | `c8ctl nano unset model-dir`  |
 
 Show the effective configuration and all on-disk locations with `c8ctl nano config`.
+It marks a configured binary (`set bin` or `NANOBPMN_BINARY`) whose file no longer exists.
 
 `unset bin` clears a custom binary path so node launches fall back to the
 managed platform binary — i.e. back on the release train that `c8ctl nano
@@ -2336,6 +2337,10 @@ unauthenticated API rate limit.
 
 If the plugin is running from a local checkout rather than a global npm install,
 `update` prints the manual command instead of reinstalling in place.
+
+If `set bin` or `NANOBPMN_BINARY` points to a file that no longer exists, `update` names the path and
+where it was set. Reinstalling does not help, because that setting takes precedence over the platform
+package: run `c8ctl nano unset bin`, or unset or correct `NANOBPMN_BINARY`.
 
 ### First start after an upgrade
 

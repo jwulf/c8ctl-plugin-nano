@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Issue #846: what the polls of issue #822 (`supervisor/src/open-polls.ts`) cost a fleet. Several one-slot supervisors
-// share a disposable REAL engine; the preferred type always has work and the low one always has a job waiting. Counts,
-// per slot and minute, the jobs leased and those handed back, and how long a low job waited for its run.
+// share a disposable REAL engine (a new one per row, one row at a time); the preferred type always has work and the low
+// one always has a job waiting. Counts, per slot and minute, the jobs leased and those handed back, and how long a low
+// job waited for its run.
 //   node scripts/bench-open-polls.mjs [--seconds 120] [--workers 1,4,8] [--run-ms 8000] [--aging-ms 10000]
 //     [--answer-ms 0,1200] [--transports falcon,rest] [--low-jobs 2]
 // `--answer-ms`: added to every activation, as from a slow engine; above 1000 a type counts as slow and is asked early.
@@ -32,12 +33,15 @@ const BPMN = `<?xml version="1.0" encoding="UTF-8"?>
     <bpmn:sequenceFlow id="f2" sourceRef="t" targetRef="e"/><bpmn:endEvent id="e"/></bpmn:process>
 </bpmn:definitions>`;
 
-/** One fleet of `workers` supervisors on its own two job types. */
+/** One fleet of `workers` supervisors, on two job types. */
 async function fleet({ url, control, transport, workers, answerMs }) {
   const id = `${transport}-${workers}-${answerMs}`;
   const [high, low] = [`high-${id}`, `low-${id}`];
   const count = { leased: 0, handedBack: 0, ran: 0, lowRan: 0, retriesLost: 0 };
   const waits = [];
+  // A batch interrupted in the tick it was delivered also comes to `onLateJobs`: one lease, counted once.
+  const leases = new Set();
+  const leased = (jobs) => { for (const j of jobs) leases.add(`${j.jobKey}/${j.leaseToken}`); count.leased = leases.size; };
   const start = (jobType) => control.createProcessInstance({ processDefinitionId: 'bench', variables: { jobType, since: Date.now() } });
   for (let i = 0; i < workers * 2; i++) await start(high);
   for (let i = 0; i < Number(o['low-jobs']); i++) await start(low);
@@ -51,10 +55,10 @@ async function fleet({ url, control, transport, workers, answerMs }) {
         if (answerMs > 0) await sleep(answerMs);
         if (signal?.aborted) return [];
         const jobs = await client.activate(req, signal);
-        count.leased += jobs.length;
+        leased(jobs);
         return jobs;
       },
-      onLateJobs: (h) => client.onLateJobs((jobs, left) => { count.leased += jobs.length; h(jobs, left); }),
+      onLateJobs: (h) => client.onLateJobs((jobs, left) => { leased(jobs); h(jobs, left); }),
       fail: async (...a) => { await client.fail(...a); count.handedBack += 1; },
     };
     const registry = await Effect.runPromise(rt.makeRegistry());
@@ -90,17 +94,23 @@ async function fleet({ url, control, transport, workers, answerMs }) {
 }
 
 if (skip) { console.error(`cannot run: ${skip}`); process.exit(1); }
-const dir = mkdtempSync(join(tmpdir(), 'nano-bench-'));
-const children = [];
-try {
-  mkdirSync(join(dir, 'home'));
-  const { url } = await startEngine({ dir: join(dir, 'engine'), env: { PATH: process.env.PATH, HOME: join(dir, 'home') }, children });
-  const control = createClientFromConfig({ baseUrl: url }, { env: {} });
-  await control.createDeployment({ resources: [new File([BPMN], 'bench.bpmn')] });
-  const setups = o.transports.split(',').flatMap((transport) => list(o['answer-ms']).flatMap((answerMs) => list(o.workers).map((workers) => ({ transport, answerMs, workers }))));
-  console.table(await Promise.all(setups.map((s) => fleet({ url, control, ...s }))));
-} finally {
-  await stop(children);
-  rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+const setups = o.transports.split(',').flatMap((transport) => list(o['answer-ms']).flatMap((answerMs) => list(o.workers).map((workers) => ({ transport, answerMs, workers }))));
+const rows = [];
+// One after the other, each on a new engine: a fleet must not be measured under the load or the leftovers of another.
+for (const setup of setups) {
+  const dir = mkdtempSync(join(tmpdir(), 'nano-bench-'));
+  const children = [];
+  try {
+    mkdirSync(join(dir, 'home'));
+    const { url } = await startEngine({ dir: join(dir, 'engine'), env: { PATH: process.env.PATH, HOME: join(dir, 'home') }, children });
+    const control = createClientFromConfig({ baseUrl: url }, { env: {} });
+    await control.createDeployment({ resources: [new File([BPMN], 'bench.bpmn')] });
+    rows.push(await fleet({ url, control, ...setup }));
+    console.error(`${rows.length} of ${setups.length} done`);
+  } finally {
+    await stop(children);
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  }
 }
+console.table(rows);
 process.exit(0);

@@ -58,13 +58,15 @@ export function resolveWorkerTransport({ flags, profile, env = process.env } = {
  * Pass a leased job that the SDK subscription would drop for want of a credit to `onUncredited`
  * (issue #846). The SDK has no public report of it
  * (https://github.com/camunda/orchestration-cluster-api-js/issues/1187), so this wraps the subscription's own push
- * handler; with an SDK that has none, the job waits for its lock as before. Returns whether it could.
+ * handler; with an SDK that has none, the job waits for its lock as before. `onLeased` is called for every leased
+ * job, credited or not. Returns whether it could.
  */
-function reportUncredited(sub, onUncredited) {
+function reportUncredited(sub, onUncredited, onLeased) {
   if (typeof sub?.onPush !== 'function') return false;
   const push = sub.onPush;
   sub.onPush = (raw) => {
     const leased = Boolean(raw?.jobLeaseToken || raw?.leaseToken);
+    if (leased && !sub.closed) onLeased();
     if (leased && raw.jobKey && raw.type && sub.credits === 0 && !sub.closed) onUncredited(raw);
     else push.call(sub, raw);
   };
@@ -166,10 +168,23 @@ export function createFalconEngineClient({
     for (const { job, at } of entries) onLate([mapActivatedJob(job)], (lockMs > 0 ? lockMs : 0) - (Date.now() - at));
   };
 
+  // `unmet`: credits granted for which no job has arrived. The subscription's own count is not enough: a job that
+  // crossed an earlier revoke uses up a later grant's credit there, while the engine still has that one to serve.
+  // What was taken back longer than the grace time ago no longer counts.
+  const expireUnmet = (e) => { if (graceLeft([e]) === 0) e.unmet = e.sub.credits; };
+  const grant = (e, n) => {
+    expireUnmet(e);
+    e.sub.grant(n);
+    e.unmet += n;
+    e.granted = true;
+  };
   /** Take back a type's credits. */
   const revoke = (e) => {
     e.creditOwner = null;
-    if (e.reports && e.sub.credits > 0) e.revokedAt = Date.now();
+    expireUnmet(e);
+    // Only the first revoke after a grant takes something back.
+    if (e.reports && e.granted && e.unmet > 0) e.revokedAt = Date.now();
+    e.granted = false;
     try { e.sub.revoke(); } catch { /* stream closing */ }
   };
   /** How long a job that crossed the revoke of one of `entries` may still arrive (ms). */
@@ -346,8 +361,9 @@ export function createFalconEngineClient({
     const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); healthy(); const item = { job, at: Date.now() }; if (state.active === 0) return emitLate([item], Number(lockMs)); buffer.push(item); for (const w of [...waiters]) w(); } };
     if (worker) opts.worker = worker;
     if (Number.isFinite(lockMs) && lockMs > 0) opts.timeout = lockMs;
-    e = { sub: stream.subscribe(opts), buffer, waiters, state, lockMs: Number(lockMs), stream };
-    e.reports = reportUncredited(e.sub, (job) => { lastFrame = now(); healthy(); emitLate([{ job, at: Date.now() }], Number(lockMs)); });
+    e = { sub: stream.subscribe(opts), buffer, waiters, state, lockMs: Number(lockMs), stream, unmet: 0, granted: false };
+    const entry = e;
+    e.reports = reportUncredited(e.sub, (job) => { lastFrame = now(); healthy(); emitLate([{ job, at: Date.now() }], Number(lockMs)); }, () => { entry.unmet = Math.max(0, entry.unmet - 1); });
     types.set(type, e);
     return e;
   };
@@ -409,7 +425,7 @@ export function createFalconEngineClient({
       const waitMs = Number(req.requestTimeoutMs);
       timer = setTimeout(done, Number.isFinite(waitMs) && waitMs > 0 ? waitMs : 10_000);
       e.creditOwner = owner;
-      try { e.sub.grant(max); } catch (err) { cleanup(); reject(err); }
+      try { grant(e, max); } catch (err) { cleanup(); reject(err); }
     }).catch(async (err) => { if (!closed && streamDead()) await checkLiveness(); throw err; });
     // An interrupted (losing) call returns nothing; what it received is passed on.
     if (!signal?.aborted) await settleTick();

@@ -255,6 +255,45 @@ test('close keeps the stream open just long enough for a job that crosses the re
   assert.equal(g.stream.closed, true);
 });
 
+for (const how of ['close', 'retainTypes']) {
+  test(`${how} still waits for a request's job when an earlier crossing job used its credit`, async () => {
+    const f = crossingStream();
+    const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), revokeGraceMs: 200 });
+    const late = lateOf(c);
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const ask = (signal) => c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5000, lockMs: 1000 }, signal);
+    const ac = new AbortController();
+    const first = ask(ac.signal);
+    await wait(0);
+    ac.abort();
+    assert.deepEqual(await first, []);
+    await wait(120);
+    const second = ask();
+    await wait(0);
+    f.subs.get('a').onPush(f.job('1')); // the first request's job
+    assert.deepEqual((await second).map((j) => j.jobKey), ['1']);
+    if (how === 'close') c.close();
+    else c.retainTypes([]);
+    await wait(120); // past the first revoke's grace time, within the second's
+    f.subs.get('a').onPush(f.job('2'));
+    assert.deepEqual([late, f.dropped], [[['2', 3, 'l', true]], []]);
+    await wait(150);
+    assert.equal(f.subs.get('a').closed, true);
+    c.close();
+  });
+}
+
+test('a revoke long ago, or a second revoke, does not make close wait', async () => {
+  const f = crossingStream();
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), revokeGraceMs: 40 });
+  assert.deepEqual(await c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5, lockMs: 1000 }), []);
+  await new Promise((r) => setTimeout(r, 25));
+  c.revokeAll();
+  await new Promise((r) => setTimeout(r, 25));
+  c.close();
+  assert.equal(f.stream.closed, true);
+});
+
 test('a removed type gives back a crossing job, and can be asked for again meanwhile', async () => {
   const f = crossingStream();
   const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), revokeGraceMs: 50 });

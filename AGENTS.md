@@ -681,6 +681,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   only the missing keys. The startup read (`resolveAutoJobTypes`) uses the same disk cache
   and returns partial types (`onPartial`); it throws only when every fetch fails, and on its deadline returns the job types of the XML that already landed. The cache key folds only scheme/host case; `nano clean`/`stop --purge` delete it (a data reset re-mints keys). A reconcile pass with every fetch failed and nothing cached FAILS (keeps the running set); `keySetHash` "" never short-circuits. Tests:
   `xml-cache.test.mjs`, `supervisor/test/reconcile.test.ts`.
+- **Cold-start listing and discovery state (issue #453, `work/definition-search.mjs`).** The key list is read
+  8 pages at a time (`searchDefinitionKeys`, not the package's sequential one). `page.totalItems` only sizes a round;
+  the end is always a page that is not full, and any failed page fails the listing (a short list would drop live types).
+  Until a pass has read every definition, the activity marker carries `discovery: { state: 'partial'|'failed', read, total }`
+  (cleared through the runtime's `onReconciled`), and `supervisor status` shows it in the JOB cell. Readiness does not
+  wait for it: a partial worker is ready on the types it has, a failed one has no types and so is not. Measure with
+  `node scripts/bench-auto-discovery.mjs` (in-process fake engine). Tests: `work/definition-search.test.mjs`.
 - **Resume on re-activation (issue #239, `agent-resume.mjs`).** A re-activated
   agent job **resumes from the prior agent's state** instead of cold-rerunning, so
   at-least-once re-delivery is a *continuation*, not a duplicate of external side

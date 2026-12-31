@@ -41,6 +41,8 @@ export async function createSupervisorDeps(opts = {}) {
     // `onFirstActivation` Effect. Used as the rolling-reload readiness handshake
     // (#253): stamping readiness only when the runtime is actually serving.
     onFirstActivation,
+    // #453: plain JS `({ failed, total }) => void`, called after every reconcile pass.
+    onReconciled,
     // #467: plain JS `() => boolean` admission check run before every activation
     // poll/retry (the secret preflight); lifted into the runtime's `admitPoll`.
     admitPoll,
@@ -118,6 +120,7 @@ export async function createSupervisorDeps(opts = {}) {
     // the same "monolith supplies plain JS, TS lifts it" seam as the other ports.
     onFirstActivation:
       typeof onFirstActivation === 'function' ? rt.Effect.sync(onFirstActivation) : undefined,
+    onReconciled,
     admitPoll:
       typeof admitPoll === 'function' ? rt.Effect.sync(() => { try { return admitPoll() !== false; } catch { return true; } }) : undefined,
   });

@@ -546,6 +546,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   stuck force abort with the hang injected, and a SIGTERM during the exit sweep, whose handlers stay installed
   until the sweep is done; opt-in with `NANO_PTY_IT=1`, run by CI on Linux and macOS). On macOS `loadPtyModule` sets the
   execute bit node-pty's `spawn-helper` is published without; if it can't, PTY roles fall back to a pipe.
+- **Yield on a force stop (issue #814, `yieldJobs` in `work/worker-lifecycle.mjs`).** SIGTERM/SIGINT hands every
+  in-flight job back (`settle.fail`, retries preserved) in parallel and waits for the answers, at most
+  `WORKER_YIELD_TIMEOUT_MS` (5s, below `STOP_GRACE_MS`). At the deadline only that request is cancelled; the process is
+  not force-exited, because a recovery checkpoint may still be running. `settle.*` returns promises, never Effects.
+  Tests: `work/force-stop-yield.test.mjs`.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
   `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.

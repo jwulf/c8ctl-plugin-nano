@@ -96,6 +96,31 @@ export function raceTeardown(promise, ms, signal) {
   });
 }
 
+// #814: how long a force stop waits for the engine to answer its yields. Below
+// STOP_GRACE_MS, so the wait fits in the supervisor's window before SIGKILL.
+export const WORKER_YIELD_TIMEOUT_MS = 5_000;
+
+/**
+ * Give every in-flight job back to the engine, all at once, and wait (bounded) for the answers.
+ * At the deadline the request is cancelled through the signal passed to `fail`, so it cannot keep the
+ * process alive; nothing else is stopped (a recovery checkpoint may still be running). Never throws.
+ * @param {Array<{ jobKey: string }>} jobs
+ * @param {(job: any, signal: AbortSignal) => Promise<unknown>} fail
+ * @param {{ logger?: any, timeoutMs?: number }} [opts]
+ */
+export async function yieldJobs(jobs, fail, { logger = console, timeoutMs = WORKER_YIELD_TIMEOUT_MS } = {}) {
+  await Promise.all(jobs.map(async (job) => {
+    const cancel = new AbortController();
+    const r = await raceTeardown(Promise.resolve().then(() => fail(job, cancel.signal)), timeoutMs);
+    if (r.timedOut) {
+      cancel.abort();
+      logger.warn(`  yield of job ${job.jobKey} not confirmed (no answer from the engine within ${timeoutMs}ms); if the engine did not receive it, its lock will lapse and the broker will reclaim it.`);
+    } else if (r.error) {
+      logger.warn(`  could not yield job ${job.jobKey} (${r.error?.message || r.error}); its lock will lapse and the broker will reclaim it.`);
+    } else logger.info(`  yielded job ${job.jobKey} for immediate retry.`);
+  }));
+}
+
 export async function flushCheckpointersBeforeAbort(checkpointers, { timeoutMs = PRE_ABORT_CHECKPOINT_MS } = {}) {
   return Promise.all((Array.isArray(checkpointers) ? checkpointers : []).map(async (cp) => {
     try { return await cp.flush('pre-abort', { timeoutMs }); } catch { return null; }

@@ -219,6 +219,7 @@ test('a stuck force abort that hits its teardown deadline leaves no PTY descenda
   assert.match(seen.out, /force abort: runtime interrupt did not complete within 500ms/);
   assert.equal(seen.failures.length, 1, 'the job is given back once');
   assert.equal(seen.failures[0].retries, 3, 'without using a retry');
+  assert.match(seen.out, /yielded job 9001 for immediate retry/);
 });
 
 test('a SIGTERM that lands during the exit sweep does not cut it short (#637)', { skip, timeout: 90_000 }, async (t) => {

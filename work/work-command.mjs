@@ -58,7 +58,7 @@ import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, prim
 import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvName } from './git-identity.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
-import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs } from './worker-lifecycle.mjs';
+import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs, yieldJobs } from './worker-lifecycle.mjs';
 import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
 import { installStopGate, mergeStopGateResult, stopGateApplies } from './stop-gate.mjs';
@@ -3925,21 +3925,15 @@ export async function workAgent(req, flags, ctx) {
       yieldInflight: async (inflight, signal) => {
         // Yield each in-flight job so the broker re-activates it at once (retries
         // preserved). Best-effort: a failed yield just lets the lock lapse.
-        for (const { jobKey, retries, leaseToken } of inflight) {
-          try {
-            // #299: shutdown yields carry the runtime tag + workerRuntime too
-            // (masked), replacing any stale value from an earlier attempt.
-            await SupervisorEffect.runPromise(settle.fail(jobKey, runtimeFailOptions({
-              errorMessage: `worker force-stopped (${signal}); job yielded for retry`,
-              retries: Number.isFinite(retries) && retries > 0 ? retries : 1,
-              retryBackOff: 0,
-              leaseToken,
-            }, runtimeInfo(), { masker: createJobSecretMasker() })));
-            logger.info(`  yielded job ${jobKey} for immediate retry.`);
-          } catch (err) {
-            logger.warn(`  could not yield job ${jobKey} (${err?.message || err}); its lock will lapse and the broker will reclaim it.`);
-          }
-        }
+        await yieldJobs(inflight, ({ jobKey, retries, leaseToken }, abortSignal) =>
+          // #299: shutdown yields carry the runtime tag + workerRuntime too
+          // (masked), replacing any stale value from an earlier attempt.
+          settle.fail(jobKey, runtimeFailOptions({
+            errorMessage: `worker force-stopped (${signal}); job yielded for retry`,
+            retries: Number.isFinite(retries) && retries > 0 ? retries : 1,
+            retryBackOff: 0,
+            leaseToken,
+          }, runtimeInfo(), { masker: createJobSecretMasker() }), { signal: abortSignal }), { logger });
       },
       onExit: () => {
         // #735: drop the sleep assertion and any pending retry; late sync() calls cannot re-arm it.

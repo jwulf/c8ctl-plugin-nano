@@ -184,3 +184,18 @@ for (const [name, delay] of [
     assert.equal(existsSync(`/proc/${pid}`), false, 'the zombie should be reaped');
   });
 }
+
+// The child's pid can be recycled once the shell has reaped it, so a signal sent to that pid could hit an
+// unrelated process: the fixture must end the child without one.
+test('spawnZombie() never signals the child by pid (Linux)', { skip: process.platform !== 'linux' }, async (t) => {
+  const kill = t.mock.method(process, 'kill');
+  const { release } = await spawnZombie();
+  await release();
+  assert.deepEqual(kill.mock.calls.map((c) => c.arguments), []);
+});
+
+test('spawnZombie() gives up when the shell stalls before it prints the child pid (Linux)', { skip: process.platform !== 'linux' }, async () => {
+  // Without a deadline the call returns a zombie after the stall; release it, or its stopped shell keeps this process alive.
+  const call = spawnZombie({ before: 'sleep 2', timeoutMs: 200 }).then(({ release }) => release());
+  await assert.rejects(call, /did not print the child pid/);
+});

@@ -55,6 +55,26 @@ async function until(what, ok, ms = 10_000) {
   for (const end = Date.now() + ms; !ok(); await sleep(10)) if (Date.now() > end) assert.fail(`timed out waiting for ${what}`);
 }
 
+const POLL_LINE = 'POST /v2/jobs/activation ';
+/** Counts the activation requests of ONE connection; a request line may be split over any number of chunks. */
+function pollCounter() {
+  let tail = ''; // shorter than POLL_LINE, so nothing is counted twice
+  return (chunk) => {
+    const text = tail + chunk.toString('latin1');
+    tail = text.slice(-(POLL_LINE.length - 1));
+    return text.split(POLL_LINE).length - 1;
+  };
+}
+
+test('the tap counts activation requests however TCP splits them', () => {
+  const poll = `${POLL_LINE}HTTP/1.1\r\nHost: localhost\r\n\r\n{}`;
+  const wire = Buffer.from(`${poll}POST /v2/jobs/1/completion HTTP/1.1\r\n\r\n{}${poll}`);
+  const total = (chunks) => { const count = pollCounter(); return chunks.reduce((n, c) => n + count(c), 0); };
+  assert.equal(total([wire]), 2);
+  for (let i = 1; i < wire.length; i++) assert.equal(total([wire.subarray(0, i), wire.subarray(i)]), 2, `split at byte ${i}`);
+  assert.equal(total(Array.from(wire, (b) => Buffer.from([b]))), 2, 'one byte at a time');
+});
+
 /** A TCP pass-through to the engine: `opened` connections, those still `open`, and activation requests seen. */
 async function startTap() {
   const tap = { opened: 0, open: new Set(), polls: 0, url: '' };
@@ -62,7 +82,8 @@ async function startTap() {
     tap.opened += 1;
     tap.open.add(client);
     const upstream = connect(engine.port, '127.0.0.1');
-    client.on('data', (d) => { tap.polls += d.toString('latin1').split('POST /v2/jobs/activation ').length - 1; });
+    const count = pollCounter();
+    client.on('data', (d) => { tap.polls += count(d); });
     client.on('close', () => { tap.open.delete(client); upstream.destroy(); });
     upstream.on('close', () => client.destroy());
     client.on('error', () => {});
@@ -191,12 +212,15 @@ const [root, sdkModule, baseUrl, types] = [process.argv[1], process.argv[2], pro
 const { createClientFromConfig } = await import(sdkModule);
 const { createSupervisorDeps } = await import(new URL('work/supervisor-deps.mjs', root));
 const { bindJobSettle } = await import(new URL('work/job-settle.mjs', root));
+const camunda = createClientFromConfig({ baseUrl }, { env: {} });
+const activateJobs = camunda.activateJobs.bind(camunda);
+camunda.activateJobs = (input, ...rest) => { console.log('lock=' + input.timeout); return activateJobs(input, ...rest); };
 let served;
 const first = new Promise((r) => { served = r; });
 const s = await createSupervisorDeps({
-  camunda: createClientFromConfig({ baseUrl }, { env: {} }), restConfig: { baseUrl }, worker: 'shutdown-e2e', transport: 'rest',
+  camunda, restConfig: { baseUrl }, worker: 'shutdown-e2e', transport: 'rest',
   workers: [{ id: 'w', types, capacity: 1 }], xmlCacheRoot: null, env: {},
-  config: { activation: { requestTimeoutMs: ${POLL_MS} } },
+  config: { activation: { requestTimeoutMs: ${POLL_MS}, initialLockMs: ${LOCK_MS} } },
   runner: { run: async (job) => { await bindJobSettle(s.settle, job).complete({}); served(); } },
 });
 const fiber = s.Effect.runFork((await s.Effect.runPromise(s.makeSupervisor(s.deps))).run);
@@ -227,6 +251,8 @@ test('shutdown: a stopping worker ends its detached long-polls, exits, and stran
   const code = await within(15_000, `the worker to exit\n${worker.log.slice(-2000)}`, worker.exited);
   assert.equal(code, 0, worker.log);
   assert.match(worker.log, /stopped/);
+  // A shorter lock could expire while the other worker waits below, and hide a job leased to an abandoned poll.
+  assert.deepEqual([...new Set(worker.log.match(/lock=\S+/g))], [`lock=${LOCK_MS}`]);
   await until('its connections to close', () => tap.open.size === 0);
 
   const other = createRawEngineClient({ baseUrl: engine.url, camunda: control });

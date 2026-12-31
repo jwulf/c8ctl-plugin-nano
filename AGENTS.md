@@ -109,7 +109,9 @@ config.json `jobTypePriority`:
 job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. A type aged past
 every preferred type is asked alone first (`overdue`, up to 1s; no answer ends its wait), so a slow answer cannot cost it the slot.
 A type whose polls are always cut off before they answer (e.g. revoked Falcon credits) never shows waiting work, so once per `agingMs`
-(at least 30s) without having been heard a round gathers up to 1s (`unheard`); that round still dispatches by the order. The gather window is
+(at least 30s) without having been heard a round gathers up to 1s (`unheard`); that round still dispatches by the order. A tick
+does the probe or the longer gather, never both (issue #800): a skipped longer gather stays due for the next tick without a probe, so these waits
+hold a free slot for at most 1s plus the normal gather window. The gather window is
 capped at a third of the initial lock.
 A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice
 logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`,

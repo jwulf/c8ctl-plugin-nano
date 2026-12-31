@@ -428,3 +428,62 @@ test("unheard: a type polled for a whole aging step without a fair chance to ans
   off.unheard(["analysis"], 0);
   assert.equal(off.unheard(["analysis"], 1e9), false);
 });
+
+/**
+ * One slot that frees after a 40s job, with an aging step of 30s: by then the types handed back at
+ * the start are overdue AND unheard. `delays` = how long a type takes to answer (absent = never).
+ * Resolves with how long each later round took from its first poll to the dispatch.
+ */
+const waitsAfterFirstRun = async (types: string[], waiting: string[], delays: Record<string, number>, rounds: number) => {
+  let late: LateJobsHandler | undefined;
+  const polledAt: number[] = [];
+  const waits: number[] = [];
+  const answer = alwaysWork(delays);
+  const engine = {
+    ...makeEngine({
+      activate: (req) =>
+        Effect.clockWith((c) => c.currentTimeMillis).pipe(
+          Effect.andThen((now) => { polledAt.push(now); return answer(req); }),
+        ),
+    }),
+    onLateJobs: (h: LateJobsHandler) => { late = h; },
+  };
+  const priority = { ...defaultPriorityConfig, order: [types], agingMs: 30_000 };
+  let picked: string[] = [];
+  await withSupervisor({ engine, runMs: 40_000, types, config: { idleSpacingMs: 10, priority } }, ({ advance, ran }) =>
+    Effect.gen(function* () {
+      yield* advance(200, 10);
+      assert.equal(ran.length, 1);
+      // Handed back at once, then taken by another host: the types start to wait.
+      late!(waiting.map((t) => job(`${t}#late`, t, "L")), 5_000);
+      for (let round = 0; round < rounds; round++) {
+        yield* advance(39_000, 100);
+        polledAt.length = 0;
+        const before: number = ran.length;
+        let now = 0;
+        for (let i = 0; i < 500 && ran.length === before; i++) {
+          yield* advance(10, 10);
+          now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+        }
+        assert.equal(ran.length, before + 1, "the freed slot was used");
+        waits.push(now - polledAt[0]!);
+      }
+      picked = ran.map(typeOf);
+    }));
+  return { waits, picked };
+};
+
+test("an empty overdue probe is not followed by a longer gather: one 1s budget per tick (issue #800)", async () => {
+  const { waits, picked } = await waitsAfterFirstRun(["fix-ci", "analysis"], ["analysis"], { "fix-ci": 1 }, 2);
+  assert.deepEqual(picked, ["fix-ci", "fix-ci", "fix-ci"]);
+  assert.ok(waits[0]! >= 1_000 && waits[0]! <= 1_100, `probe plus the normal window only (waited ${waits[0]}ms)`);
+  // The longer gather is postponed, not dropped: the next tick, without a probe, does it.
+  assert.ok(waits[1]! >= 1_000 && waits[1]! <= 1_100, `the next round listens longer (waited ${waits[1]}ms)`);
+});
+
+test("a probe answered late gathers only for the normal window (issue #800)", async () => {
+  const { waits, picked } = await waitsAfterFirstRun(
+    ["fix-ci", "rebase", "analysis"], ["rebase", "analysis"], { "fix-ci": 1, analysis: 900 }, 1);
+  assert.deepEqual(picked, ["fix-ci", "analysis"]);
+  assert.ok(waits[0]! >= 900 && waits[0]! <= 1_000, `the answer plus the normal window (waited ${waits[0]}ms)`);
+});

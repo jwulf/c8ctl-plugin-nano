@@ -78,6 +78,8 @@ export interface SupervisorConfig {
 /**
  * How long an overdue type is asked alone before every type is asked (ms): enough
  * for a slow engine round trip. Paid at most once per wait: no answer ends the wait.
+ * Also the length of the longer gather for unheard types. A tick does one or the other,
+ * never both (issue #800), so it holds a free slot for at most this plus the normal window.
  */
 const OVERDUE_PROBE_MS = 1_000;
 
@@ -391,10 +393,13 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               }
             }
           }));
-        const poll = (types: typeof targets, until?: Effect.Effect<unknown>): Effect.Effect<number> =>
+        // `mayListen`: this round may use the longer gather. False once the tick probes.
+        const poll = (types: typeof targets, mayListen: boolean, until: Effect.Effect<unknown>): Effect.Effect<number> =>
           Effect.gen(function* () {
             const names = types.map((t) => t.type);
-            const long = types.length > 1 && priority.unheard(names, yield* Clock.currentTimeMillis);
+            // Always ask `unheard` (it starts a type's clock). A longer gather skipped here stays due
+            // and happens in the next tick without a probe.
+            const long = types.length > 1 && priority.unheard(names, yield* Clock.currentTimeMillis) && mayListen;
             const windowMs = long ? longGatherMs : gatherMs;
             // What the round's jobs have left of their lock at worst: the window may have used some.
             const lockLeftMs = cfg.activation.initialLockMs - windowMs;
@@ -423,12 +428,12 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           // it answers a moment after the gather window: ask it alone first, briefly.
           const overdue = priority.overdue(targets.map((t) => t.type), now);
           if (overdue.length > 0) {
-            if ((yield* poll(targets.filter((t) => overdue.includes(t.type)), probe)) > 0) return;
+            if ((yield* poll(targets.filter((t) => overdue.includes(t.type)), false, probe)) > 0) return;
             // No work any more (another host took it): stop aging it, so the slot does not
             // sit through this probe again next round.
             for (const t of overdue) priority.served(t);
           }
-          yield* poll(targets, pollSetChanged(typeSet));
+          yield* poll(targets, overdue.length === 0, pollSetChanged(typeSet));
         });
         // Readiness is LEASING-gated (#253) AND activation-proven (#340 review):
         // the one-shot handshake fires only after the engine answers an

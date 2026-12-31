@@ -14,7 +14,7 @@ import { coerceBool, normalizeArgList } from '../../lib/hires.mjs';
 import { SUPERVISOR_MUTATION_TIMEOUT_MS, SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, decodeFrames, encodeFrame, fetchSupervisorWorkers, liveSupervisor, mutationResponseTimeoutMs, readSupervisorState, runningSupervisor, stateFromStatus, supervisorConnect, supervisorRequest, writeSupervisorState } from '../../lib/supervisor-client.mjs';
 import { LAUNCHD_QOS_RESTART_HINT, launchdQosStatusLines, migrateLaunchAgentProcessType, supervisorServiceInstalled } from './service.mjs';
 import { SUPERVISOR_ANCHOR_SPAWN_TIMEOUT_MS, chooseUpgradeHandover, installedServiceUsesAnchor, readSupervisorServiceAnchor, upgradeRefusalMessage } from './service-anchor.mjs';
-import { SUPERVISOR_LIVE_TICK_MS, createSupervisorLiveView, extractInstancesFlag, extractNameFlag, parseInstancesCount, printSupervisorStatus, reconstructWorkArgs, withConnectionProfileArg } from './status.mjs';
+import { SUPERVISOR_LIVE_TICK_MS, createSupervisorLiveView, extractInstancesFlag, extractNameFlag, parseInstancesCount, printSupervisorStatus, reconstructWorkArgs, uniformReadlineEcho, withConnectionProfileArg } from './status.mjs';
 import { c8ctlInvocation, clearFleetAfterDaemonExit, clearFleetState, clearSupervisorState, statusFromState, supervisorDaemonLogFile, supervisorWorkerLogFile } from './state.mjs';
 import { maybeReparentOrWarnOnStart } from './lifecycle.mjs';
 import { startSupervisorDaemon } from './daemon.mjs';
@@ -925,6 +925,7 @@ export async function attachSupervisorConsole(state, io = {}) {
     isTty,
     columns: termCols,
     refreshPrompt: () => { if (rl) { try { rl.prompt(true); } catch { /* ignore */ } } },
+    getReadline: () => rl,
   });
   // All scrolling output (intro, events, command replies) goes ABOVE the block.
   const out = (s) => view.write(s);
@@ -1089,7 +1090,7 @@ export async function attachSupervisorConsole(state, io = {}) {
     }
   });
 
-  rl = createReadline({ input, output: outStream, prompt: 'supervisor> ' });
+  rl = uniformReadlineEcho(createReadline({ input, output: outStream, prompt: 'supervisor> ' }));
 
   // Local ~5s tick: re-age the block so UPTIME / job-age advance even when the
   // fleet is quiet (the daemon's change-gated push stays silent). And reflow the
@@ -1126,6 +1127,7 @@ export async function attachSupervisorConsole(state, io = {}) {
 
     rl.on('line', (line) => {
       if (!rl) return; // the rest of a paste after "detach"
+      view.inputEntered(line); // #839: Enter moved the cursor below the block
       const a = parseSupervisorConsoleCommand(line);
       if (a.error) { out(a.error); rl.prompt(); return; }
       // An upgrade handoff (even one detached with Ctrl-C) closes the attached

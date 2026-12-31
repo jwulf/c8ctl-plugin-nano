@@ -690,6 +690,45 @@ export function clampToWidth(line, width) {
 }
 
 /**
+ * Issue #839: make readline echo a paste as it echoes typing. Inside a pasted
+ * chunk it turns `isCompletionEnabled` off and then writes characters without
+ * its wrap handling: a line that exactly fills the width takes one row fewer
+ * than when typed, and `prevRows` stays stale. The console has no completer, so
+ * the flag does nothing else here; keep it on and both row counts are exact.
+ */
+export function uniformReadlineEcho(rl) {
+  Object.defineProperty(rl, 'isCompletionEnabled', { get: () => true, set() {}, configurable: true });
+  return rl;
+}
+
+/**
+ * Issue #839: terminal rows the echo of a submitted `line` (prompt included)
+ * took before Enter moved to the next row. `rl` is the readline interface that
+ * echoed it, and its own `getCursorPos()` gives the answer, so wide, combining
+ * and tab characters count as readline drew them, and a line that exactly fills
+ * the width counts the extra row readline allocates (`rl` must have been through
+ * `uniformReadlineEcho`, or a pasted line does not get that row). Asked of a derived object:
+ * by the 'line' event readline has already cleared its own line.
+ */
+export function inputEchoRows(rl, line) {
+  const text = String(line ?? '');
+  const at = Object.create(rl, { line: { value: text }, cursor: { value: text.length } });
+  return at.getCursorPos().rows + 1;
+}
+
+/**
+ * Issue #839: the part of the status `upgrade` block that changes what the
+ * attach view shows, without its elapsed time, so the daemon monitor pushes a
+ * frame when an upgrade starts, changes state or settles, but a quiet fleet
+ * causes no pushes.
+ */
+export function upgradeStatusSignature(block) {
+  if (!block || typeof block !== 'object') return '';
+  const { sinceEpochMs, ...rest } = block; // eslint-disable-line no-unused-vars
+  return JSON.stringify(rest, Object.keys(rest).sort());
+}
+
+/**
  * A pinned in-place status "block" for the attached `supervisor>` console
  * (issue #83). Instead of appending a fresh table on every change, it keeps a
  * single block just above the readline prompt and *mutates it in place*:
@@ -703,7 +742,8 @@ export function clampToWidth(line, width) {
  * behavior. Each block line is clamped to the terminal width so one logical
  * line is exactly one terminal row, keeping the erase cursor-math exact.
  *
- * Dependencies are injected (stream, columns getter, prompt refresh, clock) so
+ * Dependencies are injected (stream, columns getter, prompt refresh, the console's
+ * readline interface once it exists, clock) so
  * the render orchestration is unit-testable against a fake capturing stream.
  */
 export function createSupervisorLiveView({
@@ -711,10 +751,15 @@ export function createSupervisorLiveView({
   isTty,
   columns = () => 80,
   refreshPrompt = () => {},
+  getReadline = () => null,
   now = () => Date.now(),
 }) {
   let lastStatus = null;
   let blockLines = 0; // terminal rows the block currently occupies
+  // Issue #839: rows the terminal's own echo of submitted input (prompt + line +
+  // Enter) pushed the cursor below the block since the last erase. Erase must
+  // climb over them too, or the block's first rows stay in the scrollback.
+  let inputRows = 0;
 
   const blockText = () => {
     if (!lastStatus) return '';
@@ -729,8 +774,15 @@ export function createSupervisorLiveView({
   // column 0 on the row where the block should restart.
   const erase = () => {
     rlCursorTo(stream, 0);
-    if (blockLines > 0) rlMoveCursor(stream, 0, -blockLines);
+    // Unsubmitted input may wrap too: readline keeps the cursor's row within it
+    // in `prevRows` (0 right after Enter). The rows are erased here, so reset it,
+    // or the next prompt refresh climbs them again, into the new block.
+    const rl = getReadline();
+    const up = blockLines + inputRows + (rl?.prevRows || 0);
+    if (up > 0) rlMoveCursor(stream, 0, -up);
     rlClearScreenDown(stream);
+    inputRows = 0;
+    if (rl) rl.prevRows = 0;
   };
 
   // Draw the (re-aged) block, then re-render the prompt below it.
@@ -757,6 +809,17 @@ export function createSupervisorLiveView({
       erase();
       stream.write(s + '\n');
       draw();
+    },
+    /**
+     * Issue #839: the user pressed Enter on `line`. The terminal echoed the
+     * prompt + line (wrapping at the width) and moved the cursor to the next
+     * row, so the next erase must climb those rows as well. Call once per
+     * submitted line (a multi-line paste calls it per line).
+     */
+    inputEntered(line) {
+      if (!isTty) return;
+      const rl = getReadline();
+      inputRows += rl ? inputEchoRows(rl, line) : 1;
     },
     /** Rows the block currently occupies (test/inspection). */
     blockRows() { return blockLines; },

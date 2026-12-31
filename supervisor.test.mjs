@@ -8,6 +8,8 @@ import './test-support/hermetic-service.mjs'; // issue #325: no real LaunchAgent
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { createInterface } from 'node:readline';
+import { PassThrough } from 'node:stream';
 
 import {
   reconstructWorkArgs,
@@ -65,6 +67,7 @@ import {
   SETTLEMENT_PENDING_GHOST_TTL_MS,
   WORK_FORWARD_FLAGS,
 } from './c8ctl-plugin.js';
+import { inputEchoRows, uniformReadlineEcho, upgradeStatusSignature } from './supervisor/js/status.mjs';
 
 // --- reconstructWorkArgs ---------------------------------------------------
 
@@ -1876,6 +1879,136 @@ test('live view: block lines are clamped to the terminal width', () => {
     const visible = line.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '');
     assert.ok(visible.length <= 24, `line within width: ${JSON.stringify(visible)}`);
   }
+});
+
+// --- issue #839: typed commands leave no block rows in the scrollback --------
+// A minimal terminal model: a growing buffer of rows (scrollback included), a
+// cursor, autowrap at the width, wide (2 cells) and combining (0 cells)
+// characters, and the escapes readline's cursor helpers emit (CUU/CUD/CHA/ED).
+// A real readline interface echoes the typed input into it.
+function terminalModel(cols) {
+  const rows = [[]];
+  let r = 0; let c = 0;
+  const down = () => { r++; while (r >= rows.length) rows.push([]); };
+  const put = (ch) => {
+    if (/\p{M}/u.test(ch)) { rows[r][Math.max(0, c - 1)] += ch; return; }
+    const w = /\p{Script=Han}/u.test(ch) ? 2 : 1;
+    if (c + w > cols) { down(); c = 0; }
+    while (rows[r].length < c) rows[r].push(' ');
+    rows[r][c] = ch;
+    if (w === 2) rows[r][c + 1] = '';
+    c += w;
+  };
+  const term = new EventEmitter();
+  return Object.assign(term, {
+    isTTY: true,
+    columns: cols,
+    write(s) {
+      const re = /\x1b\[([0-9;]*)([A-Za-z])|[^]/gu;
+      for (const [ch, arg, op] of String(s).matchAll(re)) {
+        const n = arg ? Number(arg) : null;
+        if (op === 'A') r = Math.max(0, r - (n ?? 1));
+        else if (op === 'B') { for (let i = 0; i < (n ?? 1); i++) down(); }
+        else if (op === 'G') c = (n ?? 1) - 1;
+        else if (op === 'C') c = Math.min(cols - 1, c + (n ?? 1));
+        else if (op === 'D') c = Math.max(0, c - (n ?? 1));
+        else if (op === 'J') { rows[r].length = Math.min(rows[r].length, c); rows.length = r + 1; }
+        else if (op) throw new Error(`terminalModel: unhandled escape ${JSON.stringify(ch)}`);
+        else if (ch === '\n') { down(); c = 0; } // the tty's ONLCR
+        else if (ch === '\r') c = 0;
+        else put(ch);
+      }
+      return true;
+    },
+    screen: () => rows.map((row) => row.join('')).join('\n'),
+  });
+}
+
+// The live view wired to a real readline, as attachSupervisorConsole does it.
+function liveConsole(t, cols, onLine) {
+  const term = terminalModel(cols);
+  const input = new PassThrough();
+  let rl = null;
+  const view = createSupervisorLiveView({
+    stream: term, isTty: true, columns: () => cols, now: () => 1_000_000,
+    refreshPrompt: () => rl?.prompt(true), getReadline: () => rl,
+  });
+  view.write('history row');
+  view.status(statusFixture(1_000_000));
+  rl = uniformReadlineEcho(createInterface({ input, output: term, prompt: 'supervisor> ' }));
+  t.after(() => rl.close());
+  rl.prompt();
+  rl.on('line', (line) => { view.inputEntered(line); onLine(view, line); rl.prompt(); });
+  // PassThrough delivers a write to a flowing reader on a later tick.
+  const paste = async (s) => { input.write(s); await new Promise((res) => { setImmediate(res); }); };
+  const type = async (s) => { for (const ch of s) await paste(ch); };
+  const assertClean = () => {
+    const screen = term.screen();
+    assert.equal(screen.match(/Supervisor:/g)?.length, 1, `exactly one block header:\n${screen}`);
+    assert.match(screen, /^history row$/m, `history above the block survives:\n${screen}`);
+    return screen;
+  };
+  return { view, type, paste, assertClean };
+}
+
+// The prompt is 12 columns, so 48 more fill a 60-column row exactly.
+const ECHO_CASES = [
+  ['a short command', 'zzz', 1],
+  ['an empty line', '', 1],
+  ['one column short of the width', 'x'.repeat(47), 1],
+  ['exactly the width', 'x'.repeat(48), 2],
+  ['one column over the width', 'x'.repeat(49), 2],
+  ['exactly two rows', 'x'.repeat(108), 3],
+  ['a command that wraps twice', 'x'.repeat(130), 3],
+  ['combining characters', 'e\u0301'.repeat(30), 1],
+  ['wide characters', '\u754c'.repeat(30), 2],
+  ['a wide character that does not fit the last column', `${'x'.repeat(47)}\u754c`, 2],
+];
+for (const [label, cmd, rows] of ECHO_CASES) {
+  for (const how of ['type', 'paste']) {
+    test(`live view (#839): ${how} ${label}: leaves no block rows and erases no history`, async (t) => {
+      let n = 0;
+      const con = liveConsole(t, 60, (view) => view.write(`reply ${n++}`));
+      for (let i = 0; i < 3; i++) {
+        await con[how](`${cmd}\r`);
+        const screen = con.assertClean();
+        for (let j = 0; j <= i; j++) assert.match(screen, new RegExp(`^reply ${j}$`, 'm'));
+      }
+      con.view.status(statusFixture(1_000_000));
+      con.assertClean();
+    });
+
+    test(`live view (#839): a repaint before Enter, ${how} ${label}`, async (t) => {
+      const con = liveConsole(t, 60, (view) => view.write('reply'));
+      await con[how](cmd);
+      for (let i = 0; i < 3; i++) { con.view.repaint(); con.assertClean(); }
+      await con.type('\r');
+      assert.match(con.assertClean(), /^reply$/m);
+    });
+  }
+
+  test(`inputEchoRows (#839): ${label}`, () => {
+    const rl = createInterface({ input: new PassThrough(), output: terminalModel(60), prompt: 'supervisor> ' });
+    try {
+      assert.equal(inputEchoRows(rl, cmd), rows);
+      assert.equal(rl.line, '', 'the live input line is untouched');
+    } finally { rl.close(); }
+  });
+}
+
+test('live view (#839): a multi-line paste counts every echoed line', async (t) => {
+  // Only the last line replies, so the rows of the earlier ones accumulate.
+  const con = liveConsole(t, 60, (view, line) => { if (line === 'last') view.write('reply'); });
+  await con.paste(`a\r${'x'.repeat(48)}\rlast\r`);
+  assert.match(con.assertClean(), /^reply$/m);
+});
+
+test('upgradeStatusSignature (#839): changes when the upgrade settles, not with elapsed time', () => {
+  const adopting = { state: 'adopting', fromVersion: '1', toVersion: '2', predecessorPid: 9, sinceEpochMs: 1 };
+  assert.equal(upgradeStatusSignature(adopting), upgradeStatusSignature({ ...adopting, sinceEpochMs: 99_999 }));
+  assert.notEqual(upgradeStatusSignature(adopting), upgradeStatusSignature(null));
+  assert.notEqual(upgradeStatusSignature(adopting), upgradeStatusSignature({ ...adopting, state: 'incomplete' }));
+  assert.equal(upgradeStatusSignature(null), upgradeStatusSignature(undefined));
 });
 
 test('summarizeSupervisorWorker: an invalid startedAt yields null (not NaN) startedAtMs', () => {

@@ -43,9 +43,9 @@ export function gitErrorDetail(results, token, limit = 500) {
   return [body, ctxStr].filter(Boolean).join(' ') || 'unknown error';
 }
 
-export function runGit(args, { cwd, env, timeoutMs = 120_000, maxBuffer = undefined } = {}) {
+export function runGit(args, { cwd, env, timeoutMs = 120_000, maxBuffer = undefined, stdio = 'pipe' } = {}) {
   try {
-    const r = spawnSync('git', args, { cwd, env, encoding: 'utf8', timeout: timeoutMs, ...(maxBuffer ? { maxBuffer } : {}) });
+    const r = spawnSync('git', args, { cwd, env, stdio, encoding: 'utf8', timeout: timeoutMs, ...(maxBuffer ? { maxBuffer } : {}) });
     // spawnSync does not throw on timeout — it returns with `error.code` set to
     // 'ETIMEDOUT' and the child SIGTERM-killed (signal set, status null). Surface
     // that as `timedOut` so callers can report a timeout instead of an

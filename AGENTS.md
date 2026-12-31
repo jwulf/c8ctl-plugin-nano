@@ -822,8 +822,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   and on a failed run, stopped before `finalizeGit`, the ref deleted after a clean
   finalize (kept on any push failure), and `close()` drains in-flight git work before
   the run dir is reaped. A background `sweepStaleCheckpoints` (throttled per remote by
-  `shouldSweep`) deletes other stale refs in **both** the `refs/nano/wip/*` and
-  `refs/nano/recovered/*` namespaces (`SWEPT_REF_PREFIXES`) past
+  `shouldSweep`) deletes other stale `refs/nano/wip/*` refs (recovery refs have their own
+  rule, see issue #297 below) past
   `NANO_AGENT_CHECKPOINT_TTL_MS` (7d) or >1h old
   whose element instance `getElementInstance` reports COMPLETED/TERMINATED (an error/404
   is never treated as terminal). It then runs `sweepStaleAgentWorkBranches` for stale
@@ -879,15 +879,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `preserveRecovery` promotes the latest snapshot to `refs/nano/recovered/<eik>`
   (`recoveredCheckpointRef`) — **outside** the `refs/nano/wip/*` namespace, so it
   survives the per-checkpoint WIP cleanup (`discardAfterAck`) that only deletes WIP
-  refs. It is **not immortal**, though: the orphan sweep enumerates **both**
-  `refs/nano/wip/*` and `refs/nano/recovered/*` (`SWEPT_REF_PREFIXES`) and reclaims a
-  recovery ref under the **same** process-terminal / TTL policy as a WIP ref (Copilot
-  review on #296) — a recovery ref whose process is COMPLETED/TERMINATED/CANCELED (or
-  aged past the 7d TTL) is reclaimed so recovery refs cannot grow without bound once
-  their escalation resolves, while an **active escalation** (process still ACTIVE) is
-  spared (and a freshly-written one is inside the GC grace window). This degrades with
-  `makeOrphanProbe` to the legacy element-only check when the host SDK lacks
-  `getProcessInstance`, exactly as the WIP sweep does. How the recovery point is
+  refs. Its cleanup is explicit (issue #297): the sweep deletes a recovery ref (>1h old)
+  only when `makeRecoveredRefProbe` answers `finished` (element, process and every calling
+  process terminal). **Age never authorises it**, and there is no element-only fallback:
+  an active run, a failed/404 lookup or an SDK without `getProcessInstance` keeps the ref.
+  Refs whose run is `unknown` go only if the operator sets
+  `NANO_AGENT_RECOVERED_UNKNOWN_TTL_MS` (default 0 = keep). At most `maxLookups` are looked
+  up per sweep, in random order so kept refs can't starve the rest. The process-scoped
+  pointer writes made after an abort (WIP and recovery) go through `findNewerPointer`
+  (`work/recovery-pointer.mjs`): skipped when the slot names a newer activation, where this
+  run's own WIP/recovery refs and the ref it was activated with don't count as newer. How the recovery point is
   *reported*
   depends on HOW the run ended. A **non-aborted failed** run (a non-ok result that
   did NOT interrupt the runner — e.g. a harness non-zero exit) settles normally and

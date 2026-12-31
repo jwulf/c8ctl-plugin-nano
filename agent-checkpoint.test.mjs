@@ -9,7 +9,7 @@ import {
   checkpointConfig, checkpointRef, checkpointEligibility, classifyPushFailure, containsSecret, normalizeSecretValues, credentialsFromUrl, isAuthenticatedRemote, shouldSweep, sweepStaleCheckpoints, sweepStaleAgentWorkBranches, isDeniedPath, isCheckpointTrigger, createGitRunner,
   snapshotWorktree, pushCheckpoint, fetchCheckpoint, restoreCheckpoint, deleteCheckpointRef, redactUrlUserinfo, CHECKPOINT_DETACHED_MARKER,
   createWorkspaceCheckpoint, createCheckpointer, withCheckpointNote,
-  recoveredCheckpointRef, predecessorCheckpointRef, makeOccurrenceGuard, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, RECOVERED_REF_PREFIX,
+  recoveredCheckpointRef, predecessorCheckpointRef, makeOccurrenceGuard, resumeRefIsExplicit, pushNamedRef, observeRemoteRefSha, makeOrphanProbe, makeRecoveredRefProbe, RECOVERED_REF_PREFIX,
 } from './agent-checkpoint.mjs';
 
 const ENV = {
@@ -1081,7 +1081,7 @@ test('GC deletes TTL-expired and terminal-element refs, keeps own/unknown/fresh 
   } finally { f.cleanup(); }
 });
 
-test('#296 GC reclaims orphaned RECOVERED refs under the same terminal/TTL policy, sparing active escalations and own/fresh ones', async () => {
+test('#297 GC reclaims RECOVERED refs of finished runs only, never by age, sparing active, unknown, own and fresh ones', async () => {
   const f = fixture();
   try {
     const w = f.clone('w');
@@ -1096,25 +1096,30 @@ test('#296 GC reclaims orphaned RECOVERED refs under the same terminal/TTL polic
     const DAY = 86_400_000;
     // Recovery refs (#295) must be reclaimed too, not only WIP refs — otherwise they
     // grow without bound once their escalation is resolved (Copilot review on #296).
-    await put(recoveredCheckpointRef('10'), 8 * DAY);        // recovered, TTL-expired
+    await put(recoveredCheckpointRef('10'), 80 * DAY);       // recovered, far past the WIP TTL, still ACTIVE -> spared
+    await put(recoveredCheckpointRef('15'), 80 * DAY);       // recovered, unknown to the engine -> spared
     await put(recoveredCheckpointRef('11'), 2 * 3_600_000);  // recovered, process-terminal
     await put(recoveredCheckpointRef('12'), 2 * 3_600_000);  // recovered, escalation still ACTIVE -> spared
     await put(recoveredCheckpointRef('13'), 60_000);         // recovered, terminal but inside grace -> spared
     await put(recoveredCheckpointRef('14'), 9 * DAY);        // recovered, but this run's OWN ref -> never swept
     await put(checkpointRef('20'), 2 * 3_600_000);           // a WIP ref in the SAME sweep, process-terminal
     const looked = [];
-    const isTerminal = async (key) => { looked.push(key); return key === '11' || key === '13' || key === '20'; };
-    const r = await sweepStaleCheckpoints({ git: w.git, ownRef: recoveredCheckpointRef('14'), ttlMs: 7 * DAY, graceMs: 3_600_000, isTerminal });
+    const isTerminal = async (key) => { looked.push(key); return key === '20'; };
+    const recoveredState = async (key) => {
+      looked.push(key);
+      if (key === '15') throw new Error('404');
+      return key === '11' || key === '13' ? 'finished' : 'active';
+    };
+    const r = await sweepStaleCheckpoints({ git: w.git, ownRef: recoveredCheckpointRef('14'), ttlMs: 7 * DAY, graceMs: 3_600_000, isTerminal, recoveredState });
     assert.deepEqual(r.deleted.map((d) => `${d.ref}:${d.why}`).sort(), [
-      'refs/nano/recovered/10:ttl',
-      'refs/nano/recovered/11:element-terminal',
+      'refs/nano/recovered/11:process-finished',
       'refs/nano/wip/20:element-terminal',
     ]);
     // '12' is probed and spared (active); '13' is inside grace so it is never probed;
     // '14' (own) is never probed.
-    assert.deepEqual(looked.sort(), ['11', '12', '20']);
+    assert.deepEqual(looked.sort(), ['10', '11', '12', '15', '20']);
     const rec = sh(f.root, '--git-dir', f.remote, 'for-each-ref', '--format=%(refname)', 'refs/nano/recovered/').split('\n').filter(Boolean).sort();
-    assert.deepEqual(rec, ['refs/nano/recovered/12', 'refs/nano/recovered/13', 'refs/nano/recovered/14']);
+    assert.deepEqual(rec, ['10', '12', '13', '14', '15'].map((k) => `refs/nano/recovered/${k}`));
     const wip = sh(f.root, '--git-dir', f.remote, 'for-each-ref', '--format=%(refname)', 'refs/nano/wip/').split('\n').filter(Boolean);
     assert.deepEqual(wip, [], 'the terminal WIP ref in the same sweep is reclaimed too');
     // The distinct-namespace local temp refs are cleaned up and never collided a WIP
@@ -2420,11 +2425,130 @@ test('#296 sweepStaleCheckpoints: DEFAULT sweep reclaims a terminal recovery ref
     // #296: the DEFAULT sweep (no explicit `prefixes`) now covers the recovered
     // namespace too, so a recovery ref whose process is terminal is reclaimed (no more
     // unbounded growth) while an active-escalation one is spared.
-    const isTerminal = async (key) => key === '999';
-    const r = await sweepStaleCheckpoints({ git, ttlMs: 7 * 86_400_000, graceMs: 0, isTerminal, now: () => Date.now() + 10_000 });
-    assert.deepEqual(r.deleted.map((d) => `${d.ref}:${d.why}`), ['refs/nano/recovered/999:element-terminal']);
+    const recoveredState = async (key) => (key === '999' ? 'finished' : 'active');
+    const r = await sweepStaleCheckpoints({ git, ttlMs: 7 * 86_400_000, graceMs: 0, isTerminal: async () => true, recoveredState, now: () => Date.now() + 10_000 });
+    assert.deepEqual(r.deleted.map((d) => `${d.ref}:${d.why}`), ['refs/nano/recovered/999:process-finished']);
     assert.throws(() => sh(f.root, '--git-dir', f.remote, 'rev-parse', 'refs/nano/recovered/999'), 'the terminal recovery ref is reclaimed');
     assert.equal(sh(f.root, '--git-dir', f.remote, 'rev-parse', 'refs/nano/recovered/888'), sha, 'the active-escalation recovery ref is spared');
+  } finally { f.cleanup(); }
+});
+
+// Seed `keys` as recovery refs of one commit; `left()` lists the ones still on the remote.
+function recoveredRefs(f, keys) {
+  const { dir, git } = f.clone('rec297');
+  const sha = sh(dir, 'rev-parse', 'HEAD');
+  sh(dir, 'push', '-q', 'origin', ...keys.map((k) => `${sha}:refs/nano/recovered/${k}`));
+  const left = () => sh(f.root, '--git-dir', f.remote, 'for-each-ref', '--format=%(refname)', 'refs/nano/recovered/').split('\n').filter(Boolean).map((r) => r.split('/').pop()).sort();
+  return { dir, git, sha, left };
+}
+
+test('#297 the unknown-run TTL is opt-in and never applies to an active run', async () => {
+  const f = fixture();
+  try {
+    const { git, left } = recoveredRefs(f, ['1', '2']);
+    const recoveredState = async (key) => (key === '1' ? 'active' : 'unknown');
+    const now = () => Date.now() + 100 * 86_400_000;
+    assert.equal(checkpointConfig({}).recoveredUnknownTtlMs, 0);
+    assert.equal(checkpointConfig({ NANO_AGENT_RECOVERED_UNKNOWN_TTL_MS: '5' }).recoveredUnknownTtlMs, 5);
+    await sweepStaleCheckpoints({ git, recoveredState, now });
+    await sweepStaleCheckpoints({ git, now });
+    assert.deepEqual(left(), ['1', '2'], 'kept by default, also with no engine lookup at all');
+    const r = await sweepStaleCheckpoints({ git, recoveredState, recoveredUnknownTtlMs: 30 * 86_400_000, now });
+    assert.deepEqual(r.deleted.map((d) => `${d.ref}:${d.why}`), ['refs/nano/recovered/2:unknown-ttl']);
+    assert.deepEqual(left(), ['1']);
+  } finally { f.cleanup(); }
+});
+
+test('#297 the sweep is bounded, and kept refs cannot starve finished ones', async () => {
+  const f = fixture();
+  try {
+    const { git, left } = recoveredRefs(f, ['1', '2', '3', '4']);
+    let looked = 0;
+    const recoveredState = async (key) => { looked++; return key === '4' ? 'finished' : 'active'; };
+    const now = () => Date.now() + 86_400_000;
+    // Listed order: the budget of 2 goes to '1' and '2'.
+    await sweepStaleCheckpoints({ git, recoveredState, maxLookups: 2, now, random: () => 0 });
+    assert.equal(looked, 2);
+    assert.deepEqual(left(), ['1', '2', '3', '4']);
+    // Another draw reaches '4'.
+    let n = 4;
+    await sweepStaleCheckpoints({ git, recoveredState, maxLookups: 2, now, random: () => n-- / 10 });
+    assert.equal(looked, 4);
+    assert.deepEqual(left(), ['1', '2', '3']);
+  } finally { f.cleanup(); }
+});
+
+test('#297 a recovery ref that moved after it was listed is not deleted', async () => {
+  const f = fixture();
+  try {
+    const { dir, git, left } = recoveredRefs(f, ['1']);
+    const recoveredState = async () => {
+      sh(dir, 'commit', '-q', '--allow-empty', '-m', 'newer');
+      sh(dir, 'push', '-q', '--force', 'origin', 'HEAD:refs/nano/recovered/1');
+      return 'finished';
+    };
+    const r = await sweepStaleCheckpoints({ git, recoveredState, now: () => Date.now() + 86_400_000 });
+    assert.deepEqual(r.deleted, []);
+    assert.deepEqual(left(), ['1']);
+  } finally { f.cleanup(); }
+});
+
+test('#297 makeRecoveredRefProbe: finished only when element, process and callers are all terminal', async () => {
+  const probe = (element, processes) => makeRecoveredRefProbe({
+    getElementInstance: async () => element,
+    getProcessInstance: async (k) => { if (!processes[k]) throw new Error('404'); return processes[k]; },
+  })('e');
+  const done = { state: 'TERMINATED', processInstanceKey: '1' };
+  assert.equal(await probe(done, { 1: { state: 'COMPLETED', rootProcessInstanceKey: '1' } }), 'finished');
+  assert.equal(await probe(done, { 1: { state: 'CANCELED' } }), 'finished');
+  assert.equal(await probe({ ...done, state: 'ACTIVE' }, {}), 'active');
+  assert.equal(await probe(done, { 1: { state: 'ACTIVE' } }), 'active');
+  // Called process: the caller can still retry the call.
+  assert.equal(await probe(done, { 1: { state: 'TERMINATED', rootProcessInstanceKey: '9' }, 9: { state: 'ACTIVE' } }), 'active');
+  assert.equal(await probe(done, { 1: { state: 'TERMINATED', parentProcessInstanceKey: '9' }, 9: { state: 'COMPLETED' } }), 'finished');
+  assert.equal(await probe(done, { 1: { state: 'TERMINATED', parentProcessInstanceKey: '9' } }), 'unknown');
+  // Nothing proven.
+  assert.equal(await probe(done, {}), 'unknown');
+  assert.equal(await probe({ state: 'TERMINATED' }, {}), 'unknown');
+  assert.equal(await probe(null, {}), 'unknown');
+  assert.equal(await probe(done, { 1: {} }), 'unknown');
+  assert.equal(await makeRecoveredRefProbe({ getElementInstance: async () => done })('e'), 'unknown', 'no process lookup: never finished');
+});
+
+test('#297 worker sweep: engine state decides which recovery refs are deleted', async () => {
+  const f = fixture();
+  try {
+    const { dir, left } = recoveredRefs(f, ['71', '72', '73']);
+    sh(dir, 'checkout', '-q', '-b', 'feat/x');
+    const provisioned = { workspaceDir: dir, gitEnv: ENV, startSha: sh(dir, 'rev-parse', 'HEAD'), workingBranch: 'feat/x' };
+    const camunda = {
+      getElementInstance: async ({ elementInstanceKey: k }) => { if (k === '73') throw new Error('404'); return { state: 'TERMINATED', processInstanceKey: `1${k}` }; },
+      getProcessInstance: async ({ processInstanceKey: k }) => ({ state: k === '171' ? 'COMPLETED' : 'ACTIVE' }),
+    };
+    const s = await setupWorkspaceCheckpoints({ provisioned, job: { jobKey: '1', elementInstanceKey: '70' }, jobType: 't', runId: 'r', camunda, logger: quietLogger(), env: { NANO_AGENT_CHECKPOINT: 'on', NANO_AGENT_CHECKPOINT_INTERVAL_MS: '0' }, deps: { sweepRegistry: new Map(), now: () => Date.now() + 30 * 86_400_000 } });
+    await s.close();
+    assert.deepEqual(left(), ['72', '73'], 'only the finished run is reclaimed, though all are past the WIP TTL');
+  } finally { f.cleanup(); }
+});
+
+test('#297 a superseded run cannot overwrite a newer resumeFromCheckpoint pointer from its abort flush', async () => {
+  const f = fixture();
+  try {
+    const { dir } = f.clone('abort297');
+    sh(dir, 'checkout', '-q', '-b', 'feat/x');
+    const provisioned = { workspaceDir: dir, gitEnv: ENV, committer: { name: 'bot', email: 'bot@example.com' }, startSha: sh(dir, 'rev-parse', 'HEAD'), workingBranch: 'feat/x' };
+    // The process-scoped slot, already owned by the newer element instance 902.
+    let slot = { ref: 'refs/nano/wip/902' };
+    const camunda = {
+      searchVariables: async () => ({ items: [{ value: JSON.stringify(slot) }] }),
+      createElementInstanceVariables: async (input) => { if (input.variables.resumeFromCheckpoint) slot = input.variables.resumeFromCheckpoint; },
+    };
+    const s = await setupWorkspaceCheckpoints({ provisioned, job: { jobKey: '1', elementInstanceKey: '901', processInstanceKey: '500' }, jobType: 't', runId: 'r', camunda, logger: quietLogger(), env: { NANO_AGENT_CHECKPOINT: 'on', NANO_AGENT_CHECKPOINT_INTERVAL_MS: '0' }, deps: { sweepRegistry: new Map() } });
+    writeFileSync(join(dir, 'wip.txt'), 'half done\n');
+    assert.ok((await s.checkpointer.flush('abort', { timeoutMs: 0 })).sha);
+    await s.settleAbortMetaWrite();
+    assert.equal(slot.ref, 'refs/nano/wip/902');
+    await s.close();
   } finally { f.cleanup(); }
 });
 
@@ -2914,7 +3038,7 @@ test('#295 job handler wires preserveRecovery on abort/failed and surfaces recov
   assert.ok(i('if (git.recoveryRef) env.recoveryRef = git.recoveryRef;') > 0);
   assert.ok(i('if (git.recoverySha) env.recoverySha = git.recoverySha;') > 0);
   // The orphan probe is process-instance-aware (the core #295 fix).
-  assert.ok(i('const isTerminal = makeOrphanProbe({') > 0);
+  assert.ok(i('const isTerminal = makeOrphanProbe(readers)') > 0);
   assert.ok(i('getProcessInstance: typeof camunda?.getProcessInstance === \'function\'') > 0);
   // The GC reclaim log reports ref@sha [why].
   assert.ok(i('reclaimed ${r.deleted.length} orphaned checkpoint ref(s)') > 0);

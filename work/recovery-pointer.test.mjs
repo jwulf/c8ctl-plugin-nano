@@ -2,7 +2,7 @@
 // Issue #296 / #686: the occurrence-fenced, abort-cancellable resumeFromCheckpoint write.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { writeResumePointer } from './recovery-pointer.mjs';
+import { fencePointerWrite, writeResumePointer } from './recovery-pointer.mjs';
 import { sdkFake, pendingCancelable } from '../test-support/sdk-fake.mjs';
 
 const job = { jobKey: '7', processInstanceKey: 42, elementInstanceKey: 9, elementId: 'impl' };
@@ -35,6 +35,42 @@ test('skips the write when the slot names a newer activation', async () => {
   });
   await writeResumePointer({ camunda, job, jobType: 't', refInfo, logger, signal: new AbortController().signal });
   assert.equal(wrote, false);
+});
+
+test('#297 this run\'s own WIP pointer and the pointer it was activated with are not "newer"', async () => {
+  for (const [slot, variables] of [
+    ['refs/nano/wip/9', undefined],
+    ['refs/nano/wip/5', { resumeFromCheckpoint: { ref: 'refs/nano/wip/5' } }],
+    ['refs/nano/wip/5', { resumeFromCheckpoint: 'refs/nano/wip/5' }],
+  ]) {
+    let wrote = false;
+    const camunda = sdkFake({
+      searchVariables: () => Promise.resolve({ items: [{ value: JSON.stringify({ ref: slot }) }] }),
+      createElementInstanceVariables: () => { wrote = true; return Promise.resolve(); },
+    });
+    await writeResumePointer({ camunda, job: { ...job, variables }, jobType: 't', refInfo, logger, signal: new AbortController().signal });
+    assert.equal(wrote, true, String(slot));
+  }
+});
+
+test('#297 fencePointerWrite: skips for a newer pointer; cancel stops the lookup or the write', async () => {
+  let wrote = 0; let skipped = '';
+  const camunda = sdkFake({ searchVariables: () => Promise.resolve({ items: [{ value: '{"ref":"refs/nano/wip/10"}' }] }) });
+  await fencePointerWrite({ camunda, job, write: () => { wrote++; }, onSkip: (r) => { skipped = r; } });
+  assert.deepEqual([wrote, skipped], [0, 'refs/nano/wip/10']);
+
+  let lookupCancelled = false;
+  const hung = pendingCancelable(() => { lookupCancelled = true; });
+  const p = fencePointerWrite({ camunda: sdkFake({ searchVariables: () => hung }), job, write: () => { wrote++; } });
+  p.cancel();
+  await assert.rejects(p, /aborted/);
+  assert.deepEqual([wrote, lookupCancelled], [0, true]);
+
+  let writeCancelled = false;
+  const w = fencePointerWrite({ camunda: {}, job, write: () => pendingCancelable(() => { writeCancelled = true; }) });
+  await new Promise((r) => setImmediate(r));
+  w.cancel();
+  assert.equal(writeCancelled, true);
 });
 
 test('a read failure fails open', async () => {

@@ -998,6 +998,13 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 >   is the branch deleted. Archive refs are purged after `NANO_AGENT_WORK_ARCHIVE_TTL_MS`
 >   (90 days; `0` keeps them forever). Recover one with
 >   `git fetch origin refs/nano/archive/agent-work/<ts>/<name>:refs/heads/<name>`.
+>   Recovery refs (`refs/nano/recovered/<elementInstanceKey>`, kept when a run fails or is
+>   cancelled) are never deleted because of their age. The sweep deletes one only when the
+>   engine confirms that its element, its process and any calling process have finished. If
+>   the engine can't tell (instance no longer known, another engine, no process lookup in the
+>   host SDK), the ref is kept; set `NANO_AGENT_RECOVERED_UNKNOWN_TTL_MS` to delete such refs
+>   after that age (default `0` = keep). Choose a value longer than any run can wait, because
+>   an engine that is unreachable also counts as "can't tell".
 > - **Safety:** pushes use `--force-with-lease`, so a superseded worker can't clobber a
 >   newer run's checkpoint. A remote *policy* refusal (repository rules, secret push
 >   protection) or a permission error stops checkpointing for that job with a warning;

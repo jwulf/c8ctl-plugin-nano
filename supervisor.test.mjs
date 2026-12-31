@@ -67,6 +67,7 @@ import {
 } from './c8ctl-plugin.js';
 
 // --- reconstructWorkArgs ---------------------------------------------------
+import { inputEchoRows, upgradeStatusSignature } from './supervisor/js/status.mjs';
 
 test('reconstructWorkArgs emits value flags as --flag value', () => {
   assert.deepEqual(
@@ -1878,6 +1879,102 @@ test('live view: block lines are clamped to the terminal width', () => {
   }
 });
 
+
+// --- issue #839: typed commands leave no block rows in the scrollback --------
+// A minimal terminal model: a growing buffer of rows (scrollback included), a
+// cursor, autowrap at the width, and the escapes readline's cursor helpers emit
+// (CUU/CUD/CHA/ED). It includes the terminal's own echo of typed input + Enter.
+function terminalModel(cols) {
+  const rows = [''];
+  let r = 0; let c = 0;
+  const put = (ch) => {
+    if (c >= cols) { r++; c = 0; if (r >= rows.length) rows.push(''); }
+    const row = rows[r].padEnd(c, ' ');
+    rows[r] = row.slice(0, c) + ch + row.slice(c + 1);
+    c++;
+  };
+  return {
+    columns: cols,
+    write(s) {
+      const str = String(s);
+      for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (ch === '\x1b' && str[i + 1] === '[') {
+          const m = /^\x1b\[([0-9;]*)([A-Za-z])/.exec(str.slice(i));
+          const n = m[1] === '' ? null : Number(m[1]);
+          if (m[2] === 'A') r = Math.max(0, r - (n ?? 1));
+          else if (m[2] === 'B') { r += n ?? 1; while (r >= rows.length) rows.push(''); }
+          else if (m[2] === 'G') c = (n ?? 1) - 1;
+          else if (m[2] === 'C') c += n ?? 1;
+          else if (m[2] === 'D') c = Math.max(0, c - (n ?? 1));
+          else if (m[2] === 'J') { rows[r] = rows[r].slice(0, c); rows.length = r + 1; }
+          else if (m[2] === 'K') rows[r] = rows[r].slice(0, c);
+          i += m[0].length - 1;
+        } else if (ch === '\n') { r++; c = 0; if (r >= rows.length) rows.push(''); }
+        else if (ch === '\r') c = 0;
+        else put(ch);
+      }
+      return true;
+    },
+    // The user types `text` and presses Enter: the terminal echoes it, then
+    // readline emits CRLF and the cursor lands on the row below.
+    type(text) { this.write(text); this.write('\r\n'); },
+    screen: () => rows.join('\n'),
+  };
+}
+
+for (const [label, cmd, cols] of [
+  ['a short command', 'zzz', 150],
+  ['a command that wraps the terminal width', 'x'.repeat(130), 60],
+]) {
+  test(`live view (#839): ${label} leaves no block rows in the scrollback`, () => {
+    const term = terminalModel(cols);
+    const prompt = 'supervisor> ';
+    const view = createSupervisorLiveView({
+      stream: term, isTty: true, columns: () => cols, now: () => 1_000_000,
+      refreshPrompt: () => term.write(prompt), promptText: () => prompt,
+    });
+    view.status(statusFixture(1_000_000));
+    for (let i = 0; i < 3; i++) {
+      term.type(cmd);
+      view.inputEntered(cmd);
+      view.write(`! unknown command ${i}`);
+    }
+    view.status(statusFixture(1_000_000));
+    const screen = term.screen();
+    assert.equal(screen.match(/Supervisor:/g).length, 1, `exactly one block header:\n${screen}`);
+    for (let i = 0; i < 3; i++) assert.match(screen, new RegExp(`unknown command ${i}`));
+  });
+}
+
+test('live view (#839): a multi-line paste counts every echoed line', () => {
+  const term = terminalModel(80);
+  const prompt = '> ';
+  const view = createSupervisorLiveView({
+    stream: term, isTty: true, columns: () => 80, now: () => 1_000_000,
+    refreshPrompt: () => term.write(prompt), promptText: () => prompt,
+  });
+  view.status(statusFixture(1_000_000));
+  term.type('a'); view.inputEntered('a');
+  term.write(prompt); term.type('b'); view.inputEntered('b');
+  view.write('reply');
+  assert.equal(term.screen().match(/Supervisor:/g).length, 1);
+});
+
+test('inputEchoRows: one row minimum, wraps at the width, ignores escapes', () => {
+  assert.equal(inputEchoRows('', 80), 1);
+  assert.equal(inputEchoRows('x'.repeat(80), 80), 1);
+  assert.equal(inputEchoRows('x'.repeat(81), 80), 2);
+  assert.equal(inputEchoRows('\x1b[1m> \x1b[0mab', 3), 2);
+});
+
+test('upgradeStatusSignature (#839): changes when the upgrade settles, not with elapsed time', () => {
+  const adopting = { state: 'adopting', fromVersion: '1', toVersion: '2', predecessorPid: 9, sinceEpochMs: 1 };
+  assert.equal(upgradeStatusSignature(adopting), upgradeStatusSignature({ ...adopting, sinceEpochMs: 99_999 }));
+  assert.notEqual(upgradeStatusSignature(adopting), upgradeStatusSignature(null));
+  assert.notEqual(upgradeStatusSignature(adopting), upgradeStatusSignature({ ...adopting, state: 'incomplete' }));
+  assert.equal(upgradeStatusSignature(null), upgradeStatusSignature(undefined));
+});
 test('summarizeSupervisorWorker: an invalid startedAt yields null (not NaN) startedAtMs', () => {
   const row = summarizeSupervisorWorker(
     { id: 'w', profile: 'p', pid: process.pid, startedAt: 'not-a-date', restarts: 0 },

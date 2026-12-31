@@ -22,7 +22,7 @@ import { NANO_EXIT_CONFIG, autoWorkerName, isValidWorkerName } from '../../lib/w
 import { ghPathNotice, withGhOnPath } from './service.mjs';
 import { handoverExitCode } from './service-anchor.mjs';
 import { armOwnerWatchdog } from '../../lib/owner-watchdog.mjs';
-import { SUPERVISOR_HEALTHY_UPTIME_MS, SUPERVISOR_MAX_FRAME_BYTES, SUPERVISOR_MONITOR_INTERVAL_MS, redactWorkArgs, summarizeSupervisorWorker, supervisorBackoffMs, supervisorStatusSignature } from './status.mjs';
+import { SUPERVISOR_HEALTHY_UPTIME_MS, SUPERVISOR_MAX_FRAME_BYTES, SUPERVISOR_MONITOR_INTERVAL_MS, redactWorkArgs, summarizeSupervisorWorker, supervisorBackoffMs, supervisorStatusSignature, upgradeStatusSignature } from './status.mjs';
 import { abortHandoverWithStop, applyHandoffStopRecord, c8ctlInvocation, clearFleetState, clearSupervisorPendingStop, clearSupervisorState, deliverHandoffFallbackOnce, guardHandoffStop, noteHandoffStopPersisted, readFleetState, readSupervisorPendingStop, reclaimDeadSocketPath, recordSupervisorPendingStop, sameSocketPathIdentity, setLegacyPendingStopMirrorContendedHook, setLegacyPendingStopMirrorErrorHook, setLegacyPendingStopMirrorRecoveredHook, socketPathIdentity, supervisorDaemonDescriptor, supervisorDaemonLogFile, supervisorWorkerLogFile, waitForChildExit, writeFleetState } from './state.mjs';
 
 // --- Daemon ----------------------------------------------------------------
@@ -2440,7 +2440,7 @@ export async function runSupervisorDaemon() {
     // bump, so an idle fleet would otherwise hide an available reload until an
     // unrelated worker transition or a manual `status`.
     const monitorSignature = (pub) =>
-      `${supervisorStatusSignature(pub)}\u0000${(() => { try { return pluginPackage().version; } catch { return daemonVersion; } })()}`;
+      `${supervisorStatusSignature(pub)}\u0000${(() => { try { return pluginPackage().version; } catch { return daemonVersion; } })()}\u0000${upgradeStatusSignature(currentUpgradeBlock())}`;
     lastMonitorSig = monitorSignature([...workers.values()].map(workerPublic));
     monitorTimer = setInterval(() => {
       if (shuttingDown) return;

@@ -925,6 +925,7 @@ export async function attachSupervisorConsole(state, io = {}) {
     isTty,
     columns: termCols,
     refreshPrompt: () => { if (rl) { try { rl.prompt(true); } catch { /* ignore */ } } },
+    promptText: () => { try { return rl ? rl.getPrompt() : ''; } catch { return ''; } },
   });
   // All scrolling output (intro, events, command replies) goes ABOVE the block.
   const out = (s) => view.write(s);
@@ -1126,6 +1127,7 @@ export async function attachSupervisorConsole(state, io = {}) {
 
     rl.on('line', (line) => {
       if (!rl) return; // the rest of a paste after "detach"
+      view.inputEntered(line); // #839: Enter moved the cursor below the block
       const a = parseSupervisorConsoleCommand(line);
       if (a.error) { out(a.error); rl.prompt(); return; }
       // An upgrade handoff (even one detached with Ctrl-C) closes the attached

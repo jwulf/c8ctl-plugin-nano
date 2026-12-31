@@ -1004,7 +1004,8 @@ the job with a decremented retry count. Profiles are stored in the plugin's
 >   the engine can't tell (instance no longer known, another engine, no process lookup in the
 >   host SDK), the ref is kept; set `NANO_AGENT_RECOVERED_UNKNOWN_TTL_MS` to delete such refs
 >   after that age (default `0` = keep). Choose a value longer than any run can wait, because
->   an engine that is unreachable also counts as "can't tell".
+>   an engine that is unreachable also counts as "can't tell". `supervisor install` keeps the
+>   setting in the installed service.
 > - **Safety:** pushes use `--force-with-lease`, so a superseded worker can't clobber a
 >   newer run's checkpoint. A remote *policy* refusal (repository rules, secret push
 >   protection) or a permission error stops checkpointing for that job with a warning;

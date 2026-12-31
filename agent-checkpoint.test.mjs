@@ -2515,6 +2515,76 @@ test('#297 makeRecoveredRefProbe: finished only when element, process and caller
   assert.equal(await makeRecoveredRefProbe({ getElementInstance: async () => done })('e'), 'unknown', 'no process lookup: never finished');
 });
 
+test('#297 maxDeletes is one limit for WIP and recovery refs together', async () => {
+  const f = fixture();
+  try {
+    const { dir, git, sha, left } = recoveredRefs(f, ['1', '2', '3']);
+    const opts = { git, isTerminal: async () => true, recoveredState: async () => 'finished', now: () => Date.now() + 86_400_000 };
+    assert.equal((await sweepStaleCheckpoints({ ...opts, maxDeletes: 1 })).deleted.length, 1);
+    assert.equal(left().length, 2);
+    sh(dir, 'push', '-q', 'origin', `${sha}:refs/nano/wip/8`);
+    const r = await sweepStaleCheckpoints({ ...opts, maxDeletes: 2 });
+    assert.deepEqual(r.deleted.map((d) => d.why), ['element-terminal', 'process-finished']);
+    assert.equal(left().length, 1);
+  } finally { f.cleanup(); }
+});
+
+test('#297 the probes start no lookup after an abort and hand the signal to the readers', async () => {
+  for (const [make, stopped] of [[makeOrphanProbe, false], [makeRecoveredRefProbe, 'unknown']]) {
+    for (const abortAt of [0, 1, 2]) {
+      const ac = new AbortController();
+      const calls = [];
+      const read = (value) => async (k, signal) => {
+        assert.equal(signal, ac.signal);
+        calls.push(k);
+        if (calls.length === abortAt) ac.abort();
+        return value(k);
+      };
+      const probe = make({
+        getElementInstance: read(() => ({ state: 'TERMINATED', processInstanceKey: '1' })),
+        // An endless caller chain: only the abort ends the walk early.
+        getProcessInstance: read((k) => ({ state: abortAt === 2 && make === makeOrphanProbe ? 'ACTIVE' : 'COMPLETED', parentProcessInstanceKey: String(Number(k) + 1) })),
+      });
+      if (abortAt === 0) ac.abort();
+      assert.equal(await probe('e', ac.signal), stopped);
+      assert.equal(calls.length, abortAt, `${make.name}, abort at lookup ${abortAt}`);
+    }
+  }
+});
+
+test('#297 force-stop cancels a sweep lookup in flight and starts no further one', async () => {
+  for (const [ns, hangOn] of [['recovered', 'p2'], ['recovered', 'e'], ['wip', 'p1'], ['wip', 'e']]) {
+    const f = fixture();
+    try {
+      const { dir } = f.clone('stop297');
+      sh(dir, 'checkout', '-q', '-b', 'feat/x');
+      const startSha = sh(dir, 'rev-parse', 'HEAD');
+      sh(dir, 'push', '-q', 'origin', `${startSha}:refs/nano/${ns}/71`);
+      let cancelled = 0; const calls = [];
+      let hanging; const reached = new Promise((r) => { hanging = r; });
+      const answer = (k, value) => {
+        calls.push(k);
+        if (k !== hangOn) return Promise.resolve(value);
+        const p = new Promise(() => {});
+        p.cancel = () => { cancelled++; };
+        hanging();
+        return p;
+      };
+      const camunda = {
+        getElementInstance: () => answer('e', { state: 'TERMINATED', processInstanceKey: 'p1' }),
+        getProcessInstance: ({ processInstanceKey: k }) => answer(k, { state: 'COMPLETED', parentProcessInstanceKey: 'p2' }),
+      };
+      const s = await setupWorkspaceCheckpoints({ provisioned: { workspaceDir: dir, gitEnv: ENV, startSha, workingBranch: 'feat/x' }, job: { jobKey: '1', elementInstanceKey: '70' }, jobType: 't', runId: 'r', camunda, logger: quietLogger(), env: { NANO_AGENT_CHECKPOINT: 'on', NANO_AGENT_CHECKPOINT_INTERVAL_MS: '0', NANO_AGENT_CHECKPOINT_SDK_TIMEOUT_MS: '60000' }, deps: { sweepRegistry: new Map(), now: () => Date.now() + 86_400_000 } });
+      await reached;
+      const before = calls.length;
+      s.abortRecovery();
+      await s.close();
+      assert.deepEqual([cancelled, calls.length], [1, before], `${ns} ${hangOn}`);
+      assert.equal(sh(f.root, '--git-dir', f.remote, 'rev-parse', `refs/nano/${ns}/71`), startSha);
+    } finally { f.cleanup(); }
+  }
+});
+
 test('#297 worker sweep: engine state decides which recovery refs are deleted', async () => {
   const f = fixture();
   try {

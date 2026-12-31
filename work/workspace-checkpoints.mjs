@@ -299,16 +299,17 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
       // `makeOrphanProbe` encodes that; it degrades to the legacy element-only check when
       // the host SDK exposes no `getProcessInstance`. That covers `refs/nano/wip/*`;
       // `refs/nano/recovered/*` has a stricter probe and no TTL (issue #297).
+      // The sweep's signal cancels a lookup in flight when the sweep is aborted.
       const readers = {
         getElementInstance: typeof camunda?.getElementInstance === 'function'
-          ? (key) => withDeadline(
+          ? (key, signal) => withDeadline(
               camunda.getElementInstance({ elementInstanceKey: key }, { consistency: { waitUpToMs: 0 } }),
-              CP_SDK_TIMEOUT_MS, 'getElementInstance')
+              CP_SDK_TIMEOUT_MS, 'getElementInstance', signal)
           : undefined,
         getProcessInstance: typeof camunda?.getProcessInstance === 'function'
-          ? (pik) => withDeadline(
+          ? (pik, signal) => withDeadline(
               camunda.getProcessInstance({ processInstanceKey: String(pik) }, { consistency: { waitUpToMs: 0 } }),
-              CP_SDK_TIMEOUT_MS, 'getProcessInstance')
+              CP_SDK_TIMEOUT_MS, 'getProcessInstance', signal)
           : null,
       };
       const isTerminal = makeOrphanProbe(readers);

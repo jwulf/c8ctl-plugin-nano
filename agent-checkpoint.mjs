@@ -445,15 +445,19 @@ export async function observeRemoteRefSha({ git, ref, remote = 'origin' }) {
 // injected (key → instance object with a `state`), so this is deterministically
 // unit-testable without the SDK. Returns null when element lookups are unavailable
 // (the sweep then reclaims purely by TTL).
+// The probe takes the sweep's abort signal: it is handed to each reader, and no further
+// lookup starts once it has fired (the answer is then false).
 /**
- * @param {{ getElementInstance?: (key: string) => Promise<any>, getProcessInstance?: ((pik: string) => Promise<any>) | null }} [readers]
+ * @param {{ getElementInstance?: (key: string, signal?: AbortSignal | null) => Promise<any>, getProcessInstance?: ((pik: string, signal?: AbortSignal | null) => Promise<any>) | null }} [readers]
+ * @returns {((key: string, signal?: AbortSignal | null) => Promise<boolean>) | null}
  */
 export function makeOrphanProbe({ getElementInstance, getProcessInstance = null } = {}) {
   if (typeof getElementInstance !== 'function') return null;
   const terminal = (s) => s === 'COMPLETED' || s === 'TERMINATED' || s === 'CANCELED';
-  return async (key) => {
+  return async (key, signal = null) => {
+    if (signal?.aborted) return false;
     let ei;
-    try { ei = await getElementInstance(key); } catch { return false; }
+    try { ei = await getElementInstance(key, signal); } catch { return false; }
     if (!(ei?.state === 'COMPLETED' || ei?.state === 'TERMINATED')) return false;
     // Element is terminal. Without a process reader, keep the legacy element-only
     // behaviour; with one, require the process to be finished too.
@@ -461,9 +465,9 @@ export function makeOrphanProbe({ getElementInstance, getProcessInstance = null 
     const pik = ei?.processInstanceKey ?? ei?.processInstanceId ?? null;
     // Can't identify / reach the process → cannot PROVE it is finished, so spare the
     // ref (recoverable until the TTL) rather than delete a possibly-active run's WIP.
-    if (pik == null) return false;
+    if (pik == null || signal?.aborted) return false;
     let pi;
-    try { pi = await getProcessInstance(pik); } catch { return false; }
+    try { pi = await getProcessInstance(pik, signal); } catch { return false; }
     return terminal(pi?.state);
   };
 }
@@ -473,22 +477,24 @@ export function makeOrphanProbe({ getElementInstance, getProcessInstance = null 
 // a resume can use: 'finished' needs a terminal element AND a terminal process AND, for a
 // called process, terminal callers up to the root. Every failed, missing or incomplete
 // lookup is 'unknown', and a host SDK without process lookup can never answer 'finished'.
+// The sweep's abort signal is handed to each reader and stops the walk between lookups.
 const MAX_CALLER_DEPTH = 16;
 /**
- * @param {{ getElementInstance?: (key: string) => Promise<any>, getProcessInstance?: ((pik: string) => Promise<any>) | null }} [readers]
- * @returns {(key: string) => Promise<'finished' | 'active' | 'unknown'>}
+ * @param {{ getElementInstance?: (key: string, signal?: AbortSignal | null) => Promise<any>, getProcessInstance?: ((pik: string, signal?: AbortSignal | null) => Promise<any>) | null }} [readers]
+ * @returns {(key: string, signal?: AbortSignal | null) => Promise<'finished' | 'active' | 'unknown'>}
  */
 export function makeRecoveredRefProbe({ getElementInstance, getProcessInstance = null } = {}) {
   const stateOf = (s, terminal) => (terminal.includes(s) ? 'finished' : (s ? 'active' : 'unknown'));
-  return async (key) => {
-    if (typeof getElementInstance !== 'function' || typeof getProcessInstance !== 'function') return 'unknown';
+  return async (key, signal = null) => {
+    if (signal?.aborted || typeof getElementInstance !== 'function' || typeof getProcessInstance !== 'function') return 'unknown';
     try {
-      const ei = await getElementInstance(key);
+      const ei = await getElementInstance(key, signal);
       const element = stateOf(ei?.state, ['COMPLETED', 'TERMINATED']);
       if (element !== 'finished') return element;
       let pik = ei?.processInstanceKey ?? null;
       for (let depth = 0; pik != null && depth < MAX_CALLER_DEPTH; depth++) {
-        const pi = await getProcessInstance(String(pik));
+        if (signal?.aborted) return 'unknown';
+        const pi = await getProcessInstance(String(pik), signal);
         const process = stateOf(pi?.state, ['COMPLETED', 'TERMINATED', 'CANCELED']);
         if (process !== 'finished') return process;
         const caller = pi.rootProcessInstanceKey ?? pi.parentProcessInstanceKey ?? null;
@@ -1363,7 +1369,7 @@ export async function sweepStaleCheckpoints({ git, ownRef = null, ttlMs = DEFAUL
       if (isTerminal && age > graceMs && lookups < maxLookups && !signal?.aborted) {
         lookups++;
         let terminal = false;
-        try { terminal = await isTerminal(keyOf(ref)); } catch { terminal = false; }
+        try { terminal = await isTerminal(keyOf(ref), signal); } catch { terminal = false; }
         if (terminal) doomed.push({ ref, sha, why: 'element-terminal' });
       }
     }
@@ -1371,12 +1377,13 @@ export async function sweepStaleCheckpoints({ git, ownRef = null, ttlMs = DEFAUL
       .map((e) => ({ e, order: random() })).sort((a, b) => a.order - b.order).map(({ e }) => e);
     let recoveredLookups = 0;
     for (const { ref, sha } of recovered) {
-      if (recoveredLookups >= maxLookups || signal?.aborted) break;
+      // `maxDeletes` is one limit for the whole sweep, shared with the WIP refs above.
+      if (doomed.length >= maxDeletes || recoveredLookups >= maxLookups || signal?.aborted) break;
       const age = await ageOf(ref);
       if (age == null || age <= graceMs) continue;
       recoveredLookups++;
       let state = 'unknown';
-      try { state = recoveredState ? await recoveredState(keyOf(ref)) : 'unknown'; } catch { state = 'unknown'; }
+      try { state = recoveredState ? await recoveredState(keyOf(ref), signal) : 'unknown'; } catch { state = 'unknown'; }
       // A lookup cut short by the GC deadline says nothing about the run.
       if (signal?.aborted) break;
       if (state === 'finished') doomed.push({ ref, sha, why: 'process-finished' });

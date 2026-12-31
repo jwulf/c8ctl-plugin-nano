@@ -885,7 +885,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   an active run, a failed/404 lookup or an SDK without `getProcessInstance` keeps the ref.
   Refs whose run is `unknown` go only if the operator sets
   `NANO_AGENT_RECOVERED_UNKNOWN_TTL_MS` (default 0 = keep). At most `maxLookups` are looked
-  up per sweep, in random order so kept refs can't starve the rest. The process-scoped
+  up per sweep, in random order so kept refs can't starve the rest; `maxDeletes` is shared with
+  the WIP refs, and the sweep's abort signal cancels a lookup in flight. The process-scoped
   pointer writes made after an abort (WIP and recovery) go through `findNewerPointer`
   (`work/recovery-pointer.mjs`): skipped when the slot names a newer activation, where this
   run's own WIP/recovery refs and the ref it was activated with don't count as newer. How the recovery point is

@@ -553,19 +553,26 @@ for (const how of ['revoke', 'close']) {
       // The delay sweeps the time a push takes, until enough jobs met the revoke on the way.
       for (; crossed < 5 && rounds < 400; rounds++) {
         const { client, handedBack } = f;
-        client.onLateJobs((jobs) => { for (const j of jobs) client.fail(j.jobKey, { retries: j.retries, errorMessage: 'not started', leaseToken: j.leaseToken }).catch(() => {}); });
+        const late = new Set();
+        client.onLateJobs((jobs) => {
+          for (const j of jobs) {
+            late.add(j.jobKey);
+            client.fail(j.jobKey, { retries: j.retries, errorMessage: 'not started', leaseToken: j.leaseToken }).catch(() => {});
+          }
+        });
         const type = `falcon-${how}-${rounds}`;
         const ac = new AbortController();
         const before = handedBack.length;
         const poll = client.activate(request(type), ac.signal);
         await sleep(20);
         const done = work(type);
+        if (rounds === 0) { await within(20_000, 'the job to be delivered', poll); await sleep(5); } // delivered well before the revoke: the caller's to complete
         await sleep((rounds % 30) * 0.25);
         if (how === 'revoke') ac.abort();
         else client.close();
         const direct = await poll;
-        // Delivered in time, unless it was aborted in that very tick: then it is handed back as well.
-        const mine = direct.length > 0 && !ac.signal.aborted;
+        // A delivered job is the caller's, unless the abort came in that very tick: then it is handed back as well.
+        const mine = direct.length > 0 && !late.has(direct[0].jobKey);
         const [job] = mine ? direct : await within(20_000, `round ${rounds}: the job to be offered again`, other.activate(request(type)));
         assert.equal(job.retries, RETRIES);
         await other.complete(job.jobKey, {}, job.leaseToken);

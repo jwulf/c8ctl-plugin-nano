@@ -1495,6 +1495,15 @@ Tests: `owner-watchdog.test.mjs`.
 plugin) against a disposable engine on a random loopback port: a stub harness must receive the deployed `prompt.md`, read
 once through the SDK's typed `getResourceContentBinary`. It skips without a server binary (`NANO_E2E_BINARY` or the
 installed platform package) and is required in the "Linked prompt against a real broker" CI job (`NANO_E2E_REQUIRED=1`).
+The engine start/stop and the skip rule are in `test-support/broker.mjs`; use it for new tests against a real broker.
+
+## Activation pool against a real gateway (issue #627)
+
+`activation-pool-broker-e2e.test.mjs` runs the activation pool through the host SDK (the client c8ctl builds) against a
+disposable engine, behind a TCP tap that counts connections and activation requests: long-poll reuse, cancellation,
+worker shutdown, and lease recovery when the Effect race is interrupted before, in and after the tick two answers
+complete. Same skip rule; required in the "Activation pool against a real gateway" CI job. The raw-`fetch` unit
+regression stays in `activation-connection-churn.test.mjs`.
 
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 

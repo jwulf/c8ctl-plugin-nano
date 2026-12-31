@@ -549,7 +549,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
 - **Yield on a force stop (issue #814, `yieldJobs` in `work/worker-lifecycle.mjs`).** SIGTERM/SIGINT hands every
   in-flight job back (`settle.fail`, retries preserved) in parallel and waits for the answers, at most
   `WORKER_YIELD_TIMEOUT_MS` (5s, below `STOP_GRACE_MS`). At the deadline only that request is cancelled; the process is
-  not force-exited, because a recovery checkpoint may still be running. `settle.*` returns promises, never Effects.
+  not force-exited then, because a recovery checkpoint may still be running. Only a stuck runtime interrupt or a
+  repeated signal forces the exit, and `createWorkerStopLifecycle` arms that backstop after the yields and `onExit` (orphan
+  sweep), never before. `settle.*` returns promises, never Effects.
   Tests: `work/force-stop-yield.test.mjs`.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option

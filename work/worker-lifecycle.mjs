@@ -140,6 +140,8 @@ export function createWorkerStopLifecycle({
   inFlightCount = () => 0, onDrainStart = () => {}, onDrainIdle = () => {}, onTeardownStart = () => {},
   onCleanTeardown = () => {}, onAbortStart = () => [], yieldInflight = async () => {},
   beforeAbort = async () => {}, beforeAbortMs = PRE_ABORT_HOOK_MS, snapshotInflight = null,
+  // `yieldInflight` bounds its own requests; this bounds the call itself (#814).
+  yieldMs = WORKER_YIELD_TIMEOUT_MS + 1_000,
   onExit = () => {}, pollMs = 200, backstopMs = 2_000,
   exitProcess = (code) => process.exit(code),
   // #339: the worker-LOCAL in-flight count (the jobs this process is actually
@@ -158,12 +160,6 @@ export function createWorkerStopLifecycle({
   // Cancels any pending teardown deadline once we exit, so an abandoned
   // interrupt's timer can't hold the event loop open.
   const raceAbort = new AbortController();
-  const exitNow = () => {
-    if (exited) return;
-    exited = true;
-    raceAbort.abort();
-    onExit();
-  };
   // After a timed-out/abandoned interrupt the stuck fiber (and its sockets) can
   // keep the event loop alive. Force the process out shortly after, unref'd so a
   // loop that drains naturally wins.
@@ -172,11 +168,20 @@ export function createWorkerStopLifecycle({
     backstopArmed = true;
     try { setTimeout(() => exitProcess(process.exitCode ?? 0), backstopMs).unref(); } catch { /* best effort */ }
   };
+  // The ONLY place that arms the forced exit, and only after `onExit`: a deadline that runs any
+  // earlier can end the process before the yields and the orphan sweep are done (#814).
+  let forceExit = false;
+  const exitNow = () => {
+    if (exited) return;
+    exited = true;
+    raceAbort.abort();
+    try { onExit(); } finally { if (forceExit) forceProcessExitSoon(); }
+  };
   const interruptRuntime = async (what) => {
     const r = await raceTeardown(Promise.resolve().then(() => interrupt()), teardownMs, raceAbort.signal);
     if (r.timedOut) {
       logger.warn(`${what}: runtime interrupt did not complete within ${teardownMs}ms (a stuck in-flight call?) — exiting anyway (issue #328; tune ${WORKER_TEARDOWN_TIMEOUT_ENV}).`);
-      forceProcessExitSoon();
+      forceExit = true;
     }
     return r;
   };
@@ -199,7 +204,7 @@ export function createWorkerStopLifecycle({
       // repeated signal instead of ignoring it (persistent handlers mean the
       // signal's default terminate action no longer applies).
       logger.warn(`Received ${signal} during a stuck ${aborting ? 'force abort' : 'graceful teardown'} — exiting now.`);
-      forceProcessExitSoon();
+      forceExit = true;
       exitNow();
       return;
     }
@@ -218,7 +223,7 @@ export function createWorkerStopLifecycle({
     const r = await interruptRuntime('force abort');
     if (exited) return;
     if (r.error) logger.warn(`supervisor abort error — runtime loop may not have shut down cleanly: ${r.error?.message || r.error}`);
-    try { await yieldInflight(inflight, signal); } catch { /* best effort */ }
+    await raceTeardown(Promise.resolve().then(() => yieldInflight(inflight, signal)), yieldMs, raceAbort.signal);
     finished = true;
     if (exited) return;
     logger.info('Worker stopped.');

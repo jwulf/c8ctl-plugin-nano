@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { STOP_GRACE_MS } from '../lib/paths.mjs';
@@ -13,6 +13,7 @@ import { WORKER_YIELD_TIMEOUT_MS, yieldJobs } from './worker-lifecycle.mjs';
 
 const pluginUrl = new URL('../c8ctl-plugin.js', import.meta.url).href;
 const skip = process.platform === 'win32' && 'POSIX SIGTERM cannot be delivered gracefully on Windows';
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function until(fn, what, ms = 30_000) {
@@ -20,12 +21,24 @@ async function until(fn, what, ms = 30_000) {
   assert.fail(what());
 }
 
+// Module hook: the supervisor runtime, except that Fiber.interrupt never completes.
+const stuckInterruptHook = `
+export async function load(url, context, next) {
+  if (!url.endsWith('/supervisor.dist.js')) return next(url, context);
+  const real = JSON.stringify(url + '?real');
+  return { format: 'module', shortCircuit: true, source:
+    'export * from ' + real + '; import { Effect, Fiber as RealFiber } from ' + real + ';' +
+    'export const Fiber = { ...RealFiber, interrupt: (fiber) => Effect.andThen(RealFiber.interrupt(fiber), Effect.never) };' };
+}
+`;
+
 /**
  * Run a real worker until its one job's harness is up, SIGTERM it, and wait for its exit.
  * `answer(res)` is the engine's reaction to the yield. `exitAtOnce`: the host process exits as soon as
- * `workAgent` returns, so a request that was not awaited is cut off.
+ * `workAgent` returns, so a request that was not awaited is cut off. `stuck`: the runtime interrupt never
+ * completes. `seen.descendant` is a process the harness started in its own session.
  */
-async function forceStop(t, { answer, exitAtOnce = false }) {
+async function forceStop(t, { answer, exitAtOnce = false, stuck = false }) {
   const home = mkdtempSync(join(tmpdir(), 'nano-yield-'));
   const seen = { out: '', yields: [], exit: null };
   let offered = false;
@@ -57,11 +70,19 @@ async function forceStop(t, { answer, exitAtOnce = false }) {
   await new Promise((r) => server.listen(0, '127.0.0.1', () => r()));
 
   const ready = join(home, 'ready');
-  writeFileSync(join(home, 'harness.sh'), `#!/bin/sh\ncat >/dev/null\n: > "${ready}"\nexec sleep 60\n`, { mode: 0o755 });
+  writeFileSync(join(home, 'descend.cjs'), `
+const { spawn } = require('node:child_process');
+const c = spawn('sleep', ['120'], { detached: true, stdio: 'ignore' });
+require('node:fs').writeFileSync(${JSON.stringify(join(home, 'descendant'))}, String(c.pid));
+c.unref();
+`);
+  writeFileSync(join(home, 'harness.sh'), `#!/bin/sh\ncat >/dev/null\n"${process.execPath}" "${join(home, 'descend.cjs')}"\n: > "${ready}"\nexec sleep 60\n`, { mode: 0o755 });
   writeFileSync(join(home, 'config.json'), JSON.stringify({
     hires: { faker: { name: 'faker', rank: 'senior', command: join(home, 'harness.sh'), model: '', capabilities: [] } },
   }));
   writeFileSync(join(home, 'driver.mjs'), `
+import { register } from 'node:module';
+if (${stuck}) register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(stuckInterruptHook)}`)});
 const log = (...a) => console.log(...a);
 const noAuth = async () => ({});
 globalThis.c8ctl = {
@@ -75,7 +96,7 @@ if (${exitAtOnce}) process.exit(0);
   // Nothing inherited from a worker this test may itself run under.
   const inherited = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(NANO_|AGENT_|NODE_OPTIONS$|NODE_TEST_CONTEXT$|CAMUNDA_|ZEEBE_)/.test(k)));
   const child = spawn(process.execPath, [join(home, 'driver.mjs')], {
-    env: { ...inherited, C8CTL_NANO_HOME: home, NANO_AGENTIC: 'off', NANO_SECRET_PREFLIGHT: 'off', NANO_MIN_FREE_MB: '0' },
+    env: { ...inherited, C8CTL_NANO_HOME: home, NANO_AGENTIC: 'off', NANO_SECRET_PREFLIGHT: 'off', NANO_MIN_FREE_MB: '0', ...(stuck ? { NANO_WORKER_TEARDOWN_TIMEOUT_MS: '500' } : {}) },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   const exited = new Promise((r) => child.on('close', (code, signal) => { seen.exit = { code, signal, at: Date.now() }; r(); }));
@@ -83,6 +104,7 @@ if (${exitAtOnce}) process.exit(0);
   child.stderr.on('data', (d) => { seen.out += d; });
   t.after(async () => {
     child.kill('SIGKILL'); await exited;
+    if (seen.descendant && alive(seen.descendant)) process.kill(seen.descendant, 'SIGKILL');
     server.closeAllConnections(); server.close();
     spawnSync('chmod', ['-R', 'u+rwx', home]); // the engine-guard copies are read-only
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
@@ -90,6 +112,8 @@ if (${exitAtOnce}) process.exit(0);
 
   await until(() => existsSync(ready) || seen.exit, () => `the harness never started:\n${seen.out}`, 70_000);
   assert.equal(seen.exit, null, seen.out);
+  seen.descendant = Number(readFileSync(join(home, 'descendant'), 'utf8'));
+  assert.ok(alive(seen.descendant), 'the descendant runs');
   child.kill('SIGTERM');
   await until(() => seen.exit, () => `the worker never exited:\n${seen.out}`);
   assert.equal(seen.exit.code, 0, seen.out);
@@ -120,6 +144,15 @@ test('an engine that never answers the yield cannot hold up the exit (#814)', { 
   assert.doesNotMatch(seen.out, /yielded job 9001/);
   // Cancelled at the bound, well before the request's own 15s timeout, and the process ends by itself.
   assert.ok(call.closedAt && call.closedAt - call.at < 12_000, `the request was cancelled after ${call.closedAt - call.at}ms`);
+  assert.ok(seen.exit.at - call.at < 14_000, `the worker exited ${seen.exit.at - call.at}ms after the yield`);
+});
+
+test('a stuck interrupt and an engine that never answers: the exit still waits for the yield and the orphan sweep (#814)', { skip, timeout: 115_000 }, async (t) => {
+  const seen = await forceStop(t, { stuck: true, answer: () => {} });
+  const [call] = seen.yields;
+  assert.match(seen.out, /force abort: runtime interrupt did not complete within 500ms/);
+  assert.match(seen.out, /yield of job 9001 not confirmed/, 'the process was ended before the yield finished');
+  await until(() => !alive(seen.descendant), () => `the descendant outlived the worker:\n${seen.out}`, 5_000);
   assert.ok(seen.exit.at - call.at < 14_000, `the worker exited ${seen.exit.at - call.at}ms after the yield`);
 });
 

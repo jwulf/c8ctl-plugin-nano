@@ -166,8 +166,11 @@ service (one per port, reusing the builders of `supervisor/js/service.mjs`). Inv
   destroys every connection to that node.
 - Never log request data, headers or node response bodies.
 
-Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, and `commands/proxy.integration.test.mjs`
-(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped).
+Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, `commands/proxy.integration.test.mjs`
+(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped), and
+`commands/proxy-service.integration.test.mjs` (issue #799: install and uninstall through the real `c8ctl` CLI and the real
+launchd / `systemd --user`; opt-in `NANO_LAUNCHD_IT=1` / `NANO_SYSTEMD_IT=1`, required in the CI jobs
+`process-sweep-macos` and `systemd-it`; uses its own throwaway label only).
 
 ## Runtime APIs
 

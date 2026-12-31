@@ -8,7 +8,7 @@
 
 import { objectStoreRefusal } from '../lib/fetch-head-isolation.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
-import { appendGitConfigEnv, hostGitEnv } from '../lib/host-git-env.mjs';
+import { appendGitConfigEnv, hostGitEnv, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
 
 const lines = (s) => String(s || '').split('\n').map((l) => l.trim()).filter(Boolean);
 
@@ -41,7 +41,7 @@ const FILTER_KEYS = '^filter\\..*\\.(clean|smudge|process|required)$';
 /**
  * Wrap a checkpoint git runner. `env` is read at every call (the job adds to it after setup); `originUrl` is the
  * remote recorded before the agent started. A remote command is refused when `origin` now leads anywhere else, or when
- * the object store, refs or reflogs of `workTree` lead outside it. A fetch never writes FETCH_HEAD.
+ * the object store, refs or reflogs of `workTree` lead outside it. A fetch never writes FETCH_HEAD or enters a submodule.
  */
 export function guardWorkspaceGit(git, { workTree, env, originUrl, _hostHttp = hostGitHttp }) {
   let route = null;
@@ -56,8 +56,20 @@ export function guardWorkspaceGit(git, { workTree, env, originUrl, _hostHttp = h
       if (bad) return { status: 1, stdout: '', stderr: `refused — ${bad}` };
       route ??= routePins([originUrl], env, { _hostHttp });
       safe = appendGitConfigEnv(safe, route);
+      // The pack programs need options: `remote.origin.uploadpack` and `receivepack` in the repository beat any pin.
+      // The pins already keep fetch and push out of submodules; the option says so again, as for all other host git.
+      const at = args.indexOf(verb) + 1;
+      let extra = [HOST_UPLOAD_PACK_ARG];
       // Git would write FETCH_HEAD through a link the agent put there. No checkpoint code reads it.
-      if (verb === 'fetch') args = args.toSpliced(args.indexOf(verb) + 1, 0, '--no-write-fetch-head');
+      if (verb === 'fetch') extra = [...HOST_FETCH_ARGS, '--no-write-fetch-head'];
+      if (verb === 'push') {
+        const steps = hostReceivePackArgSteps({ pushArgs: args.slice(at) });
+        let step = steps.next();
+        while (!step.done) step = steps.next(await local(step.value.args));
+        extra = [step.value, '--recurse-submodules=no'];
+        safe = pushEnvForReceivePack(safe, step.value);
+      }
+      args = args.toSpliced(at, 0, ...extra);
     } else {
       // Filter drivers have arbitrary names, so the ones this repository defines are switched off by name. For every
       // command: even `write-tree` compares racily clean files through their filter.

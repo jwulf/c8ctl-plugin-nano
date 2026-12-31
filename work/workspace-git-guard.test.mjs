@@ -161,6 +161,50 @@ test('a guarded checkpoint fetch writes through no link the agent put in .git', 
   }
 });
 
+test('a guarded checkpoint fetch does not enter a submodule, whatever the submodule config asks for', posix, async (t) => {
+  const { dir, env, git } = repo(t);
+  const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+  const ran = join(dir, '.git', 'ran');
+  const plant = join(dir, '.git', 'plant.sh');
+  writeFileSync(plant, `#!/bin/sh\necho x >> '${ran}'\nexit 1\n`, { mode: 0o755 });
+  git('init', '-q', 'sub'); git(...id, '-C', 'sub', 'commit', '-q', '--allow-empty', '-m', 'one');
+  git('-C', 'sub', 'remote', 'add', 'origin', 'git@localhost:acme/sub.git'); git('-C', 'sub', 'config', 'core.sshCommand', plant);
+  writeFileSync(join(dir, '.gitmodules'), '[submodule "sub"]\n\tpath = sub\n\turl = git@localhost:acme/sub.git\n');
+  git('add', '.gitmodules', 'sub'); git(...id, 'commit', '-qm', 'one');
+  const remote = join(dir, 'remote.git');
+  git('init', '-q', '--bare', remote); git('push', '-q', remote, 'HEAD:refs/nano/wip/1');
+  git('config', 'remote.origin.url', remote);
+  git('config', 'submodule.sub.url', 'git@localhost:acme/sub.git');
+  git('config', 'submodule.sub.fetchRecurseSubmodules', 'true');
+  spawnSync('git', ['fetch', '-q', 'origin', 'refs/nano/wip/1'], { cwd: dir, env });
+  assert.equal(existsSync(ran), true, 'control: plain git runs it');
+  rmSync(ran);
+  const real = createGitRunner({ cwd: dir, env });
+  const seen = [];
+  const run = guardWorkspaceGit((a, o) => { seen.push(a); return real(a, o); }, { workTree: dir, env, originUrl: remote, _hostHttp: host });
+  assert.equal((await fetchCheckpoint({ git: run, ref: 'refs/nano/wip/1' })).sha, git('rev-parse', 'HEAD'));
+  assert.equal(existsSync(ran), false);
+  assert.ok(seen.find((a) => a[0] === 'fetch').includes('--recurse-submodules=no'));
+});
+
+test('a guarded remote command does not run the pack programs the repository names', posix, async (t) => {
+  const { dir, env, git } = repo(t);
+  const ran = join(dir, '.git', 'ran');
+  const plant = join(dir, '.git', 'plant.sh');
+  writeFileSync(plant, `#!/bin/sh\necho x >> '${ran}'\nexit 1\n`, { mode: 0o755 });
+  git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'one');
+  const remote = join(dir, 'remote.git');
+  git('init', '-q', '--bare', remote);
+  git('config', 'remote.origin.url', remote);
+  git('config', 'remote.origin.uploadpack', plant); git('config', 'remote.origin.receivepack', plant);
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: remote, _hostHttp: host });
+  for (const args of [['push', '--quiet', 'origin', 'HEAD:refs/nano/wip/1'], ['ls-remote', '--quiet', 'origin', 'refs/nano/wip/1'], ['fetch', '--quiet', 'origin', 'refs/nano/wip/1']]) {
+    const r = await run(args);
+    assert.equal(existsSync(ran), false, args[0]);
+    assert.equal(r.status, 0, r.stderr);
+  }
+});
+
 test('the askpass gives the token only to the https host it belongs to', posix, (t) => {
   const { dir } = repo(t);
   const askpass = writeAskpass(dir, 'throwaway');

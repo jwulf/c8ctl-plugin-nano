@@ -9,6 +9,7 @@ import { basename, dirname } from 'node:path';
 import { buildDecideRequest, decideArgs, interpretDecideRun } from '../decide.mjs';
 import { brokerTokenStripNames, collectCredentialValues, credentialSentinel, ghBrokerEnabled, scrubCredentialEnv } from '../gh-broker.mjs';
 import { CONTAINER_SANDBOXES, normalizeArgList, normalizeEnvMap } from '../lib/hires.mjs';
+import { getLogger } from '../lib/paths.mjs';
 import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
 import { buildAgentCommandLine } from './agent-command.mjs';
 import { killTreeFor } from './liveness.mjs';
@@ -168,7 +169,7 @@ export function netguardLine(line, env, logger, logPrefix = '', script = undefin
   const g = wrapWithEngineNetguard(line, env, script ? { script } : {});
   if (!g.applied && !g.optOut && !netguardWarned) {
     netguardWarned = true;
-    (logger?.warn ? logger : console).warn(`${logPrefix} kernel engine guard not applied (${g.reason}); only Node clients are kept off the host engine ports`.trim());
+    (logger?.warn ? logger : getLogger()).warn(`${logPrefix} kernel engine guard not applied (${g.reason}); only Node clients are kept off the host engine ports`.trim());
   }
   return g.line;
 }

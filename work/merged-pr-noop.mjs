@@ -8,7 +8,11 @@ import { redactToken } from './git-exec.mjs';
 import { ghAuthEnv } from './agent-pr.mjs';
 import { trackProcessGroup } from './liveness.mjs';
 import { jobTaskSegment } from './stop-gate.mjs';
+import { HTTP_STATUS_RE } from './job-settle.mjs';
+import { failProvisioningJob } from './secrets.mjs';
 import { githubRepoOfUrl } from '../recovered-pr.mjs';
+import { describeSdkError } from '../agent-instance.mjs';
+import { isOutcomeUnknown } from '../lib/outcome-unknown.mjs';
 
 // The jobs whose loops can route the no-op (nano-workforce merge-loop and convergence-loop).
 const MERGED_NOOP_JOB_TYPES = ['fix-ci', 'rebase', 'pr-review'];
@@ -47,8 +51,11 @@ export function jobPullRequest(variables) {
 export function readPrState({ repo, number }, { token, signal = null, timeoutMs = 30_000, spawnImpl = spawn } = {}) {
   if (!token) return Promise.resolve({ error: 'no GitHub token' });
   return new Promise((resolve) => {
-    let stdout = '';
-    let stderr = '';
+    // Chunks are decoded together at the end: a UTF-8 character can span two of them.
+    /** @type {Buffer[]} */
+    const stdout = [];
+    /** @type {Buffer[]} */
+    const stderr = [];
     let outputBytes = 0;
     let done = false;
     /** @type {any} */
@@ -75,19 +82,21 @@ export function readPrState({ repo, number }, { token, signal = null, timeoutMs 
     onAbort = () => stop('gh pr view aborted');
     signal?.addEventListener('abort', onAbort, { once: true });
     timer = setTimeout(() => stop(`gh pr view timed out after ${timeoutMs}ms`), timeoutMs);
-    const collect = (/** @type {(d: any) => void} */ add) => (/** @type {any} */ d) => {
-      if (done) return;
-      outputBytes += d.length;
-      if (outputBytes > MAX_GH_OUTPUT_BYTES) stop(`gh pr view wrote more than ${MAX_GH_OUTPUT_BYTES} bytes`);
-      else add(d);
-    };
-    child.stdout.on('data', collect((d) => { stdout += d; }));
-    child.stderr.on('data', collect((d) => { stderr += d; }));
     child.on('error', (err) => fail(`gh not runnable: ${err.message}`));
+    const collect = (/** @type {Buffer[]} */ chunks) => (/** @type {any} */ d) => {
+      if (done) return;
+      const chunk = Buffer.from(d);
+      outputBytes += chunk.length;
+      if (outputBytes > MAX_GH_OUTPUT_BYTES) stop(`gh pr view wrote more than ${MAX_GH_OUTPUT_BYTES} bytes`);
+      else chunks.push(chunk);
+    };
+    // A spawn that ran out of file descriptors returns a child without streams and emits `error` later.
+    child.stdout?.on('data', collect(stdout));
+    child.stderr?.on('data', collect(stderr));
     child.on('close', (code) => {
-      if (code !== 0) { fail(stderr || `gh pr view failed (exit ${code})`); return; }
+      if (code !== 0) { fail(Buffer.concat(stderr).toString() || `gh pr view failed (exit ${code})`); return; }
       try {
-        const { state, headRefName, headRepository, headRepositoryOwner } = JSON.parse(stdout);
+        const { state, headRefName, headRepository, headRepositoryOwner } = JSON.parse(Buffer.concat(stdout).toString());
         const headRepo = headRepositoryOwner?.login && headRepository?.name ? `${headRepositoryOwner.login}/${headRepository.name}` : null;
         finish({ state, headRefName, headRepo });
       } catch { fail('gh pr view returned unreadable output'); }
@@ -130,4 +139,32 @@ export async function mergedPrNoop({ err, jobType, variables, repoUrl, provider 
   if (state === 'MERGED' && headRefName === branch && headRepo?.toLowerCase() === cloned) return mergedPrNoopVariables(pr);
   logger?.info?.(`${label}: head branch ${branch} is gone, but https://github.com/${pr.repo}/pull/${pr.number} is not confirmed merged from it (${error || `state ${state}, head ${headRepo ?? 'unknown repository'}:${headRefName}`})`);
   return null;
+}
+
+/**
+ * Complete a job with the no-op variables; true once the broker accepted it. A rejection that says nothing about
+ * the job must not spend a retry, because the last one would raise the incident the no-op avoids. A throttled
+ * completion (429) did not apply, so the job is handed back with its retries unchanged. After an unknown outcome
+ * (no HTTP status, a 408 or a 5xx) nothing more is sent: the engine redelivers the job if the completion did not
+ * apply. Any other rejection is thrown.
+ * @param {{ settleJob: any, variables: any, retries: number, signal?: AbortSignal | null, logger: any, label: string }} opts
+ */
+export async function settleMergedPrNoop({ settleJob, variables, retries, signal = null, logger, label }) {
+  try {
+    await settleJob.complete(variables);
+    return true;
+  } catch (err) {
+    if (signal?.aborted) return false; // the lease is being yielded
+    const { status: sdkStatus, message } = describeSdkError(err);
+    const stamped = HTTP_STATUS_RE.exec(message);
+    const status = Number(sdkStatus ?? stamped?.[1] ?? stamped?.[2] ?? 0);
+    if (isOutcomeUnknown(err) || !status || status === 408 || status >= 500) {
+      logger.warn(`${label}: outcome of the no-op completion unknown (${message}); sending nothing more, the engine redelivers the job if it did not apply`);
+      return false;
+    }
+    if (status !== 429) throw err;
+    logger.warn(`${label}: the engine throttled the no-op completion; handing the job back with its retries unchanged`);
+    await failProvisioningJob(settleJob, { errorMessage: `${variables.summary}; the engine throttled the completion`, retries, retryBackOff: 15_000 }, { logger, label, signal: signal ?? undefined });
+    return false;
+  }
 }

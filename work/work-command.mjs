@@ -57,7 +57,7 @@ import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial
 import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, primedGhAuthTokenValue } from './gh-auth.mjs';
 import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvName } from './git-identity.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
-import { mergedPrNoop } from './merged-pr-noop.mjs';
+import { mergedPrNoop, settleMergedPrNoop } from './merged-pr-noop.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs, yieldJobs } from './worker-lifecycle.mjs';
 import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
@@ -2069,8 +2069,8 @@ export async function workAgent(req, flags, ctx) {
             });
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) return;
             if (noop) {
-              await settleJob.complete(noop); // throws when the broker rejects it, e.g. after a lost lease
-              logger.info(`[${jobType}] job ${job.jobKey} completed as a no-op (${aiCorr}) — ${noop.summary}; its head branch is gone`);
+              const completed = await settleMergedPrNoop({ settleJob, variables: noop, retries: Math.max(1, Number(job.retries) || 1), signal: abortSignal, logger, label: `[${jobType}] job ${job.jobKey}` });
+              if (completed) logger.info(`[${jobType}] job ${job.jobKey} completed as a no-op (${aiCorr}) — ${noop.summary}; its head branch is gone`);
               return;
             }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);

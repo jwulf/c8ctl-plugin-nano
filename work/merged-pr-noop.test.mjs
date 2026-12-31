@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { jobPullRequest, mergedPrNoop, missingRemoteBranch, readPrState } from './merged-pr-noop.mjs';
+import { jobPullRequest, mergedPrNoop, missingRemoteBranch, readPrState, settleMergedPrNoop } from './merged-pr-noop.mjs';
 import { provisionRepo } from './provision.mjs';
 import { killAllProcessGroupsSync, liveProcessGroups } from './liveness.mjs';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -64,6 +64,45 @@ test('an unreadable PR state is an error, with the token redacted', async () => 
   assert.match((await read(() => { throw new Error('ENOENT'); })).error, /ENOENT/);
   assert.match((await read(spawnImpl(0, '{"state":"MERGED"}'), { token: null })).error, /no GitHub token/);
 });
+
+test('a gh that got no file descriptors is an error, not a crash', async () => {
+  // What spawn returns on EMFILE: no pid, no streams, and `error` on the next tick.
+  const spawnImpl = () => {
+    const child = Object.assign(new EventEmitter(), { kill() {} });
+    process.nextTick(() => child.emit('error', new Error('spawn gh EMFILE')));
+    return child;
+  };
+  assert.deepEqual(await readPrState({ repo: 'o/r', number: 7 }, { token: 'x', spawnImpl }), { error: 'gh not runnable: spawn gh EMFILE' });
+});
+
+test('a UTF-8 character split across output chunks survives', async () => {
+  const bytesApart = (emitter, text) => { for (const b of Buffer.from(text)) emitter.emit('data', Buffer.from([b])); };
+  const read = (code, out, err) => readPrState({ repo: 'o/r', number: 7 }, { token: 'x', spawnImpl: () => {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(), kill() {} });
+    setImmediate(() => { bytesApart(child.stdout, out); bytesApart(child.stderr, err); child.emit('close', code); });
+    return child;
+  } });
+  assert.equal((await read(0, '{"state":"MERGED","headRefName":"feat/é🚀"}', '')).headRefName, 'feat/é🚀');
+  assert.equal((await read(1, '', 'nicht verfügbar')).error, 'nicht verfügbar');
+});
+
+const http = (status) => new Error(`complete 1: HTTP ${status} from http://localhost/v2`);
+const sdk = (status) => new Error('complete 1: SDK completeJob failed', { cause: Object.assign(new Error('rejected'), { status }) });
+for (const [name, err, expected] of /** @type {[string, any, string][]} */ ([
+  ['429 (REST)', http(429), 'handed back'], ['429 (SDK)', sdk(429), 'handed back'],
+  ['503 (REST)', http(503), 'left'], ['500 (SDK)', sdk(500), 'left'], ['408', http(408), 'left'],
+  ['no answer', new Error('fetch failed'), 'left'], ['outcome unknown', Object.assign(sdk(429), { outcomeUnknown: true }), 'left'],
+  ['409', http(409), 'thrown'], ['400 (SDK)', sdk(400), 'thrown'],
+])) {
+  test(`a no-op completion rejected with ${name} is ${expected}`, async () => {
+    const fails = [];
+    const settleJob = { complete: async () => { throw err; }, fail: async (o) => { fails.push(o); } };
+    const run = settleMergedPrNoop({ settleJob, variables: { summary: 'PR already merged' }, retries: 1, logger: { warn() {}, error() {} }, label: 'job 1' });
+    if (expected === 'thrown') await assert.rejects(run, (e) => e === err);
+    else assert.equal(await run, false);
+    assert.deepEqual(fails.map((f) => [f.retries, f.retryBackOff]), expected === 'handed back' ? [[1, 15_000]] : []);
+  });
+}
 
 test('the PR is not read for other failures or another provider', async () => {
   const readState = () => assert.fail('must not read the PR');

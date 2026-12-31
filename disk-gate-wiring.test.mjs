@@ -182,14 +182,14 @@ const GH = {
 };
 const PR_VARS = { prUrl: 'https://github.com/acme/app/pull/7', repo: 'acme/app', prNumber: 7 };
 
-async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, agentInstances = [], completionStatus, setup = () => {}, env = () => ({}) }) {
+async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, agentInstances = [], completionStatus, retries = 3, setup = () => {}, env = () => ({}) }) {
   const git = (...args) => assert.equal(spawnSync('git', args).status, 0, args.join(' '));
   const run = await startWorker(t, {
     jobType: `senior:${task}`,
     agentInstances,
     completionStatus,
     hire: { capabilities: [task] },
-    job: { leaseToken: 'lease-1' }, // an external agent job: it gets an AgentInstance
+    job: { retries, leaseToken: 'lease-1' }, // an external agent job: it gets an AgentInstance
     harness: '#!/bin/sh\ntouch "$(dirname "$0")/agent-ran"\ncat >/dev/null\n',
     prepare(home) {
       writeFileSync(join(home, 'free-gib'), '100');
@@ -287,6 +287,13 @@ test('#835: the no-op is logged as completed only once the broker accepted it', 
   await until(() => /completed as a no-op/.test(accepted.seen.out), () => accepted.seen.out);
   const { seen } = await goneBranchJob(t, { gh: GH.merged, completionStatus: 409 }); // the lease was lost
   await until(() => /409/.test(seen.out), () => `the rejection never surfaced:\n${seen.out}`);
+  assert.doesNotMatch(seen.out, /completed as a no-op/);
+});
+
+test('#835: a throttled no-op completion hands the job back with its last retry', { skip: process.platform === 'win32' }, async (t) => {
+  const { seen } = await goneBranchJob(t, { gh: GH.merged, completionStatus: 429, retries: 1 });
+  await until(() => seen.failures.length > 0, () => `the job was never handed back:\n${seen.out}`);
+  assert.equal(seen.failures[0].retries, 1, seen.out);
   assert.doesNotMatch(seen.out, /completed as a no-op/);
 });
 

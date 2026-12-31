@@ -310,22 +310,26 @@ async function gatedSupervisor(types) {
   camunda.failJob = (input, ...rest) => { const p = failJob(input, ...rest); p.then(() => handedBack.push(input), () => {}); return p; };
 
   const client = createRawEngineClient({ baseUrl: tap.url, camunda });
-  const delivered = new Set(); // resolved to the race
+  const ran = [];
+  const delivered = new Map(); // resolved to the supervisor's poll -> whether the round was over by then (its job ran)
   const late = new Set(); // given to the supervisor's late-jobs handler
   const { activate, onLateJobs } = client;
   client.activate = (req, signal) => {
     const p = activate(req, signal);
-    p.then((jobs) => jobs.forEach((j) => delivered.add(j.jobKey)), () => {});
+    p.then((jobs) => jobs.forEach((j) => { if (!delivered.has(j.jobKey)) delivered.set(j.jobKey, ran.length > 0); }), () => {});
     return p;
   };
   client.onLateJobs = (handler) => onLateJobs((jobs, lockMs) => { jobs.forEach((j) => late.add(j.jobKey)); handler(jobs, lockMs); });
 
-  const ran = [];
   const slot = { finish: () => {} };
   let fiber = null;
   return {
     client, gate, handedBack, ran, slot,
-    path: (key) => (!late.has(key) ? 'collected' : delivered.has(key) ? 'sameTick' : 'detached'),
+    // A poll outlives its round (issue #822), so an answer after the round reaches the open poll, not the pool's late handler.
+    path: (key) => {
+      if (late.has(key)) return delivered.has(key) ? 'sameTick' : 'detached';
+      return delivered.get(key) ? 'detached' : 'collected';
+    },
     async start() {
       const registry = await Effect.runPromise(rt.makeRegistry());
       await Effect.runPromise(registry.add('w', types, 1));
@@ -351,7 +355,7 @@ const microtasks = async (n) => { for (let i = 0; i < n; i++) await null; };
 test('lease recovery: of two completions around the end of a round, one runs and the other is handed back', { skip, timeout: 60_000 }, async (t) => {
   const types = ['race-a', 'race-b'];
   const s = await gatedSupervisor(types);
-  // The gap between the two answers moves the second one from inside the round to after its poll was interrupted.
+  // The gap between the two answers moves the second one from inside the round to after its poll was detached.
   const gaps = [...[0, 1, 2, 4, 8].map((n) => () => microtasks(n)), () => new Promise((r) => { setImmediate(r); }), () => sleep(5), () => until('the round to end', () => s.ran.length === 1)];
   const paths = { collected: 0, sameTick: 0, detached: 0 };
   await s.start();

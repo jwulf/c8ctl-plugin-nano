@@ -45,6 +45,8 @@ jobs:
         env:
           # Issue #455: fail (not skip) the gh built-in command drift check; the runner ships gh.
           NANO_GH_DRIFT_REQUIRED: '1'
+          # Issue #410: fail (not skip) the Ctrl-C-in-a-terminal handoff test; npm ci builds node-pty here.
+          NANO_PTY_TEST_REQUIRED: '1'
 
       # Issue #637: forced worker exits against a real PTY harness (npm ci builds node-pty here).
       - name: PTY teardown integration test (Linux)

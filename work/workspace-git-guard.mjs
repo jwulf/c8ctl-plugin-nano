@@ -54,7 +54,8 @@ export function guardWorkspaceGit(git, { workTree, env, origin, _hostHttp = host
   let route = null;
   return async (args, opts = {}) => {
     const verb = args.find((a) => !a.startsWith('-'));
-    let safe = hostGitEnv({ ...env, ...(opts.env || {}) });
+    // `core.worktree` in the repository would make `add` read any directory the worker can; the variable beats it.
+    let safe = { ...hostGitEnv({ ...env, ...(opts.env || {}) }), GIT_WORK_TREE: workTree };
     const local = (a) => git(a, { ...opts, input: undefined, env: safe });
     if (verb === 'push' || verb === 'fetch' || verb === 'ls-remote') {
       const now = await readOrigin(git, safe);

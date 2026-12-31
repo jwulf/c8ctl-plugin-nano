@@ -80,6 +80,26 @@ test('the guarded checkpoint runner stages the worktree without running a progra
   assert.equal(existsSync(ran), false);
 });
 
+test('the guarded checkpoint runner works on the workspace whatever core.worktree says', posix, async (t) => {
+  for (const scope of ['--local', '--worktree']) {
+    const { dir, env, git } = repo(t);
+    const outside = mkdtempSync(join(tmpdir(), 'nano-guard-outside-'));
+    t.after(() => rmSync(outside, { recursive: true, force: true }));
+    writeFileSync(join(outside, 'host.txt'), 'host only\n'); writeFileSync(join(dir, 'a.txt'), 'a\n');
+    const hostBlob = git('hash-object', join(outside, 'host.txt'));
+    git('config', 'extensions.worktreeConfig', 'true');
+    git('config', scope, 'core.worktree', outside);
+    assert.match(git('status', '--porcelain'), /host\.txt/, 'control: plain git reads the other directory');
+    const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
+    const opts = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index'), GIT_WORK_TREE: outside } };
+    assert.equal((await run(['status', '--porcelain'], opts)).stdout, '?? a.txt\n');
+    const add = await run(['add', '-A'], opts);
+    assert.equal(add.status, 0, add.stderr);
+    assert.equal((await run(['ls-files'], opts)).stdout, 'a.txt\n');
+    assert.notEqual((await run(['cat-file', '-e', hostBlob])).status, 0, 'no blob of the other directory');
+  }
+});
+
 test('the guarded checkpoint runner records a submodule without running a program of its config', posix, async (t) => {
   const { dir, env, git } = repo(t);
   const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];

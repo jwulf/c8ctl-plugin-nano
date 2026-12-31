@@ -1513,9 +1513,18 @@ plugin) against a disposable engine on a random loopback port: a stub harness mu
 once through the SDK's typed `getResourceContentBinary`. It skips without a server binary (`NANO_E2E_BINARY` or the
 installed platform package) and is required in the "Linked prompt against a real broker" CI job (`NANO_E2E_REQUIRED=1`).
 The engine, the isolated c8ctl environment and the skip rule are `startBroker`/`skip` in `test-support/broker-e2e.mjs`;
-use them for new tests of this kind. `work/terminal-resume-broker-e2e.test.mjs` (same CI job) loses a settlement: the
-worker dies after setting its AgentInstance to `IDLE`, and the redelivered job must raise an incident without running
-the harness (issue #250), unless `NANO_AGENT_RESUME_TERMINAL=rerun` is set.
+use them for new tests of this kind (`startEngine` when only the engine is needed).
+`work/terminal-resume-broker-e2e.test.mjs` (same CI job) loses a settlement: the worker dies after setting its
+AgentInstance to `IDLE`, and the redelivered job must raise an incident without running the harness (issue #250),
+unless `NANO_AGENT_RESUME_TERMINAL=rerun` is set.
+
+## Activation pool against a real gateway (issue #627)
+
+`activation-pool-broker-e2e.test.mjs` runs the activation pool through the host SDK (the client c8ctl builds) against a
+disposable engine, behind a TCP tap that counts connections and activation requests: long-poll reuse, cancellation,
+worker shutdown, and lease recovery when the Effect race is interrupted before, in and after the tick two answers
+complete. Same skip rule; required in the "Activation pool against a real gateway" CI job. The raw-`fetch` unit
+regression stays in `activation-connection-churn.test.mjs`.
 
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 

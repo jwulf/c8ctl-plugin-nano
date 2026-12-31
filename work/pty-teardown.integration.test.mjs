@@ -53,8 +53,11 @@ const start = (name, detached) => new Promise((resolve) => {
 process.stdin.resume();
 (async () => {
   const pids = { harness: process.pid, inGroup: await start('inGroup', false), ownSession: await start('ownSession', true) };
-  // The PTY child leads the group: this process, or the shell that started it.
-  const leader = [process.pid, process.ppid].find((p) => { try { process.kill(-p, 0); return true; } catch { return false; } });
+  // The PTY child leads the group. Linux may put several wrappers between it and this process, so read the
+  // group id there; elsewhere it is this process or the shell that started it.
+  const leader = process.platform === 'linux'
+    ? Number(fs.readFileSync('/proc/self/stat', 'utf8').split(') ').pop().split(' ')[2])
+    : [process.pid, process.ppid].find((p) => { try { process.kill(-p, 0); return true; } catch { return false; } });
   const info = { pids, leader, cwd: process.cwd(), tty: Boolean(process.stdin.isTTY && process.stdout.isTTY) };
   fs.writeFileSync(${JSON.stringify(join(home, 'ready.tmp'))}, JSON.stringify(info));
   fs.renameSync(${JSON.stringify(join(home, 'ready.tmp'))}, ${JSON.stringify(join(home, 'ready.json'))});

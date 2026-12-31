@@ -789,8 +789,8 @@ function scopeEmbeddedHistoryToElement(match, eik) {
 // consistent search backend's methods are positional and may not accept a signal, so
 // we cannot cancel a single in-flight call, but we can guarantee no ADDITIONAL request
 // is launched after the deadline.
-/** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, onMatch?: (m: InstanceTurns) => void, capChars?: number, fullHistory?: boolean, env?: object }} args */
-async function defaultRead({ camunda, elementInstanceKey, signal, onMatch, env = process.env, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false }) {
+/** @param {{ camunda: Partial<CamundaClient> | ReadSurface | null | undefined, elementInstanceKey: string, signal?: AbortSignal, onMatch?: (m: InstanceTurns) => void, capChars?: number, fullHistory?: boolean, statusOnly?: boolean, env?: object }} args */
+async function defaultRead({ camunda, elementInstanceKey, signal, onMatch, env = process.env, capChars = RESUME_CONTEXT_CAP_CHARS, fullHistory = false, statusOnly = false }) {
   if (!isPlainObject(camunda) || !isNonBlank(elementInstanceKey)) return [];
   if (signal?.aborted) return [];
   // Name-probed methods (incl. legacy aliases absent from the SDK types) are viewed
@@ -872,7 +872,7 @@ async function defaultRead({ camunda, elementInstanceKey, signal, onMatch, env =
   if (isTerminalForElement(match) && !isTerminalRerunEnabled(env)) {
     return withInstanceStatus(turns, match);
   }
-  if (!hasEmbeddedWorkTurns(turns) && !signal?.aborted) {
+  if (!statusOnly && !hasEmbeddedWorkTurns(turns) && !signal?.aborted) {
     const aik = match.agentInstanceKey ?? match.key;
     if (isNonBlank(aik)) {
       for (const m of HISTORY_METHODS) {
@@ -993,7 +993,7 @@ export function isTerminalRerunEnabled(env = process.env) {
  * @param {Partial<CamundaClient> | null | undefined} [opts.camunda] Host SDK client (probed for a read surface).
  * @param {object} opts.job      The activated job (needs `elementInstanceKey`).
  * @param {object} [opts.logger] Output-mode-aware logger.
- * @param {(args:{camunda:object,elementInstanceKey:string,job:object,signal:AbortSignal,onMatch?:(m:any)=>void,env?:object,capChars?:number,fullHistory?:boolean})=>Promise<object[]>} [opts.read]
+ * @param {(args:{camunda:object,elementInstanceKey:string,job:object,signal:AbortSignal,onMatch?:(m:any)=>void,env?:object,capChars?:number,fullHistory?:boolean,statusOnly?:boolean})=>Promise<object[]>} [opts.read]
  *        Injected read seam (defaults to the SDK probe) — the test hook. Receives the
  *        deadline's `signal` so it can stop issuing further SDK requests once aborted.
  * @param {number} [opts.capChars] Rendered-transcript cap.
@@ -1004,6 +1004,7 @@ export function isTerminalRerunEnabled(env = process.env) {
  * @param {object} [opts.env] Environment for the `NANO_AGENT_PLAN` kill-switch check.
  * @param {boolean} [opts.planDisabled] When true (`NANO_AGENT_PLAN=off`), a recorded
  *        plan is ignored so a plan-only history is NOT resumable (cold rerun).
+ * @param {boolean} [opts.statusOnly] The caller needs only the prior instance's status: do not fetch its history.
  * @param {boolean} [opts.reportFailure] Report a failed/timed-out lookup as `{lookupFailed: true}` instead of null (issue #250).
  * @returns {Promise<{turns?: object[], historyCount: number, text: string, plan: object|null, terminal?: boolean, status?: string, agentInstanceKey?: string|null, lookupFailed?: boolean, error?: string} | null>}
  */
@@ -1034,7 +1035,7 @@ export async function readPriorTranscript(opts = /** @type {any} */ ({})) {
   let matched;
   const onMatch = (/** @type {InstanceTurns} */ m) => { matched = m; };
   try {
-    turns = /** @type {InstanceTurns} */ (await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, onMatch, env, capChars, fullHistory: isFullHistoryRead(env) }), readTimeoutMs, setTimer, () => controller.abort()));
+    turns = /** @type {InstanceTurns} */ (await callWithin(read({ camunda, elementInstanceKey, job, signal: controller.signal, onMatch, env, capChars, fullHistory: isFullHistoryRead(env), statusOnly: opts.statusOnly === true }), readTimeoutMs, setTimer, () => controller.abort()));
   } catch (err) {
     logger?.debug?.(`agent resume: prior-transcript read failed (eik ${elementInstanceKey}) — ${String(err?.message || err)}`);
     // Issue #250: the status was read but the history fetch failed. A terminal status is
@@ -1351,8 +1352,9 @@ export async function resolveEffectiveEnvelope(opts = /** @type {any} */ ({})) {
   try {
     // Issue #250: terminal detection runs even when the producer is unavailable (e.g. a
     // 409 without a parseable key): a finished instance found by search must never be
-    // cold-run again. Only non-terminal SEEDING is gated off an unavailable producer.
-    const prior = await readPrior({ camunda, job, logger, planDisabled, env, reportFailure: true });
+    // cold-run again. Only non-terminal SEEDING is gated off an unavailable producer,
+    // so its history is not fetched either.
+    const prior = await readPrior({ camunda, job, logger, planDisabled, env, reportFailure: true, statusOnly: producerUnavailable });
     if (prior?.lookupFailed) {
       if (priorInstanceKnown && !isTerminalRerunEnabled(env)) {
         return { envelope, resumed: false, historyCount: 0, statusUnknown: { error: String(prior.error || 'lookup failed') } };

@@ -4,7 +4,7 @@
 // supervisor runs the policy-checked push on the host, relaying stdout/stderr/exit.
 import { spawnSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
-import { shimGitArgv, gitDestinationIsLocal, gitLocalPathExists, withLocalPassthroughPins, ghBrokerRequest, GIT_PUSH_REQUEST, GIT_FETCH_REQUEST, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
+import { shimGitArgv, gitSubcommandOf, gitDestinationIsLocal, gitLocalPathExists, withLocalPassthroughPins, ghBrokerRequest, GIT_PUSH_REQUEST, GIT_FETCH_REQUEST, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
 
 const realGit = process.env.NANO_REAL_GIT;
 {
@@ -28,10 +28,10 @@ const realGit = process.env.NANO_REAL_GIT;
 const sock = process.env[GH_BROKER_SOCKET_ENV];
 if (!sock) { process.stderr.write('git (nano broker): the broker socket is unset; git push is brokered by the nano supervisor\n'); process.exit(1); }
 const { argv, cwd } = shimGitArgv(process.argv.slice(2), process.cwd());
-// The wrapper already found the subcommand; a second parser here would disagree about global options that
-// take the next word (`--shallow-file <file> fetch`, issue #630). Only the wrapper of an older worker, still
-// draining after an update, does not pass it: then look for it here, as the client of that version did.
-const sub = process.env.NANO_GIT_SUBCOMMAND || argv.find((a, i) => !a.startsWith('-') && !(i > 0 && argv[i - 1] === '-c'));
+// Same scan and option list as the wrapper, so both name the same subcommand (`--shallow-file <file> fetch`, issue #630).
+// Never read it from the environment: the wrapper of an older worker, still draining after an update, does not set
+// or clear such a variable, so a value from the job environment would be used (issue #838).
+const sub = gitSubcommandOf(process.argv.slice(2));
 ghBrokerRequest(sock, { kind: sub === 'fetch' ? GIT_FETCH_REQUEST : GIT_PUSH_REQUEST, argv, cwd }, { onOut: (d) => process.stdout.write(d), onErr: (d) => process.stderr.write(d) })
   // exitCode (not exit()) lets Node drain BOTH stdout and stderr before exiting.
   .then((code) => { process.exitCode = code; })

@@ -10,9 +10,10 @@ const state = (pid) => { try { const st = readFileSync(`/proc/${pid}/stat`, 'utf
 // container may never reap it. The child reads a private pipe (fd 3) and ends when that closes; it is never
 // signalled by pid, because a pid the shell has already reaped may belong to another process.
 // `before` and `delay` are shell code run before the child starts and between starting it and waiting for it.
+// They may print: the child pid comes over its own pipe (fd 4), and the shell's stdout is discarded.
 // `timeoutMs` bounds the whole setup, and separately the shell's exit on release.
 export async function spawnZombie({ before = ':', delay = ':', timeoutMs = 10_000 } = {}) {
-  const parent = spawn('sh', ['-c', `${before}; cat <&3 >/dev/null & echo $!; ${delay}; wait`], { stdio: ['ignore', 'pipe', 'ignore', 'pipe'] });
+  const parent = spawn('sh', ['-c', `${before}; cat <&3 >/dev/null 4>&- & echo $! >&4; ${delay}; wait`], { stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] });
   const exited = new Promise((resolve) => {
     parent.once('error', () => resolve({ code: null, signal: null }));
     parent.once('exit', (code, signal) => resolve({ code, signal }));
@@ -32,7 +33,7 @@ export async function spawnZombie({ before = ':', delay = ':', timeoutMs = 10_00
       printBound = setTimeout(() => reject(new Error('the shell did not print the child pid in time')), timeoutMs);
       parent.once('error', reject);
       parent.once('exit', () => reject(new Error('the shell exited before it printed the child pid')));
-      parent.stdout.once('data', (d) => resolve(String(d).trim()));
+      parent.stdio[4].once('data', (d) => resolve(String(d).trim()));
     }));
     parent.kill('SIGSTOP');
     while (state(parent.pid) !== 'T') {

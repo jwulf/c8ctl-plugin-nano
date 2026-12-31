@@ -57,6 +57,7 @@ import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial
 import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, primedGhAuthTokenValue } from './gh-auth.mjs';
 import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvName } from './git-identity.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
+import { mergedPrNoop, settleMergedPrNoop } from './merged-pr-noop.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs, yieldJobs } from './worker-lifecycle.mjs';
 import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
@@ -1897,7 +1898,7 @@ export async function workAgent(req, flags, ctx) {
 
         // #194: durable engine-native AgentInstance producer. For an `external`
         // agent job (one carrying the activation's lease token + elementInstanceKey)
-        // mint an AgentInstance now — lease-gated on THIS activation — seeding the
+        // mint an AgentInstance (after provisioning, below) — lease-gated on THIS activation — seeding the
         // concrete definition (model/provider/systemPrompt) from the worker/model
         // and task prompt. Correlated on the elementInstanceKey, so a reactivation
         // (ask-a-question loop) folds into the SAME instance rather than a second.
@@ -1916,12 +1917,16 @@ export async function workAgent(req, flags, ctx) {
         // COMPLETED update (that would try to complete an instance for a run being
         // yielded for retry). Covers BOTH an active producer AND a retry-pending one
         // whose armed create could otherwise settle late. Every abort branch below
-        // (agent-instance, repo-provisioning entry, the provisionRepo-catch abort,
-        // and relay-open) routes through this so none leaves the producer un-discarded.
+        // (agent-instance and relay-open) routes through this so none leaves the producer un-discarded.
         const discardAgentInstanceProducer = async () => {
           if (agentInstanceProducer?.active || agentInstanceProducer?.retryPending) {
             try { await agentInstanceProducer.discard(); } catch { /* best effort */ }
           }
+        };
+        // Releases the run id and the throwaway workspace on an exit between provisioning and the run.
+        const releaseSetup = () => {
+          if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); }
+          if (isContainer) liveRunIds.delete(runId);
         };
         const agentInstanceOff = String(process.env.NANO_AGENT_INSTANCE || '').trim().toLowerCase() === 'off';
         // #229: correlation stamp for the decision-point + outer-catch logs below,
@@ -1929,165 +1934,16 @@ export async function workAgent(req, flags, ctx) {
         // channels (elementInstanceKey + processInstanceKey today live only on the
         // job, never on these lines).
         const aiCorr = `job ${job.jobKey} eik ${job.elementInstanceKey ?? '?'} pik ${job.processInstanceKey ?? '?'}`;
-        if (!agentInstanceOff && isExternalAgentJob(job)) {
-          maybeProbeAgentCliVersion();
-          // #257 review: the synchronous CLI `--version` probe above can block for up
-          // to its timeout on the FIRST external activation. A force-stop/lease-loss
-          // can win that race while spawnSync is blocked, so re-check the setup-abort
-          // gate before minting the durable AgentInstance — otherwise an already-aborted
-          // run would call activate() and mint an instance/transcript that is then
-          // immediately orphaned (the post-activate gates run too late to prevent the
-          // create). Mirrors the pre-probe agent-instance gate above.
-          if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'agent-instance', logger })) {
-            if (isContainer) liveRunIds.delete(runId);
-            return;
-          }
-          registerExplicitSecret(jobMasker, () => envelope.repository?.url && githubCloneTokenWithSource({ provider: envelope.repository.provider || 'github', authRef: envelope.repository.authRef, secretResolver: jobSecretResolver, ghAuthToken: () => null }).token); agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep(envelope), logger, runtimeVersion: pluginVersion, agentCliVersion });
-          try {
-            // `createAgentInstanceProducer` always returns an object — including a
-            // DISABLED facade when the host SDK lacks createAgentInstance/
-            // updateAgentInstance. Report based on the ACTUAL activation outcome
-            // (`active`), not the mere fact a producer object exists, so an
-            // unavailable/rejected producer doesn't masquerade as a usable one and
-            // leave the no-transcript cause silent.
-            const active = await agentInstanceProducer.activate();
-            if (active) {
-              logger.info(`[${jobType}] AgentInstance producer active for external agent job (${aiCorr}).`);
-            } else if (agentInstanceProducer.retryPending) {
-              logger.info(`[${jobType}] AgentInstance producer not yet active for external agent job (${aiCorr}) — the initial createAgentInstance did not mint a key in time (transient rejection, no-key response, or bounded-out create), but the create stays armed to retry on the ACP hot path, so a run that recovers can still record a durable transcript (job completion unaffected).`);
-            } else {
-              // #289: report WHICH precondition failed (SDK create, SDK update, ACP
-              // classifier, or not-external) plus the host SDK versions, instead of
-              // merging the causes into one opaque line — so the no-transcript cause is
-              // root-causable from this line alone. A PERMANENT create rejection (a 4xx
-              // the engine will never mint on retry) is NOT a construction-time
-              // precondition failure — activation WAS attempted and permanently
-              // rejected — so report it distinctly rather than as "activation not
-              // attempted: unknown precondition" (issue #289 review).
-              const rejectedStatus = agentInstanceProducer.permanentlyRejected;
-              if (rejectedStatus != null) {
-                logger.info(`[${jobType}] AgentInstance producer unavailable for external agent job (${aiCorr}) — activation attempted but permanently rejected (HTTP ${rejectedStatus}); host SDK: ${formatHostSdkInfo(hostSdkInfo)}; continuing without a durable transcript (job completion unaffected).`);
-              } else {
-                const reason = agentInstanceProducer.unavailableReason || 'unknown precondition';
-                logger.info(`[${jobType}] AgentInstance producer unavailable for external agent job (${aiCorr}) — activation not attempted: ${reason}; host SDK: ${formatHostSdkInfo(hostSdkInfo)}; continuing without a durable transcript (job completion unaffected).`);
-              }
-            }
-          } catch (err) {
-            logger.warn(`[${jobType}] AgentInstance producer activate() threw (${aiCorr}) — ${oneLineLog(err?.message || err)}; continuing without a durable transcript (job completion unaffected).`);
-          }
-        } else {
-          logger.debug?.(`[${jobType}] AgentInstance producer skipped (${aiCorr}) — ${agentInstanceOff ? 'NANO_AGENT_INSTANCE=off' : 'not an external agent job (no lease token / elementInstanceKey)'}.`);
-        }
-
-        // #222: recheck after the awaited activate() (stage: agent-instance). The
-        // pre-activate gate above only guards ENTRY; `activate()` then awaits an
-        // uncancellable createAgentInstance round-trip, so a lock-loss race can win
-        // DURING it (and a pending create may still mint a durable instance). Recheck
-        // BEFORE the later setup-failure settlements (the malformed-repository refusal
-        // below and the repo-provisioning path) so an aborted run returns WITHOUT
-        // settling. There is no delete verb for a minted instance, so `discard()` the
-        // producer: it makes it permanently inert (dropping any late create so an
-        // abandoned run can't mint an orphaned instance after we return) and drains
-        // already-queued appends — WITHOUT driving a COMPLETED update (that would try
-        // to mint/complete an instance for a run being yielded for retry). This covers
-        // BOTH an active producer AND a retry-pending one whose in-flight/armed create
-        // could otherwise settle late and mint after the abort path returned.
-        if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'agent-instance', logger })) {
-          await discardAgentInstanceProducer();
-          if (isContainer) liveRunIds.delete(runId);
-          return;
-        }
-
-        // #239: engine-transcript resume. On a re-activation the durable
-        // AgentInstance transcript (minted above, #194) already holds the prior
-        // instance's work, so instead of cold-rerunning we fetch it and SEED the
-        // harness prompt with a rendered continuation — turning an at-least-once
-        // re-delivery into a continuation, not a duplicate. The transcript carries the
-        // reasoning/steps so the resumed agent doesn't repeat completed work.
-        //
-        // COMMITTED work is recovered from the pushed branch only when this activation
-        // RE-CHECKS-OUT the exact branch the prior one pushed its commits onto. That is a
-        // SINGLE exact invariant: `repository.ref` names a stable non-base branch AND
-        // `branch.create` names that SAME branch (`create === ref`). The clone lands the
-        // workspace on `ref` (prior commits present), and provisionRepo's honored
-        // `git checkout -B <create>` is then a NO-OP that keeps the workspace on it and
-        // pushes it back. It does NOT hold when `create !== ref` (a `checkout -B <create>`
-        // off the FRESHLY re-cloned base HEAD never fetches an existing remote `<create>`,
-        // so prior commits on it are absent), nor for a `ref`-only push job (provisionRepo
-        // cuts a fresh per-activation `nano/agent-work/<base>-<runId>` fallback, so the
-        // commits land on a DIFFERENT branch than `ref` and the next clone lacks them),
-        // nor for a base-like ref/create, repo-less, `branch.push=false`, or
-        // `repository.sha`-detached job. All those degrade to a transcript-only
-        // continuation, which the seeded prompt states honestly (`seedResumeEnvelope` →
-        // `envelopeHasPushedBranch` gates the recovery text on `create === ref`, non-base).
-        // Carrying the prior `workingBranch` across reactivations (or a full prior-branch
-        // resolve+checkout) is the later isolated-context increment; uncommitted deltas
-        // from the prior run are not recovered in any case.
-        //
-        // The gating + best-effort read/seed live in `resolveEffectiveEnvelope`
-        // (unit-tested) so this wiring stays a thin call; a read failure /
-        // no-prior-work / an SDK without a read surface / the NANO_AGENT_RESUME=off
-        // kill switch all fall through to the legacy cold rerun with
-        // `effectiveEnvelope === envelope`.
-        let effectiveEnvelope = envelope;
-        // The prior run's recorded plan, handed to an ACP harness that advertises
-        // `agentCapabilities._meta.planSeed` (see spawnCaptureAcp). Null on a cold run.
-        let resumePlan = null;
-        {
-          // Only resume when the producer is actually LIVE (active or retry-armed). An
-          // inert producer (host SDK lacks create/updateAgentInstance, ACP classifier
-          // unavailable, or activate() threw) records NO new turns, so seeding from a
-          // prior transcript would leave the SAME stale transcript for the next
-          // reactivation to replay — repeating side effects. Gate resume off it exactly
-          // like NANO_AGENT_INSTANCE=off (review round 4).
-          const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
-          const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
-          const priorInstanceKnown = isPriorInstanceKnown(agentInstanceProducer);
-          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, priorInstanceKnown, containerMode: isContainer, logger });
-          if (resumed.statusUnknown) {
-            // Issue #250: an ADOPTED (409) instance whose status could not be read may
-            // already be finished; re-running it could repeat side effects. Shed
-            // retryably without spawning (infrastructure-only: do not consume a retry).
-            await discardAgentInstanceProducer();
-            if (isContainer) liveRunIds.delete(runId);
-            if (abortSignal?.aborted) return;
-            const retries = Math.max(1, Number(job.retries) || 1);
-            const msg = `agent-instance status unknown: the existing AgentInstance for this element could not be read (${resumed.statusUnknown.error}); not running the agent until its status is known.`;
-            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
-            return await failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
-          }
-          if (resumed.terminal) {
-            // Issue #250: the prior AgentInstance already FINISHED (the run succeeded and
-            // its job settlement was lost). Re-running the agent would repeat its side
-            // effects, and its result variables are not recoverable here, so raise an
-            // incident (retries 0) for an operator to reconcile instead of spawning.
-            await discardAgentInstanceProducer();
-            if (isContainer) liveRunIds.delete(runId);
-            if (abortSignal?.aborted) return;
-            const msg = `agent already finished: AgentInstance ${resumed.terminal.agentInstanceKey ?? '?'} is ${resumed.terminal.status} — the previous run completed but its job settlement was lost; not re-running the agent (it would repeat side effects). Reconcile the job manually (complete it with the run's result, or set NANO_AGENT_RESUME_TERMINAL=rerun and retry to run it again).`;
-            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
-            return await failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
-          }
-          effectiveEnvelope = resumed.envelope;
-          resumePlan = resumed.plan ?? null;
-          if (resumed.resumed) {
-            logger.info(`[${jobType}] resuming from prior engine transcript (${aiCorr}) — ${resumed.historyCount} history turn(s) read from the prior run and rendered into the harness prompt (some non-content turns, e.g. CONFIGURATION, are elided); continuing from the last pushed commit when the branch identity is stable (uncommitted deltas from the prior run are not recovered).`);
-          }
-        }
-
-        // #239 (post-resume abort recheck): `resolveEffectiveEnvelope` above awaits an
-        // eventually-consistent transcript READ that can last up to ~10s and is not itself
-        // cancellable. The #222 recheck above only guards the `activate()` await; without a
-        // recheck HERE, a force-stop / lease-loss that wins DURING the transcript read would
-        // fall through to the malformed-repository `settleJob.fail` path below, racing the
-        // supervisor's yield and leaving the just-activated AgentInstance producer
-        // undiscarded. Recheck, discard the producer, and return WITHOUT settling.
-        if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'agent-instance-resume', logger })) {
-          await discardAgentInstanceProducer();
-          if (isContainer) liveRunIds.delete(runId);
-          return;
-        }
-
+        const finishedAgentMessage = (terminal) => `agent already finished: AgentInstance ${terminal.agentInstanceKey ?? '?'} is ${terminal.status} — the previous run completed but its job settlement was lost; not re-running the agent (it would repeat side effects). Reconcile the job manually (complete it with the run's result, or set NANO_AGENT_RESUME_TERMINAL=rerun and retry to run it again).`;
+        // #835: every setup failure before the AgentInstance is minted settles here. If an earlier run of this
+        // job already finished (#250), its incident wins over a retry of the setup. Read-only: it mints nothing.
+        const failBeforeMint = async (failure, warning) => {
+          const { terminal } = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable: true, containerMode: isContainer, logger });
+          if (abortSignal?.aborted) return;
+          const settled = terminal ? { errorMessage: finishedAgentMessage(terminal), retries: 0 } : failure;
+          logger.warn(terminal ? `[${jobType}] job ${job.jobKey} (${aiCorr}): ${settled.errorMessage}; this run's setup also failed: ${oneLineLog(failure.errorMessage)}` : warning);
+          return await failProvisioningJob(settleJob, settled, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+        };
         // Fail-closed on a half-specified repository envelope (issue #129,
         // hardening 2): a `repository` block that declares intent (any field set)
         // but whose `url` is absent or not a usable clone target almost always
@@ -2103,16 +1959,14 @@ export async function workAgent(req, flags, ctx) {
             if (repoIntent.missing) {
               // #674: retrying cannot help — the variable is absent from the job's scope.
               const msg = `cannot provision: ${repoIntent.missing} is missing (${repoIntent.reason}, so the job needs a checkout; the variable is not visible from this job's scope — set it on the element or a parent scope)`;
-              logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; raising an incident`);
-              return failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+              return await failBeforeMint({ errorMessage: msg, retries: 0 }, `[${jobType}] job ${job.jobKey} not provisioned — ${msg}; raising an incident`);
             }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const why = repoIntent.url
               ? `repository.url ${JSON.stringify(repoIntent.url)} is not a usable clone target`
               : 'repository.url is missing';
             const msg = `incomplete repository envelope — ${why}; refusing to run in the launch/temp cwd (likely an orchestrator bug emitting a half-specified repository block)`;
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+            return await failBeforeMint({ errorMessage: msg, retries, retryBackOff: 15_000 }, `[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
           }
         }
 
@@ -2122,15 +1976,10 @@ export async function workAgent(req, flags, ctx) {
         const hasRepo = !isContainer && !!envelope.repository?.url;
         let runDir = null;
         let provisioned = null;
-        // #222: setup-abort gate (stage: repo-provisioning). The AgentInstance
-        // activate above awaited the broker, so a lock-loss race may have won.
-        // Stop BEFORE cloning/branching (the first repo side effects) and return
+        // #222: setup-abort gate (stage: repo-provisioning). A lock-loss
+        // race may have won during the setup above. Stop BEFORE cloning/branching (the first repo side effects) and return
         // without settling; release the just-allocated container run id.
         if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) {
-          // #222: an active/retry-pending producer minted before this gate must be
-          // made inert too — otherwise a late create resolves after we return and
-          // mints an orphaned AgentInstance, while an active one is never finalized.
-          await discardAgentInstanceProducer();
           if (isContainer) liveRunIds.delete(runId);
           return;
         }
@@ -2210,7 +2059,20 @@ export async function workAgent(req, flags, ctx) {
             // throw. If the run was aborted, return WITHOUT settling (the run-dir is
             // already reaped above) rather than fail-settle and race the force-stop
             // yield. The throwaway clone is the only residue, and it is reaped.
-            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) { await discardAgentInstanceProducer(); return; }
+            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) return;
+            // #835: the head branch is gone because the PR merged — nothing left to do, so no incident.
+            const noop = await mergedPrNoop({
+              err, jobType, variables: job.variables, provider, signal: abortSignal, logger, label: `[${jobType}] job ${job.jobKey}`,
+              repoUrl: err.clonedUrl, // not the requested url: the git config can rewrite that to another repository
+              // The clone's own credential, never a re-resolved one; only a cached gh token may have been replaced by the clone's auth retry.
+              token: () => (cred.source === 'gh-cache' ? primedGhAuthTokenValue() : cred.token),
+            });
+            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) return;
+            if (noop) {
+              const completed = await settleMergedPrNoop({ settleJob, variables: noop, retries: Math.max(1, Number(job.retries) || 1), signal: abortSignal, logger, label: `[${jobType}] job ${job.jobKey}` });
+              if (completed) logger.info(`[${jobType}] job ${job.jobKey} completed as a no-op (${aiCorr}) — ${noop.summary}; its head branch is gone`);
+              return;
+            }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = provisioningFailureMessage(err instanceof ProvisionError ? err.message : `provisioning error: ${err.message}`);
             // #229: include the correlation keys — a clone/checkout failure occurs
@@ -2219,8 +2081,7 @@ export async function workAgent(req, flags, ctx) {
             // Normalize ONLY the logged value to one line (git stderr/stdout preserved
             // by gitErrorDetail is multiline) so continuation lines can't split this
             // correlated record; the settlement error below keeps the full detail.
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned (${aiCorr}) — ${oneLineLog(msg)}; retries left ${retries}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+            return await failBeforeMint({ errorMessage: msg, retries, retryBackOff: 15_000 }, `[${jobType}] job ${job.jobKey} not provisioned (${aiCorr}) — ${oneLineLog(msg)}; retries left ${retries}`);
           }
         } else if (!isContainer) {
           // Repo-less host job (issue #129, hardening 1): nothing is provisioned,
@@ -2245,9 +2106,167 @@ export async function workAgent(req, flags, ctx) {
             if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); runDir = null; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+            return await failBeforeMint({ errorMessage: msg, retries, retryBackOff: 15_000 }, `[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
           }
+        }
+
+        // #835: the AgentInstance is minted only once the workspace exists, so a job that ends in
+        // provisioning (a failed clone, or a merged PR's no-op) never leaves a new one INITIALIZING.
+        if (!agentInstanceOff && isExternalAgentJob(job)) {
+          maybeProbeAgentCliVersion();
+          // #257 review: the synchronous CLI `--version` probe above can block for up
+          // to its timeout on the FIRST external activation. A force-stop/lease-loss
+          // can win that race while spawnSync is blocked, so re-check the setup-abort
+          // gate before minting the durable AgentInstance — otherwise an already-aborted
+          // run would call activate() and mint an instance/transcript that is then
+          // immediately orphaned (the post-activate gates run too late to prevent the
+          // create). Mirrors the pre-probe agent-instance gate above.
+          if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'agent-instance', logger })) {
+            releaseSetup();
+            return;
+          }
+          registerExplicitSecret(jobMasker, () => envelope.repository?.url && githubCloneTokenWithSource({ provider: envelope.repository.provider || 'github', authRef: envelope.repository.authRef, secretResolver: jobSecretResolver, ghAuthToken: () => null }).token); agentInstanceProducer = createAgentInstanceProducer({ camunda, job, profile, envelope: jobMasker.maskDeep(envelope), logger, runtimeVersion: pluginVersion, agentCliVersion });
+          try {
+            // `createAgentInstanceProducer` always returns an object — including a
+            // DISABLED facade when the host SDK lacks createAgentInstance/
+            // updateAgentInstance. Report based on the ACTUAL activation outcome
+            // (`active`), not the mere fact a producer object exists, so an
+            // unavailable/rejected producer doesn't masquerade as a usable one and
+            // leave the no-transcript cause silent.
+            const active = await agentInstanceProducer.activate();
+            if (active) {
+              logger.info(`[${jobType}] AgentInstance producer active for external agent job (${aiCorr}).`);
+            } else if (agentInstanceProducer.retryPending) {
+              logger.info(`[${jobType}] AgentInstance producer not yet active for external agent job (${aiCorr}) — the initial createAgentInstance did not mint a key in time (transient rejection, no-key response, or bounded-out create), but the create stays armed to retry on the ACP hot path, so a run that recovers can still record a durable transcript (job completion unaffected).`);
+            } else {
+              // #289: report WHICH precondition failed (SDK create, SDK update, ACP
+              // classifier, or not-external) plus the host SDK versions, instead of
+              // merging the causes into one opaque line — so the no-transcript cause is
+              // root-causable from this line alone. A PERMANENT create rejection (a 4xx
+              // the engine will never mint on retry) is NOT a construction-time
+              // precondition failure — activation WAS attempted and permanently
+              // rejected — so report it distinctly rather than as "activation not
+              // attempted: unknown precondition" (issue #289 review).
+              const rejectedStatus = agentInstanceProducer.permanentlyRejected;
+              if (rejectedStatus != null) {
+                logger.info(`[${jobType}] AgentInstance producer unavailable for external agent job (${aiCorr}) — activation attempted but permanently rejected (HTTP ${rejectedStatus}); host SDK: ${formatHostSdkInfo(hostSdkInfo)}; continuing without a durable transcript (job completion unaffected).`);
+              } else {
+                const reason = agentInstanceProducer.unavailableReason || 'unknown precondition';
+                logger.info(`[${jobType}] AgentInstance producer unavailable for external agent job (${aiCorr}) — activation not attempted: ${reason}; host SDK: ${formatHostSdkInfo(hostSdkInfo)}; continuing without a durable transcript (job completion unaffected).`);
+              }
+            }
+          } catch (err) {
+            logger.warn(`[${jobType}] AgentInstance producer activate() threw (${aiCorr}) — ${oneLineLog(err?.message || err)}; continuing without a durable transcript (job completion unaffected).`);
+          }
+        } else {
+          logger.debug?.(`[${jobType}] AgentInstance producer skipped (${aiCorr}) — ${agentInstanceOff ? 'NANO_AGENT_INSTANCE=off' : 'not an external agent job (no lease token / elementInstanceKey)'}.`);
+        }
+
+        // #222: recheck after the awaited activate() (stage: agent-instance). The
+        // pre-activate gate above only guards ENTRY; `activate()` then awaits an
+        // uncancellable createAgentInstance round-trip, so a lock-loss race can win
+        // DURING it (and a pending create may still mint a durable instance). Recheck
+        // BEFORE the resume settlements below so an aborted run returns WITHOUT
+        // settling. There is no delete verb for a minted instance, so `discard()` the
+        // producer: it makes it permanently inert (dropping any late create so an
+        // abandoned run can't mint an orphaned instance after we return) and drains
+        // already-queued appends — WITHOUT driving a COMPLETED update (that would try
+        // to mint/complete an instance for a run being yielded for retry). This covers
+        // BOTH an active producer AND a retry-pending one whose in-flight/armed create
+        // could otherwise settle late and mint after the abort path returned.
+        if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'agent-instance', logger })) {
+          await discardAgentInstanceProducer();
+          releaseSetup();
+          return;
+        }
+
+        // #239: engine-transcript resume. On a re-activation the durable
+        // AgentInstance transcript (minted above, #194) already holds the prior
+        // instance's work, so instead of cold-rerunning we fetch it and SEED the
+        // harness prompt with a rendered continuation — turning an at-least-once
+        // re-delivery into a continuation, not a duplicate. The transcript carries the
+        // reasoning/steps so the resumed agent doesn't repeat completed work.
+        //
+        // COMMITTED work is recovered from the pushed branch only when this activation
+        // RE-CHECKS-OUT the exact branch the prior one pushed its commits onto. That is a
+        // SINGLE exact invariant: `repository.ref` names a stable non-base branch AND
+        // `branch.create` names that SAME branch (`create === ref`). The clone lands the
+        // workspace on `ref` (prior commits present), and provisionRepo's honored
+        // `git checkout -B <create>` is then a NO-OP that keeps the workspace on it and
+        // pushes it back. It does NOT hold when `create !== ref` (a `checkout -B <create>`
+        // off the FRESHLY re-cloned base HEAD never fetches an existing remote `<create>`,
+        // so prior commits on it are absent), nor for a `ref`-only push job (provisionRepo
+        // cuts a fresh per-activation `nano/agent-work/<base>-<runId>` fallback, so the
+        // commits land on a DIFFERENT branch than `ref` and the next clone lacks them),
+        // nor for a base-like ref/create, repo-less, `branch.push=false`, or
+        // `repository.sha`-detached job. All those degrade to a transcript-only
+        // continuation, which the seeded prompt states honestly (`seedResumeEnvelope` →
+        // `envelopeHasPushedBranch` gates the recovery text on `create === ref`, non-base).
+        // Carrying the prior `workingBranch` across reactivations (or a full prior-branch
+        // resolve+checkout) is the later isolated-context increment; uncommitted deltas
+        // from the prior run are not recovered in any case.
+        //
+        // The gating + best-effort read/seed live in `resolveEffectiveEnvelope`
+        // (unit-tested) so this wiring stays a thin call; a read failure /
+        // no-prior-work / an SDK without a read surface / the NANO_AGENT_RESUME=off
+        // kill switch all fall through to the legacy cold rerun with
+        // `effectiveEnvelope === envelope`.
+        let effectiveEnvelope = envelope;
+        // The prior run's recorded plan, handed to an ACP harness that advertises
+        // `agentCapabilities._meta.planSeed` (see spawnCaptureAcp). Null on a cold run.
+        let resumePlan = null;
+        {
+          // Only resume when the producer is actually LIVE (active or retry-armed). An
+          // inert producer (host SDK lacks create/updateAgentInstance, ACP classifier
+          // unavailable, or activate() threw) records NO new turns, so seeding from a
+          // prior transcript would leave the SAME stale transcript for the next
+          // reactivation to replay — repeating side effects. Gate resume off it exactly
+          // like NANO_AGENT_INSTANCE=off (review round 4).
+          const producerUnavailable = !(agentInstanceProducer?.active || agentInstanceProducer?.retryPending);
+          const noPriorInstance = agentInstanceProducer?.freshlyMinted === true;
+          const priorInstanceKnown = isPriorInstanceKnown(agentInstanceProducer);
+          const resumed = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable, noPriorInstance, priorInstanceKnown, containerMode: isContainer, logger });
+          if (resumed.statusUnknown) {
+            // Issue #250: an ADOPTED (409) instance whose status could not be read may
+            // already be finished; re-running it could repeat side effects. Shed
+            // retryably without spawning (infrastructure-only: do not consume a retry).
+            await discardAgentInstanceProducer();
+            releaseSetup();
+            if (abortSignal?.aborted) return;
+            const retries = Math.max(1, Number(job.retries) || 1);
+            const msg = `agent-instance status unknown: the existing AgentInstance for this element could not be read (${resumed.statusUnknown.error}); not running the agent until its status is known.`;
+            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
+            return await failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 30_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+          }
+          if (resumed.terminal) {
+            // Issue #250: the prior AgentInstance already FINISHED (the run succeeded and
+            // its job settlement was lost). Re-running the agent would repeat its side
+            // effects, and its result variables are not recoverable here, so raise an
+            // incident (retries 0) for an operator to reconcile instead of spawning.
+            await discardAgentInstanceProducer();
+            releaseSetup();
+            if (abortSignal?.aborted) return;
+            const msg = finishedAgentMessage(resumed.terminal);
+            logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
+            return await failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+          }
+          effectiveEnvelope = resumed.envelope;
+          resumePlan = resumed.plan ?? null;
+          if (resumed.resumed) {
+            logger.info(`[${jobType}] resuming from prior engine transcript (${aiCorr}) — ${resumed.historyCount} history turn(s) read from the prior run and rendered into the harness prompt (some non-content turns, e.g. CONFIGURATION, are elided); continuing from the last pushed commit when the branch identity is stable (uncommitted deltas from the prior run are not recovered).`);
+          }
+        }
+
+        // #239 (post-resume abort recheck): `resolveEffectiveEnvelope` above awaits an
+        // eventually-consistent transcript READ that can last up to ~10s and is not itself
+        // cancellable. The #222 recheck above only guards the `activate()` await; without a
+        // recheck HERE, a force-stop / lease-loss that wins DURING the transcript read would
+        // carry on toward the run, racing the supervisor's yield and leaving the
+        // just-activated AgentInstance producer undiscarded. Recheck, discard the producer, and return WITHOUT settling.
+        if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'agent-instance-resume', logger })) {
+          await discardAgentInstanceProducer();
+          releaseSetup();
+          return;
         }
 
         let result;

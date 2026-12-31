@@ -271,6 +271,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (age-gated, in-flight skipped) and deleted per-job unless `--keep-runs`.
   Container-side cloning
   (strong isolation) is a later increment; container jobs don't clone yet.
+- **Merged PR, deleted head branch (issue #835, `work/merged-pr-noop.mjs`).** When the clone fails because the requested
+  branch is not on the remote and the job (`fix-ci`, `rebase`, `pr-review`) names a PR (`prUrl`, or `repo` + `prNumber`), the
+  worker reads the PR with `gh`. Only a confirmed `MERGED` PR whose head is that branch completes the job, with no agent run:
+  `{ status: null, prGone: "merged", summary, question: null, dependsOn: null, pushed: false }`. `status` stays null: the
+  nano-workforce loops then re-read the PR and end as merged, while an unknown token is an invalid review round there.
+  Everything else (open, closed, unreadable, no PR, timeout, auth) fails as before.
+  Tests: `work/merged-pr-noop.test.mjs`, `disk-gate-wiring.test.mjs` (real worker).
 - **Adopting a rebase left off the work branch (issue #673, `work/adopt-rebase.mjs`).** When the harness
   rebased on a scratch branch / detached HEAD and checked the work branch back out, `finalizeGit` moves the
   work branch to the stray tip (`adoptRebasedStray`) only when it is unambiguous: exactly one stray tip, no

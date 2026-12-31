@@ -10,6 +10,7 @@ import { ProvisionError, authUrl, trackWorkBranch, credArgs, describeGitFailure,
 import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { CONVENTIONAL_BASE_BRANCHES, isGitAuthFailure, resolveCommitterIdentity } from './git-identity.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
+import { missingRemoteBranch } from './merged-pr-noop.mjs';
 import { hydratePartialClone, runHydrateSync, describeHydrate, HYDRATE_LIST_MAX_BUFFER, NO_HAVES_ARGS } from '../lib/partial-clone.mjs';
 
 export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, logger = null, corr = '', abortSignal = null, credentialSource = null, _runGit = null }) {
@@ -123,7 +124,8 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   const remote = authUrl(repo.url, repo.provider || 'github', !!token);
   cloneArgs.push(remote, workspaceDir);
 
-  const clone = runGitFn(cloneArgs, { env: gitEnv, timeoutMs: provTimeoutMs() });
+  // Git's English errors: missingRemoteBranch (#835) and isGitAuthFailure read them.
+  const clone = runGitFn(cloneArgs, { env: { ...gitEnv, LC_ALL: 'C' }, timeoutMs: provTimeoutMs() });
   if (clone.status !== 0) {
     if (clone.timedOut) {
       // Preserve whatever git managed to print before SIGTERM (plus exit/signal
@@ -185,7 +187,7 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
         // argument immediately before it (cloneArgs.push(remote, workspaceDir)).
         const retryCloneArgs = cloneArgs.slice();
         retryCloneArgs[retryCloneArgs.length - 2] = authUrl(repo.url, repo.provider || 'github', true);
-        const retry = runGitFn(retryCloneArgs, { env: retryEnv, timeoutMs: provTimeoutMs() });
+        const retry = runGitFn(retryCloneArgs, { env: { ...retryEnv, LC_ALL: 'C' }, timeoutMs: provTimeoutMs() });
         if (retry.status === 0) {
           // Adopt the fresh token for the REST of provisioning + the returned
           // gitEnv (finalizeGit pushes with it) so the whole job runs on the
@@ -194,10 +196,10 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
           gitEnv = retryEnv;
           return provisionRepoAfterClone();
         }
-        throw new ProvisionError(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`);
+        throw Object.assign(new ProvisionError(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`), { missingRemoteBranch: missingRemoteBranch(retry, branchName) });
       }
     }
-    throw new ProvisionError(`git clone failed: ${detail}`);
+    throw Object.assign(new ProvisionError(`git clone failed: ${detail}`), { missingRemoteBranch: missingRemoteBranch(clone, branchName) });
   }
   return provisionRepoAfterClone();
 

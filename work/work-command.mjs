@@ -57,6 +57,7 @@ import { brokeredFetchAndHydrate, HYDRATE_LIST_MAX_BUFFER } from '../lib/partial
 import { describeGhAuthToken, ghAuthLastReadFailureReason, ghAuthTokenInfo, primedGhAuthTokenValue } from './gh-auth.mjs';
 import { activationSecretCredValues, applyRotatedGhCredential, ghCredentialEnvName } from './git-identity.mjs';
 import { shouldPreserveRunDir } from './agent-pr.mjs';
+import { mergedPrNoop } from './merged-pr-noop.mjs';
 import { setupWorkspaceCheckpoints } from './workspace-checkpoints.mjs';
 import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecycle, flushCheckpointersBeforeAbort, workerDrainStuckMs, workerExitBackstopMs, workerTeardownTimeoutMs, yieldJobs } from './worker-lifecycle.mjs';
 import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
@@ -2211,6 +2212,19 @@ export async function workAgent(req, flags, ctx) {
             // already reaped above) rather than fail-settle and race the force-stop
             // yield. The throwaway clone is the only residue, and it is reaped.
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) { await discardAgentInstanceProducer(); return; }
+            // #835: the head branch is gone because the PR merged — nothing left to do, so no incident.
+            const noop = await mergedPrNoop({
+              err, jobType, variables: job.variables, provider, signal: abortSignal, logger, label: `[${jobType}] job ${job.jobKey}`,
+              // Resolved again: the clone's auth retry may have replaced the cached gh token.
+              token: () => githubCloneTokenWithSource({ provider, authRef, secretResolver }).token,
+            });
+            if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) { await discardAgentInstanceProducer(); return; }
+            if (noop) {
+              await discardAgentInstanceProducer();
+              if (abortSignal?.aborted) return;
+              logger.info(`[${jobType}] job ${job.jobKey} completed as a no-op (${aiCorr}) — ${noop.summary}; its head branch is gone`);
+              return await settleJob.complete(noop);
+            }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = provisioningFailureMessage(err instanceof ProvisionError ? err.message : `provisioning error: ${err.message}`);
             // #229: include the correlation keys — a clone/checkout failure occurs

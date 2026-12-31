@@ -2,6 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { killAllProcessGroupsSync, liveProcessGroups, trackProcessGroup } from './liveness.mjs';
 import { spawnZombie } from '../test-support/spawn-zombie.mjs';
@@ -163,19 +164,23 @@ test('reflectAbort settles a force-reaped success as aborted when the abort land
   assert.equal(r.forcedReap, true);
 });
 
-// The second case holds the shell between starting the child and its exec: a shell that is still running
-// reaps a child that exits, so the fixture must not let the child die before the exec (issue #771).
-for (const [name, beforeExec] of [
+// The second case delays the shell after it starts the child: a running shell reaps a child that exits, so
+// the fixture must not depend on how fast the shell gets anywhere (issue #771).
+for (const [name, delay] of [
   ['alive() treats a zombie as dead (Linux)', undefined],
-  ['alive() treats a zombie as dead when the shell is slow to exec (Linux)', 'sleep 0.3'],
+  ['alive() treats a zombie as dead when the shell is slow (Linux)', 'sleep 0.3'],
 ]) {
   test(name, { skip: process.platform !== 'linux' }, async () => {
-    const { pid, release } = await spawnZombie({ beforeExec });
+    const { pid, release } = await spawnZombie({ delay });
+    let exit;
     try {
       const end = Date.now() + 3000;
       while (!zombie(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
       assert.ok(zombie(pid), 'child should be a zombie');
       assert.equal(alive(pid), false);
-    } finally { release(); }
+    } finally { exit = await release(); }
+    // A killed parent would leave the zombie to PID 1, which in a container may never reap it.
+    assert.deepEqual(exit, { code: 0, signal: null }, 'the shell should reap its child and exit by itself');
+    assert.equal(existsSync(`/proc/${pid}`), false, 'the zombie should be reaped');
   });
 }

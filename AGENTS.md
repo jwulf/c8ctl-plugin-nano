@@ -372,6 +372,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   every descendant (curl, Java, Go) inherits it. It sits inside the memory scope wrapper. Fail-open with one warning
   when unsupported (the preload still guards Node); `NANO_ENGINE_NETGUARD=off` disables it. Tests:
   `lib/engine-netguard.test.mjs`.
+- **Supervisor secret files denied at launch (issue #745, `lib/supervisor-secret-files.mjs`, `work/read-confinement.mjs`,
+  `docs/supervisor-secret-files.md`).** Every HOST job (and decide run) gets the live `supervisorSecretFiles()` list in
+  `NANO_CODER_SANDBOX_DENY_READ`, applied last (`withLaunchDenyRead`) so no env layer can drop it. Never claim confinement from the
+  harness name alone: `assessReadConfinement` checks the version (>= 1.74.0), that the executable is native (not a wrapper script), the arguments (`parseNanoCoderArgs`), sandbox mode and `read_confine`, and any doubt keeps
+  the warning. The checks run unsandboxed in the worker, so job env (`jobEnv`) must never choose a file they run or read.
+  Tests: `work/read-confinement.test.mjs`, `read-confinement.integration.test.mjs` (real nano-coder; "Read confinement" CI job).
 - **Agent memory isolation (issue #717, `lib/agent-memory.mjs`).** Every HOST job (and decide run) gets
   `NANO_CODER_MEMORY_DIR=<stateHome>/agent-memory/memory` (created owner-only, 0700), so fleet jobs never recall or
   write the operator's interactive memory store. Isolation needs a nano-coder release that reads this variable

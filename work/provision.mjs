@@ -1,10 +1,11 @@
 // Host git provisioning of a job's repository (issue #8). Moved from c8ctl-plugin.js.
 
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync, unlinkSync, writeFileSync } from 'node:fs';
 import { devNull } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 import { isAuthenticatedRemote, sanitizeBranchSegment } from '../agent-checkpoint.mjs';
 import { getLogger } from '../lib/paths.mjs';
+import { githubRepoOfUrl } from '../recovered-pr.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { EDITOR_NOOP_ENV } from './agent-result.mjs';
 import { ProvisionError, authUrl, trackWorkBranch, credArgs, describeGitFailure, gitErrorDetail, redactToken, runGit, writeAskpass } from './git-exec.mjs';
@@ -14,29 +15,58 @@ import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { missingRemoteBranch } from './merged-pr-noop.mjs';
 import { hydratePartialClone, runHydrateSync, describeHydrate, HYDRATE_LIST_MAX_BUFFER, NO_HAVES_ARGS } from '../lib/partial-clone.mjs';
 
+// The trace of a clone whose branch is missing is a few KB: git stops before it fetches anything.
+const MAX_CLONE_TRACE_BYTES = 1024 * 1024;
+
 /**
- * Run `git clone` and add `clonedUrl` to its result: the https URL this git really contacted, after every config
- * rewrite, read from its own trace of the transport it started. Never derived afterwards: the config can change, and a
- * second git can read it differently. Null for any other transport or without a readable trace. Never log it: a rewrite
- * can embed a credential. The trace replaces an operator's GIT_TRACE2_EVENT for this one command.
+ * Run `git clone` and add `clonedUrl` to its result: `https://github.com/<owner>/<name>` of the repository this git
+ * really contacted, after every config rewrite, read from its own trace of the transport it started. Never derived
+ * afterwards: the config can change, and a second git can read it differently. Null for a clone that succeeded, any
+ * other host or transport, or without a readable trace.
+ * The trace holds raw URLs, and a rewrite can embed a credential in one. So git writes it to a file that has no name
+ * (other jobs can read the run dir), each attempt has its own, and only the repository leaves this function. A pipe
+ * would not do: spawnSync kills the clone when one overflows. It replaces an operator's GIT_TRACE2_EVENT.
  */
 function runClone(runGitFn, args, { env, timeoutMs, runDir }) {
-  const trace = resolve(runDir, 'clone-trace.json');
-  try {
-    rmSync(trace, { force: true });
-    writeFileSync(trace, '', { mode: 0o600, flag: 'wx' });
-  } catch { /* no trace, no URL */ }
   // LC_ALL: missingRemoteBranch (#835) and isGitAuthFailure read git's English errors.
-  const result = runGitFn(args, { env: { ...env, LC_ALL: 'C', GIT_TRACE2_EVENT: trace }, timeoutMs });
-  let clonedUrl = null;
+  const opts = { env: { ...env, LC_ALL: 'C' }, timeoutMs };
+  const trace = openUnnamedFile(join(runDir, 'clone-trace'));
+  if (trace === null) return { ...runGitFn(args, opts), clonedUrl: null };
   try {
-    const events = readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    // GIT_TRACE2_EVENT=3: write to the inherited descriptor 3.
+    const result = runGitFn(args, { ...opts, env: { ...opts.env, GIT_TRACE2_EVENT: '3' }, stdio: ['pipe', 'pipe', 'pipe', trace] });
+    return { ...result, clonedUrl: result.status === 0 ? null : tracedGithubUrl(trace) };
+  } finally {
+    closeSync(trace);
+  }
+}
+
+/** A descriptor of a new file that is already unlinked, or null. */
+function openUnnamedFile(path) {
+  let fd = null;
+  try {
+    fd = openSync(path, 'wx+', 0o600);
+    unlinkSync(path);
+    return fd;
+  } catch {
+    if (fd !== null) closeSync(fd);
+    return null;
+  }
+}
+
+function tracedGithubUrl(fd) {
+  try {
+    const { size } = fstatSync(fd);
+    if (size > MAX_CLONE_TRACE_BYTES) return null;
+    const buf = Buffer.alloc(size);
+    const text = buf.toString('utf8', 0, readSync(fd, buf, 0, size, 0));
+    const events = text.split('\n').filter(Boolean).map((line) => JSON.parse(line));
     // The first event is the clone's own; its children have longer session ids.
     const urls = events.filter((e) => e.event === 'child_start' && e.sid === events[0].sid && e.argv?.[1] === 'remote-https').map((e) => e.argv[3]);
-    if (urls.length === 1) clonedUrl = urls[0] || null;
-  } catch { /* unreadable: the URL stays unknown */ }
-  try { rmSync(trace, { force: true }); } catch { /* reaped with the run dir */ }
-  return { ...result, clonedUrl };
+    // The helper's name does not prove the scheme: `https::http://…` hands it a plain http URL.
+    const repo = urls.length === 1 && /^https:\/\//i.test(urls[0]) ? githubRepoOfUrl(urls[0]) : null;
+    return repo && `https://github.com/${repo}`;
+  } catch { return null; /* unreadable: the URL stays unknown */ }
 }
 
 export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, logger = null, corr = '', abortSignal = null, credentialSource = null, _runGit = null }) {

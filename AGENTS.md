@@ -273,7 +273,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (strong isolation) is a later increment; container jobs don't clone yet.
 - **Merged PR, deleted head branch (issue #835, `work/merged-pr-noop.mjs`).** When the clone fails because the requested
   branch is not on the remote and the job (`fix-ci`, `rebase`, `pr-review`) names a PR (`prUrl`, or `repo` + `prNumber`), the
-  worker reads the PR with `gh`. Only a confirmed `MERGED` PR whose head is that branch of the cloned repository (`err.clonedUrl`: the https URL in the failing clone's own git trace, so after `insteadOf` rewrites, never the requested one nor one looked up afterwards; null for SSH, which keeps the failure) completes the job, with no agent run
+  worker reads the PR with `gh`. Only a confirmed `MERGED` PR whose head is that branch of the cloned repository (`err.clonedUrl`: the github.com repository of the https URL in the failing clone's own git trace (an unlinked file, since the URL can hold a credential), so after `insteadOf` rewrites, never the requested one nor one looked up afterwards; null for SSH and plain http, which keeps the failure) completes the job, with no agent run
   (the AgentInstance is minted only after provisioning, so none is left `INITIALIZING`):
   `{ status: null, prGone: "merged", summary, question: null, dependsOn: null, pushed: false }`. `status` stays null: the
   nano-workforce loops then re-read the PR and end as merged, while an unknown token is an invalid review round there.

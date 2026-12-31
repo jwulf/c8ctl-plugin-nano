@@ -322,6 +322,8 @@ for (const [name, to, opts = {}] of [
     writeFileSync(join(home, 'gitconfig'), `[includeIf "gitdir:**/workspace/.git"]\n\tpath = ${home}/rewrite\n`);
   } }],
   ['a mirror, in a config that changes during the clone', MIRROR, { onClone: (home) => `: > "${home}/gitconfig"` }],
+  // The https helper also serves a plain http URL, which nothing authenticates.
+  ['plain http through the https helper', 'https::http://github.com/acme/app.git'],
   // SSH: its own config can send github.com anywhere, so git cannot tell which host answered.
   ['SSH', 'git@github.com:acme/app.git', { env: (home) => ({ GIT_SSH_VARIANT: 'ssh', GIT_SSH_COMMAND: `git upload-pack "${home}/remote" #` }) }],
 ]) {
@@ -333,6 +335,19 @@ for (const [name, to, opts = {}] of [
     if (!to.startsWith('https://github.com/')) assert.doesNotMatch(ghCalls, /headRepository/);
   });
 }
+
+test('#835: a credential that a rewrite puts in the clone URL is never in a file of the run dir', { skip: process.platform === 'win32' }, async (t) => {
+  const { HOME, seen } = await goneBranchJob(t, {
+    gh: GH.merged,
+    setup: (home) => writeFileSync(join(home, 'gitconfig'), rewrite('https://user:rewrite-pw@github.com/acme/app.git')),
+    // The transport starts after git traced its URL.
+    onClone: (home) => `grep -rl rewrite-pw "${home}" --exclude=gitconfig --exclude-dir=git-core > "${home}/leaks"\nfind "${home}" -name 'clone-trace*' >> "${home}/leaks"`,
+  });
+  assert.deepEqual(seen.failures, [], seen.out);
+  assert.equal(seen.results[0].prGone, 'merged');
+  assert.equal(readFileSync(join(HOME, 'leaks'), 'utf8'), '');
+  assert.doesNotMatch(seen.out, /rewrite-pw/);
+});
 
 test('#835: a missing branch leaves a repository named by an inherited GIT_DIR untouched', { skip: process.platform === 'win32' }, async (t) => {
   let before;

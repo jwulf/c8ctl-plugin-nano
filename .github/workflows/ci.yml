@@ -112,6 +112,15 @@ jobs:
           NANO_SYSTEMD_IT_DUMP: '1'
         run: node --test --test-timeout=600000 supervisor-legacy-handover.integration.test.mjs
 
+      # Issue #677: the per-run memory scope against the real kernel — memory.oom.group armed
+      # before the harness starts, and an OOM in one child killing the whole run.
+      - name: Memory scope OOM integration test (real systemd)
+        env:
+          NANO_SYSTEMD_IT: '1'
+          # Fail (not skip) when the runner has no memory-delegated systemd user scope.
+          NANO_SYSTEMD_IT_REQUIRED: '1'
+        run: node --test --test-timeout=180000 memory-scope-oom.integration.test.mjs
+
       - name: Dump user journal on failure
         if: failure()
         run: journalctl --user --no-pager -n 400 || true

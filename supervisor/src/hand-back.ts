@@ -14,6 +14,7 @@
  */
 import { Clock, Duration, Effect } from "effect";
 import { isTerminalRenewalError } from "./dispatch.ts";
+import { monotonicMillis } from "./monotonic.ts";
 import { SupervisorError, type ActivatedJob, type EngineClient, type Logger } from "./ports.ts";
 
 /** Upper bound for one attempt (ms); a short remaining lease lowers it. */
@@ -27,7 +28,8 @@ export type HandBack = (jobs: ReadonlyArray<ActivatedJob>, lockRemainingMs: numb
 export const makeHandBack = (
   engine: Pick<EngineClient, "fail">,
   logger: Logger,
-  onWaiting: (type: string, now: number) => void,
+  /** `at` is on the monotonic clock, as every time given to the priority tracker. */
+  onWaiting: (type: string, at: number) => void,
 ): HandBack => {
   const handBackOne = (job: ActivatedJob, deadlineMs: number): Effect.Effect<void> =>
     Effect.gen(function* () {
@@ -63,8 +65,9 @@ export const makeHandBack = (
   return (jobs, lockRemainingMs) =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
+      const waitingAt = yield* monotonicMillis;
       for (const job of jobs) {
-        onWaiting(job.type, now);
+        onWaiting(job.type, waitingAt);
         // Detached: stopping the runtime must not cut a hand-back short.
         yield* Effect.forkDetach(handBackOne(job, now + lockRemainingMs), { startImmediately: true });
       }

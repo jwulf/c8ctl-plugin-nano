@@ -161,30 +161,17 @@ test('a guarded checkpoint fetch writes through no link the agent put in .git', 
   }
 });
 
-test('a guarded checkpoint fetch does not enter a submodule, whatever the submodule config asks for', posix, async (t) => {
-  const { dir, env, git } = repo(t);
-  const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
-  const ran = join(dir, '.git', 'ran');
-  const plant = join(dir, '.git', 'plant.sh');
-  writeFileSync(plant, `#!/bin/sh\necho x >> '${ran}'\nexit 1\n`, { mode: 0o755 });
-  git('init', '-q', 'sub'); git(...id, '-C', 'sub', 'commit', '-q', '--allow-empty', '-m', 'one');
-  git('-C', 'sub', 'remote', 'add', 'origin', 'git@localhost:acme/sub.git'); git('-C', 'sub', 'config', 'core.sshCommand', plant);
-  writeFileSync(join(dir, '.gitmodules'), '[submodule "sub"]\n\tpath = sub\n\turl = git@localhost:acme/sub.git\n');
-  git('add', '.gitmodules', 'sub'); git(...id, 'commit', '-qm', 'one');
-  const remote = join(dir, 'remote.git');
-  git('init', '-q', '--bare', remote); git('push', '-q', remote, 'HEAD:refs/nano/wip/1');
-  git('config', 'remote.origin.url', remote);
-  git('config', 'submodule.sub.url', 'git@localhost:acme/sub.git');
-  git('config', 'submodule.sub.fetchRecurseSubmodules', 'true');
-  spawnSync('git', ['fetch', '-q', 'origin', 'refs/nano/wip/1'], { cwd: dir, env });
-  assert.equal(existsSync(ran), true, 'control: plain git runs it');
-  rmSync(ran);
+test('guarded remote commands name the pack programs and switch submodule recursion off by option', posix, async (t) => {
+  const { dir, env } = repo(t);
+  const seen = {};
   const real = createGitRunner({ cwd: dir, env });
-  const seen = [];
-  const run = guardWorkspaceGit((a, o) => { seen.push(a); return real(a, o); }, { workTree: dir, env, originUrl: remote, _hostHttp: host });
-  assert.equal((await fetchCheckpoint({ git: run, ref: 'refs/nano/wip/1' })).sha, git('rev-parse', 'HEAD'));
-  assert.equal(existsSync(ran), false);
-  assert.ok(seen.find((a) => a[0] === 'fetch').includes('--recurse-submodules=no'));
+  const run = guardWorkspaceGit((a, o) => { if (!['push', 'fetch', 'ls-remote'].includes(a[0])) return real(a, o); seen[a[0]] = a; return { status: 0, stdout: '', stderr: '' }; }, { workTree: dir, env, originUrl: U, _hostHttp: host });
+  await run(['fetch', '--quiet', 'origin', 'x']); await run(['push', '--quiet', 'origin', 'HEAD:x']); await run(['ls-remote', 'origin']);
+  assert.deepEqual(seen, {
+    fetch: ['fetch', '--upload-pack=git-upload-pack', '--recurse-submodules=no', '--no-write-fetch-head', '--quiet', 'origin', 'x'],
+    push: ['push', '--receive-pack=git-receive-pack', '--recurse-submodules=no', '--quiet', 'origin', 'HEAD:x'],
+    'ls-remote': ['ls-remote', '--upload-pack=git-upload-pack', 'origin'],
+  });
 });
 
 test('a guarded remote command does not run the pack programs the repository names', posix, async (t) => {

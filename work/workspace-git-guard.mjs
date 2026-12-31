@@ -6,6 +6,7 @@
 // WIP checkpoints. `guardWorkspaceGit` is the whole protection for the checkpoint runner, which also works on the
 // worktree while the agent is still running.
 
+import { objectStoreRefusal } from '../lib/fetch-head-isolation.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { appendGitConfigEnv, hostGitEnv } from '../lib/host-git-env.mjs';
 
@@ -39,9 +40,10 @@ const FILTER_KEYS = '^filter\\..*\\.(clean|smudge|process|required)$';
 
 /**
  * Wrap a checkpoint git runner. `env` is read at every call (the job adds to it after setup); `originUrl` is the
- * remote recorded before the agent started. A remote command is refused when `origin` now leads anywhere else.
+ * remote recorded before the agent started. A remote command is refused when `origin` now leads anywhere else, or when
+ * the object store of `workTree` leads outside it.
  */
-export function guardWorkspaceGit(git, { env, originUrl, _hostHttp = hostGitHttp }) {
+export function guardWorkspaceGit(git, { workTree, env, originUrl, _hostHttp = hostGitHttp }) {
   let route = null;
   return async (args, opts = {}) => {
     const verb = args.find((a) => !a.startsWith('-'));
@@ -50,6 +52,8 @@ export function guardWorkspaceGit(git, { env, originUrl, _hostHttp = hostGitHttp
     if (verb === 'push' || verb === 'fetch' || verb === 'ls-remote') {
       const urls = originUrls([await local(ORIGIN_URL_ARGS[0]), await local(ORIGIN_URL_ARGS[1])]);
       if (!urls.length || urls.some((u) => u !== originUrl)) return { status: 1, stdout: '', stderr: "refused — the agent changed the URL of remote 'origin'" };
+      const bad = objectStoreRefusal(workTree);
+      if (bad) return { status: 1, stdout: '', stderr: `refused — ${bad}` };
       route ??= routePins([originUrl], env, { _hostHttp });
       safe = appendGitConfigEnv(safe, route);
     } else {

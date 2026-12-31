@@ -49,7 +49,7 @@ function httpBackend(req, res, { git, env }) {
  *   requests   every HTTPS request `{ method, path, service, ok }` (`ok`: it carried the valid token)
  *   wants()    the object ids clients asked upload-pack for, over either transport
  *   sshLog()   the commands sshd was asked to run
- *   strays     connections to the listener an agent may plant as a proxy
+ *   strays     proxy requests to the listener an agent may plant as a proxy
  */
 export async function startGitServers({ root, git, gitDir, isTokenValid }) {
   const undo = [];
@@ -90,9 +90,10 @@ export async function startGitServers({ root, git, gitDir, isTokenValid }) {
     const proxyPort = await listen(proxy);
     undo.push(() => { for (const s of sockets) s.destroy(); proxy.close(); });
 
-    // Where an agent-planted proxy points: any connection here means the plant was used.
+    // Where an agent-planted proxy points. A client using a proxy sends `CONNECT host` or an absolute URL. `GET /` is
+    // something else: monitoring tools on a developer's machine probe every new local port.
     const strays = [];
-    const stray = createServer((s) => { track(s); strays.push('connection'); s.destroy(); });
+    const stray = createServer((s) => { track(s); s.once('data', (d) => { const line = d.toString('latin1').split('\r\n', 1)[0]; if (!/^[A-Z]+ \//.test(line)) strays.push(line); s.destroy(); }); });
     const strayPort = await listen(stray);
     undo.push(() => { stray.close(); });
 

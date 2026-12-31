@@ -86,7 +86,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     // which time the workspace (and its askpass helper) has been reaped.
     const originUrl = ((await startupGit(['remote', 'get-url', 'origin'])).stdout || '').trim();
     // Issue #719: from here on the agent can write the repository config.
-    const git = guardWorkspaceGit(agentTimeGit, { env: gitEnv, originUrl });
+    const git = guardWorkspaceGit(agentTimeGit, { workTree: provisioned.workspaceDir, env: gitEnv, originUrl });
 
     // Bound every checkpoint-path SDK call: a timed-out call rejects; a late settle is
     // swallowed so it can never surface as an unhandled rejection. Hoisted here (ahead
@@ -706,7 +706,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
           // tears the git down (whichever fires first). AbortSignal.any is Node 20+.
           const signals = [recoveryController.signal, signal].filter(Boolean);
           const combined = signals.length > 1 ? AbortSignal.any(signals) : (signals[0] || undefined);
-          const vgit = guardWorkspaceGit(mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: combined }), { env: gitEnv, originUrl });
+          const vgit = guardWorkspaceGit(mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: combined }), { workTree: provisioned.workspaceDir, env: gitEnv, originUrl });
           const curSha = await observeRemoteRefSha({ git: vgit, ref: recRef });
           if (!curSha || curSha !== expectedSha) return false;
           let ownerRunId = '';

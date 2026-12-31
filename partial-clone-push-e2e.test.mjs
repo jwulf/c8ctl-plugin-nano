@@ -30,10 +30,10 @@ const TOKENS = ['throwaway-token-one-719', 'throwaway-token-two-719'];
 const URLS = { https: 'https://github.com/acme/app.git', ssh: 'git@github.com:acme/app.git' };
 
 /**
- * Run one job. `agent` is the shell script the agent runs after merging; `rotate` replaces the valid token while the
- * agent waits. Returns what the worker, the servers and the agent recorded.
+ * Run one job. `agent` is the shell script the agent runs after merging. With `rotate`, the agent first runs `prepare`
+ * and waits while the valid token is replaced and the recorded requests are cleared. Returns what the worker, the servers and the agent recorded.
  */
-async function runJob(t, { transport, agent, rotate = false }) {
+async function runJob(t, { transport, agent, prepare = () => '', rotate = false }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'n719-')));
   let worker = null; let exited = null; let servers = null; let engine = null;
   t.after(async () => {
@@ -82,6 +82,7 @@ git fetch origin release
 git merge -q --no-edit FETCH_HEAD
 GIT_NO_LAZY_FETCH=1 git rev-list --objects --missing=print HEAD > "$CTL/objects"
 git rev-parse HEAD > "$CTL/head"
+${prepare({ ctl })}
 ${rotate ? 'touch "$CTL/rotate"; while [ -e "$CTL/rotate" ]; do sleep 0.1; done' : ''}
 ${agent({ ctl, strayUrl: servers.strayUrl })}
 echo '{"status":"done"}' > "$AGENT_RESULT_FILE"
@@ -180,14 +181,20 @@ git config http.https://github.com/acme/app.git.proxy ${strayUrl}
 git config remote.origin.proxy ${strayUrl}
 git config http.sslVerify false
 git config http.https://github.com/.sslVerify false
+mkdir -p .git/planted-ca
+git config http.sslCAPath "$PWD/.git/planted-ca"
+git config http.https://github.com/acme/app.git.sslCAPath "$PWD/.git/planted-ca"
+git config http.sslCAInfo "$PWD/.git/planted-ca/ca.pem"
 git config core.fsmonitor "$PWD/.git/planted.sh"
 git config filter.planted.clean "$PWD/.git/planted.sh"
 echo '* filter=planted' > .git/info/attributes
 `;
-const PUSH = `git push origin feat/x > "$CTL/push" 2>&1 || true\ncat "$CTL/push" >&2`;
+const PUSH = `git push origin feat/x > "$CTL/push" 2>&1 && echo 0 > "$CTL/push-status" || echo $? > "$CTL/push-status"\ncat "$CTL/push" >&2`;
 const ROUTES = { 'the git broker': PUSH, finalization: '' };
 
-function assertPublished(r) {
+function assertPublished(r, push) {
+  // Finalization publishes what the broker did not, so the agent's own push has to be checked by itself.
+  assert.equal(r.read('push-status'), push ? '0' : null, `the agent's push failed${r.context()}`);
   assert.equal(r.seen.settled.how, 'completion', r.context());
   assert.equal(r.published, r.read('head'), `the branch was not published${r.context()}`);
   assert.doesNotMatch(r.seen.out, /push refused|pushFailed/, r.context());
@@ -198,7 +205,7 @@ for (const [route, push] of Object.entries(ROUTES)) {
   for (const transport of ['https', 'ssh']) {
     test(`a blob:none clone publishes over ${transport} through ${route}, whatever the agent put in .git/config`, { skip: transport === 'ssh' ? skipSsh : skipHttps }, async (t) => {
       const r = await runJob(t, { transport, agent: (x) => `${PLANT(x)}${push}` });
-      assertPublished(r);
+      assertPublished(r, push);
       assert.equal(r.read('planted'), null, `a program from the agent's git config ran${r.context()}`);
       assert.deepEqual(r.servers.strays, [], `the agent's proxy was used${r.context()}`);
       if (transport === 'ssh') {
@@ -211,7 +218,7 @@ for (const [route, push] of Object.entries(ROUTES)) {
 
   test(`a token replaced during the job is read again for the hydration fetch through ${route}`, { skip: skipHttps }, async (t) => {
     const r = await runJob(t, { transport: 'https', rotate: true, agent: () => push });
-    assertPublished(r);
+    assertPublished(r, push);
     assert.match(r.seen.out, /hydrate fetch auth failed — the cached gh token may be stale/, r.context());
     const fetches = r.servers.requests.filter((q) => q.service === 'git-upload-pack' && q.credential);
     assert.equal(fetches[0].ok, false, 'the revoked token was not tried first');
@@ -220,10 +227,10 @@ for (const [route, push] of Object.entries(ROUTES)) {
   });
 
   test(`no credential is sent through ${route} while the agent's object store is a symlink`, { skip: skipHttps }, async (t) => {
-    const r = await runJob(t, { transport: 'https', rotate: true, agent: ({ ctl }) => `mv .git/objects/pack ${ctl}/pack\nln -s ${ctl}/pack .git/objects/pack\n${push}` });
+    const r = await runJob(t, { transport: 'https', rotate: true, prepare: ({ ctl }) => `mv .git/objects/pack ${ctl}/pack\nln -s ${ctl}/pack .git/objects/pack`, agent: () => push });
     assert.equal(r.published, null, r.context());
     assert.match(r.seen.out, /git metadata contains a symlink/, r.context());
     assert.ok(!r.servers.wants().includes(r.between));
-    assert.deepEqual(r.servers.requests.filter((q) => q.method === 'POST' && q.credential), [], r.context());
+    assert.deepEqual(r.servers.requests.filter((q) => q.credential), [], r.context());
   });
 }

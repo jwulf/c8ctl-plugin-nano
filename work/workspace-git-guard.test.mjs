@@ -1,11 +1,13 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createGitRunner } from '../agent-checkpoint.mjs';
 import { appendGitConfigEnv } from '../lib/host-git-env.mjs';
+import { hostGitHttp } from '../lib/host-git-http.mjs';
+import { brokerPushUrlConfig } from '../gh-broker.mjs';
 import { writeAskpass } from './git-exec.mjs';
 import { guardWorkspaceGit, routePins } from './workspace-git-guard.mjs';
 
@@ -36,6 +38,21 @@ test('routePins wins over every http setting the repository gives the URL', posi
   assert.deepEqual(routePins(['git@github.com:acme/app.git'], env, { _hostHttp: host }), []);
 });
 
+test('no CA of the repository stays in force on a host without its own CA settings', posix, (t) => {
+  const { dir, env, git } = repo(t);
+  for (const p of ['http', `http.${U}`]) for (const k of ['sslCAInfo', 'sslCAPath']) git('config', `${p}.${k}`, '/agent/ca');
+  for (const found of [{}, { caFiles: [], caDirs: [] }]) {
+    const http = hostGitHttp(U, env, found);
+    for (const pins of [routePins([U], env, { _hostHttp: () => http }), brokerPushUrlConfig(U, http)]) {
+      for (const k of ['sslCAInfo', 'sslCAPath']) {
+        const v = execFileSync('git', ['config', '--get-urlmatch', `http.${k}`, U], { cwd: dir, env: appendGitConfigEnv(env, pins), encoding: 'utf8' }).trim();
+        assert.ok(v && v !== '/agent/ca', `${k}: ${v}`);
+      }
+    }
+  }
+  assert.equal(hostGitHttp(U, { ...env, GIT_SSL_CAPATH: '/host/certs' }).hostCaPath, '/host/certs');
+});
+
 test('an operator who switched certificate checks off keeps them off', () => {
   const pins = Object.fromEntries(routePins([U], {}, { _hostHttp: () => ({ hostSslVerify: false }) }));
   assert.equal(pins[`http.${U}.sslVerify`], 'false');
@@ -53,7 +70,7 @@ test('the guarded checkpoint runner stages the worktree without running a progra
   writeFileSync(join(dir, '.git', 'info', 'attributes'), '*.txt filter=x\n*.md filter=y\n');
   writeFileSync(join(dir, 'a.txt'), 'a\n'); writeFileSync(join(dir, 'b.md'), 'b\n');
   rmSync(ran, { force: true });
-  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { env, originUrl: U, _hostHttp: host });
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: U, _hostHttp: host });
   const add = await run(['add', '-A'], { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } });
   assert.equal(add.status, 0, add.stderr);
   assert.equal((await run(['status', '--porcelain'])).status, 0);
@@ -77,7 +94,7 @@ test('the guarded checkpoint runner records a submodule without running a progra
   git('status', '--porcelain');
   assert.equal(existsSync(ran), true, 'control: plain git runs it');
   rmSync(ran);
-  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { env, originUrl: U, _hostHttp: host });
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: U, _hostHttp: host });
   assert.match((await run(['status', '--porcelain'])).stdout, /^ M sub$/m, 'a moved submodule still shows');
   assert.equal((await run(['diff', '--name-only', '--ignore-submodules=none', 'HEAD'])).stdout.trim(), 'sub');
   const add = await run(['add', '-A']);
@@ -96,9 +113,26 @@ test('the guarded checkpoint runner refuses a remote command once origin leads e
     git('config', ...change);
     const seen = [];
     const real = createGitRunner({ cwd: dir, env });
-    const run = guardWorkspaceGit((a, o) => { seen.push(a[0]); return real(a, o); }, { env, originUrl: U, _hostHttp: host });
+    const run = guardWorkspaceGit((a, o) => { seen.push(a[0]); return real(a, o); }, { workTree: dir, env, originUrl: U, _hostHttp: host });
     assert.match((await run(['push', '--quiet', 'origin', 'HEAD:x'])).stderr, /changed the URL of remote 'origin'/, change[0]);
     assert.ok(!seen.includes('push'));
+  }
+});
+
+test('the guarded checkpoint runner contacts no remote while the object store leads outside the workspace', posix, async (t) => {
+  const { dir, env } = repo(t);
+  const seen = [];
+  const real = createGitRunner({ cwd: dir, env });
+  const run = guardWorkspaceGit((a, o) => { seen.push(a[0]); return ['push', 'fetch', 'ls-remote'].includes(a[0]) ? { status: 0, stdout: '', stderr: '' } : real(a, o); }, { workTree: dir, env, originUrl: U, _hostHttp: host });
+  // Links elsewhere in .git are not the store: the stop gate keeps one there while a job runs.
+  symlinkSync('0', join(dir, '.git', 'nano-stop-gate-status'));
+  assert.equal((await run(['push', 'origin', 'HEAD:x'])).status, 0);
+  seen.length = 0;
+  renameSync(join(dir, '.git', 'objects', 'pack'), join(dir, 'pack'));
+  symlinkSync(join(dir, 'pack'), join(dir, '.git', 'objects', 'pack'));
+  for (const args of [['push', 'origin', 'HEAD:x'], ['fetch', 'origin', 'x'], ['ls-remote', 'origin']]) {
+    assert.match((await run(args)).stderr, /refused — git metadata contains a symlink/);
+    assert.ok(!seen.includes(args[0]));
   }
 });
 
@@ -111,4 +145,12 @@ test('the askpass gives the token only to the https host it belongs to', posix, 
     const r = ask(p);
     assert.equal(r.status, 1, p); assert.equal(r.stdout, ''); assert.match(r.stderr, /only for https:\/\/github\.com/);
   }
+});
+
+test('the Windows askpass launcher forwards the prompt the host check needs, quoted', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'nano-askpass-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const launcher = writeAskpass(dir, 'x', { platform: 'win32' });
+  assert.match(launcher, /askpass\.cmd$/);
+  assert.equal(readFileSync(launcher, 'utf8'), `@"${process.execPath}" "%~dp0askpass.js" "%~1"\r\n`);
 });

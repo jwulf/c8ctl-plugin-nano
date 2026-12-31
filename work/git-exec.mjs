@@ -182,7 +182,7 @@ export const ASKPASS_JS_SOURCE = [
   'process.stdout.write(process.env.GIT_TOKEN);',
   '',
 ].join('\n');
-export function writeAskpass(dir, token) {
+export function writeAskpass(dir, token, { platform = process.platform } = {}) {
   if (!token) return null;
   const js = join(dir, 'askpass.js');
   // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
@@ -196,9 +196,10 @@ export function writeAskpass(dir, token) {
   // Launch via this process's own Node (process.execPath) rather than bare
   // `node`, which may not be on PATH when Node was invoked by absolute path.
   const node = process.execPath;
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     const p = join(dir, 'askpass.cmd');
-    writeFileSync(p, `@"${node}" "%~dp0askpass.js"\r\n`, { mode: 0o700 });
+    // The helper checks the prompt's host. Quoted, so cmd.exe leaves its & | ^ alone.
+    writeFileSync(p, `@"${node}" "%~dp0askpass.js" "%~1"\r\n`, { mode: 0o700 });
     return p;
   }
   const p = join(dir, 'askpass.sh');

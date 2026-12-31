@@ -986,7 +986,9 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
         // fully-qualified `refs/heads/` pattern is always 'r'-prefixed, so no
         // `--end-of-options` is needed (and `ls-remote` doesn't reliably accept it on
         // git <2.24).
-        const ls = remoteRefusal ? { status: 2, stdout: '', stderr: `git (nano): ${remoteRefusal}\n` } : lateScanGit([...credArgs(), 'ls-remote', HOST_UPLOAD_PACK_ARG, '--heads', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
+        // Issue #719: no credential goes out from a store that was refused for the push itself.
+        const noContact = remoteRefusal || hydrateStoreRefusal(workspaceDir);
+        const ls = noContact ? { status: 2, stdout: '', stderr: `git (nano): ${noContact}\n` } : lateScanGit([...credArgs(), 'ls-remote', HOST_UPLOAD_PACK_ARG, '--heads', 'origin', `refs/heads/${workingBranch}`], { cwd: workspaceDir, env: gitEnv, timeoutMs: netTimeoutMs() });
         if (ls.status === 0) {
           const remoteSha = ((ls.stdout || '').trim().split(/\s+/)[0] || '');
           if (remoteSha && remoteSha === out.headSha) {

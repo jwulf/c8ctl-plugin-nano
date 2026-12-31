@@ -19,7 +19,7 @@ async function until(fn, what, ms = 20_000) {
 const HARNESS = '#!/bin/sh\ncat >/dev/null\nprintf \'{"status":"done"}\' > "$AGENT_RESULT_FILE"\n';
 
 /** The real worker with one hired agent against a fake engine that hands out job 9001 `maxJobs` times. */
-async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1, flags = {}, jobType = 'senior', harness: script = HARNESS }) {
+async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1, flags = {}, job = {}, jobType = 'senior', harness: script = HARNESS }) {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-disk-gate-'));
   let child = null; let exited = null;
   t.after(async () => {
@@ -41,7 +41,7 @@ async function startWorker(t, { prepare, hire = {}, variables = () => ({}), work
         const jobs = JSON.parse(sent).type !== jobType || offered > maxJobs ? [] : [{
           jobKey: '9001', type: jobType, processInstanceKey: '1', elementInstanceKey: '2', elementId: 'task', processDefinitionKey: '3',
           bpmnProcessId: 'p', processDefinitionVersion: 1, retries: 3, deadline: Date.now() + 600_000, worker: 'w', tenantId: '<default>',
-          customHeaders: {}, variables: { prompt: 'hello', ...variables(HOME) },
+          customHeaders: {}, variables: { prompt: 'hello', ...variables(HOME) }, ...job,
         }];
         setTimeout(() => { res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ jobs })); }, jobs.length ? 0 : 200);
         return;
@@ -76,7 +76,7 @@ async function startWorker(t, { prepare, hire = {}, variables = () => ({}), work
     syncBuiltinESMExports();
     const log = (...a) => console.log(...a);
     globalThis.c8ctl = {
-      createClient: () => ({ getConfig: () => ({ restAddress: 'http://127.0.0.1:${server.address().port}/v2' }), getAuthHeaders: async () => ({}) }),
+      createClient: () => ({ createAgentInstance: async () => { log('AGENT-INSTANCE-MINTED'); return { agentInstanceKey: '77' }; }, updateAgentInstance: async () => ({}), getConfig: () => ({ restAddress: 'http://127.0.0.1:${server.address().port}/v2' }), getAuthHeaders: async () => ({}) }),
       getLogger: () => ({ info: log, warn: log, error: log, debug() {}, output: log }),
     };
     const mod = await import(${JSON.stringify(pluginUrl)});
@@ -170,33 +170,42 @@ test('the worker prunes expired superseded-commit bundles at startup and on its 
 });
 
 // Issue #835: the head branch of a merged PR is gone. Real git against a local remote, fake `gh`. Lives here for `startWorker`.
+const prJson = (state, headRefName = 'feat/gone', owner = 'acme') => `echo '${JSON.stringify({ state, headRefName, headRepository: owner && { name: 'app' }, headRepositoryOwner: owner && { login: owner } })}'`;
 const GH = {
-  merged: `echo '{"state":"MERGED","headRefName":"feat/gone"}'`,
-  open: `echo '{"state":"OPEN","headRefName":"feat/gone"}'`,
-  closed: `echo '{"state":"CLOSED","headRefName":"feat/gone"}'`,
-  'merged from another branch': `echo '{"state":"MERGED","headRefName":"feat/other"}'`,
+  merged: prJson('MERGED'),
+  open: prJson('OPEN'),
+  closed: prJson('CLOSED'),
+  'merged from another branch': prJson('MERGED', 'feat/other'),
+  'merged from the same branch of a fork': prJson('MERGED', 'feat/gone', 'contrib'),
+  'merged from a deleted fork': prJson('MERGED', 'feat/gone', null),
   unreadable: 'echo "HTTP 502" >&2; exit 1',
 };
 const PR_VARS = { prUrl: 'https://github.com/acme/app/pull/7', repo: 'acme/app', prNumber: 7 };
 
-async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = null }) {
+async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, setup = () => {}, env = () => ({}) }) {
   const git = (...args) => assert.equal(spawnSync('git', args).status, 0, args.join(' '));
   const run = await startWorker(t, {
     jobType: `senior:${task}`,
     hire: { capabilities: [task] },
+    job: { leaseToken: 'lease-1' }, // an external agent job: it gets an AgentInstance
     harness: '#!/bin/sh\ntouch "$(dirname "$0")/agent-ran"\ncat >/dev/null\n',
     prepare(home) {
       writeFileSync(join(home, 'free-gib'), '100');
+      // The clone of a github.com URL reads the local remote, with or without the token user authUrl adds.
+      writeFileSync(join(home, 'gitconfig'), `[url "file://${home}/remote"]\n${['', 'x-access-token@'].flatMap((u) => ['acme', 'contrib'].map((o) => `\tinsteadOf = https://${u}github.com/${o}/app.git\n`)).join('')}`);
       git('init', '-q', '-b', 'main', join(home, 'remote'));
       git('-C', join(home, 'remote'), '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base');
       mkdirSync(join(home, 'bin'));
       writeFileSync(join(home, 'bin', 'gh'), `#!/bin/sh\necho "$*" >> "${home}/gh-calls"\n${gh}\n`, { mode: 0o755 });
+      setup(home);
     },
-    variables: (home) => ({ ...pr, 'io.nanobpm.agentTask': { repository: { url: url ?? `file://${home}/remote`, ref: 'feat/gone' } } }),
-    workerEnv: (home) => ({ PATH: `${home}/bin:${process.env.PATH}`, GITHUB_TOKEN: 'test-token', LC_ALL: 'de_DE.UTF-8' }),
+    variables: (home) => ({ ...pr, 'io.nanobpm.agentTask': { repository: { url, ref } } }),
+    workerEnv: (home) => ({ GIT_CONFIG_GLOBAL: join(home, 'gitconfig'), PATH: `${home}/bin:${process.env.PATH}`, GITHUB_TOKEN: 'test-token', LC_ALL: 'de_DE.UTF-8', ...env(home) }),
   });
   await until(() => run.seen.completed + run.seen.failures.length > 0, () => `job never settled:\n${run.seen.out}`);
-  assert.equal(existsSync(join(run.HOME, 'agent-ran')), false, 'no agent turn');
+  assert.equal(existsSync(join(run.HOME, 'agent-ran')), agentRuns, run.seen.out);
+  // A job that ends in provisioning must not leave an instance INITIALIZING.
+  assert.equal(/AGENT-INSTANCE-MINTED/.test(run.seen.out), agentRuns, run.seen.out);
   return { ...run, ghCalls: existsSync(join(run.HOME, 'gh-calls')) ? readFileSync(join(run.HOME, 'gh-calls'), 'utf8') : '' };
 }
 
@@ -211,8 +220,35 @@ for (const task of ['fix-ci', 'rebase', 'pr-review']) {
   });
 }
 
+test('#835: a fork PR job, cloned from the fork, completes as a no-op', { skip: process.platform === 'win32' }, async (t) => {
+  const { seen } = await goneBranchJob(t, { gh: prJson('MERGED', 'feat/gone', 'Contrib'), url: 'https://github.com/contrib/app.git' });
+  assert.deepEqual(seen.failures, [], seen.out);
+  assert.equal(seen.results[0].prGone, 'merged');
+});
+
+test('#835: a job whose clone succeeds gets its AgentInstance', { skip: process.platform === 'win32' }, async (t) => {
+  const { ghCalls } = await goneBranchJob(t, { gh: GH.merged, ref: 'main', agentRuns: true });
+  assert.doesNotMatch(ghCalls, /headRepository/, 'the PR is not checked');
+});
+
+test('#835: the PR is read with the credential of the clone, not one resolved later', { skip: process.platform === 'win32' }, async (t) => {
+  const { HOME, seen } = await goneBranchJob(t, {
+    gh: `[ "$1" = auth ] && { echo operator-login; exit 0; }\necho "$GH_TOKEN" > "$(dirname "$0")/pr-credential"\n${GH.merged}`,
+    setup(home) {
+      writeFileSync(join(home, 'secrets.env'), 'GITHUB_TOKEN=clone-credential\n', { mode: 0o600 });
+      const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+      // The file goes away while the clone runs.
+      writeFileSync(join(home, 'bin', 'git'), `#!/bin/sh\ncase " $* " in *" clone "*) rm -f "${home}/secrets.env";; esac\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+    },
+    env: () => ({ GITHUB_TOKEN: '', GH_TOKEN: '' }),
+  });
+  assert.deepEqual(seen.failures, [], seen.out);
+  assert.equal(existsSync(join(HOME, 'secrets.env')), false);
+  assert.equal(readFileSync(join(HOME, 'bin', 'pr-credential'), 'utf8').trim(), 'clone-credential');
+});
+
 for (const [name, opts, message = /^workspace provisioning failed: git clone failed: [^]*Remote branch feat\/gone not found in upstream origin/] of [
-  ...['open', 'closed', 'merged from another branch', 'unreadable'].map((k) => [`PR ${k}`, { gh: GH[k] }]),
+  ...Object.keys(GH).filter((k) => k !== 'merged').map((k) => [`PR ${k}`, { gh: GH[k] }]),
   ['no PR on the job', { gh: GH.merged, pr: {} }],
   ['another job type', { gh: GH.merged, task: 'feature' }],
   ['another clone failure', { gh: GH.merged, url: 'file:///nonexistent/repo' }, /^workspace provisioning failed: git clone failed: /],

@@ -260,8 +260,8 @@ test(`shim vs real git: network destinations reach the broker, local ones do not
 });
 
 /** The options of `git <sub>`, long and short, from its own usage (older git prints it only inside a repository): [{ name, value }], `value` = takes the next word. */
-function realOptions(sub, cwd) {
-  const r = spawnSync(REAL, [sub, '--help-all'], { cwd, encoding: 'utf8' });
+function realOptions(sub, cwd, env) {
+  const r = spawnSync(REAL, [sub, '--help-all'], { cwd, env, encoding: 'utf8' });
   const out = [];
   for (const line of `${r.stdout}${r.stderr}`.split('\n')) {
     if (!/^ {4}-/.test(line)) continue;
@@ -290,6 +290,20 @@ const REFUSED = {
   push: new Set(['--receive-pack', '--exec', '--recurse-submodules', '--signed']),
 };
 
+test(`the help probe ignores the caller's git config (${VERSION})`, { skip }, async () => {
+  const f = await fixture();
+  const saved = process.env.GIT_CONFIG_GLOBAL;
+  try {
+    const config = join(f.root, 'caller.gitconfig');
+    writeFileSync(config, '[fetch]\n\trecurseSubmodules = bogus\n[push]\n\tdefault = bogus\n');
+    process.env.GIT_CONFIG_GLOBAL = config;
+    for (const [sub, name] of [['fetch', '--depth'], ['push', '--force-with-lease']]) assert.ok(realOptions(sub, f.ws, f.env).some((o) => o.name === name), `git ${sub} has no ${name}`);
+  } finally {
+    if (saved === undefined) delete process.env.GIT_CONFIG_GLOBAL; else process.env.GIT_CONFIG_GLOBAL = saved;
+    await f.close();
+  }
+});
+
 test(`the option tables match the options of this git (${VERSION})`, { skip }, async () => {
   const f = await fixture();
   try {
@@ -305,7 +319,7 @@ test(`the option tables match the options of this git (${VERSION})`, { skip }, a
     const ctx = { cwd: f.ws, cwdBranch: 'main', remoteRepos: { loc: 'acme/loc', net: 'acme/net' } };
     const policy = { fetch: evaluateFetchPolicy, push: evaluatePushPolicy };
     for (const sub of ['fetch', 'push']) {
-      const options = realOptions(sub, f.ws);
+      const options = realOptions(sub, f.ws, f.env);
       for (const { name, value, negatable } of options) {
         // The destination is the word after the option's value, or directly after a flag.
         const argv = value ? [sub, name, 'loc', 'net'] : [sub, name, 'net', 'loc'];

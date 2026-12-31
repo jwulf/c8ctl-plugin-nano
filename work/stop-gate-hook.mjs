@@ -54,7 +54,9 @@ function notRunnableReason(gate, code, output) {
   return line ? `${what}: ${line}` : what;
 }
 
-function readJson(path, dflt) { try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return dflt; } }
+// The exit code for a config this process cannot read (EX_CONFIG). Without it the worker's socket is
+// unknown, so the installed hook command passes the code on to the worker and exits 0 itself.
+export const CONFIG_UNREADABLE_EXIT = 78;
 
 // One request/reply with the worker; rejects on any transport failure or refusal.
 export function askWorker(config, req, timeoutMs = 10_000) {
@@ -143,8 +145,12 @@ export async function evaluateStopGate(config, { run = runGate, ask = (req) => a
 }
 
 async function main() {
-  const config = readJson(process.argv[2], null);
-  if (!config) process.exit(0);
+  let config;
+  try { config = JSON.parse(readFileSync(process.argv[2], 'utf8')); } catch (e) {
+    process.stderr.write(`stop gate skipped: cannot read the hook config (${e?.code || 'invalid JSON'})\n`);
+    process.exitCode = CONFIG_UNREADABLE_EXIT;
+    return;
+  }
   try { readFileSync(0); } catch { /* the hook payload is not needed */ }
   const res = await evaluateStopGate(config);
   if (res.stderr) process.stderr.write(res.stderr);

@@ -166,8 +166,11 @@ service (one per port, reusing the builders of `supervisor/js/service.mjs`). Inv
   destroys every connection to that node.
 - Never log request data, headers or node response bodies.
 
-Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, and `commands/proxy.integration.test.mjs`
-(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped).
+Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, `commands/proxy.integration.test.mjs`
+(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped), and
+`commands/proxy-service.integration.test.mjs` (issue #799: install and uninstall through the real `c8ctl` CLI and the real
+launchd / `systemd --user`; opt-in `NANO_LAUNCHD_IT=1` / `NANO_SYSTEMD_IT=1`, required in the CI jobs
+`process-sweep-macos` and `systemd-it`; uses its own throwaway label only).
 
 ## Runtime APIs
 
@@ -295,7 +298,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (not runnable, timeout, killed) → exit 0 + `friction` (126/127 from an existing repo script is reported as a command
   inside it not being runnable, with the first `not found` output line). The hook runs in the harness sandbox and cannot write outside the
   workspace, so the attempt state lives in the WORKER (`work/stop-gate-state.mjs`), reached over a per-job socket in the
-  short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. Every result of an
+  short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. A hook that cannot read its copied script or config cannot reach that socket, so
+  the hook's shell command also records its exit code as the target of the symlink `.git/nano-stop-gate-status` (never opened, so a planted link or FIFO is harmless); `cleanup()` reads it and turns any code but 0/2 into
+  `stopGate: error` + `friction` (issue #784). Every result of an
   installed gate gets `stopGate`/`stopGateAttempts` (every check started, passes included; `maxAttempts` counts failures
   only) (+`stopGateSummary` when exhausted), merged at settlement, after the empty-job guard judged the agent's own
   variables. Project hooks need a trusted repo (`--acp`/`--yolo` trust it).
@@ -546,6 +551,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   stuck force abort with the hang injected, and a SIGTERM during the exit sweep, whose handlers stay installed
   until the sweep is done; opt-in with `NANO_PTY_IT=1`, run by CI on Linux and macOS). On macOS `loadPtyModule` sets the
   execute bit node-pty's `spawn-helper` is published without; if it can't, PTY roles fall back to a pipe.
+- **Yield on a force stop (issue #814, `yieldJobs` in `work/worker-lifecycle.mjs`).** SIGTERM/SIGINT hands every
+  in-flight job back (`settle.fail`, retries preserved) in parallel and waits for the answers, at most
+  `WORKER_YIELD_TIMEOUT_MS` (5s, below `STOP_GRACE_MS`). At the deadline only that request is cancelled; the process is
+  not force-exited then, because a recovery checkpoint may still be running. Only a stuck runtime interrupt or a
+  repeated signal forces the exit, and `createWorkerStopLifecycle` arms that backstop after the yields and `onExit` (orphan
+  sweep), never before. `settle.*` returns promises, never Effects.
+  Tests: `work/force-stop-yield.test.mjs`.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
   `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.

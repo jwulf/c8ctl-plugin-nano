@@ -86,6 +86,14 @@ jobs:
           NANO_MACOS_MEMORY_IT: '1'
         run: node --test --test-timeout=180000 memory-orphans.integration.test.mjs
 
+      # Issue #799: `nano proxy install` / `uninstall` with the real launchd.
+      - name: Proxy service integration test (real launchd)
+        env:
+          NANO_LAUNCHD_IT: '1'
+          # Fail (not skip) when the runner user has no launchd GUI domain.
+          NANO_LAUNCHD_IT_REQUIRED: '1'
+        run: node --test --test-timeout=120000 commands/proxy-service.integration.test.mjs
+
   # Issue #371: the daemon handover (upgrade/stop races) against a REAL
   # `systemd --user` manager — not the modelled tests. Enables lingering so the
   # runner user has a user manager, then runs the opt-in integration test.
@@ -138,6 +146,13 @@ jobs:
           # Fail (not skip) when the runner has no memory-delegated systemd user scope.
           NANO_SYSTEMD_IT_REQUIRED: '1'
         run: node --test --test-timeout=180000 memory-scope-oom.integration.test.mjs
+
+      # Issue #799: `nano proxy install` / `uninstall` with the real user manager.
+      - name: Proxy service integration test (real systemd)
+        env:
+          NANO_SYSTEMD_IT: '1'
+          NANO_SYSTEMD_IT_REQUIRED: '1'
+        run: node --test --test-timeout=120000 commands/proxy-service.integration.test.mjs
 
       - name: Dump user journal on failure
         if: failure()

@@ -43,6 +43,14 @@ export function applyStopGateRequest(state, req, maxAttempts) {
   return { ok: true, block: true, failures: state.failures };
 }
 
+/** The last hook run ended without evaluating the gate (e.g. an unreadable script or config). */
+export function recordStopGateHookFailure(state, detail) {
+  if (state.stopGate === 'exhausted') return;
+  state.pending = false;
+  state.stopGate = 'error';
+  addFriction(state, `stop gate infra error: ${detail}`);
+}
+
 /** The result fields of a job whose gate was installed. */
 export function stopGateResultFields(state) {
   // A check that started but never reported (hook killed, socket lost) did not block: record why.
@@ -66,7 +74,7 @@ export function stopGateSocketPath(dir = null) {
   return join('/tmp', `${name}.sock`);
 }
 
-/** Start the per-job endpoint: `{ socketPath, token, result(), close() }`. Rejects when it cannot listen. */
+/** Start the per-job endpoint: `{ socketPath, token, result(), hookFailed(detail), close() }`. Rejects when it cannot listen. */
 export async function startStopGateState({ socketDir = null, maxAttempts = 3, logger = null } = {}) {
   const state = newStopGateState();
   const token = randomBytes(16).toString('hex');
@@ -105,6 +113,7 @@ export async function startStopGateState({ socketDir = null, maxAttempts = 3, lo
     socketPath,
     token,
     result: () => stopGateResultFields(state),
+    hookFailed: (detail) => recordStopGateHookFailure(state, detail),
     close() {
       try { server.close(); } catch { /* already closed */ }
       for (const s of sockets) s.destroy();

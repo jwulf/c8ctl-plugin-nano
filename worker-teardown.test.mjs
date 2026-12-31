@@ -101,6 +101,42 @@ test('lifecycle: stuck force abort exits at the timeout, yields in-flight work o
   assert.equal(calls.processExit.length, 1);
 });
 
+test('lifecycle: after a timed-out interrupt the forced exit waits for a slow yield and onExit (#814)', async () => {
+  const order = [];
+  const { lc, live } = harness({
+    teardownMs: 20,
+    yieldInflight: async () => { await sleep(150); order.push('yielded'); },
+    onExit: () => { order.push('onExit'); },
+    exitProcess: () => { order.push('process exit'); clearInterval(live); },
+  });
+  lc.forceAbort('SIGTERM');
+  await sleep(400);
+  assert.deepEqual(order, ['yielded', 'onExit', 'process exit']);
+});
+
+test('lifecycle: a yield that never settles cannot hold up the exit after a timed-out interrupt (#814)', async () => {
+  const { lc, calls, exited } = harness({ teardownMs: 20, yieldMs: 50, yieldInflight: () => new Promise(() => {}) });
+  lc.forceAbort('SIGTERM');
+  await exited;
+  await sleep(80);
+  assert.deepEqual([calls.exit, calls.processExit.length], [1, 1]);
+});
+
+test('lifecycle: a repeated signal during a slow yield exits at once, and an onExit that throws still forces the exit (#814)', async () => {
+  let forced = 0;
+  const { lc, live } = harness({
+    teardownMs: 20, yieldMs: 60_000, yieldInflight: () => new Promise(() => {}),
+    onExit: () => { throw new Error('boom'); },
+    exitProcess: () => { forced++; clearInterval(live); },
+  });
+  lc.forceAbort('SIGTERM');
+  await sleep(100);
+  assert.equal(lc.state.exited, false);
+  await assert.rejects(lc.forceAbort('SIGTERM'), /boom/);
+  await sleep(80);
+  assert.equal(forced, 1);
+});
+
 test('lifecycle: clean drain does not arm the backstop', async () => {
   let n = 1;
   const { lc, calls, exited, live } = harness({ interrupt: async () => {}, inFlightCount: () => n });

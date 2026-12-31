@@ -12,7 +12,7 @@ import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createMemoryLimiter, parsePsTable, resolveMemoryLimitsConfig, treeRssBytes } from './lib/memory-limits.mjs';
+import { createMemoryLimiter, parsePsTable, resolveMemoryLimitsConfig, tagOrphans, treeRssBytes } from './lib/memory-limits.mjs';
 import { jobRunEnv } from './work/job-sweep.mjs';
 import { runAgentJob } from './work/run-agent-job.mjs';
 
@@ -113,4 +113,19 @@ test('macOS: an unsampled grandchild is still enforced after the harness itself 
   await assertEnforced(s);
   assert.match(s.releases[0].verdict(), /out-of-memory/);
   for (const release of s.releases) release();
+});
+
+test('macOS: no orphan of the host stays unreadable, so finished runs are still reclaimed (#678)', { skip, timeout: 60_000 }, async () => {
+  assert.equal(process.platform, 'darwin', 'NANO_MACOS_MEMORY_IT=1 needs macOS');
+  // One sample may race an exec; only an orphan unreadable in every sample would keep registrations for good.
+  let stuck = null;
+  for (let i = 0; i < 5 && (stuck === null || stuck.length); i++) {
+    const table = await tagOrphans(psTable());
+    const orphans = table.filter((p) => p.ppid === 1);
+    assert.ok(orphans.length > 0, 'the host has orphans to read');
+    const now = orphans.filter((p) => p.untraced).map((p) => p.pid);
+    stuck = stuck === null ? now : stuck.filter((pid) => now.includes(pid));
+    await sleep(200);
+  }
+  assert.deepEqual(stuck, []);
 });

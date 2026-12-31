@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { jobPullRequest, mergedPrNoop, missingRemoteBranch, readPrState } from './merged-pr-noop.mjs';
 import { provisionRepo } from './provision.mjs';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -70,19 +70,38 @@ test('the PR is not read for other failures or another provider', async () => {
   assert.equal(await mergedPrNoop({ ...base, repoUrl: 'https://example.com/o/r.git' }), null);
 });
 
-test('an abort kills a gh that ignores SIGTERM', { skip: process.platform === 'win32' }, async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'c8ctl-noop-'));
-  let child;
-  t.after(() => { child?.kill('SIGKILL'); rmSync(dir, { recursive: true, force: true }); });
-  const ready = join(dir, 'ready');
-  const script = join(dir, 'gh.mjs');
-  writeFileSync(script, `import { writeFileSync } from 'node:fs'; process.on('SIGTERM', () => {}); writeFileSync(${JSON.stringify(ready)}, ''); setInterval(() => {}, 1000);`);
-  const ac = new AbortController();
-  const read = readPrState({ repo: 'o/r', number: 7 }, { token: 'x', signal: ac.signal,
-    spawnImpl: (_cmd, _args, opts) => { child = spawn(process.execPath, [script], opts); return child; } });
-  const exited = new Promise((r) => child.once('exit', (_code, sig) => r(sig)));
-  while (!existsSync(ready)) await new Promise((r) => setTimeout(r, 20));
-  ac.abort();
-  assert.match((await read).error, /abort/i);
-  assert.equal(await Promise.race([exited, new Promise((r) => setTimeout(r, 5000, 'still running'))]), 'SIGKILL');
+for (const [how, timeoutMs] of /** @type {[string, number][]} */ ([['abort', 60_000], ['timeout', 200]])) {
+  test(`${how} kills a gh that ignores SIGTERM behind a wrapper that did not exec it`, { skip: process.platform === 'win32' }, async (t) => {
+    const dir = mkdtempSync(join(tmpdir(), 'c8ctl-noop-'));
+    const pidFile = join(dir, 'pid');
+    const ghPid = () => (existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0);
+    let child;
+    t.after(() => {
+      for (const pid of [child?.pid, ghPid()]) { try { if (pid) process.kill(pid, 'SIGKILL'); } catch { /* gone */ } }
+      rmSync(dir, { recursive: true, force: true });
+    });
+    writeFileSync(join(dir, 'gh.mjs'), `import { writeFileSync } from 'node:fs'; process.on('SIGTERM', () => {}); writeFileSync(${JSON.stringify(pidFile)}, String(process.pid)); setInterval(() => {}, 1000);`);
+    const ac = new AbortController();
+    let closed;
+    const read = readPrState({ repo: 'o/r', number: 7 }, { token: 'x', signal: ac.signal, timeoutMs,
+      spawnImpl: (_cmd, _args, opts) => {
+        child = spawn('/bin/sh', ['-c', '"$0" "$1"; exit $?', process.execPath, join(dir, 'gh.mjs')], opts);
+        closed = new Promise((r) => child.once('close', () => r('closed'))); // only once nothing holds its pipes
+        // Block until gh runs, so that timeoutMs (armed after this returns) cannot end during its startup.
+        const deadline = Date.now() + 15_000;
+        while (!ghPid()) {
+          if (Date.now() > deadline) throw new Error('the gh fixture never became ready');
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+        return child;
+      } });
+    if (how === 'abort') ac.abort();
+    assert.match((await read).error, how === 'abort' ? /aborted/ : /timed out/);
+    assert.equal(await Promise.race([closed, new Promise((r) => setTimeout(r, 5000, 'gh still running').unref())]), 'closed');
+  });
+}
+
+test('an already aborted read does not start gh', async () => {
+  const spawnImpl = () => assert.fail('must not start gh');
+  assert.match((await readPrState({ repo: 'o/r', number: 7 }, { token: 'x', signal: AbortSignal.abort(), spawnImpl })).error, /aborted/);
 });

@@ -44,14 +44,27 @@ export function readPrState({ repo, number }, { token, signal = null, timeoutMs 
     let stderr = '';
     /** @type {any} */
     let timer = null;
-    const finish = (v) => { clearTimeout(timer); resolve(v); };
+    let onAbort = () => {};
+    const finish = (v) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(v); };
     const fail = (why) => finish({ error: redactToken(String(why), token).trim().slice(0, 200) });
+    if (signal?.aborted) { fail('gh pr view aborted'); return; }
     let child;
     try {
       child = spawnImpl('gh', ['pr', 'view', String(number), '--repo', repo, '--json', 'state,headRefName,headRepository,headRepositoryOwner'],
-        { env: ghAuthEnv(token, null), stdio: ['ignore', 'pipe', 'pipe'], signal: signal || undefined, killSignal: 'SIGKILL' }); // an abort is final: nothing re-kills a gh that ignores SIGTERM
+        { env: ghAuthEnv(token, null), stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (err) { fail(err.message); return; }
-    timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } fail(`gh pr view timed out after ${timeoutMs}ms`); }, timeoutMs);
+    // The child leads its own process group (POSIX), so this also kills a real gh that a PATH wrapper started
+    // without exec. SIGKILL: the read has no state to save, and nothing re-kills a gh that ignores SIGTERM.
+    const stop = (why) => {
+      try {
+        if (process.platform !== 'win32' && child.pid) process.kill(-child.pid, 'SIGKILL');
+        else child.kill('SIGKILL');
+      } catch { /* gone */ }
+      fail(why);
+    };
+    onAbort = () => stop('gh pr view aborted');
+    signal?.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => stop(`gh pr view timed out after ${timeoutMs}ms`), timeoutMs);
     child.stdout.on('data', (d) => { stdout += d; });
     child.stderr.on('data', (d) => { stderr += d; });
     child.on('error', (err) => fail(`gh not runnable: ${err.message}`));

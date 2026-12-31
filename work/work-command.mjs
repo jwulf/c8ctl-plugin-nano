@@ -1934,6 +1934,16 @@ export async function workAgent(req, flags, ctx) {
         // channels (elementInstanceKey + processInstanceKey today live only on the
         // job, never on these lines).
         const aiCorr = `job ${job.jobKey} eik ${job.elementInstanceKey ?? '?'} pik ${job.processInstanceKey ?? '?'}`;
+        const finishedAgentMessage = (terminal) => `agent already finished: AgentInstance ${terminal.agentInstanceKey ?? '?'} is ${terminal.status} — the previous run completed but its job settlement was lost; not re-running the agent (it would repeat side effects). Reconcile the job manually (complete it with the run's result, or set NANO_AGENT_RESUME_TERMINAL=rerun and retry to run it again).`;
+        // #835: every setup failure before the AgentInstance is minted settles here. If an earlier run of this
+        // job already finished (#250), its incident wins over a retry of the setup. Read-only: it mints nothing.
+        const failBeforeMint = async (failure, warning) => {
+          const { terminal } = await resolveEffectiveEnvelope({ envelope, job, camunda, agentInstanceOff, producerUnavailable: true, containerMode: isContainer, logger });
+          if (abortSignal?.aborted) return;
+          const settled = terminal ? { errorMessage: finishedAgentMessage(terminal), retries: 0 } : failure;
+          logger.warn(terminal ? `[${jobType}] job ${job.jobKey} (${aiCorr}): ${settled.errorMessage}; this run's setup also failed: ${oneLineLog(failure.errorMessage)}` : warning);
+          return await failProvisioningJob(settleJob, settled, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+        };
         // Fail-closed on a half-specified repository envelope (issue #129,
         // hardening 2): a `repository` block that declares intent (any field set)
         // but whose `url` is absent or not a usable clone target almost always
@@ -1949,16 +1959,14 @@ export async function workAgent(req, flags, ctx) {
             if (repoIntent.missing) {
               // #674: retrying cannot help — the variable is absent from the job's scope.
               const msg = `cannot provision: ${repoIntent.missing} is missing (${repoIntent.reason}, so the job needs a checkout; the variable is not visible from this job's scope — set it on the element or a parent scope)`;
-              logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; raising an incident`);
-              return failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+              return await failBeforeMint({ errorMessage: msg, retries: 0 }, `[${jobType}] job ${job.jobKey} not provisioned — ${msg}; raising an incident`);
             }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const why = repoIntent.url
               ? `repository.url ${JSON.stringify(repoIntent.url)} is not a usable clone target`
               : 'repository.url is missing';
             const msg = `incomplete repository envelope — ${why}; refusing to run in the launch/temp cwd (likely an orchestrator bug emitting a half-specified repository block)`;
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+            return await failBeforeMint({ errorMessage: msg, retries, retryBackOff: 15_000 }, `[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
           }
         }
 
@@ -2072,8 +2080,7 @@ export async function workAgent(req, flags, ctx) {
             // Normalize ONLY the logged value to one line (git stderr/stdout preserved
             // by gitErrorDetail is multiline) so continuation lines can't split this
             // correlated record; the settlement error below keeps the full detail.
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned (${aiCorr}) — ${oneLineLog(msg)}; retries left ${retries}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+            return await failBeforeMint({ errorMessage: msg, retries, retryBackOff: 15_000 }, `[${jobType}] job ${job.jobKey} not provisioned (${aiCorr}) — ${oneLineLog(msg)}; retries left ${retries}`);
           }
         } else if (!isContainer) {
           // Repo-less host job (issue #129, hardening 1): nothing is provisioned,
@@ -2098,8 +2105,7 @@ export async function workAgent(req, flags, ctx) {
             if (runDir) { removeRunTree(runDir, { root: runDir, killOrphans: true, logger: jobLogger }); liveRunDirs.delete(runDir); runDir = null; }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = `could not create a temp workspace under the worker namespace: ${err.message}`;
-            logger.warn(`[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
-            return failProvisioningJob(settleJob, { errorMessage: msg, retries, retryBackOff: 15_000 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
+            return await failBeforeMint({ errorMessage: msg, retries, retryBackOff: 15_000 }, `[${jobType}] job ${job.jobKey} not provisioned — ${msg}; retries left ${retries} ${runtimeTag()}`);
           }
         }
 
@@ -2239,7 +2245,7 @@ export async function workAgent(req, flags, ctx) {
             await discardAgentInstanceProducer();
             releaseSetup();
             if (abortSignal?.aborted) return;
-            const msg = `agent already finished: AgentInstance ${resumed.terminal.agentInstanceKey ?? '?'} is ${resumed.terminal.status} — the previous run completed but its job settlement was lost; not re-running the agent (it would repeat side effects). Reconcile the job manually (complete it with the run's result, or set NANO_AGENT_RESUME_TERMINAL=rerun and retry to run it again).`;
+            const msg = finishedAgentMessage(resumed.terminal);
             logger.warn(`[${jobType}] job ${job.jobKey} (${aiCorr}): ${msg}`);
             return await failProvisioningJob(settleJob, { errorMessage: msg, retries: 0 }, { logger, label: `[${jobType}] job ${job.jobKey}`, signal: abortSignal });
           }

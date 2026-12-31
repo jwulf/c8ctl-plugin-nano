@@ -277,7 +277,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (the AgentInstance is minted only after provisioning, so none is left `INITIALIZING`):
   `{ status: null, prGone: "merged", summary, question: null, dependsOn: null, pushed: false }`. `status` stays null: the
   nano-workforce loops then re-read the PR and end as merged, while an unknown token is an invalid review round there.
-  Everything else (open, closed, unreadable, no PR, timeout, auth) fails as before.
+  Everything else (open, closed, unreadable, no PR, timeout, auth) fails as before. Setup failures before the mint settle through
+  `failBeforeMint`, which first looks (read-only) for a finished AgentInstance (#250): its zero-retry incident wins.
   Tests: `work/merged-pr-noop.test.mjs`, `disk-gate-wiring.test.mjs` (real worker).
 - **Adopting a rebase left off the work branch (issue #673, `work/adopt-rebase.mjs`).** When the harness
   rebased on a scratch branch / detached HEAD and checked the work branch back out, `finalizeGit` moves the

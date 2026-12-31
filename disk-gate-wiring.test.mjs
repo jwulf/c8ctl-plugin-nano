@@ -19,7 +19,7 @@ async function until(fn, what, ms = 20_000) {
 const HARNESS = '#!/bin/sh\ncat >/dev/null\nprintf \'{"status":"done"}\' > "$AGENT_RESULT_FILE"\n';
 
 /** The real worker with one hired agent against a fake engine that hands out job 9001 `maxJobs` times. */
-async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1, flags = {}, job = {}, jobType = 'senior', harness: script = HARNESS }) {
+async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1, flags = {}, job = {}, jobType = 'senior', harness: script = HARNESS, agentInstances = [] }) {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-disk-gate-'));
   let child = null; let exited = null;
   t.after(async () => {
@@ -76,7 +76,7 @@ async function startWorker(t, { prepare, hire = {}, variables = () => ({}), work
     syncBuiltinESMExports();
     const log = (...a) => console.log(...a);
     globalThis.c8ctl = {
-      createClient: () => ({ createAgentInstance: async () => { log('AGENT-INSTANCE-MINTED'); return { agentInstanceKey: '77' }; }, updateAgentInstance: async () => ({}), getConfig: () => ({ restAddress: 'http://127.0.0.1:${server.address().port}/v2' }), getAuthHeaders: async () => ({}) }),
+      createClient: () => ({ searchAgentInstances: async () => ({ items: ${JSON.stringify(agentInstances)} }), createAgentInstance: async () => { log('AGENT-INSTANCE-MINTED'); return { agentInstanceKey: '77' }; }, updateAgentInstance: async () => ({}), getConfig: () => ({ restAddress: 'http://127.0.0.1:${server.address().port}/v2' }), getAuthHeaders: async () => ({}) }),
       getLogger: () => ({ info: log, warn: log, error: log, debug() {}, output: log }),
     };
     const mod = await import(${JSON.stringify(pluginUrl)});
@@ -182,10 +182,11 @@ const GH = {
 };
 const PR_VARS = { prUrl: 'https://github.com/acme/app/pull/7', repo: 'acme/app', prNumber: 7 };
 
-async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, setup = () => {}, env = () => ({}) }) {
+async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, agentInstances = [], setup = () => {}, env = () => ({}) }) {
   const git = (...args) => assert.equal(spawnSync('git', args).status, 0, args.join(' '));
   const run = await startWorker(t, {
     jobType: `senior:${task}`,
+    agentInstances,
     hire: { capabilities: [task] },
     job: { leaseToken: 'lease-1' }, // an external agent job: it gets an AgentInstance
     harness: '#!/bin/sh\ntouch "$(dirname "$0")/agent-ran"\ncat >/dev/null\n',
@@ -199,7 +200,7 @@ async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'http
       writeFileSync(join(home, 'bin', 'gh'), `#!/bin/sh\necho "$*" >> "${home}/gh-calls"\n${gh}\n`, { mode: 0o755 });
       setup(home);
     },
-    variables: (home) => ({ ...pr, 'io.nanobpm.agentTask': { repository: { url, ref } } }),
+    variables: (home) => ({ ...pr, 'io.nanobpm.agentTask': { repository: { ...(url && { url }), ref } } }),
     workerEnv: (home) => ({ GIT_CONFIG_GLOBAL: join(home, 'gitconfig'), PATH: `${home}/bin:${process.env.PATH}`, GITHUB_TOKEN: 'test-token', LC_ALL: 'de_DE.UTF-8', ...env(home) }),
   });
   await until(() => run.seen.completed + run.seen.failures.length > 0, () => `job never settled:\n${run.seen.out}`);
@@ -260,3 +261,22 @@ for (const [name, opts, message = /^workspace provisioning failed: git clone fai
     assert.match(seen.failures[0].errorMessage, message);
   });
 }
+
+// Issue #250: the finished run's incident wins over retrying a setup that failed, and nothing is minted to learn of it.
+for (const [name, opts] of [
+  ['the clone fails', { task: 'feature', gh: GH.merged }],
+  ['the repository url is missing', { task: 'feature', gh: GH.merged, url: '' }],
+]) {
+  test(`#835: a redelivered job whose agent already finished raises the incident when ${name}`, { skip: process.platform === 'win32' }, async (t) => {
+    const { seen } = await goneBranchJob(t, { ...opts, agentInstances: [{ elementInstanceKeys: ['2'], agentInstanceKey: '55', status: 'IDLE' }] });
+    assert.equal(seen.completed, 0, seen.out);
+    assert.equal(seen.failures[0].retries, 0, seen.out);
+    assert.match(seen.failures[0].errorMessage, /^agent already finished: AgentInstance 55 is IDLE/);
+  });
+}
+
+test('#835: the merged-PR no-op comes before the finished-agent incident', { skip: process.platform === 'win32' }, async (t) => {
+  const { seen } = await goneBranchJob(t, { gh: GH.merged, agentInstances: [{ elementInstanceKeys: ['2'], agentInstanceKey: '55', status: 'IDLE' }] });
+  assert.deepEqual(seen.failures, [], seen.out);
+  assert.equal(seen.results[0].prGone, 'merged');
+});

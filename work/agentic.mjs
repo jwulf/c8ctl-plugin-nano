@@ -370,7 +370,7 @@ export function agenticStateForTarget(target, safeUrl = (u) => u) {
   }
 }
 
-export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked, engineHealth, transport, servingNothing }) {
+export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, readyAt, ghAuth, watchdogPid, signalReadyAt, drainIdleAt, jobTypeCount, version, drainStartedAt, blocked, engineHealth, transport, servingNothing, discovery }) {
   const jobList = Array.isArray(jobs) ? jobs : [];
   return {
     pid,
@@ -424,6 +424,9 @@ export function buildActivityPayload({ pid, updatedAt, jobs, engine, agentic, re
     // #333: { jobTypes, deployed } when none of the polled job types is a deployed
     // agent job type (a non-`--auto` worker serving nothing); null otherwise.
     // Omitted (key absent) when the worker serves something or the state is unknown.
+    // #453: `--auto` discovery is not complete yet: { state: 'partial'|'failed', read, total }.
+    // Absent once a pass has read every definition.
+    ...(discovery ? { discovery } : {}),
     ...(servingNothing && Array.isArray(servingNothing.jobTypes) ? { servingNothing: { jobTypes: servingNothing.jobTypes, deployed: Array.isArray(servingNothing.deployed) ? servingNothing.deployed : [] } } : {}),
   };
 }

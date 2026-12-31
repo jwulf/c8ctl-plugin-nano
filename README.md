@@ -3060,6 +3060,7 @@ Two caches keep the worker fleet from hammering the engine's unindexed reads:
 | Setting | Default | Effect |
 |---|---|---|
 | `NANO_DEFINITION_SEARCH_TTL_MS` | `300000` (5 min) | `--auto` job-type discovery and the supervisor reconcile cache the `process-definitions/search` key list per engine for this long; every worker and reconcile in one process shares one search per TTL, and a deployment is picked up within one TTL. Definition XML is fetched only for keys not seen before. `0` disables the cache. The reconcile interval still drives local fleet reconciliation. |
+| `NANO_AUTO_ENGINE_READ_TIMEOUT_MS` | `15000` (15 s) | Time limit for the `--auto` read at worker start. When it runs out, the worker starts with the job types found so far and the reconcile reads the rest. Until then `supervisor status` shows `idle (discovery partial: 184/500 definitions)`, or `idle (discovery failed, retrying)` when nothing was read. |
 | `NANO_AGENT_RESUME_HISTORY` | (unset) | `full` restores the full oldest-first resume history drain (see "Resume read budget"). |
 | `NANO_ENGINE_READ_STATS_MS` | `300000` (5 min) | How often a worker logs its engine reads per route, e.g. `[engine-reads] POST /v2/process-definitions/search=1 (0.2/min), process-definitions/search:cached=9 (1.8/min)`. Routes ending in `:cached` count reads a cache answered. `0` disables the log. |
 

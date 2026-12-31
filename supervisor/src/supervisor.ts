@@ -130,6 +130,8 @@ export interface SupervisorDeps {
    * whole long-poll window. Best-effort — never fails the loop.
    */
   readonly onFirstActivation?: Effect.Effect<void>;
+  /** Issue #453: after every reconcile pass that listed the definitions; `failed` > 0 = partial. */
+  readonly onReconciled?: (result: { readonly failed: number; readonly total: number }) => void;
   /**
    * Issue #467: admission check run before EVERY activation poll/retry. `false`
    * ends the current activation round with an empty batch (no activateJobs). The
@@ -314,6 +316,13 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
                   }),
                 )
               : Effect.void,
+          ),
+          // After the types are published, so "complete" is never reported ahead of them.
+          Effect.tap(() =>
+            Effect.sync(() => {
+              const failed = res.failedKeys.length;
+              try { deps.onReconciled?.({ failed, total: res.cache.leavesByKey.size + failed }); } catch { /* advisory */ }
+            }),
           ),
         ),
       ),

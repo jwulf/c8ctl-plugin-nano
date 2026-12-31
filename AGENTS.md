@@ -543,7 +543,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   spawn (pipe + ACP capture) is registered with `trackProcessGroup` until its whole group is gone;
   the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
   `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
-  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
+  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`, and
+  `work/pty-teardown.integration.test.mjs` (issue #637: real worker, real node-pty harness, both exits of a
+  stuck force abort with the hang injected, and a SIGTERM during the exit sweep, whose handlers stay installed
+  until the sweep is done; opt-in with `NANO_PTY_IT=1`, run by CI on Linux and macOS). On macOS `loadPtyModule` sets the
+  execute bit node-pty's `spawn-helper` is published without; if it can't, PTY roles fall back to a pipe.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
   `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.
@@ -1099,6 +1103,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
      which persists a final snapshot and exits 0 WITHOUT touching the workers or
      clearing the state file. A SIGUSR1 outside a quiesce is ignored (it must
      never strand the fleet with no daemon).
+  **Deadlines (issues #342, #768)** are budgets without PROGRESS (`lib/quiesce-deadline.mjs`), so they hold
+  after a Ctrl-C detach too: the quiesce re-arms per finished admitted stop/mutation, the worker-marker gate
+  (`awaitSnapshotCompat`) per marker that appears, the ack wait per worker signalled/acked/exited. The successor records
+  each in `supervisor-upgrade-progress.json`, which re-arms the CLI wait and the detached console's
+  (`awaitDetachedHandoff`, which also ends when the successor dies). Fixed on purpose, because none spans a quiesce:
+  the anchor spawn wait, the console's 10s reattach and `SUPERVISOR_HANDOFF_RETIRE_WAIT_MS`.
+  Tests: `lib/quiesce-deadline.test.mjs`, `supervisor-detached-upgrade.test.mjs`.
   Workers never die mid-job; only the parent is swapped. A successor that cannot
   reach a quiesced old daemon in time exits 1 and leaves the fleet untouched; an
   old daemon that crashes mid-handoff leaves its workers adopted by the successor

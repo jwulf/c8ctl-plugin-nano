@@ -884,7 +884,9 @@ test('cgroup mode: a failed ps sample keeps PID-based registrations and member i
 test('the worker stops its memory limiter on the common exit path (issue #631)', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
-  const onExit = src.slice(src.indexOf('onExit: () => {\n        process.removeListener'));
+  const at = src.indexOf('      onExit: () => {\n');
+  assert.ok(at >= 0, 'the exit path is found');
+  const onExit = src.slice(at);
   assert.match(onExit.slice(0, 800), /memoryLimiter\.stop\(\)/);
 });
 

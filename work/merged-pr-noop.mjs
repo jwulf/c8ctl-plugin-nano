@@ -6,11 +6,14 @@
 import { spawn } from 'node:child_process';
 import { redactToken } from './git-exec.mjs';
 import { ghAuthEnv } from './agent-pr.mjs';
+import { trackProcessGroup } from './liveness.mjs';
 import { jobTaskSegment } from './stop-gate.mjs';
 import { githubRepoOfUrl } from '../recovered-pr.mjs';
 
 // The jobs whose loops can route the no-op (nano-workforce merge-loop and convergence-loop).
 const MERGED_NOOP_JOB_TYPES = ['fix-ci', 'rebase', 'pr-review'];
+// The answer is one small JSON object; more output than this is a broken gh.
+const MAX_GH_OUTPUT_BYTES = 1024 * 1024;
 
 /** The branch `git clone --branch` reported as missing on the remote, else null. Needs LC_ALL=C output. */
 export function missingRemoteBranch(clone, branch) {
@@ -22,12 +25,16 @@ export function missingRemoteBranch(clone, branch) {
 export function jobPullRequest(variables) {
   const { prUrl, repo, prNumber } = variables ?? {};
   const url = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9]\d*)\/?$/.exec(String(prUrl ?? '').trim());
-  const named = /^[\w.-]+\/[\w.-]+$/.test(String(repo ?? '')) && /^[1-9]\d*$/.test(String(prNumber ?? ''))
-    ? { repo: String(repo), number: Number(prNumber) } : null;
-  if (!url) return prUrl ? null : named;
-  const pr = { repo: url[1], number: Number(url[2]) };
-  if (named && (named.number !== pr.number || named.repo.toLowerCase() !== pr.repo.toLowerCase())) return null;
-  return pr;
+  const givenRepo = String(repo ?? '');
+  const givenNumber = String(prNumber ?? '');
+  if (!url) {
+    const named = !prUrl && /^[\w.-]+\/[\w.-]+$/.test(givenRepo) && /^[1-9]\d*$/.test(givenNumber);
+    return named ? { repo: givenRepo, number: Number(givenNumber) } : null;
+  }
+  // Each field the job gives must agree with the URL, also when the other one is absent.
+  if (givenRepo && givenRepo.toLowerCase() !== url[1].toLowerCase()) return null;
+  if (givenNumber && givenNumber !== url[2]) return null;
+  return { repo: url[1], number: Number(url[2]) };
 }
 
 /**
@@ -42,10 +49,12 @@ export function readPrState({ repo, number }, { token, signal = null, timeoutMs 
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
+    let outputBytes = 0;
+    let done = false;
     /** @type {any} */
     let timer = null;
     let onAbort = () => {};
-    const finish = (v) => { clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(v); };
+    const finish = (v) => { done = true; clearTimeout(timer); signal?.removeEventListener('abort', onAbort); resolve(v); };
     const fail = (why) => finish({ error: redactToken(String(why), token).trim().slice(0, 200) });
     if (signal?.aborted) { fail('gh pr view aborted'); return; }
     let child;
@@ -53,6 +62,7 @@ export function readPrState({ repo, number }, { token, signal = null, timeoutMs 
       child = spawnImpl('gh', ['pr', 'view', String(number), '--repo', repo, '--json', 'state,headRefName,headRepository,headRepositoryOwner'],
         { env: ghAuthEnv(token, null), stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
     } catch (err) { fail(err.message); return; }
+    trackProcessGroup(child); // a worker that exits without aborting this read still kills the group
     // The child leads its own process group (POSIX), so this also kills a real gh that a PATH wrapper started
     // without exec. SIGKILL: the read has no state to save, and nothing re-kills a gh that ignores SIGTERM.
     const stop = (why) => {
@@ -65,8 +75,14 @@ export function readPrState({ repo, number }, { token, signal = null, timeoutMs 
     onAbort = () => stop('gh pr view aborted');
     signal?.addEventListener('abort', onAbort, { once: true });
     timer = setTimeout(() => stop(`gh pr view timed out after ${timeoutMs}ms`), timeoutMs);
-    child.stdout.on('data', (d) => { stdout += d; });
-    child.stderr.on('data', (d) => { stderr += d; });
+    const collect = (/** @type {(d: any) => void} */ add) => (/** @type {any} */ d) => {
+      if (done) return;
+      outputBytes += d.length;
+      if (outputBytes > MAX_GH_OUTPUT_BYTES) stop(`gh pr view wrote more than ${MAX_GH_OUTPUT_BYTES} bytes`);
+      else add(d);
+    };
+    child.stdout.on('data', collect((d) => { stdout += d; }));
+    child.stderr.on('data', collect((d) => { stderr += d; }));
     child.on('error', (err) => fail(`gh not runnable: ${err.message}`));
     child.on('close', (code) => {
       if (code !== 0) { fail(stderr || `gh pr view failed (exit ${code})`); return; }

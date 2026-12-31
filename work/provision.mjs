@@ -110,7 +110,9 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   // / baseSnapshotUnknown) when they cannot complete.
   const provDeadline = Date.now() + effectiveTimeoutMs;
   const provTimeoutMs = () => Math.max(1, Math.min(effectiveTimeoutMs, provDeadline - Date.now()));
-  const cloneArgs = [...credArgs(), 'clone', '--no-tags'];
+  // `--origin`: a user's clone.defaultRemoteName must not rename the remote; everything after the clone,
+  // and missingRemoteBranch (#835), expects `origin`.
+  const cloneArgs = [...credArgs(), 'clone', '--no-tags', '--origin', 'origin'];
   if (repo.depth && repo.depth > 0) cloneArgs.push('--depth', String(repo.depth));
   // `--single-branch` restricts the fetch to just `ref` — a plain `clone --branch`
   // still downloads every branch and all history. `--depth` implies this, but

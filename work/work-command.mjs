@@ -2069,8 +2069,9 @@ export async function workAgent(req, flags, ctx) {
             });
             if (checkSetupAbort(abortSignal, { jobType, jobKey: job.jobKey, stage: 'repo-provisioning', logger })) return;
             if (noop) {
+              await settleJob.complete(noop); // throws when the broker rejects it, e.g. after a lost lease
               logger.info(`[${jobType}] job ${job.jobKey} completed as a no-op (${aiCorr}) — ${noop.summary}; its head branch is gone`);
-              return await settleJob.complete(noop);
+              return;
             }
             const retries = Math.max(0, (Number(job.retries) || 1) - 1);
             const msg = provisioningFailureMessage(err instanceof ProvisionError ? err.message : `provisioning error: ${err.message}`);

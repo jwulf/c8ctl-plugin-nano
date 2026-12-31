@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -19,7 +19,7 @@ async function until(fn, what, ms = 20_000) {
 const HARNESS = '#!/bin/sh\ncat >/dev/null\nprintf \'{"status":"done"}\' > "$AGENT_RESULT_FILE"\n';
 
 /** The real worker with one hired agent against a fake engine that hands out job 9001 `maxJobs` times. */
-async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1, flags = {}, job = {}, jobType = 'senior', harness: script = HARNESS, agentInstances = [] }) {
+async function startWorker(t, { prepare, hire = {}, variables = () => ({}), workerEnv = () => ({}), maxJobs = 1, flags = {}, job = {}, jobType = 'senior', harness: script = HARNESS, agentInstances = [], completionStatus = 204 }) {
   const HOME = mkdtempSync(join(tmpdir(), 'c8ctl-disk-gate-'));
   let child = null; let exited = null;
   t.after(async () => {
@@ -52,7 +52,7 @@ async function startWorker(t, { prepare, hire = {}, variables = () => ({}), work
         seen.reservedWhileRunning = readdirSync(join(HOME, 'disk-reservations')).filter((f) => f.endsWith('.json')).length;
       }
       if (req.url.endsWith('/jobs/9001/failure')) seen.failures.push(JSON.parse(sent));
-      res.writeHead(204); res.end();
+      res.writeHead(req.url.endsWith('/completion') ? completionStatus : 204); res.end();
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -76,7 +76,7 @@ async function startWorker(t, { prepare, hire = {}, variables = () => ({}), work
     syncBuiltinESMExports();
     const log = (...a) => console.log(...a);
     globalThis.c8ctl = {
-      createClient: () => ({ searchAgentInstances: async () => ({ items: ${JSON.stringify(agentInstances)} }), createAgentInstance: async () => { log('AGENT-INSTANCE-MINTED'); return { agentInstanceKey: '77' }; }, updateAgentInstance: async () => ({}), getConfig: () => ({ restAddress: 'http://127.0.0.1:${server.address().port}/v2' }), getAuthHeaders: async () => ({}) }),
+      createClient: () => ({ searchAgentInstances: async () => ({ items: ${JSON.stringify(agentInstances)} }), searchAgentInstanceHistory: async () => { log('HISTORY-READ'); return { items: [] }; }, createAgentInstance: async () => { log('AGENT-INSTANCE-MINTED'); return { agentInstanceKey: '77' }; }, updateAgentInstance: async () => ({}), getConfig: () => ({ restAddress: 'http://127.0.0.1:${server.address().port}/v2' }), getAuthHeaders: async () => ({}) }),
       getLogger: () => ({ info: log, warn: log, error: log, debug() {}, output: log }),
     };
     const mod = await import(${JSON.stringify(pluginUrl)});
@@ -182,11 +182,12 @@ const GH = {
 };
 const PR_VARS = { prUrl: 'https://github.com/acme/app/pull/7', repo: 'acme/app', prNumber: 7 };
 
-async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, agentInstances = [], setup = () => {}, env = () => ({}) }) {
+async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, agentInstances = [], completionStatus, setup = () => {}, env = () => ({}) }) {
   const git = (...args) => assert.equal(spawnSync('git', args).status, 0, args.join(' '));
   const run = await startWorker(t, {
     jobType: `senior:${task}`,
     agentInstances,
+    completionStatus,
     hire: { capabilities: [task] },
     job: { leaseToken: 'lease-1' }, // an external agent job: it gets an AgentInstance
     harness: '#!/bin/sh\ntouch "$(dirname "$0")/agent-ran"\ncat >/dev/null\n',
@@ -277,6 +278,26 @@ for (const [name, opts] of [
 
 test('#835: the merged-PR no-op comes before the finished-agent incident', { skip: process.platform === 'win32' }, async (t) => {
   const { seen } = await goneBranchJob(t, { gh: GH.merged, agentInstances: [{ elementInstanceKeys: ['2'], agentInstanceKey: '55', status: 'IDLE' }] });
+  assert.deepEqual(seen.failures, [], seen.out);
+  assert.equal(seen.results[0].prGone, 'merged');
+});
+
+test('#835: the no-op is logged as completed only once the broker accepted it', { skip: process.platform === 'win32' }, async (t) => {
+  const accepted = await goneBranchJob(t, { gh: GH.merged });
+  await until(() => /completed as a no-op/.test(accepted.seen.out), () => accepted.seen.out);
+  const { seen } = await goneBranchJob(t, { gh: GH.merged, completionStatus: 409 }); // the lease was lost
+  await until(() => /409/.test(seen.out), () => `the rejection never surfaced:\n${seen.out}`);
+  assert.doesNotMatch(seen.out, /completed as a no-op/);
+});
+
+test('#835: a clone failure reads the status of an unfinished earlier run, not its history', { skip: process.platform === 'win32' }, async (t) => {
+  const { seen } = await goneBranchJob(t, { task: 'feature', gh: GH.merged, agentInstances: [{ elementInstanceKeys: ['2'], agentInstanceKey: '55', status: 'THINKING' }] });
+  assert.equal(seen.failures[0].retries, 2, seen.out);
+  assert.doesNotMatch(seen.out, /HISTORY-READ/);
+});
+
+test('#835: a clone.defaultRemoteName in the git config does not hide the missing branch', { skip: process.platform === 'win32' }, async (t) => {
+  const { seen } = await goneBranchJob(t, { gh: GH.merged, setup: (home) => appendFileSync(join(home, 'gitconfig'), '[clone]\n\tdefaultRemoteName = upstream\n') });
   assert.deepEqual(seen.failures, [], seen.out);
   assert.equal(seen.results[0].prGone, 'merged');
 });

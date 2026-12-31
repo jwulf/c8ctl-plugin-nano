@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { jobPullRequest, mergedPrNoop, missingRemoteBranch, readPrState } from './merged-pr-noop.mjs';
 import { provisionRepo } from './provision.mjs';
+import { killAllProcessGroupsSync, liveProcessGroups } from './liveness.mjs';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -39,10 +40,13 @@ test('the PR comes from prUrl, or repo and prNumber; a contradiction names none'
   const pr = { repo: 'o/r', number: 7 };
   assert.deepEqual(jobPullRequest({ prUrl: 'https://github.com/o/r/pull/7' }), pr);
   assert.deepEqual(jobPullRequest({ repo: 'o/r', prNumber: '7' }), pr);
+  assert.deepEqual(jobPullRequest({ prUrl: 'https://github.com/o/r/pull/7', prNumber: '7', repo: '' }), pr);
   assert.deepEqual(jobPullRequest({ prUrl: 'https://github.com/o/r/pull/7', repo: 'O/R', prNumber: 7 }), pr);
   for (const v of [undefined, {}, { repo: 'o/r' }, { prNumber: 7 }, { repo: 'o/r', prNumber: 0 }, { repo: '--x', prNumber: 7 },
     { prUrl: 'https://example.com/o/r/pull/7', repo: 'o/r', prNumber: 7 },
-    { prUrl: 'https://github.com/o/r/pull/7', repo: 'o/r', prNumber: 8 }]) assert.equal(jobPullRequest(v), null, JSON.stringify(v));
+    { prUrl: 'https://github.com/o/r/pull/7', repo: 'o/r', prNumber: 8 },
+    { prUrl: 'https://github.com/o/r/pull/7', prNumber: 8 }, { prUrl: 'https://github.com/o/r/pull/7', repo: 'o/other' },
+    { prUrl: 'https://github.com/o/r/pull/7', repo: 'o/r', prNumber: 'x' }]) assert.equal(jobPullRequest(v), null, JSON.stringify(v));
 });
 
 test('an unreadable PR state is an error, with the token redacted', async () => {
@@ -104,4 +108,30 @@ for (const [how, timeoutMs] of /** @type {[string, number][]} */ ([['abort', 60_
 test('an already aborted read does not start gh', async () => {
   const spawnImpl = () => assert.fail('must not start gh');
   assert.match((await readPrState({ repo: 'o/r', number: 7 }, { token: 'x', signal: AbortSignal.abort(), spawnImpl })).error, /aborted/);
+});
+
+for (const stream of ['stdout', 'stderr']) {
+  test(`a gh that floods ${stream} is killed and the PR stays unread`, { skip: process.platform === 'win32' }, async (t) => {
+    let child;
+    t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
+    const spawnImpl = (_cmd, _args, opts) => {
+      child = spawn(process.execPath, ['-e', `const b = Buffer.alloc(65536, 97); const w = () => { while (process.${stream}.write(b)); process.${stream}.once('drain', w); }; w();`], opts);
+      return child;
+    };
+    const { error } = await readPrState({ repo: 'o/r', number: 7 }, { token: 'x', spawnImpl, timeoutMs: 20_000 });
+    assert.match(error, /wrote more than \d+ bytes/);
+    if (child.signalCode === null) await new Promise((r) => child.once('exit', r));
+    assert.equal(child.signalCode, 'SIGKILL');
+  });
+}
+
+test('the exit sweep of the worker kills a gh still running', { skip: process.platform === 'win32' }, async (t) => {
+  let child;
+  t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch { /* gone */ } });
+  const spawnImpl = (_cmd, _args, opts) => { child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], opts); return child; };
+  const read = readPrState({ repo: 'o/r', number: 7 }, { token: 'x', spawnImpl, timeoutMs: 20_000 });
+  assert.ok(liveProcessGroups().includes(child.pid));
+  killAllProcessGroupsSync();
+  assert.ok((await read).error);
+  assert.equal(child.signalCode, 'SIGKILL');
 });

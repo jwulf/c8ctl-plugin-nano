@@ -271,3 +271,24 @@ jobs:
         run: node --test --test-force-exit work/terminal-resume-broker-e2e.test.mjs
         env:
           NANO_E2E_REQUIRED: '1'
+
+  # Issue #627: the activation pool through the host SDK against a real gateway (the published server binary):
+  # long-poll reuse, cancellation, shutdown and lease recovery.
+  activation-pool-broker:
+    name: Activation pool against a real gateway
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          cache: 'npm'
+      - name: Install deps
+        run: npm ci
+      - name: Install the published server binary
+        run: npm install --no-save --no-package-lock @nanobpm/c8ctl-plugin-nano-linux-x64@latest
+      - name: Activation pool end-to-end test
+        run: node --test --test-force-exit activation-pool-broker-e2e.test.mjs
+        env:
+          NANO_E2E_REQUIRED: '1'

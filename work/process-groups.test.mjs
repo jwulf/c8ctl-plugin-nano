@@ -2,8 +2,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { killAllProcessGroupsSync, liveProcessGroups, trackProcessGroup } from './liveness.mjs';
+import { spawnZombie } from '../test-support/spawn-zombie.mjs';
 import { alive, waitDead, zombie } from '../test-support/wait-dead.mjs';
 
 const skip = process.platform === 'win32';
@@ -162,14 +164,37 @@ test('reflectAbort settles a force-reaped success as aborted when the abort land
   assert.equal(r.forcedReap, true);
 });
 
-test('alive() treats a zombie as dead (Linux)', { skip: process.platform !== 'linux' }, async () => {
-  // sh backgrounds a short child then execs sleep, which never waits: the child becomes a zombie.
-  const parent = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });
-  try {
-    const pid = Number(await new Promise((r) => parent.stdout.once('data', (d) => r(String(d).trim()))));
-    const end = Date.now() + 3000;
-    while (!zombie(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-    assert.ok(zombie(pid), 'child should be a zombie');
-    assert.equal(alive(pid), false);
-  } finally { parent.kill('SIGKILL'); }
+// The second case delays the shell after it starts the child: a running shell reaps a child that exits, so
+// the fixture must not depend on how fast the shell gets anywhere (issue #771).
+for (const [name, delay] of [
+  ['alive() treats a zombie as dead (Linux)', undefined],
+  ['alive() treats a zombie as dead when the shell is slow (Linux)', 'sleep 0.3'],
+]) {
+  test(name, { skip: process.platform !== 'linux' }, async () => {
+    const { pid, release } = await spawnZombie({ delay });
+    let exit;
+    try {
+      const end = Date.now() + 3000;
+      while (!zombie(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(zombie(pid), 'child should be a zombie');
+      assert.equal(alive(pid), false);
+    } finally { exit = await release(); }
+    // A killed parent would leave the zombie to PID 1, which in a container may never reap it.
+    assert.deepEqual(exit, { code: 0, signal: null }, 'the shell should reap its child and exit by itself');
+    assert.equal(existsSync(`/proc/${pid}`), false, 'the zombie should be reaped');
+  });
+}
+
+// The child's pid can be recycled once the shell has reaped it, so a signal sent to that pid could hit an
+// unrelated process: the fixture must end the child without one.
+test('spawnZombie() never signals the child by pid (Linux)', { skip: process.platform !== 'linux' }, async (t) => {
+  const kill = t.mock.method(process, 'kill');
+  const { release } = await spawnZombie();
+  await release();
+  assert.deepEqual(kill.mock.calls.map((c) => c.arguments), []);
+});
+
+test('spawnZombie() gives up when the shell stalls before it prints the child pid (Linux)', { skip: process.platform !== 'linux' }, async () => {
+  // `exec`: the stalled process is the one the fixture kills and reaps. A `sleep` run by the shell would outlive the kill.
+  await assert.rejects(spawnZombie({ before: 'exec sleep 2', timeoutMs: 200 }), /did not print the child pid/);
 });

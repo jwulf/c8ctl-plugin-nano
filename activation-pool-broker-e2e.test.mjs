@@ -3,7 +3,7 @@
 // `cancel()` behave, nor whether the engine leases a job to a long-poll whose client is gone.
 //
 // The SDK client is the one c8ctl builds for plugins (the pinned @camunda8/cli). It reaches a disposable engine
-// (test-support/broker.mjs) through a TCP tap that counts connections and activation requests; the test's own calls
+// (test-support/broker-e2e.mjs) through a TCP tap that counts connections and activation requests; the test's own calls
 // go straight to the engine. Every lock is far longer than the test, so a job that is lost instead of handed back
 // cannot come back by itself. Required in the "Activation pool against a real gateway" CI job (NANO_E2E_REQUIRED=1).
 import { after, before, test } from 'node:test';
@@ -14,10 +14,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRawEngineClient } from './supervisor-engine.mjs';
-import { run, skip, sleep, startEngine, stop } from './test-support/broker.mjs';
+import { run, skip, sleep, startEngine, stop } from './test-support/broker-e2e.mjs';
 import { bindJobSettle } from './work/job-settle.mjs';
-
-if (process.env.NANO_E2E_REQUIRED) test('the activation pool broker test can run', () => assert.equal(skip, false, 'NANO_E2E_REQUIRED is set, but the test would skip'));
 
 const HOST_SDK = new URL('./node_modules/@camunda8/cli/dist/core/client.js', import.meta.url).href;
 const LOCK_MS = 600_000;

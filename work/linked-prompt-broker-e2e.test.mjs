@@ -3,24 +3,16 @@
 // `c8ctl nano work` (the pinned @camunda8/cli) serves one job of a deployed process whose service task
 // links `prompt.md`, and a stub harness records the prompt it was given on stdin.
 //
-// The engine is a disposable single node on a random free loopback port, in a temp dir, killed at the end.
-// Nothing of the host's engines, workers, c8ctl profiles or environment is used. Runs when a server
-// binary is available (NANO_E2E_BINARY, or the installed platform package); the "Linked prompt against a
-// real broker" CI job sets NANO_E2E_REQUIRED=1 so it cannot skip there.
+// The disposable engine and the skip rule come from test-support/broker-e2e.mjs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { CLI, REPO, run, skip, startEngine, stop } from '../test-support/broker.mjs';
+import { skip, startBroker } from '../test-support/broker-e2e.mjs';
 
 const JOB_TYPE = 'linked-prompt-e2e';
 const PROMPT = '# Héllo from the broker ✓\n\nDo the linked thing.\n';
 const INLINE = 'INLINE FALLBACK PROMPT';
-
-if (process.env.NANO_E2E_REQUIRED) test('the linked-prompt broker test can run', () => assert.equal(skip, false, 'NANO_E2E_REQUIRED is set, but the test would skip'));
 
 const BPMN = `<?xml version="1.0" encoding="UTF-8"?>
 <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="d" targetNamespace="http://example.com/bpmn">
@@ -66,50 +58,19 @@ writeFileSync(process.env.AGENT_RESULT_FILE, JSON.stringify({ served: true }));
 `;
 
 test('c8ctl nano work: a linked prompt deployed to a real broker reaches the harness through the typed SDK read', { skip, timeout: 110_000 }, async (t) => {
-  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'nano-lp-')));
-  const children = [];
-  t.after(async () => {
-    // The worker first, so that it can stop its harness and leave the engine cleanly.
-    await stop(children.reverse());
-    rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
-  });
-  const at = (...p) => join(dir, ...p);
-  for (const d of ['home', 'tmp', 'state', 'c8ctl/plugins/node_modules']) mkdirSync(at(d), { recursive: true });
-  const base = { PATH: process.env.PATH, HOME: at('home'), TMPDIR: at('tmp') };
-
-  const { url } = await startEngine({ dir: at('engine'), env: base, children });
-
-  // The plugin is installed the way c8ctl finds it: a package in its plugins directory.
-  symlinkSync(REPO, at('c8ctl', 'plugins', 'node_modules', 'c8ctl-plugin-nano'));
+  const { at, camunda, c8ctl } = await startBroker(t);
   writeFileSync(at('spy.mjs'), SPY);
   writeFileSync(at('harness.mjs'), HARNESS);
-  const env = {
-    ...base,
-    C8CTL_DATA_DIR: at('c8ctl'),
-    C8CTL_NANO_HOME: at('state'),
-    CAMUNDA_BASE_URL: url,
-    CAMUNDA_AUTH_STRATEGY: 'NONE',
-    NODE_OPTIONS: `--import=${pathToFileURL(at('spy.mjs')).href}`,
-    TYPED_READS: at('typed-reads'),
-    NANO_MIN_FREE_MB: '0', // take the job however full this machine's disk is
-    NANO_SECRET_PREFLIGHT: 'off', // the job needs no GITHUB_TOKEN
-    NANO_AGENTIC: 'off',
-    NANO_AGENT_ENGINE: 'host', // no engine guard: the stub calls no engine, and the guard's read-only copies would block the cleanup
-    C8CTL_NANO_TEST_OWNER_PID: String(process.pid),
-  };
-  const c8ctl = (...args) => { const c = run(process.execPath, [CLI, ...args], { cwd: dir, env }); children.push(c); return c; };
+  const spied = { NODE_OPTIONS: `--import=${pathToFileURL(at('spy.mjs')).href}`, TYPED_READS: at('typed-reads') };
 
-  const hire = c8ctl('nano', 'hire', '--name', 'stub', '--rank', 'junior', '--command', process.execPath, '--arg', at('harness.mjs'), '--model', 'stub', '--capabilities', 'e2e', '--env', `HARNESS_INPUT=${at('input.json')}`);
+  const hire = c8ctl(['nano', 'hire', '--name', 'stub', '--rank', 'junior', '--command', process.execPath, '--arg', at('harness.mjs'), '--model', 'stub', '--capabilities', 'e2e', '--env', `HARNESS_INPUT=${at('input.json')}`]);
   assert.equal(await hire.exited, 0, hire.log);
 
-  // The test's own calls use the SDK the c8ctl CLI resolves.
-  const { createCamundaClient } = await import(pathToFileURL(createRequire(CLI).resolve('@camunda8/orchestration-cluster-api')).href);
-  const camunda = createCamundaClient({ config: { CAMUNDA_REST_ADDRESS: url, CAMUNDA_AUTH_STRATEGY: 'NONE' } });
   const deployed = await camunda.createDeployment({ resources: [new File([BPMN], 'linked.bpmn'), new File([PROMPT], 'prompt.md')] });
   const resourceKey = String(deployed.resources[0]?.resourceKey);
   assert.match(resourceKey, /^\d+$/, JSON.stringify(deployed));
 
-  const worker = c8ctl('nano', 'work', 'stub', '--name', 'linked-prompt-e2e', '--job-type', JOB_TYPE);
+  const worker = c8ctl(['nano', 'work', 'stub', '--name', 'linked-prompt-e2e', '--job-type', JOB_TYPE], spied);
   // Answers when the process has completed (which takes the worker completing the job), else after requestTimeout.
   const done = camunda.createProcessInstance({ processDefinitionId: 'linkedPrompt', awaitCompletion: true, requestTimeout: 45_000, fetchVariables: ['served'] });
   const result = await Promise.race([done, worker.exited.then((code) => assert.fail(`the worker exited (${code})\n${worker.log.slice(-4000)}`))]);

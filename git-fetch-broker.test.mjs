@@ -172,20 +172,32 @@ test('e2e: a credential-less sandboxed partial clone runs git fetch origin, reba
   } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 
-test('the shim client still tells fetch from push behind the wrapper of an older worker (#630)', { skip: process.platform === 'win32' }, async () => {
+test('the shim client tells fetch from push behind every wrapper version, whatever the job environment exports (#630, #838)', { skip: process.platform === 'win32' }, async () => {
   // A worker that drains during an update writes its own, older wrapper next to the client it copies from the new install.
   const f = fixture();
   const broker = await startGhBroker({ socketPath: f.sock, scope, roots: [f.ws], pushRoots: [f.ws], logger: { info() {}, warn() {} } });
   try {
     installGitShim(f.bin, { socketPath: f.sock });
     const wrapper = join(f.bin, 'git'); const text = readFileSync(wrapper, 'utf8');
-    const old = text.replace(' NANO_GIT_SUBCOMMAND="$sub"', '');
-    assert.notEqual(old, text);
-    writeFileSync(wrapper, old);
-    for (const [kind, ...args] of [['fetch', 'fetch', 'origin'], ['fetch', '-c', 'color.ui=never', 'fetch', 'origin'], ['push', 'push', 'origin', 'feat/x'], ['push', '-c', 'color.ui=never', 'push', 'origin', 'fetch']]) {
-      const r = await run('git', args, { cwd: f.ws, env: sandboxEnv(f) });
-      assert.notEqual(r.code, 0);
-      assert.match(r.err, new RegExp(`git ${kind} is not brokered`), args.join(' ')); // no transport here: the refusal names the request kind
+    assert.doesNotMatch(text, /NANO_GIT_SUBCOMMAND/);
+    // The wrapper before #630 passed no subcommand and did not know these two options.
+    const older = text.replace('|--attr-source|--shallow-file)', ')');
+    // The wrapper of #630 passed the subcommand in a variable.
+    const withVariable = text.replace(' exec ', ' NANO_GIT_SUBCOMMAND="$sub" exec ');
+    assert.notEqual(older, text);
+    assert.notEqual(withVariable, text);
+    const both = [['fetch', 'fetch', 'origin'], ['fetch', '-c', 'color.ui=never', 'fetch', 'origin', 'push'], ['push', 'push', 'origin', 'feat/x'], ['push', '-c', 'color.ui=never', 'push', 'origin', 'fetch']];
+    const newer = [...both, ['fetch', '--shallow-file', 'push', 'fetch', 'origin'], ['push', '--attr-source', 'fetch', 'push', 'origin']];
+    for (const [name, body, cases] of [['current', text, newer], ['older', older, both], ['with variable', withVariable, newer]]) {
+      writeFileSync(wrapper, body);
+      for (const inherited of [undefined, 'push', 'fetch']) {
+        const env = { ...sandboxEnv(f), ...(inherited && { NANO_GIT_SUBCOMMAND: inherited }) };
+        for (const [kind, ...args] of cases) {
+          const r = await run('git', args, { cwd: f.ws, env });
+          assert.notEqual(r.code, 0);
+          assert.match(r.err, new RegExp(`git ${kind} is not brokered`), `${name} wrapper, inherited ${inherited}: ${args.join(' ')}`); // no transport here: the refusal names the request kind
+        }
+      }
     }
   } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
 });

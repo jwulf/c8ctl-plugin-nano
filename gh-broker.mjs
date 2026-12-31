@@ -1916,6 +1916,21 @@ export function resolveRealGit(basePath = process.env.PATH || '', excludeDir = n
   return null;
 }
 
+/** Git global options that take the NEXT word as their value. The wrapper and its client both skip by this list. */
+export const GIT_GLOBAL_VALUE_OPTS = ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--config-env', '--exec-path', '--list-cmds', '--attr-source', '--shallow-file'];
+
+/**
+ * The subcommand of a git command line (without the leading `git`): the same scan as the sh wrapper of `installGitShim`.
+ * @param {string[]} argv
+ */
+export function gitSubcommandOf(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    if (GIT_GLOBAL_VALUE_OPTS.includes(argv[i])) i++;
+    else if (!argv[i].startsWith('-')) return argv[i];
+  }
+  return undefined;
+}
+
 export const GIT_SHIM_CLIENT_SOURCE = join(dirname(fileURLToPath(import.meta.url)), 'git-broker-shim.mjs');
 
 /**
@@ -1942,13 +1957,13 @@ skip=0; sub=
 for a in "$@"; do
   if [ "$skip" = 1 ]; then skip=0; continue; fi
   case "$a" in
-    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path|--list-cmds|--attr-source|--shallow-file) skip=1 ;;
+    ${GIT_GLOBAL_VALUE_OPTS.join('|')}) skip=1 ;;
     -*) ;;
     *) sub=$a; break ;;
   esac
 done
 if [ "$sub" = push ] || [ "$sub" = fetch ]; then
-  ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" NANO_GIT_SUBCOMMAND="$sub" exec ${q(nodePath)} ${q(client)} "$@"
+  ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" exec ${q(nodePath)} ${q(client)} "$@"
 fi
 exec "$real" "$@"
 `, { mode: 0o755 });

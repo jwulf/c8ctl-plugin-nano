@@ -3,7 +3,7 @@
 // lazy blob download and no credential prompt.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { join, delimiter } from 'node:path';
 import { spawn, spawnSync, execFileSync } from 'node:child_process';
 import {
@@ -25,6 +25,8 @@ test('fetch policy: pass-through for a configured github.com remote', () => {
     [['fetch', '--depth', '5', 'fork'], ['--depth', '5', 'fork'], 'fork'],
     [['fetch', '-q', '--no-tags', '--recurse-submodules=no'], ['-q', '--no-tags', '--recurse-submodules=no'], 'origin'],
     [['-c', 'color.ui=never', 'fetch', 'origin'], ['origin'], 'origin'],
+    [['fetch', '-q', '--end-of-options', 'fork', 'main'], ['-q', '--', 'fork', 'main'], 'fork'], // #630: forwarded as `--`
+    [['fetch', '-o', '--end-of-options', 'fork'], ['-o', '--end-of-options', 'fork'], 'fork'], // here it is a value
   ]) {
     const d = pol(argv);
     assert.equal(d.allow, true, `${argv.join(' ')}: ${d.reason}`);
@@ -167,6 +169,24 @@ test('e2e: a credential-less sandboxed partial clone runs git fetch origin, reba
     assert.notEqual(bad.code, 0);
     assert.match(bad.err, /refused — --upload-pack runs a program/);
     assert.equal(calls.length, 1);
+  } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('the shim client still tells fetch from push behind the wrapper of an older worker (#630)', { skip: process.platform === 'win32' }, async () => {
+  // A worker that drains during an update writes its own, older wrapper next to the client it copies from the new install.
+  const f = fixture();
+  const broker = await startGhBroker({ socketPath: f.sock, scope, roots: [f.ws], pushRoots: [f.ws], logger: { info() {}, warn() {} } });
+  try {
+    installGitShim(f.bin, { socketPath: f.sock });
+    const wrapper = join(f.bin, 'git'); const text = readFileSync(wrapper, 'utf8');
+    const old = text.replace(' NANO_GIT_SUBCOMMAND="$sub"', '');
+    assert.notEqual(old, text);
+    writeFileSync(wrapper, old);
+    for (const [kind, ...args] of [['fetch', 'fetch', 'origin'], ['fetch', '-c', 'color.ui=never', 'fetch', 'origin'], ['push', 'push', 'origin', 'feat/x'], ['push', '-c', 'color.ui=never', 'push', 'origin', 'fetch']]) {
+      const r = await run('git', args, { cwd: f.ws, env: sandboxEnv(f) });
+      assert.notEqual(r.code, 0);
+      assert.match(r.err, new RegExp(`git ${kind} is not brokered`), args.join(' ')); // no transport here: the refusal names the request kind
+    }
   } finally { await broker.close(); rmSync(f.root, { recursive: true, force: true }); }
 });
 

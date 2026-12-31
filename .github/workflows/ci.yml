@@ -184,6 +184,52 @@ jobs:
       - name: Brokered push integration test
         run: node --test git-push-broker-http.test.mjs
 
+  # Issue #630: the broker's local-only bypass, option classifier and credentialed transport against every
+  # supported git release, built from the official tarball (pinned SHA-256 in scripts/build-git.sh).
+  git-version-matrix:
+    name: Broker on git ${{ matrix.git }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        git: ['2.43.7', '2.51.3', '2.54.1', '2.56.1']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          cache: 'npm'
+      - name: Install deps
+        run: npm ci
+      # The build links against the image's libraries, and `runner.os` is `Linux` on every Ubuntu image.
+      - name: Identify the runner image
+        id: image
+        run: echo "os=${ImageOS:?not set on this runner}" >> "$GITHUB_OUTPUT"
+      - name: Cache the git build
+        id: git-build
+        uses: actions/cache@v4
+        with:
+          path: ~/git-under-test
+          key: git-${{ matrix.git }}-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-git.sh') }}
+      - name: Build git ${{ matrix.git }}
+        if: steps.git-build.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends build-essential curl xz-utils libcurl4-openssl-dev libssl-dev libexpat1-dev zlib1g-dev
+          scripts/build-git.sh '${{ matrix.git }}' "$HOME/git-under-test"
+      - name: Put it first on PATH
+        run: echo "$HOME/git-under-test/bin" >> "$GITHUB_PATH"
+      - name: Broker tests on git ${{ matrix.git }}
+        env:
+          # A different git, or a runner without the Landlock sandbox, fails instead of skipping.
+          NANO_GIT_MATRIX_VERSION: ${{ matrix.git }}
+        run: >-
+          node --test --test-timeout=300000 --test-force-exit
+          git-version-matrix.test.mjs git-local-passthrough.test.mjs git-push-broker-http.test.mjs
+          git-push-broker.test.mjs git-fetch-broker.test.mjs git-remote-resolution.test.mjs
+          host-git-safety.test.mjs partial-clone.test.mjs push-scan-hydration.test.mjs
+
   # Issue #790: three state homes (standing in for three hosts) form one RF=3 cluster with the real
   # published server binary, lose a node and get it back.
   multi-host-cluster:

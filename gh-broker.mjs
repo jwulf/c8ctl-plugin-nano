@@ -1644,6 +1644,8 @@ export function canonicalPushOption(name) {
   const known = [...PUSH_KNOWN_LONG].filter((k) => name.length > 2 && k.startsWith(name));
   return known.length === 1 ? known[0] : name;
 }
+/** Does this word end the options of a git command? Git treats `--end-of-options` as `--` (issue #630); it accepts no abbreviation of it. */
+const endsGitOptions = (a) => a === '--' || a === '--end-of-options';
 /** Upper bound on refspecs in one brokered push (bounds synchronous broker-side preparation). */
 export const MAX_PUSH_REFSPECS = 64;
 const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo']);
@@ -1681,10 +1683,11 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   if (argv[i0] !== 'push') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered push (use \`cd\` instead)` : 'only `git push` is brokered');
   if (!scope || scope.pushAllowed === false) return deny('this task does not allow pushing (branch.push=false)');
   if (!ctx.cwd) return deny('the current directory is outside the job workspace');
-  const flags = []; const pos = []; let del = false; let repoOpt = null;
+  const flags = []; const pos = []; let del = false; let repoOpt = null; let pushArgs = argv.slice(i0 + 1);
   for (let i = i0 + 1; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    // Forwarded as `--`, the one spelling the host's own argv parsers (secret scan, hydration) know.
+    if (endsGitOptions(a)) { pos.push(...argv.slice(i + 1)); pushArgs = [...argv.slice(i0 + 1, i), '--', ...argv.slice(i + 1)]; break; }
     if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
     const name = canonicalPushOption(a.includes('=') ? a.slice(0, a.indexOf('=')) : a);
     if (name.startsWith('--receive-pack') || name.startsWith('--exec')) return deny(PUSH_DENY[name.startsWith('--exec') ? '--exec' : '--receive-pack']);
@@ -1770,7 +1773,7 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if (hit.length) return deny(`forced update or deletion of protected branch '${hit[0]}' is not allowed; force-push only the job's own work branch`);
   }
   // The agent's own argv after `push` (harmless `-c` overrides dropped; the host pins its config).
-  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: argv.slice(i0 + 1), remote, branches: heads, repo, trackingRemote };
+  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs, remote, branches: heads, repo, trackingRemote };
 }
 
 export const GIT_FETCH_REQUEST = 'git-fetch';
@@ -1782,8 +1785,8 @@ const FETCH_DENY = {
   '--stdin': '--stdin is not available through the broker; pass the refspecs as arguments',
 };
 const FETCH_RESTRICTED_LONG = ['--upload-pack', '--all', '--multiple', '--stdin', '--recurse-submodules', '--recurse-submodules-default'];
-const FETCH_KNOWN_LONG = new Set(['--append', '--atomic', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--unshallow', '--update-shallow', '--negotiation-tip', '--negotiate-only', '--dry-run', '--porcelain', '--write-fetch-head', '--no-write-fetch-head', '--force', '--keep', '--prefetch', '--prune', '--prune-tags', '--no-tags', '--tags', '--refetch', '--jobs', '--no-recurse-submodules', '--set-upstream', '--update-head-ok', '--quiet', '--verbose', '--progress', '--no-progress', '--show-forced-updates', '--no-show-forced-updates', '--ipv4', '--ipv6', '--filter', '--auto-maintenance', '--no-auto-maintenance', '--auto-gc', '--no-auto-gc', '--write-commit-graph', '--no-write-commit-graph', '--server-option', '--refmap', '--submodule-prefix']);
-const FETCH_VALUE_OPTS = new Set(['--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--jobs', '--filter', '--server-option', '--refmap', '--submodule-prefix']);
+const FETCH_KNOWN_LONG = new Set(['--append', '--atomic', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--unshallow', '--update-shallow', '--negotiation-tip', '--negotiation-restrict', '--negotiation-include', '--negotiate-only', '--dry-run', '--porcelain', '--write-fetch-head', '--no-write-fetch-head', '--force', '--keep', '--prefetch', '--prune', '--prune-tags', '--no-tags', '--tags', '--refetch', '--jobs', '--no-recurse-submodules', '--set-upstream', '--update-head-ok', '--quiet', '--verbose', '--progress', '--no-progress', '--show-forced-updates', '--no-show-forced-updates', '--ipv4', '--ipv6', '--filter', '--auto-maintenance', '--no-auto-maintenance', '--auto-gc', '--no-auto-gc', '--write-commit-graph', '--no-write-commit-graph', '--server-option', '--refmap', '--submodule-prefix']);
+const FETCH_VALUE_OPTS = new Set(['--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--negotiation-restrict', '--negotiation-include', '--jobs', '--filter', '--server-option', '--refmap', '--submodule-prefix']);
 /** Expand an abbreviation of a restricted fetch option (an ambiguous one is treated as restricted). */
 export function canonicalFetchOption(name) {
   if (!name.startsWith('--') || FETCH_KNOWN_LONG.has(name) || FETCH_RESTRICTED_LONG.includes(name)) return name;
@@ -1811,10 +1814,11 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
   if (argv[i0] !== 'fetch') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered fetch (use \`cd\` instead)` : 'only `git fetch` is brokered');
   if (!scope) return deny('no repository scope for this job');
   if (!ctx.cwd) return deny('the current directory is outside the job workspace');
-  const pos = [];
+  const pos = []; let fetchArgs = argv.slice(i0 + 1);
   for (let i = i0 + 1; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    // Forwarded as `--`, the one spelling the host's own argv parsers (secret scan, hydration) know.
+    if (endsGitOptions(a)) { pos.push(...argv.slice(i + 1)); fetchArgs = [...argv.slice(i0 + 1, i), '--', ...argv.slice(i + 1)]; break; }
     if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
     if (!a.startsWith('--')) {
       // short cluster: -u (--upload-pack) is refused, -j takes a value
@@ -1845,7 +1849,7 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
   const repo = repos[remote];
   if (!repo) return deny(`remote '${remote}' does not point (every URL) at a single github.com repository`);
   if (pos.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${pos.length}); fetch at most ${MAX_PUSH_REFSPECS} refs at once`);
-  return { allow: true, kind: GIT_FETCH_REQUEST, reason: 'pass-through', fetchArgs: argv.slice(i0 + 1), remote, repo, trackingRemote: remote };
+  return { allow: true, kind: GIT_FETCH_REQUEST, reason: 'pass-through', fetchArgs, remote, repo, trackingRemote: remote };
 }
 
 /** The remote a bare `git fetch` uses: the branch's `branch.<b>.remote`, else origin (as git does). */
@@ -1938,13 +1942,13 @@ skip=0; sub=
 for a in "$@"; do
   if [ "$skip" = 1 ]; then skip=0; continue; fi
   case "$a" in
-    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path|--list-cmds) skip=1 ;;
+    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path|--list-cmds|--attr-source|--shallow-file) skip=1 ;;
     -*) ;;
     *) sub=$a; break ;;
   esac
 done
 if [ "$sub" = push ] || [ "$sub" = fetch ]; then
-  ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" exec ${q(nodePath)} ${q(client)} "$@"
+  ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" NANO_GIT_SUBCOMMAND="$sub" exec ${q(nodePath)} ${q(client)} "$@"
 fi
 exec "$real" "$@"
 `, { mode: 0o755 });
@@ -1976,7 +1980,7 @@ export function shimGitArgv(argv, cwd, realpath = null) {
 export function isLocalGitUrl(url) {
   const u = String(url ?? '').trim();
   if (!u) return false;
-  if (/^file:\/\//i.test(u)) return true;
+  if (u.startsWith('file://')) return true; // case-sensitive as in git: `FILE://` selects a `git-remote-FILE` helper
   if (u.includes('://')) return false;
   // scp-like `host:path` and `helper::addr` both have a colon before the first slash.
   const colon = u.indexOf(':'); const slash = u.indexOf('/');
@@ -1985,7 +1989,18 @@ export function isLocalGitUrl(url) {
 
 // Options of `git push` / `git fetch` that take a SEPARATE value argument.
 const GIT_VALUE_OPTS = new Set(['-o', '--push-option', '--server-option', '--receive-pack', '--exec', '--upload-pack', '--depth', '--deepen',
-  '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--refmap', '-j', '--jobs', '--filter', '--recurse-submodules-default', '--submodule-prefix', '--porcelain-v']);
+  '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--negotiation-restrict', '--negotiation-include', '--refmap', '-j', '--jobs', '--filter', '--recurse-submodules-default', '--submodule-prefix', '--porcelain-v']);
+
+// Short options of `git push` / `git fetch` that take no value (`h` prints the usage).
+const GIT_SHORT_FLAGS = { push: /^[vqdnfu46h]*$/, fetch: /^[vqafkmnpPtu46h]*$/ };
+
+/** Is this long option of `git <sub>` (inline value and negation removed) in the option table, in full or abbreviated? */
+function isKnownLongOption(sub, a) {
+  const name = a.split('=')[0];
+  const known = sub === 'push' ? [...PUSH_KNOWN_LONG, ...PUSH_RESTRICTED_LONG] : [...FETCH_KNOWN_LONG, ...FETCH_RESTRICTED_LONG];
+  const names = name.startsWith('--no-') ? [name, `--${name.slice(5)}`] : [name];
+  return names.some((n) => known.some((o) => o.startsWith(n)));
+}
 
 // Complete flags that happen to prefix a value option (`--porcelain` vs `--porcelain-v`).
 const GIT_FULL_FLAGS = new Set(['--porcelain']);
@@ -2020,10 +2035,14 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   let dest = null; let endOpts = false;
   for (let j = i + 1; j < argv.length; j++) {
     const a = argv[j];
-    if (!endOpts && a === '--') { endOpts = true; continue; }
+    if (!endOpts && endsGitOptions(a)) { endOpts = true; continue; }
     if (!endOpts && a.startsWith('--')) {
       if (reaches(a, '--multiple') || reaches(a, '--stdin') || reaches(a, '--repo') || (sub === 'fetch' && reaches(a, '--all'))) return false;
       if (reaches(a, '--recurse-submodules') && !/^--recurse-submodules=no$/.test(a) && !a.startsWith('--recurse-submodules-')) return false;
+      // Issue #630: an option this list does not know (newer git), in any form, is never local: it may reach
+      // another repository, or take the next word, which would make us judge its value instead of the real
+      // destination (2.56: `--negotiation-include loc net`).
+      if (!isKnownLongOption(sub, a)) return false;
       if (GIT_VALUE_OPTS.has(a)) { j++; continue; }
       // An abbreviation of a value option (`--server-opt v`) would take the next word: refuse.
       if (GIT_FULL_FLAGS.has(a)) continue; // a complete flag, not an abbreviation (`--porcelain`)
@@ -2037,6 +2056,7 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
       // fetch's `-u` is --update-head-ok (a flag), but older docs/agents use it as --upload-pack:
       // either way the operand meaning is ambiguous, so a fetch with `-u` stays brokered (fail closed).
       if (sub === 'fetch' && /[mu]/.test(a.slice(1, v < 0 ? undefined : v + 1))) return false;
+      if (!GIT_SHORT_FLAGS[sub].test(a.slice(1, v < 0 ? undefined : v + 1))) return false; // unknown letter: fail closed (#630)
       if (v >= 0 && v + 2 === a.length) j++;
       continue;
     }

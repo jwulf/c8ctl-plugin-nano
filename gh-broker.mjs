@@ -1944,7 +1944,7 @@ for a in "$@"; do
   esac
 done
 if [ "$sub" = push ] || [ "$sub" = fetch ]; then
-  ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" exec ${q(nodePath)} ${q(client)} "$@"
+  ${GH_BROKER_SOCKET_ENV}=\${${GH_BROKER_SOCKET_ENV}:-${q(socketPath)}} NANO_REAL_GIT="$real" NANO_GIT_SUBCOMMAND="$sub" exec ${q(nodePath)} ${q(client)} "$@"
 fi
 exec "$real" "$@"
 `, { mode: 0o755 });
@@ -1990,11 +1990,12 @@ const GIT_VALUE_OPTS = new Set(['-o', '--push-option', '--server-option', '--rec
 // Short options of `git push` / `git fetch` that take no value (`h` prints the usage).
 const GIT_SHORT_FLAGS = { push: /^[vqdnfu46h]*$/, fetch: /^[vqafkmnpPtu46h]*$/ };
 
-/** Can a long option that is not in GIT_VALUE_OPTS take the next word? Only a negation, a known option or its abbreviation surely does not. */
-function mayTakeNextWord(sub, a) {
-  if (a.includes('=') || a.startsWith('--no-')) return false;
+/** Is this long option of `git <sub>` (inline value and negation removed) in the option table, in full or abbreviated? */
+function isKnownLongOption(sub, a) {
+  const name = a.split('=')[0];
   const known = sub === 'push' ? [...PUSH_KNOWN_LONG, ...PUSH_RESTRICTED_LONG] : [...FETCH_KNOWN_LONG, ...FETCH_RESTRICTED_LONG];
-  return !known.some((o) => o.startsWith(a));
+  const names = name.startsWith('--no-') ? [name, `--${name.slice(5)}`] : [name];
+  return names.some((n) => known.some((o) => o.startsWith(n)));
 }
 
 // Complete flags that happen to prefix a value option (`--porcelain` vs `--porcelain-v`).
@@ -2034,13 +2035,14 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
     if (!endOpts && a.startsWith('--')) {
       if (reaches(a, '--multiple') || reaches(a, '--stdin') || reaches(a, '--repo') || (sub === 'fetch' && reaches(a, '--all'))) return false;
       if (reaches(a, '--recurse-submodules') && !/^--recurse-submodules=no$/.test(a) && !a.startsWith('--recurse-submodules-')) return false;
+      // Issue #630: an option this list does not know (newer git), in any form, is never local: it may reach
+      // another repository, or take the next word, which would make us judge its value instead of the real
+      // destination (2.56: `--negotiation-include loc net`).
+      if (!isKnownLongOption(sub, a)) return false;
       if (GIT_VALUE_OPTS.has(a)) { j++; continue; }
       // An abbreviation of a value option (`--server-opt v`) would take the next word: refuse.
       if (GIT_FULL_FLAGS.has(a)) continue; // a complete flag, not an abbreviation (`--porcelain`)
       if (!a.includes('=') && [...GIT_VALUE_OPTS].some((o) => o.startsWith('--') && o.startsWith(a))) return false;
-      // Issue #630: an option this list does not know (newer git) may take the next word too, which would
-      // make us judge its value instead of the real destination (2.56: `--negotiation-include loc net`).
-      if (mayTakeNextWord(sub, a)) return false;
       continue;
     }
     if (!endOpts && a.startsWith('-') && a.length > 1) {

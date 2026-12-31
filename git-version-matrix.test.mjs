@@ -88,6 +88,9 @@ test(`the git under test is the expected version (${VERSION})`, { skip: skip && 
 });
 
 // `raw: 'net'` = the real git starts a network transport, `differs` = it depends on the version; `expect` = what the shim must do.
+// NEWER = every pinned git starts one, but an older git on a developer's machine (2.39) rejects or ignores the
+// setting, so there only the shim is checked.
+const NEWER = EXPECTED ? 'net' : 'differs';
 const REWRITE = (from, to, key = 'insteadOf') => `[url "${to}"]\n\t${key} = ${from}\n`;
 const CASES = [
   // plain destinations
@@ -146,9 +149,9 @@ const CASES = [
   { args: ['fetch', '--jobs', '2', '--progr', 'loc'], expect: 'local' },
   { args: ['push', '--porcelain', '--dry-run', '-u', 'loc', 'main'], expect: 'local' },
   // a bundle URI is downloaded even when the remote is local
-  { args: ['fetch', 'loc'], cfg: '[fetch]\n\tbundleURI = https://127.0.0.1:1/b.bundle\n', raw: 'net', expect: 'brokered' },
+  { args: ['fetch', 'loc'], cfg: '[fetch]\n\tbundleURI = https://127.0.0.1:1/b.bundle\n', raw: NEWER, expect: 'brokered' },
   // global options that take the next word do not hide the subcommand from the shim
-  { args: ['--attr-source', 'HEAD', 'push', 'net', 'main'], raw: 'net', expect: 'brokered' },
+  { args: ['--attr-source', 'HEAD', 'push', 'net', 'main'], raw: NEWER, expect: 'brokered' },
   { args: ['--shallow-file', '', 'fetch', 'net'], raw: 'net', expect: 'brokered' },
   { args: ['--namespace', 'n', 'fetch', 'net'], raw: 'net', expect: 'brokered' },
   { args: ['--git-dir', '.git', 'push', 'net', 'main'], raw: 'net', expect: 'brokered' },
@@ -172,7 +175,11 @@ test(`shim vs real git: network destinations reach the broker, local ones do not
         assert.deepEqual(shim.started, [], 'the shim itself never starts a network transport');
         assert.equal(shim.brokered, c.expect === 'brokered', shim.err);
         if (c.expect === 'local') assert.equal(shim.status, 0, shim.err);
-        else assert.notEqual(shim.status, 0);
+        else {
+          assert.notEqual(shim.status, 0);
+          // The request kind: this broker has neither a push nor a fetch transport, and its refusal names the one asked for.
+          assert.match(shim.err, new RegExp(`git ${args.includes('fetch') ? 'fetch' : 'push'} is not brokered`));
+        }
       });
     }
   } finally { await f.close(); }
@@ -184,11 +191,17 @@ function realOptions(sub, cwd) {
   const out = [];
   for (const line of `${r.stdout}${r.stderr}`.split('\n')) {
     const m = /^ {4}(?:-\w, )?--(\[no-\])?([a-z][a-z0-9-]*)(\[=| [<(])?/.exec(line);
-    if (m) out.push({ name: `--${m[2]}`, value: / /.test(m[3] || '') });
+    if (m) out.push({ name: `--${m[2]}`, value: / /.test(m[3] || ''), negatable: !!m[1] });
   }
   assert.ok(out.length > 20 && out.some((o) => o.value) && out.some((o) => !o.value), `could not read the options of git ${sub}`);
   return out;
 }
+
+// Options that keep a transfer brokered even when its destination is local, because they can reach another repository.
+const NEVER_LOCAL = {
+  fetch: new Set(['--all', '--multiple', '--stdin', '--recurse-submodules']),
+  push: new Set(['--repo', '--recurse-submodules']),
+};
 
 test(`the option tables match the options of this git (${VERSION})`, { skip }, async () => {
   const f = await fixture();
@@ -206,10 +219,15 @@ test(`the option tables match the options of this git (${VERSION})`, { skip }, a
     const policy = { fetch: evaluateFetchPolicy, push: evaluatePushPolicy };
     for (const sub of ['fetch', 'push']) {
       const options = realOptions(sub, f.ws);
-      for (const { name, value } of options) {
+      for (const { name, value, negatable } of options) {
         // The destination is the word after the option's value, or directly after a flag.
         const argv = value ? [sub, name, 'loc', 'net'] : [sub, name, 'net', 'loc'];
         assert.equal(local(...argv), false, `git ${argv.join(' ')} goes to net, so it is not local`);
+        // With a local destination the same option runs directly, unless it can reach another repository.
+        const toLoc = value ? [sub, name, '1', 'loc'] : [sub, name, 'loc'];
+        assert.equal(local(...toLoc), !NEVER_LOCAL[sub].has(name), `git ${toLoc.join(' ')}`);
+        if (value) assert.equal(local(sub, `${name}=1`, 'loc'), !NEVER_LOCAL[sub].has(name), `git ${sub} ${name}=1 loc`);
+        if (negatable) assert.equal(local(sub, `--no-${name.slice(2)}`, 'loc'), true, `git ${sub} --no-${name.slice(2)} loc`);
         const d = policy[sub](argv, { pushAllowed: true }, ctx);
         assert.ok(!d.allow || d.remote === 'net', `git ${argv.join(' ')}: the broker audited '${d.remote}', git uses 'net'`);
         assert.doesNotMatch(d.reason, /unknown/, `git ${sub} ${name} is missing from the broker's option table`);
@@ -222,8 +240,12 @@ test(`the option tables match the options of this git (${VERSION})`, { skip }, a
           assert.ok(!a.allow || a.remote === 'net', `git ${sub} ${abbr} loc net: the broker audited '${a.remote}'`);
         }
       }
-      // An option of a future git may take a value: never local.
-      assert.equal(local(sub, '--not-an-option-yet', 'loc', 'net'), false);
+      for (const name of NEVER_LOCAL[sub]) assert.ok(options.some((o) => o.name === name), `git ${sub} has no ${name}`);
+      // An option of a future git may take a value or reach another repository: never local, in any form.
+      for (const o of ['--not-an-option-yet', '--not-an-option-yet=x', '--no-such-option-yet', '--no-such-option-yet=x']) {
+        assert.equal(local(sub, o, 'loc'), false, `git ${sub} ${o} loc`);
+        assert.equal(local(sub, o, 'loc', 'net'), false, `git ${sub} ${o} loc net`);
+      }
       assert.equal(local(sub, '-Z', 'loc', 'net'), false);
     }
   } finally { await f.close(); }
@@ -261,6 +283,20 @@ test(`a local transfer never follows a submodule or a missing object to the netw
     assert.notEqual(shim.status, 0);
     assert.deepEqual([shim.started, shim.brokered], [[], false]);
   } finally { await f.close(); }
+});
+
+test('the sandbox probe fails when the rules cannot be applied, not only when the kernel lacks them', { skip: noSandbox }, () => {
+  // The kernel allows 16 nested rulesets. At the deepest level that still works, the ABI query succeeds
+  // but one more ruleset is refused.
+  const nested = (depth, ...cmd) => {
+    const argv = [...Array.from({ length: depth }, () => ['python3', LANDLOCK, '/']).flat(), ...cmd];
+    return spawnSync(argv[0], argv.slice(1), { encoding: 'utf8' });
+  };
+  let depth = 16;
+  while (depth > 0 && nested(depth, 'true').status !== 0) depth -= 1;
+  assert.ok(depth > 0);
+  const r = nested(depth, 'python3', LANDLOCK, '--probe');
+  assert.equal(r.status, 1, r.stderr); assert.match(r.stderr, /not usable: .*landlock_restrict_self/);
 });
 
 test(`the bypass stays inside the agent sandbox and carries no host credential (${VERSION})`, { skip: skip || (noSandbox && !EXPECTED) }, async () => {

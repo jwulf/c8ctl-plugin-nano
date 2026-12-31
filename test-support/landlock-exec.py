@@ -3,7 +3,7 @@
 # The command and all its descendants may read everything and write only below the given directories;
 # every TCP connect is refused. Unix sockets (the broker) still work.
 #
-#   landlock-exec.py --probe                 exit 0 when file and TCP rules are supported (ABI >= 4)
+#   landlock-exec.py --probe                 confine this process, exit 0 when that worked (needs ABI >= 4)
 #   landlock-exec.py DIR[:DIR...] CMD ARGS   confine, then exec CMD
 import ctypes, os, sys
 
@@ -38,17 +38,27 @@ def allow(ruleset, path, rights):
     os.close(fd)
 
 
-def main(argv):
-    if argv[:1] == ['--probe']:
-        return 0 if libc.syscall(SYS_CREATE, None, ctypes.c_size_t(0), ctypes.c_uint32(1)) >= 4 else 1
+def confine(dirs):
     attr = Ruleset(ALL_FS, CONNECT_TCP)
     ruleset = check(libc.syscall(SYS_CREATE, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0)), 'landlock_create_ruleset')
     allow(ruleset, '/', READ)
     allow(ruleset, '/dev/null', ALL_FS)
-    for d in argv[0].split(':'):
+    for d in dirs:
         allow(ruleset, d, ALL_FS)
     check(libc.prctl(38, 1, 0, 0, 0), 'prctl(NO_NEW_PRIVS)')
     check(libc.syscall(SYS_RESTRICT, ctypes.c_int(ruleset), ctypes.c_uint32(0)), 'landlock_restrict_self')
+
+
+def main(argv):
+    if argv[:1] == ['--probe']:
+        # Really apply the rules: a container can allow the ABI query and still block the rest.
+        try:
+            confine([])
+        except OSError as e:
+            print(f'landlock is not usable: {e}', file=sys.stderr)
+            return 1
+        return 0
+    confine(argv[0].split(':'))
     os.execvp(argv[1], argv[1:])
 
 

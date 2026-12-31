@@ -9,6 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { searchDefinitionKeys } from './definition-search.mjs';
 import { activityMarkerReadyFor } from '../lib/supervisor-state.mjs';
+import { resolveAutoJobTypes } from './auto-job-types.mjs';
+import { supervisorServiceEnv } from '../supervisor/js/lifecycle.mjs';
 import { supervisorJobCell, supervisorStatusSignature } from '../supervisor/js/status.mjs';
 
 function pagedFetch(count, { totalItems = count, failFrom } = {}) {
@@ -45,6 +47,51 @@ test('a missing, low, capped or too high total never loses keys', async () => {
 
 test('one failed page fails the listing and carries its HTTP status', async () => {
   await assert.rejects(list(pagedFetch(1000, { failFrom: 300 }).fetch), (err) => err.status === 403 && /search failed: 403/.test(err.message));
+});
+
+test('one failed page cancels the pages still in flight, through the real reader', async (t) => {
+  const stalled = new Map(); // offset -> whether its connection was closed by the client
+  let sawAll;
+  const allArrived = new Promise((r) => { sawAll = r; });
+  let sawClosed;
+  const allClosed = new Promise((r) => { sawClosed = r; });
+  const server = createServer(async (req, res) => {
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const { from } = JSON.parse(body).page;
+    if (from === 0) {
+      const items = Array.from({ length: 100 }, (_, i) => ({ processDefinitionKey: String(i) }));
+      res.end(JSON.stringify({ items, page: { totalItems: 450 } }));
+    } else if (from === 200) {
+      await allArrived;
+      res.statusCode = 403;
+      res.end('{}');
+    } else {
+      stalled.set(from, false);
+      res.on('close', () => {
+        stalled.set(from, true);
+        if ([...stalled.values()].every(Boolean)) sawClosed();
+      });
+      // One sibling stalls after its headers, the others before them.
+      if (from === 100) res.write('{"items":[');
+      if (stalled.size === 3) sawAll();
+    }
+  });
+  await new Promise((r) => { server.listen(0, '127.0.0.1', r); });
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  await assert.rejects(
+    resolveAutoJobTypes({ restConfig: { baseUrl: `http://127.0.0.1:${server.address().port}` }, authHeaders: {}, timeoutMs: 60_000 }),
+    (err) => err.status === 403,
+  );
+  let timer;
+  const late = new Promise((r) => { timer = setTimeout(r, 5_000); });
+  await Promise.race([allClosed, late]);
+  clearTimeout(timer);
+  assert.deepEqual(Object.fromEntries(stalled), { 100: true, 300: true, 400: true });
+});
+
+test('an installed supervisor service passes the startup read timeout to its workers', () => {
+  assert.equal(supervisorServiceEnv({ PATH: '/bin', NANO_AUTO_ENGINE_READ_TIMEOUT_MS: '60000' }).NANO_AUTO_ENGINE_READ_TIMEOUT_MS, '60000');
 });
 
 test('supervisor status shows incomplete discovery', () => {

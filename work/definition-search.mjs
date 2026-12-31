@@ -9,17 +9,20 @@ export const DEFINITION_PAGE_CONCURRENCY = 8;
  * The first page is read alone. Its `page.totalItems` only decides how many pages are asked for
  * at once; the end of the list is always a page that is not full. A total that is missing, too
  * low or a capped lower bound therefore costs round trips, never keys. Any failed page fails the
- * listing: a short key list would look like definitions that are no longer deployed.
+ * listing: a short key list would look like definitions that are no longer deployed. It also
+ * cancels the pages still in flight (and their retries), which nobody would wait for any more.
  *
  * @param {{ restAddress: string, fetch: (url: string, init: any) => Promise<any>, pageSize?: number, concurrency?: number }} opts
  * @returns {Promise<string[]>}
  */
 export async function searchDefinitionKeys({ restAddress, fetch, pageSize = DEFINITION_PAGE_SIZE, concurrency = DEFINITION_PAGE_CONCURRENCY }) {
+  const controller = new AbortController();
   const readPage = async (from) => {
     const res = await fetch(`${restAddress}/process-definitions/search`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ page: { from, limit: pageSize } }),
+      signal: controller.signal,
     });
     if (!res.ok) {
       const err = new Error(`C8 REST process-definitions/search failed: ${res.status} ${res.statusText}`);
@@ -46,7 +49,8 @@ export async function searchDefinitionKeys({ restAddress, fetch, pageSize = DEFI
     // is read in the same round.
     const expected = Math.floor((first.total - from) / pageSize) + 1;
     const count = Math.min(Math.max(1, expected), Math.max(1, concurrency));
-    const pages = await Promise.all(Array.from({ length: count }, (_, i) => readPage(from + i * pageSize)));
+    const pages = await Promise.all(Array.from({ length: count }, (_, i) => readPage(from + i * pageSize)))
+      .catch((err) => { controller.abort(err); throw err; });
     pages.forEach(add);
     done = pages.some((p) => p.items.length < pageSize);
     from += count * pageSize;

@@ -9,11 +9,12 @@ import { appendGitConfigEnv } from '../lib/host-git-env.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { brokerPushUrlConfig } from '../gh-broker.mjs';
 import { writeAskpass } from './git-exec.mjs';
-import { guardWorkspaceGit, routePins } from './workspace-git-guard.mjs';
+import { guardWorkspaceGit, readOrigin, routePins } from './workspace-git-guard.mjs';
 
 const posix = { skip: process.platform === 'win32' && 'POSIX shell scripts' };
 const U = 'https://x-access-token@github.com/acme/app.git';
 const host = () => ({ hostProxy: 'http://proxy.example.com:3128', hostCaInfo: '/host/ca.pem', hostCaPath: null, hostSslVerify: true });
+const at = (url) => ({ fetch: [url], push: [url] });
 
 function repo(t) {
   const dir = mkdtempSync(join(tmpdir(), 'nano-guard-git-'));
@@ -70,7 +71,7 @@ test('the guarded checkpoint runner stages the worktree without running a progra
   writeFileSync(join(dir, '.git', 'info', 'attributes'), '*.txt filter=x\n*.md filter=y\n');
   writeFileSync(join(dir, 'a.txt'), 'a\n'); writeFileSync(join(dir, 'b.md'), 'b\n');
   rmSync(ran, { force: true });
-  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: U, _hostHttp: host });
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
   const add = await run(['add', '-A'], { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } });
   assert.equal(add.status, 0, add.stderr);
   assert.equal((await run(['status', '--porcelain'])).status, 0);
@@ -94,7 +95,7 @@ test('the guarded checkpoint runner records a submodule without running a progra
   git('status', '--porcelain');
   assert.equal(existsSync(ran), true, 'control: plain git runs it');
   rmSync(ran);
-  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: U, _hostHttp: host });
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
   assert.match((await run(['status', '--porcelain'])).stdout, /^ M sub$/m, 'a moved submodule still shows');
   assert.equal((await run(['diff', '--name-only', '--ignore-submodules=none', 'HEAD'])).stdout.trim(), 'sub');
   const add = await run(['add', '-A']);
@@ -113,9 +114,33 @@ test('the guarded checkpoint runner refuses a remote command once origin leads e
     git('config', ...change);
     const seen = [];
     const real = createGitRunner({ cwd: dir, env });
-    const run = guardWorkspaceGit((a, o) => { seen.push(a[0]); return real(a, o); }, { workTree: dir, env, originUrl: U, _hostHttp: host });
+    const run = guardWorkspaceGit((a, o) => { seen.push(a[0]); return real(a, o); }, { workTree: dir, env, origin: at(U), _hostHttp: host });
     assert.match((await run(['push', '--quiet', 'origin', 'HEAD:x'])).stderr, /changed the URL of remote 'origin'/, change[0]);
     assert.ok(!seen.includes('push'));
+  }
+});
+
+test('the guarded checkpoint runner accepts a push URL that differed before the agent started, and only that one', posix, async (t) => {
+  const S = 'git@github.com:acme/app.git';
+  for (const own of [
+    (dir, env) => { env.GIT_CONFIG_GLOBAL = join(dir, 'host.gitconfig'); writeFileSync(env.GIT_CONFIG_GLOBAL, `[url "git@github.com:"]\n\tpushInsteadOf = https://x-access-token@github.com/\n`); },
+    (dir, env, git) => { git('config', 'remote.origin.pushurl', S); git('config', '--add', 'remote.origin.pushurl', U); },
+  ]) {
+    const { dir, env, git } = repo(t);
+    own(dir, env, git);
+    const real = createGitRunner({ cwd: dir, env });
+    const origin = await readOrigin(real, env);
+    assert.deepEqual([origin.fetch, origin.push[0]], [[U], S]);
+    const run = guardWorkspaceGit((a, o) => (['push', 'fetch', 'ls-remote'].includes(a[0]) ? { status: 0, stdout: '', stderr: '' } : real(a, o)), { workTree: dir, env, origin, _hostHttp: host });
+    const cmds = [['push', 'origin', 'HEAD:x'], ['fetch', 'origin', 'x'], ['ls-remote', 'origin']];
+    for (const c of cmds) { const r = await run(c); assert.equal(r.status, 0, r.stderr); }
+    // Each list has its own baseline: a URL of the other list is a change too.
+    for (const [key, value] of [['remote.origin.url', S], ['remote.origin.pushurl', 'https://agent.example.com/a.git'], ['remote.origin.pushurl', U]]) {
+      const before = readFileSync(join(dir, '.git', 'config'));
+      git('config', '--replace-all', key, value);
+      for (const c of cmds) assert.match((await run(c)).stderr, /changed the URL of remote 'origin'/, `${key}=${value} ${c[0]}`);
+      writeFileSync(join(dir, '.git', 'config'), before);
+    }
   }
 });
 
@@ -123,7 +148,7 @@ test('the guarded checkpoint runner contacts no remote while the object store le
   const { dir, env } = repo(t);
   const seen = [];
   const real = createGitRunner({ cwd: dir, env });
-  const run = guardWorkspaceGit((a, o) => { seen.push(a[0]); return ['push', 'fetch', 'ls-remote'].includes(a[0]) ? { status: 0, stdout: '', stderr: '' } : real(a, o); }, { workTree: dir, env, originUrl: U, _hostHttp: host });
+  const run = guardWorkspaceGit((a, o) => { seen.push(a[0]); return ['push', 'fetch', 'ls-remote'].includes(a[0]) ? { status: 0, stdout: '', stderr: '' } : real(a, o); }, { workTree: dir, env, origin: at(U), _hostHttp: host });
   // Links elsewhere in .git are not the store: the stop gate keeps one there while a job runs.
   symlinkSync('0', join(dir, '.git', 'nano-stop-gate-status'));
   assert.equal((await run(['push', 'origin', 'HEAD:x'])).status, 0);
@@ -147,7 +172,7 @@ test('a guarded checkpoint fetch writes through no link the agent put in .git', 
   git('config', 'core.logAllRefUpdates', 'always');
   const victim = join(dir, 'victim');
   writeFileSync(victim, 'keep\n');
-  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: remote, _hostHttp: host });
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(remote), _hostHttp: host });
   symlinkSync(victim, join(dir, '.git', 'FETCH_HEAD'));
   assert.equal((await fetchCheckpoint({ git: run, ref: 'refs/nano/wip/1' })).sha, git('rev-parse', 'HEAD'));
   assert.equal(readFileSync(victim, 'utf8'), 'keep\n', 'FETCH_HEAD');
@@ -165,7 +190,7 @@ test('guarded remote commands name the pack programs and switch submodule recurs
   const { dir, env } = repo(t);
   const seen = {};
   const real = createGitRunner({ cwd: dir, env });
-  const run = guardWorkspaceGit((a, o) => { if (!['push', 'fetch', 'ls-remote'].includes(a[0])) return real(a, o); seen[a[0]] = a; return { status: 0, stdout: '', stderr: '' }; }, { workTree: dir, env, originUrl: U, _hostHttp: host });
+  const run = guardWorkspaceGit((a, o) => { if (!['push', 'fetch', 'ls-remote'].includes(a[0])) return real(a, o); seen[a[0]] = a; return { status: 0, stdout: '', stderr: '' }; }, { workTree: dir, env, origin: at(U), _hostHttp: host });
   await run(['fetch', '--quiet', 'origin', 'x']); await run(['push', '--quiet', 'origin', 'HEAD:x']); await run(['ls-remote', 'origin']);
   assert.deepEqual(seen, {
     fetch: ['fetch', '--upload-pack=git-upload-pack', '--recurse-submodules=no', '--no-write-fetch-head', '--quiet', 'origin', 'x'],
@@ -184,7 +209,7 @@ test('a guarded remote command does not run the pack programs the repository nam
   git('init', '-q', '--bare', remote);
   git('config', 'remote.origin.url', remote);
   git('config', 'remote.origin.uploadpack', plant); git('config', 'remote.origin.receivepack', plant);
-  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: remote, _hostHttp: host });
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(remote), _hostHttp: host });
   for (const args of [['push', '--quiet', 'origin', 'HEAD:refs/nano/wip/1'], ['ls-remote', '--quiet', 'origin', 'refs/nano/wip/1'], ['fetch', '--quiet', 'origin', 'refs/nano/wip/1']]) {
     const r = await run(args);
     assert.equal(existsSync(ran), false, args[0]);

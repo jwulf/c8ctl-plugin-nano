@@ -36,25 +36,32 @@ export function routePins(urls, env, { remote = 'origin', _hostHttp = hostGitHtt
 export const ORIGIN_URL_ARGS = Object.freeze([['remote', 'get-url', '--all', 'origin'], ['remote', 'get-url', '--push', '--all', 'origin']]);
 export const originUrls = (results) => results.flatMap((r) => (r?.status === 0 ? lines(r.stdout) : []));
 
+/** What `origin` fetches from and pushes to now: `{ fetch, push }`. An operator's `pushInsteadOf` makes the two differ. */
+export async function readOrigin(git, env) {
+  const [fetch, push] = [await git(ORIGIN_URL_ARGS[0], { env }), await git(ORIGIN_URL_ARGS[1], { env })].map((r) => originUrls([r]));
+  return { fetch, push };
+}
+const sameUrls = (now, before) => now.length > 0 && now.length === before.length && now.every((u, i) => u === before[i]);
+
 const FILTER_KEYS = '^filter\\..*\\.(clean|smudge|process|required)$';
 
 /**
- * Wrap a checkpoint git runner. `env` is read at every call (the job adds to it after setup); `originUrl` is the
- * remote recorded before the agent started. A remote command is refused when `origin` now leads anywhere else, or when
- * the object store, refs or reflogs of `workTree` lead outside it. A fetch never writes FETCH_HEAD or enters a submodule.
+ * Wrap a checkpoint git runner. `env` is read at every call (the job adds to it after setup); `origin` is what
+ * `readOrigin` returned before the agent started. A remote command is refused when `origin` now fetches from or pushes to
+ * anywhere else, or when the object store, refs or reflogs of `workTree` lead outside it. A fetch never writes FETCH_HEAD or enters a submodule.
  */
-export function guardWorkspaceGit(git, { workTree, env, originUrl, _hostHttp = hostGitHttp }) {
+export function guardWorkspaceGit(git, { workTree, env, origin, _hostHttp = hostGitHttp }) {
   let route = null;
   return async (args, opts = {}) => {
     const verb = args.find((a) => !a.startsWith('-'));
     let safe = hostGitEnv({ ...env, ...(opts.env || {}) });
     const local = (a) => git(a, { ...opts, input: undefined, env: safe });
     if (verb === 'push' || verb === 'fetch' || verb === 'ls-remote') {
-      const urls = originUrls([await local(ORIGIN_URL_ARGS[0]), await local(ORIGIN_URL_ARGS[1])]);
-      if (!urls.length || urls.some((u) => u !== originUrl)) return { status: 1, stdout: '', stderr: "refused — the agent changed the URL of remote 'origin'" };
+      const now = await readOrigin(git, safe);
+      if (!sameUrls(now.fetch, origin.fetch) || !sameUrls(now.push, origin.push)) return { status: 1, stdout: '', stderr: "refused — the agent changed the URL of remote 'origin'" };
       const bad = objectStoreRefusal(workTree);
       if (bad) return { status: 1, stdout: '', stderr: `refused — ${bad}` };
-      route ??= routePins([originUrl], env, { _hostHttp });
+      route ??= routePins([...origin.fetch, ...origin.push], env, { _hostHttp });
       safe = appendGitConfigEnv(safe, route);
       // The pack programs need options: `remote.origin.uploadpack` and `receivepack` in the repository beat any pin.
       // The pins already keep fetch and push out of submodules; the option says so again, as for all other host git.

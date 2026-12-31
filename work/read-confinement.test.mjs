@@ -4,11 +4,14 @@ import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
-import { assessReadConfinement, createSecretExposureReporter, sandboxSettings, supportsLaunchDenyRead } from './read-confinement.mjs';
+import { assessReadConfinement, createSecretExposureReporter, isNativeExecutable, parseNanoCoderArgs, sandboxSettings, supportsLaunchDenyRead } from './read-confinement.mjs';
 import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
 import { DENY_READ_ENV } from '../lib/supervisor-secret-files.mjs';
 
 const posix = { skip: process.platform === 'win32' ? 'POSIX only' : false };
+
+// The stand-ins are scripts, so most tests say they are native; the wrapper tests do not.
+const isNative = () => true;
 
 /** A stand-in nano-coder in its own bin dir, with an isolated HOME; `config` is its config.toml. */
 function fixture(t, { version = '1.83.2', config = null, script = null } = {}) {
@@ -21,7 +24,7 @@ function fixture(t, { version = '1.83.2', config = null, script = null } = {}) {
   if (config !== null) writeFileSync(cfg, config);
   return { dir, exe, env: { PATH: [dir, '/usr/bin', '/bin'].join(delimiter), HOME: dir, NANO_CODER_CONFIG: cfg } };
 }
-const assess = (f, opts = {}) => assessReadConfinement({ command: 'nano-coder', platform: 'linux', ...opts, env: { ...f.env, ...opts.env } });
+const assess = (f, opts = {}) => assessReadConfinement({ command: 'nano-coder', platform: 'linux', isNative, ...opts, env: { ...f.env, ...opts.env } });
 
 test('supportsLaunchDenyRead: 1.74.0 is the first release', () => {
   for (const v of ['1.74.0', '1.74.1', '1.83.2', '2.0.0', '1.75.0-rc.1']) assert.equal(supportsLaunchDenyRead(`nano-coder ${v}\n`), true, v);
@@ -67,6 +70,56 @@ test('an interactive terminal has no sandbox by default', posix, (t) => {
   assert.equal(assess(f, { terminal: 'pty', protocol: 'acp' }).confined, true);
 });
 
+test('a flag-like word that is another flag\'s value is not a sandbox switch', posix, (t) => {
+  const f = fixture(t);
+  const off = { env: { NANO_CODER_SANDBOX: 'off' } };
+  for (const flag of ['--prompt', '-p', '--model', '-m', '--allow', '--deny', '--deny-read', '--name', '--output-style']) {
+    for (const words of [[flag, '--sandbox=workspace'], [flag, '--sandbox', 'workspace']]) {
+      assert.equal(assess(f, { ...off, args: words }).confined, false, words.join(' '));
+      assert.equal(assess(f, { ...off, command: `nano-coder ${words.join(' ')}` }).confined, false, words.join(' '));
+    }
+    assert.equal(assess(f, { args: [flag, '--sandbox=off'] }).confined, true, `${flag} --sandbox=off`);
+    assert.equal(assess(f, { ...off, args: [flag, 'x', '--sandbox=workspace'] }).confined, true, flag);
+  }
+  // The same for the config path and the switches that make a terminal run headless.
+  assert.equal(assess(fixture(t, { config: '[sandbox]\nmode = "off"\n' }), { args: ['-p', '--config=/nonexistent/config.toml'] }).confined, false);
+  assert.equal(assess(f, { terminal: 'pty', args: ['--model', '--acp'] }).confined, false);
+  assert.equal(assess(f, { terminal: 'pty', args: ['--prompt='] }).confined, false);
+  assert.equal(assess(f, { terminal: 'pty', args: ['-p', 'go'] }).confined, true);
+});
+
+test('arguments that are not understood are not confined', posix, (t) => {
+  const f = fixture(t);
+  for (const args of [['--new-flag', '--sandbox=workspace'], ['--sandbox'], ['stray'], ['-p=x'], ['--login', 'x']]) {
+    assert.match(assess(f, { args }).reason, /arguments were not understood/, args.join(' '));
+  }
+  // The shell would drop or split these differently from the worker.
+  for (const command of ['nano-coder --resume # --sandbox=workspace', 'nano-coder -p [ab]', 'nano-coder -p x\u00a0--sandbox=workspace']) {
+    assert.match(assess(f, { command }).reason, /compound shell line/, command);
+  }
+});
+
+test('parseNanoCoderArgs: last value wins, and --resume takes an optional value', () => {
+  const parse = (...w) => Object.fromEntries(parseNanoCoderArgs(w) ?? [['bad', true]]);
+  assert.deepEqual(parse('--sandbox', 'off', '--sandbox=workspace', '-v'), { '--sandbox': 'workspace', '--verbose': true });
+  assert.deepEqual(parse('--resume', '--sandbox', 'off'), { '--resume': '', '--sandbox': 'off' });
+  assert.deepEqual(parse('--resume', 'last', '--resume=-x'), { '--resume': '-x' });
+  assert.deepEqual(parse('--prompt'), { bad: true });
+});
+
+test('a wrapper script that passes --version through is not confined', posix, (t) => {
+  const f = fixture(t, { script: '#!/bin/sh\n[ "$1" = --version ] && echo "nano-coder 1.83.2"\n' });
+  assert.match(assess(f, { isNative: undefined }).reason, /executable is a script/);
+  assert.equal(isNativeExecutable(f.exe), false);
+  assert.equal(isNativeExecutable(join(f.dir, 'missing')), false);
+  assert.equal(isNativeExecutable(process.execPath), true);
+});
+
+test('the npm launcher, which replaces itself on its first run, is judged by what it becomes', posix, (t) => {
+  const f = fixture(t, { script: `#!/bin/sh\nln -s '${process.execPath}' "$0.tmp" && mv "$0.tmp" "$0"\necho "nano-coder 1.83.2"\n` });
+  assert.equal(assess(f, { isNative: undefined }).confined, true);
+});
+
 test('other harnesses, compound commands and platforms without a sandbox are not confined', posix, (t) => {
   const f = fixture(t);
   assert.deepEqual(assess(f, { command: 'claude -p' }), { harness: 'claude', confined: false, reason: null });
@@ -105,7 +158,7 @@ test('a config that is a FIFO, a directory or oversized does not block the worke
   const f = fixture(t);
   execFileSync('mkfifo', [f.env.NANO_CODER_CONFIG]);
   // In a child, so that a regression fails here instead of hanging the test runner.
-  const script = `import(${JSON.stringify(new URL('./read-confinement.mjs', import.meta.url).href)}).then((m) => console.log(m.assessReadConfinement({ command: 'nano-coder', platform: 'linux' }).reason))`;
+  const script = `import(${JSON.stringify(new URL('./read-confinement.mjs', import.meta.url).href)}).then((m) => console.log(m.assessReadConfinement({ command: 'nano-coder', platform: 'linux', isNative: () => true }).reason))`;
   const out = execFileSync(process.execPath, ['-e', script], { env: f.env, encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL' });
   assert.match(out, /could not be read \(not a regular file\)/);
   assert.match(assess(f, { env: { NANO_CODER_CONFIG: f.dir } }).reason, /not a regular file/);
@@ -130,7 +183,7 @@ test('the reporter warns for an old nano-coder, claims nothing, and says each an
   const files = [{ path: '/s/secrets.env', kind: 'secrets-file' }];
   const run = (f, sandbox = 'none') => {
     const out = { warn: [], info: [] };
-    const report = createSecretExposureReporter({ sandbox, logger: { warn: (m) => out.warn.push(m), info: (m) => out.info.push(m) }, command: 'nano-coder', platform: 'linux' });
+    const report = createSecretExposureReporter({ sandbox, logger: { warn: (m) => out.warn.push(m), info: (m) => out.info.push(m) }, command: 'nano-coder', platform: 'linux', isNative });
     report({ files, env: f.env }); report({ files, env: f.env });
     return out;
   };

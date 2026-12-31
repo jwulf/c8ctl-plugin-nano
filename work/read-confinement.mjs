@@ -93,19 +93,48 @@ function readConfigText(path) {
   } finally { closeSync(fd); }
 }
 
-/** The last value of `--name VALUE` / `--name=VALUE` in `words`, or null. */
-function flagValue(words, name) {
-  let value = null;
-  words.forEach((w, i) => {
-    if (w === name) value = words[i + 1] ?? '';
-    else if (w.startsWith(`${name}=`)) value = w.slice(name.length + 1);
-  });
-  return value;
+const NATIVE_MAGIC = new Set(['7f454c46', 'cffaedfe', 'cefaedfe', 'cafebabe', 'cafebabf']); // ELF, Mach-O (thin, universal)
+/** Is the file at `exe` a native binary? A script may pass other switches or env to the program it starts. */
+export function isNativeExecutable(exe) {
+  let fd;
+  try {
+    fd = openSync(exe, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    const head = Buffer.alloc(4);
+    return readSync(fd, head, 0, 4, 0) === 4 && NATIVE_MAGIC.has(head.toString('hex'));
+  } catch { return false; } finally { if (fd !== undefined) closeSync(fd); }
+}
+
+// nano-coder's command line (`flags` and `parseArgs` in its source/app.d). Flags of its other modes
+// (`--login`, `--stats`, …) are left out: a job does not run those, so they make the answer unknown.
+const VALUE_FLAGS = new Set(['--model', '--config', '--prompt', '--fork', '--at', '--name', '--sandbox', '--deny-read', '--allow', '--deny', '--verbosity', '--output-style', '--decide']);
+const SWITCHES = new Set(['--plan', '--no-session', '--no-hooks', '--yolo', '--web', '--no-web', '--wait-timers', '--verbose', '--acp', '--session-messages']);
+const ALIASES = { '-m': '--model', '-p': '--prompt', '-v': '--verbose' };
+
+/**
+ * The flags nano-coder reads from `words`, as a map (the last value wins; a switch is `true`), or null when
+ * a word is not understood. The word after a value flag is its value, whatever it looks like.
+ */
+export function parseNanoCoderArgs(words) {
+  const flags = new Map();
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    const eq = w.startsWith('--') ? w.indexOf('=') : -1;
+    const spelled = eq > 0 ? w.slice(0, eq) : w;
+    const name = Object.hasOwn(ALIASES, spelled) ? ALIASES[spelled] : spelled;
+    if (SWITCHES.has(name)) flags.set(name, true);
+    else if (VALUE_FLAGS.has(name)) {
+      if (eq <= 0 && i + 1 >= words.length) return null;
+      flags.set(name, eq > 0 ? w.slice(eq + 1) : words[++i]);
+    } else if (name === '--resume') { // its value is optional
+      flags.set(name, eq > 0 ? w.slice(eq + 1) : i + 1 < words.length && !words[i + 1].startsWith('-') ? words[++i] : '');
+    } else return null;
+  }
+  return flags;
 }
 
 /** Why nano-coder's effective sandbox settings leave reads open, or null when reads are confined. */
-function sandboxGap(words, env, interactive) {
-  const configPath = flagValue(words, '--config') || env.NANO_CODER_CONFIG
+function sandboxGap(flags, env, interactive) {
+  const configPath = flags.get('--config') || env.NANO_CODER_CONFIG
     || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'nano-coder', 'config.toml') : join(env.HOME || homedir(), '.config', 'nano-coder', 'config.toml'));
   if (!isAbsolute(configPath)) return 'its config path is relative, so its sandbox settings are unknown';
   let settings;
@@ -115,7 +144,7 @@ function sandboxGap(words, env, interactive) {
   }
   try { settings = sandboxSettings(text); } catch { return 'its config could not be parsed'; }
   // nano-coder's order: flag, environment, config, then on for headless runs and off on a terminal.
-  const explicit = flagValue(words, '--sandbox') || env.NANO_CODER_SANDBOX;
+  const explicit = flags.get('--sandbox') || env.NANO_CODER_SANDBOX;
   const modes = explicit ? [explicit] : settings.mode;
   if (!modes.length && interactive) return 'its sandbox is off by default on a terminal';
   if (!modes.every((m) => MODES_ON.has(m))) return 'its sandbox is off';
@@ -128,12 +157,12 @@ const STEERING_ENV = /^(PATH|HOME|XDG_CONFIG_HOME|NANO_CODER_CONFIG|BASH_ENV|ENV
 
 /**
  * Whether the harness this command line starts enforces the launch-time read-deny list.
- * @param {{ command?: string, args?: string[], env?: Record<string, string | undefined>, jobEnv?: Record<string, string | undefined>, terminal?: string, protocol?: string, platform?: string, run?: any }} opts
+ * @param {{ command?: string, args?: string[], env?: Record<string, string | undefined>, jobEnv?: Record<string, string | undefined>, terminal?: string, protocol?: string, platform?: string, run?: any, isNative?: (exe: string) => boolean }} opts
  *   `command` is the profile command (a shell line), `args` its structured switches, `env` the worker's own
  *   env (process and profile), `jobEnv` what the job adds to it (it never selects a file to run or read).
  * @returns {{ harness: string, confined: boolean, reason: string | null }}
  */
-export function assessReadConfinement({ command = '', args = [], env = process.env, jobEnv = {}, terminal = 'pipe', protocol = 'pipe', platform = process.platform, run = spawnSync } = {}) {
+export function assessReadConfinement({ command = '', args = [], env = process.env, jobEnv = {}, terminal = 'pipe', protocol = 'pipe', platform = process.platform, run = spawnSync, isNative = isNativeExecutable } = {}) {
   const line = String(command || '').trim();
   const own = tokenizeShellWords(line);
   const harness = basename(own[0] || '');
@@ -141,7 +170,7 @@ export function assessReadConfinement({ command = '', args = [], env = process.e
   if (!READ_CONFINED_HARNESSES.includes(harness)) return no(null);
   if (platform !== 'darwin' && platform !== 'linux') return no('it has no sandbox on this platform');
   // A compound or expanded line may start something else, or carry switches that can't be read here.
-  if (/[;&|<>()$`\\*?{}\n]/.test(line)) return no('its command is a compound shell line');
+  if (/[;&|<>()$`\\*?{}[#]|[^\S \t]/.test(line)) return no('its command is a compound shell line');
   const steered = Object.keys(jobEnv).find((k) => STEERING_ENV.test(k) && jobEnv[k] !== env[k]);
   if (steered) return no(`the job sets ${steered}, so what it runs was not checked`);
   const exe = resolveExecutable(own[0], env);
@@ -150,9 +179,12 @@ export function assessReadConfinement({ command = '', args = [], env = process.e
   const version = harnessVersionText(exe, env, run);
   if (!version) return no('its version could not be read');
   if (!supportsLaunchDenyRead(version)) return no(`${version.trim().split('\n')[0].slice(0, 64)} is older than ${NANO_CODER_DENY_READ_VERSION}, the first release with a launch-time read-deny option`);
-  const words = [...own.slice(1), ...args.map(String)];
-  const interactive = terminal === 'pty' && protocol === 'pipe' && !words.some((w) => /^(--acp|-p|--prompt(=.*)?)$/.test(w));
-  const gap = sandboxGap(words, { ...env, ...jobEnv }, interactive);
+  // Checked after the version probe: the npm package's launcher script replaces itself with the binary on its first run.
+  if (!isNative(exe)) return no('its executable is a script, which can change the sandbox switches');
+  const flags = parseNanoCoderArgs([...own.slice(1), ...args.map(String)]);
+  if (!flags) return no('its arguments were not understood, so its sandbox switches are unknown');
+  const interactive = terminal === 'pty' && protocol === 'pipe' && !flags.has('--acp') && !flags.get('--prompt');
+  const gap = sandboxGap(flags, { ...env, ...jobEnv }, interactive);
   return gap ? no(gap) : { harness, confined: true, reason: null };
 }
 

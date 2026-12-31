@@ -33,6 +33,8 @@ reported as confined. The worker checks, at start and again for each job:
 
 - the installed version (`nano-coder --version`, >= 1.74.0; not checked when
   `NANO_AGENT_CLI_PROBE=off`)
+- the executable is the native binary, not a script, which could add `--sandbox off`
+- the arguments, read as nano-coder reads them (an unknown one makes the answer unknown)
 - the sandbox mode: `--sandbox`, else `NANO_CODER_SANDBOX`, else `[sandbox] mode`,
   else on for headless runs and off on a terminal (`terminal: pty`)
 - `[sandbox] read_confine`, which must not be `off`
@@ -40,6 +42,11 @@ reported as confined. The worker checks, at start and again for each job:
 If any of these fails or can't be determined (for example a wrapper script, a compound
 shell command, or a config that is not a regular file or can't be parsed), `nano work` logs a warning with the reason and the files the
 harness can read. Each distinct message is logged once per worker.
+
+The npm package installs a launcher script that replaces itself with the native binary on
+its first run. Where it can't (a read-only install), the worker keeps warning; point the
+profile command at the platform package's `bin/nano-coder` instead. A compiled wrapper
+can't be told apart from nano-coder, so don't use one that changes the sandbox settings.
 
 The checks run in the worker, outside any sandbox, so they run and read only what the
 worker's and the profile's env select. A job env that changes `PATH`, `HOME`,

@@ -1782,8 +1782,8 @@ const FETCH_DENY = {
   '--stdin': '--stdin is not available through the broker; pass the refspecs as arguments',
 };
 const FETCH_RESTRICTED_LONG = ['--upload-pack', '--all', '--multiple', '--stdin', '--recurse-submodules', '--recurse-submodules-default'];
-const FETCH_KNOWN_LONG = new Set(['--append', '--atomic', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--unshallow', '--update-shallow', '--negotiation-tip', '--negotiate-only', '--dry-run', '--porcelain', '--write-fetch-head', '--no-write-fetch-head', '--force', '--keep', '--prefetch', '--prune', '--prune-tags', '--no-tags', '--tags', '--refetch', '--jobs', '--no-recurse-submodules', '--set-upstream', '--update-head-ok', '--quiet', '--verbose', '--progress', '--no-progress', '--show-forced-updates', '--no-show-forced-updates', '--ipv4', '--ipv6', '--filter', '--auto-maintenance', '--no-auto-maintenance', '--auto-gc', '--no-auto-gc', '--write-commit-graph', '--no-write-commit-graph', '--server-option', '--refmap', '--submodule-prefix']);
-const FETCH_VALUE_OPTS = new Set(['--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--jobs', '--filter', '--server-option', '--refmap', '--submodule-prefix']);
+const FETCH_KNOWN_LONG = new Set(['--append', '--atomic', '--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--unshallow', '--update-shallow', '--negotiation-tip', '--negotiation-restrict', '--negotiation-include', '--negotiate-only', '--dry-run', '--porcelain', '--write-fetch-head', '--no-write-fetch-head', '--force', '--keep', '--prefetch', '--prune', '--prune-tags', '--no-tags', '--tags', '--refetch', '--jobs', '--no-recurse-submodules', '--set-upstream', '--update-head-ok', '--quiet', '--verbose', '--progress', '--no-progress', '--show-forced-updates', '--no-show-forced-updates', '--ipv4', '--ipv6', '--filter', '--auto-maintenance', '--no-auto-maintenance', '--auto-gc', '--no-auto-gc', '--write-commit-graph', '--no-write-commit-graph', '--server-option', '--refmap', '--submodule-prefix']);
+const FETCH_VALUE_OPTS = new Set(['--depth', '--deepen', '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--negotiation-restrict', '--negotiation-include', '--jobs', '--filter', '--server-option', '--refmap', '--submodule-prefix']);
 /** Expand an abbreviation of a restricted fetch option (an ambiguous one is treated as restricted). */
 export function canonicalFetchOption(name) {
   if (!name.startsWith('--') || FETCH_KNOWN_LONG.has(name) || FETCH_RESTRICTED_LONG.includes(name)) return name;
@@ -1938,7 +1938,7 @@ skip=0; sub=
 for a in "$@"; do
   if [ "$skip" = 1 ]; then skip=0; continue; fi
   case "$a" in
-    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path|--list-cmds) skip=1 ;;
+    -C|-c|--git-dir|--work-tree|--namespace|--super-prefix|--config-env|--exec-path|--list-cmds|--attr-source|--shallow-file) skip=1 ;;
     -*) ;;
     *) sub=$a; break ;;
   esac
@@ -1976,7 +1976,7 @@ export function shimGitArgv(argv, cwd, realpath = null) {
 export function isLocalGitUrl(url) {
   const u = String(url ?? '').trim();
   if (!u) return false;
-  if (/^file:\/\//i.test(u)) return true;
+  if (u.startsWith('file://')) return true; // case-sensitive as in git: `FILE://` selects a `git-remote-FILE` helper
   if (u.includes('://')) return false;
   // scp-like `host:path` and `helper::addr` both have a colon before the first slash.
   const colon = u.indexOf(':'); const slash = u.indexOf('/');
@@ -1985,7 +1985,17 @@ export function isLocalGitUrl(url) {
 
 // Options of `git push` / `git fetch` that take a SEPARATE value argument.
 const GIT_VALUE_OPTS = new Set(['-o', '--push-option', '--server-option', '--receive-pack', '--exec', '--upload-pack', '--depth', '--deepen',
-  '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--refmap', '-j', '--jobs', '--filter', '--recurse-submodules-default', '--submodule-prefix', '--porcelain-v']);
+  '--shallow-since', '--shallow-exclude', '--negotiation-tip', '--negotiation-restrict', '--negotiation-include', '--refmap', '-j', '--jobs', '--filter', '--recurse-submodules-default', '--submodule-prefix', '--porcelain-v']);
+
+// Short options of `git push` / `git fetch` that take no value (`h` prints the usage).
+const GIT_SHORT_FLAGS = { push: /^[vqdnfu46h]*$/, fetch: /^[vqafkmnpPtu46h]*$/ };
+
+/** Can a long option that is not in GIT_VALUE_OPTS take the next word? Only a negation, a known option or its abbreviation surely does not. */
+function mayTakeNextWord(sub, a) {
+  if (a.includes('=') || a.startsWith('--no-')) return false;
+  const known = sub === 'push' ? [...PUSH_KNOWN_LONG, ...PUSH_RESTRICTED_LONG] : [...FETCH_KNOWN_LONG, ...FETCH_RESTRICTED_LONG];
+  return !known.some((o) => o.startsWith(a));
+}
 
 // Complete flags that happen to prefix a value option (`--porcelain` vs `--porcelain-v`).
 const GIT_FULL_FLAGS = new Set(['--porcelain']);
@@ -2028,6 +2038,9 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
       // An abbreviation of a value option (`--server-opt v`) would take the next word: refuse.
       if (GIT_FULL_FLAGS.has(a)) continue; // a complete flag, not an abbreviation (`--porcelain`)
       if (!a.includes('=') && [...GIT_VALUE_OPTS].some((o) => o.startsWith('--') && o.startsWith(a))) return false;
+      // Issue #630: an option this list does not know (newer git) may take the next word too, which would
+      // make us judge its value instead of the real destination (2.56: `--negotiation-include loc net`).
+      if (mayTakeNextWord(sub, a)) return false;
       continue;
     }
     if (!endOpts && a.startsWith('-') && a.length > 1) {
@@ -2037,6 +2050,7 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
       // fetch's `-u` is --update-head-ok (a flag), but older docs/agents use it as --upload-pack:
       // either way the operand meaning is ambiguous, so a fetch with `-u` stays brokered (fail closed).
       if (sub === 'fetch' && /[mu]/.test(a.slice(1, v < 0 ? undefined : v + 1))) return false;
+      if (!GIT_SHORT_FLAGS[sub].test(a.slice(1, v < 0 ? undefined : v + 1))) return false; // unknown letter: fail closed (#630)
       if (v >= 0 && v + 2 === a.length) j++;
       continue;
     }

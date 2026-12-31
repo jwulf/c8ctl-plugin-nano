@@ -11,9 +11,10 @@
 // then fails instead of being skipped.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { once } from 'node:events';
 import { createServer } from 'node:net';
+import { setTimeout as delay } from 'node:timers/promises';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -49,8 +50,14 @@ const run = (cmd, args, { cwd, env }) => new Promise((res, rej) => {
 });
 
 /** A repository `ws` with local remote `loc` and network remote `net`, a broker, and the shim in `bin`. */
-async function fixture() {
-  const dir = mkdtempSync(join(tmpdir(), 'nano-630-'));
+async function fixture(options = {}) {
+  const undo = []; // newest first; also run when the setup fails, or an open listener keeps the process alive
+  const close = async () => { while (undo.length) await undo.pop()(); };
+  try { return await setUp(undo, close, options); } catch (e) { await close(); throw e; }
+}
+async function setUp(undo, close, { parent = tmpdir(), gitPort = 0 }) {
+  const dir = mkdtempSync(join(parent, 'nano-630-'));
+  undo.push(() => rmSync(dir, { recursive: true, force: true }));
   const root = realpathSync(dir);
   const env = baseEnv(root);
   const git = (cwd, ...a) => execFileSync(REAL, a, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -68,14 +75,16 @@ async function fixture() {
   // `ws` is outside the broker's workspace roots: a brokered call is refused, and shows in the audit log.
   const broker = await startGhBroker({ socketPath: sock, scope: buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), roots: [join(root, 'job')], pushRoots: [join(root, 'job')],
     env: { ...process.env, GITHUB_TOKEN: HOST_TOKEN }, logger: { info: (m) => audit.push(m), warn: (m) => audit.push(m) } });
+  undo.push(() => broker.close());
   installGitShim(bin, { socketPath: sock, realGit: REAL });
   // git waits for an answer after it connects, so a connection is always counted before the command ends.
   let connections = 0;
-  const daemon = createServer((s) => { connections += 1; s.on('error', () => {}); s.destroy(); }).listen(0, '127.0.0.1');
+  const daemon = createServer((s) => { connections += 1; s.on('error', () => {}); s.destroy(); }).listen(gitPort, '127.0.0.1');
+  undo.push(() => { daemon.close(); });
   await once(daemon, 'listening');
   const native = `git://127.0.0.1:${daemon.address().port}/`;
   let n = 0;
-  /** Run git (real, or the shim) and report its status, whether it started a network transport (a child process or a `git://` connection), and whether the broker was asked. */
+  /** Run git (real, or the shim) and report its status, whether it started a network transport (a child process or a `git://` connection), whether git itself ran the push or fetch (`ran`), and whether the broker was asked. */
   const probe = async (kind, args, { cwd = ws, extra = {}, sandbox = null } = {}) => {
     const trace = join(root, `trace-${n += 1}`);
     writeFileSync(trace, '');
@@ -83,16 +92,31 @@ async function fixture() {
     const e = { ...env, GIT_TRACE: trace, ...(kind === 'shim' ? { PATH: [bin, env.PATH].join(delimiter), [GH_BROKER_SOCKET_ENV]: sock } : {}), ...extra };
     const cmd = kind === 'shim' ? join(bin, 'git') : REAL;
     const r = sandbox ? await run('python3', [LANDLOCK, sandbox.join(':'), cmd, ...args], { cwd, env: e }) : await run(cmd, args, { cwd, env: e });
-    const started = readFileSync(trace, 'utf8').split('\n').filter((l) => /run_command|start_command|exec:/.test(l) && NETWORK.test(l));
+    const lines = readFileSync(trace, 'utf8').split('\n');
+    const started = lines.filter((l) => /run_command|start_command|exec:/.test(l) && NETWORK.test(l));
     for (let c = connected; c < connections; c += 1) started.push('git:// connection');
-    return { ...r, network: started.length > 0, started, brokered: audit.length > before };
+    const ran = lines.some((l) => /built-in: git (push|fetch)\b/.test(l));
+    return { ...r, network: started.length > 0, started, ran, brokered: audit.length > before };
   };
-  return { root, up, ws, bin, env, git, native, probe, audit, close: async () => { daemon.close(); await broker.close(); rmSync(root, { recursive: true, force: true }); } };
+  return { root, up, ws, bin, env, git, native, probe, audit, close };
 }
 
 test(`the git under test is the expected version (${VERSION})`, { skip: skip && !EXPECTED }, () => {
   assert.ok(REAL, 'no git on PATH');
   if (EXPECTED) assert.equal(VERSION, `git version ${EXPECTED}`);
+});
+
+test('a failed fixture setup leaves no listener and no directory behind', { skip }, async () => {
+  const parent = mkdtempSync(join(tmpdir(), 'n-'));
+  const taken = createServer().listen(0, '127.0.0.1'); await once(taken, 'listening');
+  const pipes = () => process.getActiveResourcesInfo().filter((x) => x === 'PipeWrap').length; // the broker's socket is one
+  try {
+    const before = pipes();
+    await assert.rejects(fixture({ parent, gitPort: taken.address().port }), { code: 'EADDRINUSE' });
+    for (let i = 0; pipes() > before && i < 100; i += 1) await delay(20); // a closed handle is released a little later
+    assert.equal(pipes(), before, 'the broker still listens');
+    assert.deepEqual(readdirSync(parent), []);
+  } finally { taken.close(); rmSync(parent, { recursive: true, force: true }); }
 });
 
 test('only the nano shim is skipped when looking for the git under test', { skip }, () => {
@@ -223,6 +247,7 @@ test(`shim vs real git: network destinations reach the broker, local ones do not
         const shim = await f.probe('shim', args);
         assert.deepEqual(shim.started, [], 'the shim itself never starts a network transport');
         assert.equal(shim.brokered, c.expect === 'brokered', shim.err);
+        assert.equal(shim.ran, c.expect === 'local', 'git runs a local transfer, and only that');
         if (c.expect === 'local') assert.equal(shim.status, 0, shim.err);
         else {
           assert.notEqual(shim.status, 0);
@@ -258,6 +283,12 @@ const NEVER_LOCAL = {
   fetch: new Set(['--all', '--multiple', '-m', '--stdin', '--recurse-submodules', '-u']),
   push: new Set(['--repo', '--recurse-submodules']),
 };
+// Options the broker refuses: they run a program, reach other repositories or read stdin. Every other option of this git
+// must be allowed (`fetch -u` is refused for the same reason as above).
+const REFUSED = {
+  fetch: new Set(['--all', '--multiple', '-m', '--stdin', '--upload-pack', '-u', '--recurse-submodules', '--recurse-submodules-default']),
+  push: new Set(['--receive-pack', '--exec', '--recurse-submodules', '--signed']),
+};
 
 test(`the option tables match the options of this git (${VERSION})`, { skip }, async () => {
   const f = await fixture();
@@ -286,7 +317,11 @@ test(`the option tables match the options of this git (${VERSION})`, { skip }, a
         if (value) assert.equal(local(sub, inline, 'loc'), !NEVER_LOCAL[sub].has(name), `git ${sub} ${inline} loc`);
         if (negatable) assert.equal(local(sub, `--no-${name.slice(2)}`, 'loc'), true, `git ${sub} --no-${name.slice(2)} loc`);
         const d = policy[sub](argv, { pushAllowed: true }, ctx);
-        assert.ok(!d.allow || d.remote === 'net', `git ${argv.join(' ')}: the broker audited '${d.remote}', git uses 'net'`);
+        assert.equal(d.allow, !REFUSED[sub].has(name), `git ${argv.join(' ')}: ${d.reason}`);
+        if (d.allow) {
+          assert.equal(d.remote, 'net', `git ${argv.join(' ')}: the broker audited '${d.remote}', git uses 'net'`);
+          assert.deepEqual(d.fetchArgs ?? d.pushArgs, argv.slice(1), `git ${argv.join(' ')} is forwarded unchanged`);
+        }
         assert.doesNotMatch(d.reason, /unknown/, `git ${sub} ${name} is missing from the broker's option table`);
         // Every abbreviation git would accept for a value option.
         for (let n = 3; value && n < name.length; n += 1) {
@@ -297,7 +332,7 @@ test(`the option tables match the options of this git (${VERSION})`, { skip }, a
           assert.ok(!a.allow || a.remote === 'net', `git ${sub} ${abbr} loc net: the broker audited '${a.remote}'`);
         }
       }
-      for (const name of NEVER_LOCAL[sub]) assert.ok(options.some((o) => o.name === name), `git ${sub} has no ${name}`);
+      for (const name of [...NEVER_LOCAL[sub], ...REFUSED[sub], ...(sub === 'fetch' ? since(2, 56, ['--negotiation-include', '--negotiation-restrict'], []) : [])]) assert.ok(options.some((o) => o.name === name), `git ${sub} has no ${name}`);
       // An option of a future git may take a value or reach another repository: never local, in any form.
       for (const o of ['--not-an-option-yet', '--not-an-option-yet=x', '--no-such-option-yet', '--no-such-option-yet=x']) {
         assert.equal(local(sub, o, 'loc'), false, `git ${sub} ${o} loc`);
@@ -325,7 +360,7 @@ test(`a local transfer never follows a submodule or a missing object to the netw
       assert.equal(raw.network, true, `git ${args.join(' ')} recurses: ${raw.err}`);
       const shim = await f.probe('shim', args);
       assert.equal(shim.status, 0, shim.err);
-      assert.deepEqual([shim.started, shim.brokered], [[], false]);
+      assert.deepEqual([shim.started, shim.brokered, shim.ran], [[], false, true]);
     }
     // A partial clone whose promisor is a network remote: git would lazily fetch the blobs a push needs.
     f.git(f.up, 'config', 'uploadpack.allowFilter', 'true');
@@ -338,7 +373,7 @@ test(`a local transfer never follows a submodule or a missing object to the netw
     assert.equal(raw.network, true, `the real git fetches the missing blob: ${raw.err}`);
     const shim = await f.probe('shim', args, { cwd: partial });
     assert.notEqual(shim.status, 0);
-    assert.deepEqual([shim.started, shim.brokered], [[], false]);
+    assert.deepEqual([shim.started, shim.brokered, shim.ran], [[], false, true]);
   } finally { await f.close(); }
 });
 
@@ -392,8 +427,13 @@ test(`the bypass stays inside the agent sandbox and carries no host credential (
     assert.equal(existsSync(escaped), false, 'the hook could not write outside the sandbox');
     assert.equal(existsSync(join(box, 'helper-ran')), false);
     // Reading a repository outside the sandbox is allowed; writing to one is not, and the host does not do it instead.
-    const read = await shim(['fetch', '-q', f.up, 'main']);
+    // The commit is newer than the clone, so only a real fetch can create the ref.
+    f.git(f.ws, 'commit', '-q', '--allow-empty', '-m', 'three'); f.git(f.ws, 'push', '-q', 'loc', 'main');
+    const tip = f.git(f.up, 'rev-parse', 'main');
+    assert.throws(() => f.git(ws, 'cat-file', '-e', tip), 'the clone does not have the commit yet');
+    const read = await shim(['fetch', '-q', f.up, 'main:refs/heads/fresh']);
     assert.equal(read.status, 0, read.err); assert.equal(read.brokered, false);
+    assert.equal(f.git(ws, 'rev-parse', 'refs/heads/fresh'), tip);
     const write = await shim(['push', '-q', outside, 'main']);
     assert.notEqual(write.status, 0); assert.equal(write.brokered, false);
     assert.equal(f.git(outside, 'for-each-ref'), '');

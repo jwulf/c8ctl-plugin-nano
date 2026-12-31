@@ -8,7 +8,8 @@ import { createGitRunner, fetchCheckpoint } from '../agent-checkpoint.mjs';
 import { appendGitConfigEnv } from '../lib/host-git-env.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { brokerPushUrlConfig } from '../gh-broker.mjs';
-import { writeAskpass } from './git-exec.mjs';
+import { askpassHost, writeAskpass } from './git-exec.mjs';
+import { provisionRepo } from './provision.mjs';
 import { guardWorkspaceGit, readOrigin, routePins } from './workspace-git-guard.mjs';
 
 const posix = { skip: process.platform === 'win32' && 'POSIX shell scripts' };
@@ -231,6 +232,28 @@ test('the askpass gives the token only to the https host it belongs to', posix, 
     "Username for 'https://github.com\\.agent.example.com': ", "Password for 'https://github.com\\@agent.example.com': ", "Password for 'https://github.com#@agent.example.com': ", "Password for 'https://github.com?@agent.example.com': ", 'Password: ']) {
     const r = ask(p);
     assert.equal(r.status, 1, p); assert.equal(r.stdout, ''); assert.match(r.stderr, /only for https:\/\/github\.com/);
+  }
+});
+
+test('a job not cloned over https gives its token to no host the agent can name', posix, (t) => {
+  for (const [url, trusted] of [
+    ['https://github.com/acme/app.git', 'github.com'], ['https://git.example.com:8443/acme/app.git', 'git.example.com:8443'],
+    ['git@github.com:acme/app.git', 'github.com'], ['ssh://git@ssh.github.com:443/acme/app.git', 'github.com'],
+    ['git@git.example.com:acme/app.git', null], ['ssh://git@git.example.com/acme/app.git', null],
+    ['git@github.com.agent.example.com:acme/app.git', null], ['http://github.com/acme/app.git', null], ['/srv/app.git', null],
+  ]) {
+    assert.equal(askpassHost(url), trusted, url);
+    const { dir } = repo(t);
+    const inherited = process.env.NANO_ASKPASS_HOST;
+    process.env.NANO_ASKPASS_HOST = 'agent.example.com';
+    let prov;
+    try {
+      prov = provisionRepo({ envelope: { repository: { url } }, token: 'job-tok', runDir: dir, runId: 'r', _runGit: () => ({ status: 0, stdout: '', stderr: '' }) });
+    } finally { if (inherited === undefined) delete process.env.NANO_ASKPASS_HOST; else process.env.NANO_ASKPASS_HOST = inherited; }
+    const ask = (h) => spawnSync(prov.gitEnv.GIT_ASKPASS, [`Password for 'https://x@${h}': `], { env: prov.gitEnv, encoding: 'utf8' });
+    for (const h of ['agent.example.com', 'git.example.com', 'github.com']) assert.equal(ask(h).stdout, h === trusted ? 'job-tok' : '', `${url} -> ${h}`);
+    if (trusted) assert.equal(ask(trusted).stdout, 'job-tok', url);
+    else assert.match(ask('agent.example.com').stderr, /no https host for the token/);
   }
 });
 

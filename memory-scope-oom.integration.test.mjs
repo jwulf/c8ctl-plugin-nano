@@ -7,20 +7,24 @@
 // Opt-in: runs only with NANO_SYSTEMD_IT=1 on Linux with a `systemd-run --user` that enforces MemoryMax
 // (the CI `systemd-it` job). With NANO_SYSTEMD_IT_REQUIRED=1 (CI) a missing facility fails instead of skipping.
 //
-// Safe beside a live fleet: it creates only its own transient scopes and signals only its own processes.
-// It uses its own probe because the real one (probeSystemdScope) sets properties on the shared agent slice.
-import { test } from 'node:test';
+// Safe beside a live fleet: its scopes live in a slice of this process only, never in the fleet's
+// nano-agents.slice (allocating there could reach the fleet's shared limit and OOM-kill a real agent), and
+// it signals only its own processes. It uses its own probe because the real one (probeSystemdScope) sets
+// properties on the fleet's slice.
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import {
-  AGENT_SLICE, createMemoryLimiter, resolveLauncherBins, resolveMemoryLimitsConfig, systemdScopeArgs, wrapCommandLineInScope,
+  createMemoryLimiter, resolveLauncherBins, resolveMemoryLimitsConfig, systemdScopeArgs, wrapCommandLineInScope,
 } from './lib/memory-limits.mjs';
 
 const MiB = 1024 ** 2;
 const CEILING = 256 * MiB;
+// No dash in the name: `nano-x.slice` would nest under `nano.slice`, the parent of the fleet's slice.
+const TEST_SLICE = `nanooomit${process.pid}.slice`;
 const REQUIRED = process.env.NANO_SYSTEMD_IT_REQUIRED === '1';
 
 /** Why the test cannot run here, or null. Never checks that memory.oom.group is writable: that is under test. */
@@ -28,7 +32,7 @@ function unavailable() {
   if (process.platform !== 'linux') return 'not Linux';
   if (process.env.NANO_SYSTEMD_IT !== '1') return 'set NANO_SYSTEMD_IT=1 to run against the real systemd --user manager';
   const script = 'while IFS= read -r l; do case "$l" in 0::*) cat "/sys/fs/cgroup${l#0::}/memory.max";; esac; done < /proc/self/cgroup';
-  const r = spawnSync('systemd-run', [...systemdScopeArgs({ ceilingBytes: CEILING }), 'sh', '-c', script], { encoding: 'utf8', timeout: 20_000 });
+  const r = spawnSync('systemd-run', [...systemdScopeArgs({ ceilingBytes: CEILING, slice: TEST_SLICE }), 'sh', '-c', script], { encoding: 'utf8', timeout: 20_000 });
   if (r.error || r.status !== 0) return `systemd-run --user --scope does not work here (${r.error?.message || r.stderr.trim() || `exit ${r.status}`})`;
   if (r.stdout.trim() !== String(CEILING)) return `no memory delegation: memory.max of the scope is ${r.stdout.trim() || 'absent'}, expected ${CEILING}`;
   return null;
@@ -36,6 +40,8 @@ function unavailable() {
 const why = unavailable();
 // REQUIRED never overrides the opt-in: it only makes the first test below fail when the others skip.
 const skip = why || false;
+// The slice is this process's own and holds only this test's scopes.
+after(() => { if (process.platform === 'linux' && process.env.NANO_SYSTEMD_IT === '1') spawnSync('systemctl', ['--user', 'stop', TEST_SLICE], { timeout: 20_000, stdio: 'ignore' }); });
 
 // The run: `harness` reports its own cgroup as its first action, starts `sleeper` in its own session, and
 // `hog`, which waits for the go file and then allocates past the ceiling. A harness that outlives its hog
@@ -93,7 +99,8 @@ async function startRun(t, { armed }) {
   const limiter = createMemoryLimiter({
     conf: resolveMemoryLimitsConfig({ mode: 'cgroup', reserve: '0', runCeiling: `${CEILING / MiB}M`, intervalMs: 200 }, {}),
     registryDir: join(dir, 'runs'),
-    probe: () => ({ ok: true }), // unavailable() already probed, without touching the shared slice
+    probe: () => ({ ok: true }), // unavailable() already probed, without touching the fleet's slice
+    slice: TEST_SLICE,
     // The worker also sets memory.oom.group once it has found the scope. Refuse that write (and any
     // cgroup.kill), so what the test observes can only come from the in-scope arming and the kernel.
     writeFile: (path, ...rest) => {
@@ -106,7 +113,7 @@ async function startRun(t, { armed }) {
   const memoryLimiter = armed ? limiter : {
     ...limiter,
     wrapHost: (line) => wrapCommandLineInScope(line, {
-      ceilingBytes: CEILING, unit: `nano-run-unarmed-${process.pid}-${Date.now().toString(36)}`, oomArm: ':;',
+      ceilingBytes: CEILING, slice: TEST_SLICE, unit: `nano-run-unarmed-${process.pid}-${Date.now().toString(36)}`, oomArm: ':;',
       bins: resolveLauncherBins(), launcherXdg: process.env.XDG_RUNTIME_DIR ?? null,
     }),
   };
@@ -133,7 +140,9 @@ async function startRun(t, { armed }) {
   early.catch(() => {});
   await Promise.race([early, until('the harness report', () => existsSync(join(dir, 'report.json')))]);
   report = JSON.parse(readFileSync(join(dir, 'report.json'), 'utf8'));
-  assert.match(report.cgroup, new RegExp(`/${AGENT_SLICE.replace('.', '\\.')}/nano-run-[^/]+\\.scope$`));
+  // Before anything is allocated: the run is in the test's own top-level slice, outside the fleet's.
+  assert.match(report.cgroup, new RegExp(`/${TEST_SLICE.replace('.', '\\.')}/nano-run-[^/]+\\.scope$`));
+  assert.doesNotMatch(report.cgroup, /\/nano(-agents)?\.slice\//);
   assert.equal(report.memoryMax, String(CEILING), 'the scope carries the run ceiling');
   return { dir, report, done, writes, scopeDir: join('/sys/fs/cgroup', report.cgroup), go: () => writeFileSync(join(dir, 'go'), '') };
 }

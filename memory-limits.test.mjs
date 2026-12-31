@@ -96,6 +96,14 @@ test('limiter: falls back to the watchdog when cgroups are unavailable; off on W
   assert.equal(createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'win32' }).mode, 'off');
 });
 
+test('limiter: runs start in the fleet slice unless a test names its own', () => {
+  const conf = resolveMemoryLimitsConfig({ mode: 'cgroup' }, {});
+  const line = (o) => createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }), ...o }).wrapHost('x', 'r1');
+  assert.match(line({}), /'--slice=nano-agents\.slice'/);
+  assert.match(line({ slice: 'other.slice' }), /'--slice=other\.slice'/);
+  assert.doesNotMatch(line({ slice: 'other.slice' }), /nano-agents/);
+});
+
 test('limiter admission control', () => {
   const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '2G', admissionFree: '4G' };
   const l = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: false }) });

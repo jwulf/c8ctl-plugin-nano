@@ -580,7 +580,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `nodeHeap` (`NANO_MEMORY_NODE_HEAP`, size or `auto`) adds `--max-old-space-size` to the harness
   `NODE_OPTIONS`. Never `RLIMIT_AS`. Tests: `memory-limits.test.mjs`;
   `memory-scope-oom.integration.test.mjs` (real scope, kernel OOM; opt-in `NANO_SYSTEMD_IT=1`, required in the CI
-  `systemd-it` job, never touches the shared slice or another run).
+  `systemd-it` job; runs in its own throwaway slice, never in `nano-agents.slice`).
 - **Engine reachability (issue #543, `work/engine-health.mjs`).** Every raw `activate` outcome
   feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
   `engine.unreachableFailures`, default 5) or failures with no successful poll for

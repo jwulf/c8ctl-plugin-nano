@@ -89,8 +89,11 @@ export async function installStopGate({ workspaceDir, resultDir, stopGate, socke
     writeFileSync(configPath, JSON.stringify({ ...stopGate, workspaceDir, timeoutMs, socketPath: state.socketPath, token: state.token }), { mode: 0o600 });
     const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
     withConfinedStatus((git) => git.remove(HOOK_STATUS_NAME));
-    // Only exit 2 blocks the agent. Any other code goes to the status file, for the worker.
-    const command = `${q(nodePath)} ${q(hookPath)} ${q(configPath)}; s=$?; { echo "$s" > ${q(join(workspaceDir, '.git', HOOK_STATUS_NAME))}; } 2>/dev/null; [ "$s" -eq 2 ] && exit 2; exit 0 # ${HOOK_MARKER}`;
+    const statusPath = q(join(workspaceDir, '.git', HOOK_STATUS_NAME));
+    // Only exit 2 blocks the agent. Any other code goes to the status file, for the worker. The agent can
+    // plant anything there: the entry is removed, then created with noclobber (`set -C`, O_EXCL), so the
+    // hook never writes through a link into another file and never waits on a FIFO.
+    const command = `${q(nodePath)} ${q(hookPath)} ${q(configPath)}; s=$?; ( rm -f ${statusPath}; set -C; echo "$s" > ${statusPath} ) 2>/dev/null; [ "$s" -eq 2 ] && exit 2; exit 0 # ${HOOK_MARKER}`;
     const entry = { hooks: [{ type: 'command', command, timeout: Math.ceil(timeoutMs / 1000) + 30 }] };
     // Keep the per-job file out of every commit (before it exists).
     try {

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, linkSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
@@ -250,6 +250,33 @@ test('a hook that never ran stays not-run; a malformed or symlinked status is ig
   }
   assert.equal(readFileSync(outside, 'utf8'), '78');
   assert.equal(hookFailureReason(0), null); assert.equal(hookFailureReason(2), null);
+});
+
+test('the hook replaces whatever is planted at its status path, never writing through it', async () => {
+  const plants = {
+    'a link to the git config': (p, ws) => symlinkSync(join(ws, '.git/config'), p),
+    'a dangling link': (p, ws) => symlinkSync(join(ws, '.git/planted'), p),
+    'a link to a directory': (p, ws) => symlinkSync(join(ws, '.git/info'), p),
+    'a hard link to the git config': (p, ws) => linkSync(join(ws, '.git/config'), p),
+    'a FIFO': (p) => assert.equal(spawnSync('mkfifo', [p]).status, 0),
+  };
+  for (const [what, plant] of Object.entries(plants)) {
+    const { ws, inst } = await install();
+    const gitConfig = readFileSync(join(ws, '.git/config'), 'utf8');
+    const info = readdirSync(join(ws, '.git/info'));
+    plant(join(ws, '.git/nano-stop-gate-status'), ws);
+    rmSync(inst.configPath);
+    const { command } = JSON.parse(readFileSync(inst.settingsPath, 'utf8')).hooks.Stop[0].hooks[0];
+    // `sh` as well as bash: the harness picks the shell.
+    for (const shell of ['sh', 'bash']) {
+      assert.equal(spawnSync(shell, ['-c', command], { input: '{}', timeout: 20_000 }).status, 0, `${what} (${shell})`);
+    }
+    assert.equal(readFileSync(join(ws, '.git/config'), 'utf8'), gitConfig, what);
+    assert.ok(!existsSync(join(ws, '.git/planted')), what);
+    assert.deepEqual(readdirSync(join(ws, '.git/info')), info, what);
+    inst.cleanup();
+    assert.equal(inst.result().stopGate, 'error', what);
+  }
 });
 
 test('existing settings are merged and restored', async () => {

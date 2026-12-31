@@ -80,6 +80,51 @@ test('the guarded checkpoint runner stages the worktree without running a progra
   assert.equal(existsSync(ran), false);
 });
 
+/** The ways a host defines a driver outside the repository: its global, system and environment config. */
+const HOST_SCOPES = {
+  global: (dir, env, pairs) => { env.GIT_CONFIG_GLOBAL = join(dir, '.git', 'host.gitconfig'); for (const p of pairs) execFileSync('git', ['config', '--file', env.GIT_CONFIG_GLOBAL, ...p]); },
+  system: (dir, env, pairs) => { delete env.GIT_CONFIG_NOSYSTEM; env.GIT_CONFIG_SYSTEM = join(dir, '.git', 'host.gitconfig'); for (const p of pairs) execFileSync('git', ['config', '--file', env.GIT_CONFIG_SYSTEM, ...p]); },
+  environment: (dir, env, pairs) => Object.assign(env, appendGitConfigEnv(env, pairs)),
+};
+
+test('the guarded checkpoint runner runs no filter driver the host defines: its command may be a file of the workspace', posix, async (t) => {
+  for (const [scope, define] of Object.entries(HOST_SCOPES)) {
+    const { dir, env, git } = repo(t);
+    const ran = join(dir, '.git', 'ran');
+    define(dir, env, [['filter.x.clean', './filter.sh'], ['filter.x.required', 'true'], ['filter.y.process', './filter.sh']]);
+    writeFileSync(join(dir, 'filter.sh'), `#!/bin/sh\necho "$0" >> '${ran}'\nexit 1\n`, { mode: 0o755 });
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), '*.txt filter=x\n*.md filter=y\n');
+    writeFileSync(join(dir, 'a.txt'), 'a\n'); writeFileSync(join(dir, 'b.md'), 'b\n');
+    spawnSync('git', ['add', '-A'], { cwd: dir, env: { ...env, GIT_INDEX_FILE: join(dir, '.git', 'control-index') } });
+    assert.equal(existsSync(ran), true, `control: plain git runs it (${scope})`);
+    rmSync(ran);
+    const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
+    const add = await run(['add', '-A']);
+    assert.equal(add.status, 0, `${scope}: ${add.stderr}`);
+    assert.equal(git('cat-file', 'blob', ':a.txt'), 'a');
+    assert.equal(existsSync(ran), false, scope);
+  }
+});
+
+test('the guarded checkpoint runner runs no diff driver, which could also call different trees equal', posix, async (t) => {
+  for (const [scope, define] of Object.entries({ ...HOST_SCOPES, local: (dir, env, pairs) => { for (const p of pairs) execFileSync('git', ['config', ...p], { cwd: dir, env }); } })) {
+    const { dir, env, git } = repo(t);
+    const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+    const ran = join(dir, '.git', 'ran');
+    for (const text of ['one\n', 'two\n']) { writeFileSync(join(dir, 'a.txt'), text); git('add', 'a.txt'); git(...id, 'commit', '-qm', 'c'); }
+    define(dir, env, [['diff.x.command', './diff.sh'], ['diff.x.trustExitCode', 'true'], ['diff.x.textconv', './diff.sh']]);
+    writeFileSync(join(dir, 'diff.sh'), `#!/bin/sh\necho x >> '${ran}'\nexit 0\n`, { mode: 0o755 });
+    writeFileSync(join(dir, '.git', 'info', 'attributes'), '*.txt diff=x\n');
+    git('diff', 'HEAD~1', 'HEAD', '--', 'a.txt');
+    assert.equal(existsSync(ran), true, `control: plain git runs it (${scope})`);
+    rmSync(ran);
+    const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
+    assert.equal((await run(['--literal-pathspecs', 'diff', '--quiet', 'HEAD~1', 'HEAD', '--', 'a.txt'])).status, 1, scope);
+    assert.match((await run(['diff', 'HEAD~1', 'HEAD', '--', 'a.txt'])).stdout, /^\+two$/m, scope);
+    assert.equal(existsSync(ran), false, scope);
+  }
+});
+
 test('the guarded checkpoint runner works on the workspace whatever core.worktree says', posix, async (t) => {
   for (const scope of ['--local', '--worktree']) {
     const { dir, env, git } = repo(t);

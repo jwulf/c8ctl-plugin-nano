@@ -79,18 +79,20 @@ export function guardWorkspaceGit(git, { workTree, env, origin, _hostHttp = host
       }
       args = args.toSpliced(at, 0, ...extra);
     } else {
-      // Filter drivers have arbitrary names, so the ones this repository defines are switched off by name. For every
-      // command: even `write-tree` compares racily clean files through their filter.
-      const r = await local(['config', '--show-scope', '-z', '--name-only', '--get-regexp', FILTER_KEYS]);
-      if (r.status !== 0 && r.status !== 1) return { status: 1, stdout: '', stderr: 'refused — could not read the filter drivers of the repository' };
-      const out = String(r.stdout || '').split('\0'); // scope, key, scope, key, …
-      const keys = new Set(out.filter((_, i) => i % 2 === 1 && ['local', 'worktree'].includes(out[i - 1])));
+      // Filter drivers have arbitrary names, so every one git knows here is switched off by name. The host's own too:
+      // the agent selects them with attributes, and their command may name a file of the workspace (`./filter.sh`). For
+      // every command: even `write-tree` compares racily clean files through their filter.
+      const r = await local(['config', '-z', '--name-only', '--get-regexp', FILTER_KEYS]);
+      if (r.status !== 0 && r.status !== 1) return { status: 1, stdout: '', stderr: 'refused — could not read the configured filter drivers' };
+      const keys = new Set(String(r.stdout || '').split('\0').filter(Boolean));
       safe = appendGitConfigEnv(safe, [...keys].map((k) => [k, k.endsWith('.required') ? 'false' : '']));
     }
     // Git looks for changes inside a submodule by running itself there, WITHOUT the pins above, so it must not look.
     if (verb === 'status' || verb === 'diff') {
       const end = args.includes('--') ? args.indexOf('--') : args.length;
-      return git([...args.slice(0, end), '--ignore-submodules=dirty', ...args.slice(end)], { ...opts, env: safe });
+      // Diff drivers have arbitrary names too; `diff.<driver>.command` runs even under `--quiet`, and may decide the result.
+      const own = verb === 'diff' ? ['--no-ext-diff', '--no-textconv'] : [];
+      return git([...args.slice(0, end), '--ignore-submodules=dirty', ...own, ...args.slice(end)], { ...opts, env: safe });
     }
     if (verb === 'add') {
       // `git add` has no such option: leave the submodules out, then record the commit each one is at.

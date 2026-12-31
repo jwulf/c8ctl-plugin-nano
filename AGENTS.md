@@ -523,7 +523,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the broker and through finalization: hydration, token recovery, a symlinked object store, and agent-planted
   `.git/config`. It is in the `git-version-matrix` job. Credentialed host git in the workspace also needs
   `work/workspace-git-guard.mjs`: `routePins` keeps the agent's proxy and TLS settings out of finalization, and
-  `guardWorkspaceGit` wraps the WIP-checkpoint runner (no repository program or filter driver runs; `GIT_WORK_TREE` is pinned to the workspace, so `core.worktree` cannot make it read other directories; remote commands
+  `guardWorkspaceGit` wraps the WIP-checkpoint runner (no repository program runs, and no filter or diff driver of any config scope: a host driver's command can name a workspace file; `GIT_WORK_TREE` is pinned to the workspace, so `core.worktree` cannot make it read other directories; remote commands
   are refused once a fetch or push URL of `origin` (each list has its own baseline, `readOrigin`), the object store, refs or reflogs lead elsewhere; a fetch never writes FETCH_HEAD or enters a submodule, and the pack programs are fixed by option, since `remote.origin.uploadpack`/`receivepack` beat the pins). `hostGitHttp` always returns a CA file and directory to pin, so a repository's CA never stays in force. `NANO_ASKPASS_HOST` (`askpassHost`) limits the token to the repository's https host (github.com for an SSH clone of github.com); without it the askpass answers nothing, so every other SSH, plain http or local-path job never sends its token.
   Tests: `work/workspace-git-guard.test.mjs`.
   When the broker is active on a non-`allowPr` job, `GITHUB_TOKEN`/`GH_TOKEN`/enterprise

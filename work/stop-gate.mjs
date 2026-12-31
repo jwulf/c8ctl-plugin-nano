@@ -11,6 +11,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { coerceBool, isPlainObject } from '../lib/hires.mjs';
 import { dirIdentity, withConfinedDir } from './confined-file.mjs';
+import { CONFIG_UNREADABLE_EXIT } from './stop-gate-hook.mjs';
 import { startStopGateState } from './stop-gate-state.mjs';
 
 export const STOP_GATE_DEFAULT_JOB_TYPES = ['feature', 'review-round', 'fix-ci', 'rebase'];
@@ -19,6 +20,10 @@ const SETTINGS_DIR = '.claude';
 const SETTINGS_NAME = 'settings.local.json';
 const SETTINGS_REL = `${SETTINGS_DIR}/${SETTINGS_NAME}`;
 const HOOK_MARKER = 'nano-stop-gate';
+// The exit code of the last hook run, written by the hook's shell command. It is the only channel
+// left when the sandbox hides the copied script or its config (which holds the socket address), so
+// it sits in `.git`: writable from the sandbox, never committed.
+const HOOK_STATUS_NAME = 'nano-stop-gate-status';
 
 const posInt = (v, d, max = Number.MAX_SAFE_INTEGER) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? Math.min(n, max) : d; };
 
@@ -50,18 +55,29 @@ export function stopGateApplies(stopGate, jobType) {
   return !!(stopGate?.enabled && stopGate.jobTypes.includes(jobTaskSegment(jobType)));
 }
 
+// Why a hook run that exited `code` did not evaluate the gate; null when it did (0 or 2).
+export function hookFailureReason(code) {
+  if (code === 0 || code === 2) return null;
+  if (code === CONFIG_UNREADABLE_EXIT) return 'the hook could not read its config; the job was not gated';
+  if (code === 126 || code === 127) return `the hook could not start its Node.js runtime (exit ${code}); the job was not gated`;
+  return `the hook did not run (exit ${code}), e.g. because its copied script is not readable in the harness sandbox; the job was not gated`;
+}
+
 function isTracked(workspaceDir, rel) {
   const r = spawnSync('git', ['ls-files', '--error-unmatch', rel], { cwd: workspaceDir, stdio: 'ignore' });
   return r.status === 0;
 }
 
 // Install the per-job hook. Resolves to null when not installed, else
-// { settingsPath, configPath, result(), cleanup() }. Throws when it cannot be installed safely
+// { settingsPath, configPath, result(), cleanup() }; result() is final once cleanup() ran. Throws when it cannot be installed safely
 // (e.g. `.claude` is a symlink): nothing is left behind and the caller runs the job ungated.
 export async function installStopGate({ workspaceDir, resultDir, stopGate, socketDir = null, timeoutMs = 540_000, nodePath = process.execPath, logger = null }) {
   if (!workspaceDir || !resultDir || !stopGate?.enabled) return null;
   if (isTracked(workspaceDir, SETTINGS_REL)) { logger?.warn?.(`[stop-gate] ${SETTINGS_REL} is tracked in the repository; not installing the stop gate`); return null; }
   const rootId = dirIdentity(workspaceDir);
+  const withConfinedStatus = (fn) => {
+    try { return withConfinedDir(workspaceDir, ['.git'], { rootId }, fn); } catch (e) { logger?.warn?.(`[stop-gate] hook status unavailable: ${e?.message}`); return null; }
+  };
   const state = await startStopGateState({ socketDir, maxAttempts: stopGate.maxAttempts, logger });
   try {
     const dir = join(resultDir, 'stop-gate');
@@ -72,7 +88,10 @@ export async function installStopGate({ workspaceDir, resultDir, stopGate, socke
     const configPath = join(dir, 'config.json');
     writeFileSync(configPath, JSON.stringify({ ...stopGate, workspaceDir, timeoutMs, socketPath: state.socketPath, token: state.token }), { mode: 0o600 });
     const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
-    const entry = { hooks: [{ type: 'command', command: `${q(nodePath)} ${q(hookPath)} ${q(configPath)} # ${HOOK_MARKER}`, timeout: Math.ceil(timeoutMs / 1000) + 30 }] };
+    withConfinedStatus((git) => git.remove(HOOK_STATUS_NAME));
+    // Only exit 2 blocks the agent. Any other code goes to the status file, for the worker.
+    const command = `${q(nodePath)} ${q(hookPath)} ${q(configPath)}; s=$?; { echo "$s" > ${q(join(workspaceDir, '.git', HOOK_STATUS_NAME))}; } 2>/dev/null; [ "$s" -eq 2 ] && exit 2; exit 0 # ${HOOK_MARKER}`;
+    const entry = { hooks: [{ type: 'command', command, timeout: Math.ceil(timeoutMs / 1000) + 30 }] };
     // Keep the per-job file out of every commit (before it exists).
     try {
       withConfinedDir(workspaceDir, ['.git', 'info'], { create: true, rootId }, (info) => {
@@ -96,6 +115,9 @@ export async function installStopGate({ workspaceDir, resultDir, stopGate, socke
       if (done) return;
       done = true;
       state.close();
+      const status = withConfinedStatus((git) => { const f = git.read(HOOK_STATUS_NAME); git.remove(HOOK_STATUS_NAME); return f?.text.trim(); });
+      const reason = /^\d{1,3}$/.test(status ?? '') ? hookFailureReason(Number(status)) : null;
+      if (reason) { state.hookFailed(reason); logger?.warn?.(`[stop-gate] ${reason}`); }
       // The agent had the workspace: the directory chain is validated again before touching it.
       try {
         withConfinedDir(workspaceDir, [SETTINGS_DIR], { rootId }, (claude) => {

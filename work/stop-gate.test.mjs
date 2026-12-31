@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, readdirSync, renameSync, rmSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { normalizeStopGate, stopGateApplies, installStopGate, mergeStopGateResult } from './stop-gate.mjs';
+import { hookFailureReason, normalizeStopGate, stopGateApplies, installStopGate, mergeStopGateResult } from './stop-gate.mjs';
 import { applyStopGateRequest, newStopGateState, startStopGateState, stopGateResultFields, stopGateSocketPath } from './stop-gate-state.mjs';
 import { detectEmptyAgentJob } from './agent-result-resolve.mjs';
 import { sanitizeResultVars } from './agent-result.mjs';
@@ -181,6 +181,75 @@ test('install writes an excluded hook, the hook runs, cleanup removes it', async
   assert.ok(!existsSync(inst.settingsPath));
   // a hook that outlives the job cannot block
   assert.equal(spawnSync('bash', ['-c', command], { input: '{}' }).status, 0);
+});
+
+const install = async (extra = {}) => {
+  const ws = repo();
+  const res = mkdtempSync(join(tmpdir(), 'sgres-'));
+  const inst = await installStopGate({ workspaceDir: ws, resultDir: res, stopGate: normalizeStopGate({ enabled: true, command: 'exit 0' }), ...extra });
+  return { ws, inst, hookPath: join(res, 'stop-gate', 'stop-gate-hook.mjs') };
+};
+const isRoot = process.getuid?.() === 0;
+
+test('an unreadable or missing hook script or config is an infra error in the job result', async (t) => {
+  const deny = (p) => chmodSync(p, 0o000);
+  const cases = [['script', deny, /copied script is not readable/], ['script', rmSync, /copied script is not readable/],
+    ['config', deny, /could not read its config/], ['config', rmSync, /could not read its config/]];
+  for (const [what, breakIt, expected] of cases) {
+    await t.test(`${what}: ${breakIt === deny ? 'permission denied' : 'missing'}`, { skip: breakIt === deny && isRoot }, async () => {
+      const { ws, inst, hookPath } = await install();
+      breakIt(what === 'script' ? hookPath : inst.configPath);
+      assert.equal((await runHook(inst)).status, 0, 'the agent is never blocked by it');
+      assert.equal(spawnSync('git', ['status', '--porcelain'], { cwd: ws, encoding: 'utf8' }).stdout, '');
+      inst.cleanup(); inst.cleanup();
+      const merged = mergeStopGateResult({ status: 'opened' }, inst.result());
+      assert.equal(merged.stopGate, 'error'); assert.equal(merged.stopGateAttempts, 0);
+      assert.equal(merged.friction.length, 1); assert.equal(merged.friction[0].surface, 'worker-config');
+      assert.match(merged.friction[0].what, /^stop gate infra error: /); assert.match(merged.friction[0].what, expected);
+      assert.ok(!existsSync(join(ws, '.git/nano-stop-gate-status')));
+    });
+  }
+});
+
+test('a Node.js runtime the hook cannot start is an infra error too', async () => {
+  const { inst } = await install({ nodePath: '/nonexistent/node' });
+  assert.equal((await runHook(inst)).status, 0);
+  inst.cleanup();
+  assert.equal(inst.result().stopGate, 'error'); assert.match(inst.result().friction[0].what, /exit 127/);
+});
+
+test('the hook status reports the last run, and never replaces a real outcome', async () => {
+  const later = await install();
+  const text = readFileSync(later.inst.configPath, 'utf8');
+  rmSync(later.inst.configPath); await runHook(later.inst);
+  writeFileSync(later.inst.configPath, text); await runHook(later.inst);
+  later.inst.cleanup();
+  assert.deepEqual(later.inst.result(), { stopGate: 'passed', stopGateAttempts: 1 });
+
+  const passedFirst = await install();
+  await runHook(passedFirst.inst);
+  rmSync(passedFirst.inst.configPath); await runHook(passedFirst.inst);
+  passedFirst.inst.cleanup();
+  assert.equal(passedFirst.inst.result().stopGate, 'error', 'the final stop was not gated');
+
+  const exhausted = await install({ stopGate: normalizeStopGate({ enabled: true, command: 'exit 1', maxAttempts: 1 }) });
+  await runHook(exhausted.inst);
+  rmSync(exhausted.inst.configPath); await runHook(exhausted.inst);
+  exhausted.inst.cleanup();
+  assert.equal(exhausted.inst.result().stopGate, 'exhausted');
+});
+
+test('a hook that never ran stays not-run; a malformed or symlinked status is ignored', async () => {
+  const outside = join(mkdtempSync(join(tmpdir(), 'sgout-')), 'status');
+  writeFileSync(outside, '78');
+  for (const plant of [() => {}, (p) => writeFileSync(p, 'x; 78'), (p) => symlinkSync(outside, p)]) {
+    const { ws, inst } = await install();
+    plant(join(ws, '.git/nano-stop-gate-status'));
+    inst.cleanup();
+    assert.deepEqual(inst.result(), { stopGate: 'not-run', stopGateAttempts: 0 });
+  }
+  assert.equal(readFileSync(outside, 'utf8'), '78');
+  assert.equal(hookFailureReason(0), null); assert.equal(hookFailureReason(2), null);
 });
 
 test('existing settings are merged and restored', async () => {

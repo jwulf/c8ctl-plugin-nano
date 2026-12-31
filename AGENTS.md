@@ -534,7 +534,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   spawn (pipe + ACP capture) is registered with `trackProcessGroup` until its whole group is gone;
   the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
   `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
-  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
+  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`, and
+  `work/pty-teardown.integration.test.mjs` (issue #637: real worker, real node-pty harness, both exits of a
+  stuck force abort with the hang injected, and a SIGTERM during the exit sweep, whose handlers stay installed
+  until the sweep is done; opt-in with `NANO_PTY_IT=1`, run by CI on Linux and macOS). On macOS `loadPtyModule` sets the
+  execute bit node-pty's `spawn-helper` is published without; if it can't, PTY roles fall back to a pipe.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
   `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.

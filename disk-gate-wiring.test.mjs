@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -193,21 +193,20 @@ async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'http
     harness: '#!/bin/sh\ntouch "$(dirname "$0")/agent-ran"\ncat >/dev/null\n',
     prepare(home) {
       writeFileSync(join(home, 'free-gib'), '100');
-      // The clone of a github.com URL reads the local remote, with or without the token user authUrl adds.
-      writeFileSync(join(home, 'gitconfig'), `[url "file://${home}/remote"]\n${['', 'x-access-token@'].flatMap((u) => ['acme', 'contrib'].map((o) => `\tinsteadOf = https://${u}github.com/${o}/app.git\n`)).join('')}`);
-      writeFileSync(join(home, 'operator-rewrites'), '');
+      writeFileSync(join(home, 'gitconfig'), '');
       git('init', '-q', '-b', 'main', join(home, 'remote'));
       git('-C', join(home, 'remote'), '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base');
       mkdirSync(join(home, 'bin'));
-      // The redirect above stands in for the network, so the lookup of the effective URL must not see it: that reads
-      // only the rewrites the test gives the operator.
-      const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-      writeFileSync(join(home, 'bin', 'git'), `#!/bin/sh\ncase " $* " in *" get-url "*) export GIT_CONFIG_GLOBAL="${home}/operator-rewrites";; *" clone "*) ${onClone(home)};; esac\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+      // Real git, except that its https transport serves the local remote for every URL.
+      const execPath = spawnSync('git', ['--exec-path'], { encoding: 'utf8' }).stdout.trim();
+      mkdirSync(join(home, 'git-core'));
+      for (const f of readdirSync(execPath)) if (f !== 'git-remote-https') symlinkSync(join(execPath, f), join(home, 'git-core', f));
+      writeFileSync(join(home, 'git-core', 'git-remote-https'), `#!/bin/sh\n${onClone(home)}\nexec git remote-ext "$1" "git %s ${home}/remote"\n`, { mode: 0o755 });
       writeFileSync(join(home, 'bin', 'gh'), `#!/bin/sh\necho "$*" >> "${home}/gh-calls"\n${gh}\n`, { mode: 0o755 });
       setup(home);
     },
     variables: (home) => ({ ...pr, 'io.nanobpm.agentTask': { repository: { ...(url && { url }), ref } } }),
-    workerEnv: (home) => ({ GIT_CONFIG_GLOBAL: join(home, 'gitconfig'), PATH: `${home}/bin:${process.env.PATH}`, GITHUB_TOKEN: 'test-token', LC_ALL: 'de_DE.UTF-8', ...env(home) }),
+    workerEnv: (home) => ({ GIT_EXEC_PATH: join(home, 'git-core'), GIT_CONFIG_GLOBAL: join(home, 'gitconfig'), PATH: `${home}/bin:${process.env.PATH}`, GITHUB_TOKEN: 'test-token', LC_ALL: 'de_DE.UTF-8', ...env(home) }),
   });
   await until(() => run.seen.completed + run.seen.failures.length > 0, () => `job never settled:\n${run.seen.out}`);
   assert.equal(existsSync(join(run.HOME, 'agent-ran')), agentRuns, run.seen.out);
@@ -314,28 +313,37 @@ test('#835: a clone.defaultRemoteName in the git config does not hide the missin
 
 // The missing branch says something only about the repository git contacted, which the operator's config can change.
 const rewrite = (to) => `[url "${to}"]\n\tinsteadOf = https://x-access-token@github.com/acme/app.git\n`;
-for (const [name, to, viaInclude = false] of [
+const MIRROR = 'https://mirror.example.com/acme/app.git';
+for (const [name, to, opts = {}] of [
   ['another github.com repository', 'https://github.com/contrib/app.git'],
-  ['a mirror', 'https://mirror.example.com/acme/app.git'],
-  ['a mirror, from an includeIf on the clone path', 'https://mirror.example.com/acme/app.git', true],
+  ['a mirror', MIRROR],
+  ['a mirror, from an includeIf on the clone path', MIRROR, { setup(home) {
+    writeFileSync(join(home, 'rewrite'), rewrite(MIRROR));
+    writeFileSync(join(home, 'gitconfig'), `[includeIf "gitdir:**/workspace/.git"]\n\tpath = ${home}/rewrite\n`);
+  } }],
+  ['a mirror, in a config that changes during the clone', MIRROR, { onClone: (home) => `: > "${home}/gitconfig"` }],
+  // SSH: its own config can send github.com anywhere, so git cannot tell which host answered.
+  ['SSH', 'git@github.com:acme/app.git', { env: (home) => ({ GIT_SSH_VARIANT: 'ssh', GIT_SSH_COMMAND: `git upload-pack "${home}/remote" #` }) }],
 ]) {
   test(`#835: the clone failure stands when the git config rewrites the clone to ${name}`, { skip: process.platform === 'win32' }, async (t) => {
-    const { seen, ghCalls } = await goneBranchJob(t, {
-      gh: GH.merged,
-      setup(home) {
-        writeFileSync(join(home, 'rewrite'), rewrite(to));
-        writeFileSync(join(home, 'operator-rewrites'), viaInclude ? `[includeIf "gitdir:**/workspace/.git"]\n\tpath = ${home}/rewrite\n` : rewrite(to));
-      },
-    });
+    const { seen, ghCalls } = await goneBranchJob(t, { gh: GH.merged, setup: (home) => writeFileSync(join(home, 'gitconfig'), rewrite(to)), ...opts });
     assert.equal(seen.completed, 0, seen.out);
     assert.equal(seen.failures[0].retries, 2);
     assert.match(seen.failures[0].errorMessage, /Remote branch feat\/gone not found/);
-    if (!to.includes('github.com')) assert.doesNotMatch(ghCalls, /headRepository/);
+    if (!to.startsWith('https://github.com/')) assert.doesNotMatch(ghCalls, /headRepository/);
   });
 }
 
-test('#835: a rewrite to another address of the same repository still completes as a no-op', { skip: process.platform === 'win32' }, async (t) => {
-  const { seen } = await goneBranchJob(t, { gh: GH.merged, setup: (home) => writeFileSync(join(home, 'operator-rewrites'), rewrite('git@github.com:acme/app.git')) });
+test('#835: a missing branch leaves a repository named by an inherited GIT_DIR untouched', { skip: process.platform === 'win32' }, async (t) => {
+  let before;
+  const { HOME, seen } = await goneBranchJob(t, {
+    gh: GH.merged,
+    setup(home) {
+      assert.equal(spawnSync('git', ['init', '-q', join(home, 'other')]).status, 0);
+      before = readFileSync(join(home, 'other', '.git', 'config'), 'utf8');
+    },
+    env: (home) => ({ GIT_DIR: join(home, 'other', '.git') }),
+  });
   assert.deepEqual(seen.failures, [], seen.out);
-  assert.equal(seen.results[0].prGone, 'merged');
+  assert.equal(readFileSync(join(HOME, 'other', '.git', 'config'), 'utf8'), before);
 });

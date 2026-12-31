@@ -1,7 +1,8 @@
 // Host git provisioning of a job's repository (issue #8). Moved from c8ctl-plugin.js.
 
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { devNull } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { isAuthenticatedRemote, sanitizeBranchSegment } from '../agent-checkpoint.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { coerceBool } from '../lib/hires.mjs';
@@ -14,16 +15,28 @@ import { missingRemoteBranch } from './merged-pr-noop.mjs';
 import { hydratePartialClone, runHydrateSync, describeHydrate, HYDRATE_LIST_MAX_BUFFER, NO_HAVES_ARGS } from '../lib/partial-clone.mjs';
 
 /**
- * The URL a failed clone of `remote` contacted, after the git config's `url.*.insteadOf` rewrites; null when git
- * cannot tell. Asked from a fresh repository at the clone's own path: git then reads the config the clone read
- * (`includeIf` conditions included), and none from a repository around the worker. No network. Never log it: a
- * rewrite can embed a credential.
+ * Run `git clone` and add `clonedUrl` to its result: the https URL this git really contacted, after every config
+ * rewrite, read from its own trace of the transport it started. Never derived afterwards: the config can change, and a
+ * second git can read it differently. Null for any other transport or without a readable trace. Never log it: a rewrite
+ * can embed a credential. The trace replaces an operator's GIT_TRACE2_EVENT for this one command.
  */
-function effectiveCloneUrl(runGitFn, remote, dir, env, timeoutMs) {
-  const git = (...args) => runGitFn(args, { env, timeoutMs: timeoutMs() });
-  if (git('init', '-q', dir).status !== 0 || git('-C', dir, 'remote', 'add', 'origin', remote).status !== 0) return null;
-  const url = git('-C', dir, 'remote', 'get-url', 'origin');
-  return url.status === 0 ? url.stdout.trim() || null : null;
+function runClone(runGitFn, args, { env, timeoutMs, runDir }) {
+  const trace = resolve(runDir, 'clone-trace.json');
+  try {
+    rmSync(trace, { force: true });
+    writeFileSync(trace, '', { mode: 0o600, flag: 'wx' });
+  } catch { /* no trace, no URL */ }
+  // LC_ALL: missingRemoteBranch (#835) and isGitAuthFailure read git's English errors.
+  const result = runGitFn(args, { env: { ...env, LC_ALL: 'C', GIT_TRACE2_EVENT: trace }, timeoutMs });
+  let clonedUrl = null;
+  try {
+    const events = readFileSync(trace, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    // The first event is the clone's own; its children have longer session ids.
+    const urls = events.filter((e) => e.event === 'child_start' && e.sid === events[0].sid && e.argv?.[1] === 'remote-https').map((e) => e.argv[3]);
+    if (urls.length === 1) clonedUrl = urls[0] || null;
+  } catch { /* unreadable: the URL stays unknown */ }
+  try { rmSync(trace, { force: true }); } catch { /* reaped with the run dir */ }
+  return { ...result, clonedUrl };
 }
 
 export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, logger = null, corr = '', abortSignal = null, credentialSource = null, _runGit = null }) {
@@ -139,8 +152,7 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   const remote = authUrl(repo.url, repo.provider || 'github', !!token);
   cloneArgs.push(remote, workspaceDir);
 
-  // Git's English errors: missingRemoteBranch (#835) and isGitAuthFailure read them.
-  const clone = runGitFn(cloneArgs, { env: { ...gitEnv, LC_ALL: 'C' }, timeoutMs: provTimeoutMs() });
+  const clone = runClone(runGitFn, cloneArgs, { env: gitEnv, timeoutMs: provTimeoutMs(), runDir });
   if (clone.status !== 0) {
     if (clone.timedOut) {
       // Preserve whatever git managed to print before SIGTERM (plus exit/signal
@@ -202,7 +214,7 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
         // argument immediately before it (cloneArgs.push(remote, workspaceDir)).
         const retryCloneArgs = cloneArgs.slice();
         retryCloneArgs[retryCloneArgs.length - 2] = authUrl(repo.url, repo.provider || 'github', true);
-        const retry = runGitFn(retryCloneArgs, { env: { ...retryEnv, LC_ALL: 'C' }, timeoutMs: provTimeoutMs() });
+        const retry = runClone(runGitFn, retryCloneArgs, { env: retryEnv, timeoutMs: provTimeoutMs(), runDir });
         if (retry.status === 0) {
           // Adopt the fresh token for the REST of provisioning + the returned
           // gitEnv (finalizeGit pushes with it) so the whole job runs on the
@@ -211,18 +223,16 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
           gitEnv = retryEnv;
           return provisionRepoAfterClone();
         }
-        throw cloneFailure(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`, retry, retryCloneArgs, retryEnv);
+        throw cloneFailure(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`, retry);
       }
     }
-    throw cloneFailure(`git clone failed: ${detail}`, clone, cloneArgs, gitEnv);
+    throw cloneFailure(`git clone failed: ${detail}`, clone);
   }
   return provisionRepoAfterClone();
 
   // #835: a missing branch also names the URL git really cloned, so the PR is matched against that repository.
-  function cloneFailure(message, result, args, env) {
-    const missing = missingRemoteBranch(result, branchName);
-    const clonedUrl = missing ? effectiveCloneUrl(runGitFn, args[args.length - 2], workspaceDir, env, provTimeoutMs) : null;
-    return Object.assign(new ProvisionError(message), { missingRemoteBranch: missing, clonedUrl });
+  function cloneFailure(message, result) {
+    return Object.assign(new ProvisionError(message), { missingRemoteBranch: missingRemoteBranch(result, branchName), clonedUrl: result.clonedUrl });
   }
 
   // Everything after a successful clone — hoisted into a closure so the

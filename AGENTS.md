@@ -109,7 +109,14 @@ config.json `jobTypePriority`:
 job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. A type aged past
 every preferred type is asked alone first (`overdue`, up to 1s; no answer ends its wait), so a slow answer cannot cost it the slot.
 A type whose polls are always cut off before they answer (e.g. revoked Falcon credits) never shows waiting work, so once per `agingMs`
-(at least 30s) without having been heard a round gathers up to 1s (`unheard`); that round still dispatches by the order. The gather window is
+(at least 30s) without having been heard a round gathers up to 1s (`unheard`); that round still dispatches by the order. A tick
+does the probe or the longer gather, never both (issue #800): when both are due the gather runs (it asks the overdue types too), so these waits
+hold a free slot for at most 1s plus the normal gather window. The longer gather counts from the start of polling (a later first
+batch gets only the normal window), gives a rank tie to the overdue types (a round after an empty probe does not), and no answer ends a
+type's wait only if no late job of it arrived meanwhile (`mark`/`noAnswer`) and a small lease did not cap the gather below the
+probe's 1s or end it early (then the type is owed a probe, `probeOwed`, kept per type until it is asked that long or gives a job).
+These clocks start after the admission check, which runs once for the first polls of a round.
+Elapsed time here and every tracker time is monotonic (`supervisor/src/monotonic.ts`), never the wall clock. The gather window is
 capped at a third of the initial lock.
 A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice
 logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`,
@@ -1465,6 +1472,13 @@ start identity. Probes are three-way (`gone`/`changed`/`unreadable`); `unreadabl
 fails open. No-op without the variable and outside Linux/macOS. The hermetic `after` hook also
 removes listener-less control sockets the run left and test temp dirs older than a day.
 Tests: `owner-watchdog.test.mjs`.
+
+## Linked prompts against a real broker (issue #694)
+
+`work/linked-prompt-broker-e2e.test.mjs` runs `c8ctl nano work` (the pinned `@camunda8/cli`, this checkout as its
+plugin) against a disposable engine on a random loopback port: a stub harness must receive the deployed `prompt.md`, read
+once through the SDK's typed `getResourceContentBinary`. It skips without a server binary (`NANO_E2E_BINARY` or the
+installed platform package) and is required in the "Linked prompt against a real broker" CI job (`NANO_E2E_REQUIRED=1`).
 
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 

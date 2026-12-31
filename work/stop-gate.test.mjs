@@ -239,10 +239,10 @@ test('the hook status reports the last run, and never replaces a real outcome', 
   assert.equal(exhausted.inst.result().stopGate, 'exhausted');
 });
 
-test('a hook that never ran stays not-run; a malformed or symlinked status is ignored', async () => {
+test('a hook that never ran stays not-run; a malformed status is ignored and never followed', async () => {
   const outside = join(mkdtempSync(join(tmpdir(), 'sgout-')), 'status');
   writeFileSync(outside, '78');
-  for (const plant of [() => {}, (p) => writeFileSync(p, 'x; 78'), (p) => symlinkSync(outside, p)]) {
+  for (const plant of [() => {}, (p) => writeFileSync(p, '78'), (p) => symlinkSync('x; 78', p), (p) => symlinkSync(outside, p)]) {
     const { ws, inst } = await install();
     plant(join(ws, '.git/nano-stop-gate-status'));
     inst.cleanup();
@@ -276,6 +276,25 @@ test('the hook replaces whatever is planted at its status path, never writing th
     assert.deepEqual(readdirSync(join(ws, '.git/info')), info, what);
     inst.cleanup();
     assert.equal(inst.result().stopGate, 'error', what);
+  }
+});
+
+test('a FIFO planted while the hook records its status neither stalls it nor hides the failure', async () => {
+  // Shims plant the FIFO at the two moments an agent process could: right after a removal, and right before the
+  // entry is created. Each `rm`/`ln` the hook command runs goes through them.
+  const bin = mkdtempSync(join(tmpdir(), 'sgbin-'));
+  const real = (name) => spawnSync('sh', ['-c', `command -v ${name}`], { encoding: 'utf8' }).stdout.trim();
+  const plant = 'for p; do :; done; [ -e "$p" ] || [ -L "$p" ] || mkfifo "$p"';
+  writeFileSync(join(bin, 'rm'), `#!/bin/sh\n${real('rm')} "$@"\n${plant}\n`, { mode: 0o755 });
+  writeFileSync(join(bin, 'ln'), `#!/bin/sh\n${plant}\nexec ${real('ln')} "$@"\n`, { mode: 0o755 });
+  for (const shell of ['sh', 'bash']) {
+    const { inst } = await install();
+    rmSync(inst.configPath);
+    const { command } = JSON.parse(readFileSync(inst.settingsPath, 'utf8')).hooks.Stop[0].hooks[0];
+    const r = spawnSync(shell, ['-c', command], { input: '{}', timeout: 10_000, env: { ...process.env, PATH: `${bin}:${process.env.PATH}` } });
+    inst.cleanup();
+    assert.equal(r.status, 0, `the hook command finishes (${shell})`);
+    assert.equal(inst.result().stopGate, 'error', shell);
   }
 });
 

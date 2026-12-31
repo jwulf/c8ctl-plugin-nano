@@ -296,7 +296,7 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   inside it not being runnable, with the first `not found` output line). The hook runs in the harness sandbox and cannot write outside the
   workspace, so the attempt state lives in the WORKER (`work/stop-gate-state.mjs`), reached over a per-job socket in the
   short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. A hook that cannot read its copied script or config cannot reach that socket, so
-  the hook's shell command also writes its exit code to `.git/nano-stop-gate-status`; `cleanup()` reads it and turns any code but 0/2 into
+  the hook's shell command also records its exit code as the target of the symlink `.git/nano-stop-gate-status` (never opened, so a planted link or FIFO is harmless); `cleanup()` reads it and turns any code but 0/2 into
   `stopGate: error` + `friction` (issue #784). Every result of an
   installed gate gets `stopGate`/`stopGateAttempts` (every check started, passes included; `maxAttempts` counts failures
   only) (+`stopGateSummary` when exhausted), merged at settlement, after the empty-job guard judged the agent's own

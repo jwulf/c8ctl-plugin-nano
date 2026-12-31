@@ -22,7 +22,9 @@ const SETTINGS_REL = `${SETTINGS_DIR}/${SETTINGS_NAME}`;
 const HOOK_MARKER = 'nano-stop-gate';
 // The exit code of the last hook run, written by the hook's shell command. It is the only channel
 // left when the sandbox hides the copied script or its config (which holds the socket address), so
-// it sits in `.git`: writable from the sandbox, never committed.
+// it sits in `.git`: writable from the sandbox, never committed. It is a symlink whose TARGET is the
+// exit code: the agent can plant anything at that name at any moment, and creating a link never opens
+// what is there, so the hook cannot write into another file or wait on a FIFO.
 const HOOK_STATUS_NAME = 'nano-stop-gate-status';
 
 const posInt = (v, d, max = Number.MAX_SAFE_INTEGER) => { const n = Math.floor(Number(v)); return Number.isFinite(n) && n > 0 ? Math.min(n, max) : d; };
@@ -90,10 +92,9 @@ export async function installStopGate({ workspaceDir, resultDir, stopGate, socke
     const q = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
     withConfinedStatus((git) => git.remove(HOOK_STATUS_NAME));
     const statusPath = q(join(workspaceDir, '.git', HOOK_STATUS_NAME));
-    // Only exit 2 blocks the agent. Any other code goes to the status file, for the worker. The agent can
-    // plant anything there: the entry is removed, then created with noclobber (`set -C`, O_EXCL), so the
-    // hook never writes through a link into another file and never waits on a FIFO.
-    const command = `${q(nodePath)} ${q(hookPath)} ${q(configPath)}; s=$?; ( rm -f ${statusPath}; set -C; echo "$s" > ${statusPath} ) 2>/dev/null; [ "$s" -eq 2 ] && exit 2; exit 0 # ${HOOK_MARKER}`;
+    // Only exit 2 blocks the agent. The code itself goes to the status link, for the worker (`-f` replaces
+    // any planted entry, `-n` one that links to a directory).
+    const command = `${q(nodePath)} ${q(hookPath)} ${q(configPath)}; s=$?; ln -sfn "$s" ${statusPath} 2>/dev/null; [ "$s" -eq 2 ] && exit 2; exit 0 # ${HOOK_MARKER}`;
     const entry = { hooks: [{ type: 'command', command, timeout: Math.ceil(timeoutMs / 1000) + 30 }] };
     // Keep the per-job file out of every commit (before it exists).
     try {
@@ -118,7 +119,7 @@ export async function installStopGate({ workspaceDir, resultDir, stopGate, socke
       if (done) return;
       done = true;
       state.close();
-      const status = withConfinedStatus((git) => { const f = git.read(HOOK_STATUS_NAME); git.remove(HOOK_STATUS_NAME); return f?.text.trim(); });
+      const status = withConfinedStatus((git) => { const code = git.readLink(HOOK_STATUS_NAME); git.remove(HOOK_STATUS_NAME); return code; });
       const reason = /^\d{1,3}$/.test(status ?? '') ? hookFailureReason(Number(status)) : null;
       if (reason) { state.hookFailed(reason); logger?.warn?.(`[stop-gate] ${reason}`); }
       // The agent had the workspace: the directory chain is validated again before touching it.

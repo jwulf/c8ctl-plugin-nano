@@ -195,7 +195,6 @@ test('spawnZombie() never signals the child by pid (Linux)', { skip: process.pla
 });
 
 test('spawnZombie() gives up when the shell stalls before it prints the child pid (Linux)', { skip: process.platform !== 'linux' }, async () => {
-  // Without a deadline the call returns a zombie after the stall; release it, or its stopped shell keeps this process alive.
-  const call = spawnZombie({ before: 'sleep 2', timeoutMs: 200 }).then(({ release }) => release());
-  await assert.rejects(call, /did not print the child pid/);
+  // `exec`: the stalled process is the one the fixture kills and reaps. A `sleep` run by the shell would outlive the kill.
+  await assert.rejects(spawnZombie({ before: 'exec sleep 2', timeoutMs: 200 }), /did not print the child pid/);
 });

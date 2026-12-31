@@ -1489,12 +1489,16 @@ fails open. No-op without the variable and outside Linux/macOS. The hermetic `af
 removes listener-less control sockets the run left and test temp dirs older than a day.
 Tests: `owner-watchdog.test.mjs`.
 
-## Linked prompts against a real broker (issue #694)
+## `nano work` against a real broker (issues #694, #772)
 
 `work/linked-prompt-broker-e2e.test.mjs` runs `c8ctl nano work` (the pinned `@camunda8/cli`, this checkout as its
 plugin) against a disposable engine on a random loopback port: a stub harness must receive the deployed `prompt.md`, read
 once through the SDK's typed `getResourceContentBinary`. It skips without a server binary (`NANO_E2E_BINARY` or the
 installed platform package) and is required in the "Linked prompt against a real broker" CI job (`NANO_E2E_REQUIRED=1`).
+The engine, the isolated c8ctl environment and the skip rule are `startBroker`/`skip` in `test-support/broker-e2e.mjs`;
+use them for new tests of this kind. `work/terminal-resume-broker-e2e.test.mjs` (same CI job) loses a settlement: the
+worker dies after setting its AgentInstance to `IDLE`, and the redelivered job must raise an incident without running
+the harness (issue #250), unless `NANO_AGENT_RESUME_TERMINAL=rerun` is set.
 
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 

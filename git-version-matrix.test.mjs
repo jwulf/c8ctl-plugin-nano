@@ -11,6 +11,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
 import { delimiter, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -18,10 +20,9 @@ import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { installGitShim, startGhBroker, buildGhScope, gitDestinationIsLocal, evaluateFetchPolicy, evaluatePushPolicy, resolveRealGit, GH_BROKER_SOCKET_ENV } from './gh-broker.mjs';
 
 const EXPECTED = process.env.NANO_GIT_MATRIX_VERSION || '';
-/** The first git on PATH that is a program: in an agent job the first one is the job's own broker shim (a script). */
-function findRealGit() {
-  const dirs = (process.env.PATH || '').split(delimiter);
-  const usable = dirs.filter((d) => { try { return readFileSync(join(d, 'git')).subarray(0, 2).toString() !== '#!'; } catch { return false; } });
+/** The first git on PATH that is not the nano broker shim: in an agent job the first one is the job's own shim. Any other launcher script counts. */
+function findRealGit(path = process.env.PATH || '') {
+  const usable = path.split(delimiter).filter((d) => { try { return !/^#!.*\n# nano git broker shim /.test(readFileSync(join(d, 'git')).subarray(0, 200).toString()); } catch { return false; } });
   return resolveRealGit(usable.join(delimiter));
 }
 const REAL = findRealGit();
@@ -87,10 +88,27 @@ test(`the git under test is the expected version (${VERSION})`, { skip: skip && 
   if (EXPECTED) assert.equal(VERSION, `git version ${EXPECTED}`);
 });
 
-// `raw: 'net'` = the real git starts a network transport, `differs` = it depends on the version; `expect` = what the shim must do.
+test('only the nano shim is skipped when looking for the git under test', { skip }, () => {
+  const root = mkdtempSync(join(tmpdir(), 'nano-630-'));
+  try {
+    const shim = join(root, 'shim'); const wrapper = join(root, 'wrapper');
+    installGitShim(shim, { socketPath: join(root, 's.sock'), realGit: REAL });
+    mkdirSync(wrapper); writeFileSync(join(wrapper, 'git'), `#!/bin/sh\nexec '${REAL}' "$@"\n`, { mode: 0o755 });
+    assert.equal(findRealGit([shim, wrapper].join(delimiter)), join(wrapper, 'git'));
+    assert.equal(findRealGit(shim), null);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// `raw` = what the real git does: 'net' = it starts a network transport, 'local' = it succeeds without one (the
+// default when the shim must stay local), 'differs' = not checked. `expect` = what the shim must do.
 // NEWER = every pinned git starts one, but an older git on a developer's machine (2.39) rejects or ignores the
 // setting, so there only the shim is checked.
 const NEWER = EXPECTED ? 'net' : 'differs';
+/** 'net' or 'local' for a behaviour that changed in git `major.minor`. */
+const since = (major, minor, then, before) => {
+  const [a, b] = (/(\d+)\.(\d+)/.exec(VERSION) || [0, 0, 0]).slice(1).map(Number);
+  return a > major || (a === major && b >= minor) ? then : before;
+};
 const REWRITE = (from, to, key = 'insteadOf') => `[url "${to}"]\n\t${key} = ${from}\n`;
 const CASES = [
   // plain destinations
@@ -109,27 +127,27 @@ const CASES = [
   { args: ['fetch', 'x'], cfg: '[remote "x"]\n\turl = @UP@\n\tvcs = https\n', raw: 'net', expect: 'brokered' },
   { args: ['fetch', 'FILE://@UP@', 'main'], raw: 'net', expect: 'brokered' },
   // URL rewrites, both ways
-  { args: ['fetch', 'x'], cfg: `[remote "x"]\n\turl = https://example.com/up.git\n${REWRITE('https://example.com/', 'file://@ROOT@/')}`, expect: 'local' },
-  { args: ['fetch', 'https://example.com/up.git', 'main'], cfg: REWRITE('https://example.com/', 'file://@ROOT@/'), expect: 'local' },
+  { args: ['fetch', 'x'], cfg: `[remote "x"]\n\turl = https://127.0.0.1:1/up.git\n${REWRITE('https://127.0.0.1:1/', 'file://@ROOT@/')}`, expect: 'local' },
+  { args: ['fetch', 'https://127.0.0.1:1/up.git', 'main'], cfg: REWRITE('https://127.0.0.1:1/', 'file://@ROOT@/'), expect: 'local' },
   { args: ['fetch', 'loc'], cfg: REWRITE('@ROOT@/', 'https://127.0.0.1:1/'), raw: 'net', expect: 'brokered' },
   { args: ['fetch', '@UP@'], cfg: REWRITE('@ROOT@/', 'https://127.0.0.1:1/'), raw: 'net', expect: 'brokered' },
   { args: ['fetch', 'loc'], cfg: `${REWRITE('@ROOT@/', 'file://@ROOT@/')}${REWRITE('@ROOT@/up', 'https://127.0.0.1:1/up')}`, raw: 'net', expect: 'brokered' }, // the longest match wins
   { args: ['push', 'loc', 'main'], cfg: REWRITE('@ROOT@/', 'https://127.0.0.1:1/', 'pushInsteadOf'), raw: 'net', expect: 'brokered' },
   { args: ['fetch', 'loc'], cfg: REWRITE('@ROOT@/', 'https://127.0.0.1:1/', 'pushInsteadOf'), expect: 'local' },
   { args: ['-c', 'url.https://127.0.0.1:1/.insteadOf=@ROOT@/', 'fetch', 'loc'], raw: 'net', expect: 'brokered' },
-  // several URLs, push URLs and the empty value (newer git resets the list there, older git does not)
+  // several URLs, push URLs and the empty value (git >= 2.46 resets the list there, older git does not)
   { args: ['push', 'loc', 'main'], cfg: `[remote "loc"]\n\tpushurl = ${NET}\n`, raw: 'net', expect: 'brokered' },
   { args: ['push', '--dry-run', 'x', 'main'], cfg: `[remote "x"]\n\turl = ${NET}\n\tpushurl = @UP@\n`, expect: 'local' },
   { args: ['push', 'x', 'main'], cfg: `[remote "x"]\n\turl = @UP@\n\turl = ${NET}\n`, raw: 'net', expect: 'brokered' },
-  { args: ['push', 'x', 'main'], cfg: `[remote "x"]\n\turl = ${NET}\n\turl =\n\turl = @UP@\n`, expect: 'brokered' },
-  { args: ['fetch', 'x'], cfg: `[remote "x"]\n\turl = @UP@\n\turl =\n\turl = ${NET}\n`, expect: 'brokered' },
+  { args: ['push', 'x', 'main'], cfg: `[remote "x"]\n\turl = ${NET}\n\turl =\n\turl = @UP@\n`, raw: since(2, 46, 'local', 'net'), expect: 'brokered' },
+  { args: ['fetch', 'x'], cfg: `[remote "x"]\n\turl = @UP@\n\turl =\n\turl = ${NET}\n`, raw: since(2, 46, 'net', 'local'), expect: 'brokered' },
   // default destinations
   { args: ['fetch'], cfg: '[branch "main"]\n\tremote = net\n\tmerge = refs/heads/main\n', raw: 'net', expect: 'brokered' },
   { args: ['push'], cfg: '[remote]\n\tpushDefault = net\n[push]\n\tdefault = current\n', raw: 'net', expect: 'brokered' },
   { args: ['push', '--dry-run'], cfg: '[branch "main"]\n\tremote = net\n\tpushRemote = loc\n[push]\n\tdefault = current\n', expect: 'local' },
   { args: ['fetch'], cfg: '[branch "main"]\n\tremote = loc\n\tmerge = refs/heads/main\n', expect: 'local' },
   // `fetch.all` (git >= 2.44) turns a bare fetch into a fetch of every remote: the direct run pins it off
-  { args: ['fetch'], cfg: '[fetch]\n\tall = true\n[branch "main"]\n\tremote = loc\n\tmerge = refs/heads/main\n', raw: 'differs', expect: 'local' },
+  { args: ['fetch'], cfg: '[fetch]\n\tall = true\n[branch "main"]\n\tremote = loc\n\tmerge = refs/heads/main\n', raw: since(2, 44, 'net', 'local'), expect: 'local' },
   // one command, several remotes
   { args: ['fetch', 'grp'], cfg: '[remotes]\n\tgrp = loc net\n', raw: 'net', expect: 'brokered' },
   { args: ['fetch', '--multiple', 'loc', 'net'], raw: 'net', expect: 'brokered' },
@@ -168,8 +186,10 @@ test(`shim vs real git: network destinations reach the broker, local ones do not
       await t.test(`git ${c.args.join(' ')}${c.cfg ? ` [${c.cfg.replace(/\s+/g, ' ').trim()}]` : ''}`, async () => {
         writeFileSync(config, original + subst(c.cfg || ''));
         const raw = await f.probe('real', args);
-        if (c.raw === 'net') assert.equal(raw.network, true, `the real git starts a network transport: ${raw.err}`);
-        if (c.expect === 'local' && c.raw !== 'differs') assert.deepEqual([raw.status, raw.network], [0, false], raw.err);
+        const want = c.raw ?? c.expect;
+        assert.ok(['net', 'local', 'differs'].includes(want), 'a brokered case states what the real git does');
+        if (want === 'net') assert.equal(raw.network, true, `the real git starts a network transport: ${raw.err}`);
+        if (want === 'local') assert.deepEqual([raw.status, raw.network], [0, false], raw.err);
         writeFileSync(config, original + subst(c.cfg || '')); // `push -u` writes it
         const shim = await f.probe('shim', args);
         assert.deepEqual(shim.started, [], 'the shim itself never starts a network transport');
@@ -311,6 +331,16 @@ test(`the bypass stays inside the agent sandbox and carries no host credential (
     f.git(ws, 'remote', 'add', 'net', NET);
     for (const d of [inside, outside]) f.git(f.root, 'init', '-q', '--bare', '-b', 'main', d);
     const sandbox = [box]; // the only writable directory
+    // The sandbox refuses TCP: the same connect to a live listener works outside it.
+    const server = createServer((s) => s.end()).listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    try {
+      const dial = [process.execPath, '-e', `require('net').connect(${server.address().port}, '127.0.0.1').on('connect', () => process.exit(0)).on('error', (e) => { console.error(e.code); process.exit(3); })`];
+      const open = await run(dial[0], dial.slice(1), { cwd: ws, env: f.env });
+      assert.equal(open.status, 0, open.err);
+      const refused = await run('python3', [LANDLOCK, sandbox.join(':'), ...dial], { cwd: ws, env: f.env });
+      assert.deepEqual([refused.status, refused.err.trim()], [3, 'EACCES']);
+    } finally { server.close(); }
     const extra = { GIT_TRACE: '0' };
     const shim = (args) => f.probe('shim', args, { cwd: ws, sandbox, extra });
     // A hook of the destination runs in the sandbox too: it cannot write outside or see a host credential.

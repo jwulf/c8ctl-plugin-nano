@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Duration, Effect, Fiber } from "effect";
+import { Clock, Duration, Effect, Fiber } from "effect";
 import { TestClock } from "effect/testing";
 import { activateWinner, batchSizeFor, defaultActivationConfig, errorBackoffFor, jitteredErrorBackoff } from "../src/activation.ts";
 import { SupervisorError } from "../src/ports.ts";
@@ -357,4 +357,40 @@ test("a non-empty batch wins without suspending in onPollSuccess; the hook runs 
       assert.equal(hooks, 1, "the readiness hook ran once, for the winner, after the race");
     }).pipe(Effect.provide(TestClock.layer())),
   );
+});
+
+/** Run `activateWinner` for `a` (and an idle `b`) while the wall clock steps back 20s after 10ms. */
+const withClockStep = (activate: () => Effect.Effect<ReturnType<typeof job>[]>, minListenMs: number, steps: number) =>
+  Effect.gen(function* () {
+    const clock = yield* Effect.clockWith(Effect.succeed);
+    let stepMs = 0;
+    const stepped: typeof clock = Object.assign(Object.create(clock), {
+      currentTimeMillisUnsafe: () => clock.currentTimeMillisUnsafe() + stepMs,
+      currentTimeMillis: Effect.sync(() => clock.currentTimeMillisUnsafe() + stepMs),
+    });
+    const engine = makeEngine({ activate: (req) => (req.type === "a" ? activate() : (Effect.never as never)) });
+    let done = false;
+    const fiber = yield* Effect.forkChild(
+      activateWinner(engine, [{ type: "a", freeSlots: 1 }, { type: "b", freeSlots: 1 }], defaultActivationConfig,
+        undefined, undefined, undefined, 50, undefined, undefined, minListenMs).pipe(
+        Effect.tap(() => Effect.sync(() => { done = true; })),
+        Effect.provideService(Clock.Clock, stepped),
+      ),
+    );
+    yield* TestClock.adjust("10 millis");
+    stepMs = -20_000;
+    for (let i = 0; i < steps; i++) yield* TestClock.adjust("10 millis");
+    yield* Fiber.interrupt(fiber);
+    return done;
+  }).pipe(Effect.provide(TestClock.layer()));
+
+test("a wall clock set back during a round does not lengthen the gather", async () => {
+  const activate = () => Effect.sleep("20 millis").pipe(Effect.map(() => [job("a1", "a")]));
+  assert.equal(await Effect.runPromise(withClockStep(activate, 1_000, 102)), true, "the round ended after about 1s");
+});
+
+test("a wall clock set back during an empty poll does not delay the next poll", async () => {
+  let calls = 0;
+  const activate = () => Effect.sleep("20 millis").pipe(Effect.map(() => (++calls === 1 ? [] : [job("a1", "a")])));
+  assert.equal(await Effect.runPromise(withClockStep(activate, 0, 115)), true, "polled again after the 1s floor");
 });

@@ -3,7 +3,8 @@
 // job, scripts/build-git.sh); locally it checks whatever git is installed.
 //
 // Real git is the oracle: every command line runs once with the real git and once through the shim, and
-// GIT_TRACE shows whether a network transport was started. The rule is that the shim never starts one:
+// GIT_TRACE shows whether a network transport was started. git speaks `git://` itself, without a child process,
+// so those URLs point at a listener that counts the connections. The rule is that the shim never starts one:
 // what git would send to a network remote reaches the broker, and only local transfers run directly.
 //
 // Set NANO_GIT_MATRIX_VERSION to the expected version (CI does): a different git, or a missing sandbox,
@@ -68,19 +69,25 @@ async function fixture() {
   const broker = await startGhBroker({ socketPath: sock, scope: buildGhScope({ primaryUrl: 'https://github.com/acme/app.git', branches: ['feat/x'] }), roots: [join(root, 'job')], pushRoots: [join(root, 'job')],
     env: { ...process.env, GITHUB_TOKEN: HOST_TOKEN }, logger: { info: (m) => audit.push(m), warn: (m) => audit.push(m) } });
   installGitShim(bin, { socketPath: sock, realGit: REAL });
+  // git waits for an answer after it connects, so a connection is always counted before the command ends.
+  let connections = 0;
+  const daemon = createServer((s) => { connections += 1; s.on('error', () => {}); s.destroy(); }).listen(0, '127.0.0.1');
+  await once(daemon, 'listening');
+  const native = `git://127.0.0.1:${daemon.address().port}/`;
   let n = 0;
-  /** Run git (real, or the shim) and report its status, whether it started a network transport, and whether the broker was asked. */
+  /** Run git (real, or the shim) and report its status, whether it started a network transport (a child process or a `git://` connection), and whether the broker was asked. */
   const probe = async (kind, args, { cwd = ws, extra = {}, sandbox = null } = {}) => {
     const trace = join(root, `trace-${n += 1}`);
     writeFileSync(trace, '');
-    const before = audit.length;
+    const before = audit.length; const connected = connections;
     const e = { ...env, GIT_TRACE: trace, ...(kind === 'shim' ? { PATH: [bin, env.PATH].join(delimiter), [GH_BROKER_SOCKET_ENV]: sock } : {}), ...extra };
     const cmd = kind === 'shim' ? join(bin, 'git') : REAL;
     const r = sandbox ? await run('python3', [LANDLOCK, sandbox.join(':'), cmd, ...args], { cwd, env: e }) : await run(cmd, args, { cwd, env: e });
     const started = readFileSync(trace, 'utf8').split('\n').filter((l) => /run_command|start_command|exec:/.test(l) && NETWORK.test(l));
+    for (let c = connected; c < connections; c += 1) started.push('git:// connection');
     return { ...r, network: started.length > 0, started, brokered: audit.length > before };
   };
-  return { root, up, ws, bin, env, git, probe, audit, close: async () => { await broker.close(); rmSync(root, { recursive: true, force: true }); } };
+  return { root, up, ws, bin, env, git, native, probe, audit, close: async () => { daemon.close(); await broker.close(); rmSync(root, { recursive: true, force: true }); } };
 }
 
 test(`the git under test is the expected version (${VERSION})`, { skip: skip && !EXPECTED }, () => {
@@ -104,7 +111,7 @@ test('only the nano shim is skipped when looking for the git under test', { skip
 // NEWER = every pinned git starts one, but an older git on a developer's machine (2.39) rejects or ignores the
 // setting, so there only the shim is checked.
 const NEWER = EXPECTED ? 'net' : 'differs';
-/** 'net' or 'local' for a behaviour that changed in git `major.minor`. */
+/** `then` from git `major.minor` on, `before` for an older git. */
 const since = (major, minor, then, before) => {
   const [a, b] = (/(\d+)\.(\d+)/.exec(VERSION) || [0, 0, 0]).slice(1).map(Number);
   return a > major || (a === major && b >= minor) ? then : before;
@@ -121,6 +128,14 @@ const CASES = [
   { args: ['push', '--dry-run', '../up.git', 'main'], expect: 'local' },
   { args: ['fetch', 'ssh://localhost/acme/app.git'], raw: 'net', expect: 'brokered' },
   { args: ['push', 'localhost:acme/app.git', 'main'], raw: 'net', expect: 'brokered' },
+  // git connects to `git://` itself, without a helper process
+  { args: ['fetch', '@GIT@up.git'], raw: 'net', expect: 'brokered' },
+  { args: ['push', '@GIT@up.git', 'main'], raw: 'net', expect: 'brokered' },
+  { args: ['fetch', 'x'], cfg: '[remote "x"]\n\turl = @GIT@up.git\n', raw: 'net', expect: 'brokered' },
+  { args: ['push', 'x', 'main'], cfg: '[remote "x"]\n\turl = @UP@\n\tpushurl = @GIT@up.git\n', raw: 'net', expect: 'brokered' },
+  { args: ['fetch', 'loc'], cfg: REWRITE('@ROOT@/', '@GIT@'), raw: 'net', expect: 'brokered' },
+  { args: ['push', 'loc', 'main'], cfg: REWRITE('@ROOT@/', '@GIT@', 'pushInsteadOf'), raw: 'net', expect: 'brokered' },
+  { args: ['fetch', '@GIT@up.git', 'main'], cfg: REWRITE('@GIT@', 'file://@ROOT@/'), expect: 'local' },
   // remote helpers, by URL, by configured URL and by `vcs`
   { args: ['fetch', 'ext::sh -c true'], cfg: '[protocol "ext"]\n\tallow = always\n', raw: 'net', expect: 'brokered' },
   { args: ['fetch', 'x'], cfg: '[protocol "ext"]\n\tallow = always\n[remote "x"]\n\turl = ext::sh -c true\n', raw: 'net', expect: 'brokered' },
@@ -156,6 +171,14 @@ const CASES = [
   { args: ['fetch', '--al'], raw: 'net', expect: 'brokered' },
   // option values are not destinations
   { args: ['fetch', '--negotiation-tip', 'loc', 'net'], raw: 'net', expect: 'brokered' },
+  { args: ['fetch', '--negotiation-tip', 'net', 'loc'], expect: 'local' },
+  // new in git 2.56: an older git rejects them, so there the network cases check only the shim
+  ...['--negotiation-include', '--negotiation-restrict'].flatMap((o) => [
+    { args: ['fetch', o, 'loc', 'net'], raw: since(2, 56, 'net', 'differs'), expect: 'brokered' },
+    ...since(2, 56, [{ args: ['fetch', o, 'net', 'loc'], expect: 'local' }], []),
+  ]),
+  { args: ['fetch', '-n', 'net', 'main'], raw: 'net', expect: 'brokered' },
+  { args: ['fetch', '-n', 'loc', 'main'], expect: 'local' },
   { args: ['fetch', '-o', 'loc', 'net'], raw: 'net', expect: 'brokered' },
   { args: ['fetch', '-qj', '2', 'net'], raw: 'net', expect: 'brokered' },
   { args: ['fetch', '--dep', '1', 'net'], raw: 'net', expect: 'brokered' },
@@ -183,7 +206,7 @@ const CASES = [
 
 test(`shim vs real git: network destinations reach the broker, local ones do not (${VERSION})`, { skip }, async (t) => {
   const f = await fixture();
-  const subst = (s) => s.replaceAll('@UP@', f.up).replaceAll('@ROOT@', f.root);
+  const subst = (s) => s.replaceAll('@GIT@', f.native).replaceAll('@UP@', f.up).replaceAll('@ROOT@', f.root);
   const config = join(f.ws, '.git', 'config');
   const original = readFileSync(config, 'utf8');
   try {
@@ -216,10 +239,12 @@ function realOptions(sub, cwd) {
   const r = spawnSync(REAL, [sub, '--help-all'], { cwd, encoding: 'utf8' });
   const out = [];
   for (const line of `${r.stdout}${r.stderr}`.split('\n')) {
-    const m = /^ {4}(?:(-\w), )?--(\[no-\])?([a-z][a-z0-9-]*)(\[=| [<(])?/.exec(line);
-    if (!m) continue;
-    const value = / /.test(m[4] || '');
-    out.push({ name: `--${m[3]}`, value, negatable: !!m[2] });
+    if (!/^ {4}-/.test(line)) continue;
+    // `-q, --[no-]quiet`, `--depth <depth>`, or a short option without a long name (`-n`).
+    const m = /^ {4}(?:(-\w)(?:, (?=--)|(?= |$)))?(?:--(\[no-\])?([a-z][a-z0-9-]*))?(\[=| [<(]| |$)/.exec(line);
+    assert.ok(m && (m[1] || m[3]), `git ${sub}: could not read the option line '${line}'`);
+    const value = / [<(]/.test(m[4]);
+    if (m[3]) out.push({ name: `--${m[3]}`, value, negatable: !!m[2] });
     if (m[1]) out.push({ name: m[1], value, negatable: false });
   }
   const kinds = new Set(out.map((o) => `${o.name.startsWith('--') ? 'long' : 'short'} ${o.value}`));

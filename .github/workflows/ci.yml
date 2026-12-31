@@ -199,6 +199,30 @@ jobs:
         env:
           NANO_E2E_REQUIRED: '1'
 
+  # Issue #745: a real nano-coder child, given the supervisor secret files at launch, cannot read them.
+  read-confinement:
+    name: Read confinement (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          cache: 'npm'
+      - name: Install deps
+        run: npm ci
+      - name: Install the published nano-coder
+        run: npm install -g @nanobpm/nano-coder@latest
+      - name: Read confinement test
+        run: node --test --test-force-exit read-confinement.integration.test.mjs
+        env:
+          NANO_READ_CONFINEMENT_REQUIRED: '1'
+
   # Issue #694: `c8ctl nano work` serves a job whose prompt is a linked resource on a real broker (the
   # published server binary) and reads it through the SDK's typed getResourceContentBinary.
   # Issue #772: a job redelivered after its AgentInstance finished raises an incident, no second agent run.

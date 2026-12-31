@@ -11,6 +11,7 @@ import { brokerTokenStripNames, collectCredentialValues, credentialSentinel, ghB
 import { CONTAINER_SANDBOXES, normalizeArgList, normalizeEnvMap } from '../lib/hires.mjs';
 import { getLogger } from '../lib/paths.mjs';
 import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
+import { withLaunchDenyRead } from '../lib/supervisor-secret-files.mjs';
 import { buildAgentCommandLine } from './agent-command.mjs';
 import { killTreeFor } from './liveness.mjs';
 import { AGENT_RESULT_FILE_ENV, EDITOR_NOOP_ENV } from './agent-result.mjs';
@@ -59,7 +60,7 @@ import { createSecretMasker, maskChunk, maskTranscriptChunk, secretValuesFromEnv
  * `{kind: 'aborted'}` (force-stop / lease loss: don't settle).
  */
 export async function runDecideJob(profile, job, opts = {}) {
-  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '', memoryLimiter = null, runtimeTag = '' } = opts;
+  const { envelope, args, env = {}, credentialEnvLayers = [], secretsFile = null, fileSnapshot = [], activationCredValues = [], timeoutMs, idleTimeoutMs, recoveryWindowMs, abortSignal = null, logger = null, logPrefix = '', memoryLimiter = null, runtimeTag = '', denyReadFiles = [] } = opts;
   const rtTag = runtimeTag ? ` ${runtimeTag}` : ''; // #299: every decision-failure line names the plugin version
   const retriesLeft = Math.max(0, (Number(job.retries) || 1) - 1);
   const req = buildDecideRequest({ prompt: envelope?.task?.prompt, variables: job.variables ?? {}, customHeaders: job.customHeaders ?? {} });
@@ -81,6 +82,7 @@ export async function runDecideJob(profile, job, opts = {}) {
     ? collectCredentialValues(stripNames, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), env, normalizeEnvMap(profile?.env), normalizeEnvMap(envelope?.setup?.env)], credentialValuesFor(stripNames, { secretsFile, fileSnapshot, extraValues: activationCredValues }))
     : [];
   scrubCredentialEnv(decideEnv, { stripNames, secretValues: credValues });
+  withLaunchDenyRead(decideEnv, denyReadFiles); // #745
   const leak = credentialSentinel(decideEnv, credValues);
   if (leak) {
     logger?.warn(`${logPrefix} ${leak}${rtTag}`);
@@ -176,7 +178,7 @@ export function netguardLine(line, env, logger, logPrefix = '', script = undefin
 
 export function runAgentJob(profile, job, opts = {}) {
   const memFallbackId = `job-${job.jobKey}-${randomUUID()}`;
-  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, onContainer = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null, logger = null, engineGuardRoot } = opts;
+  const { timeoutMs, idleTimeoutMs, recoveryWindowMs, envelope, sandbox = 'none', image, runId, secretEnv = {}, passThroughSecretNames = [], cwd, extraEnv = {}, fenceEnv = null, tmpEnv = {}, lockedEnv = {}, stripEnv = [], credentialValues = [], profileEnv = {}, credentialEnvLayers = [], gitEnv = null, resultFile, stream = false, streamPrefix = '', onStreamOut, onStreamErr, args: commandArgs, terminal = 'pipe', protocol = 'pipe', permission = 'yolo', relaySession = null, ptyFactory, nudgePayload = null, onAcpUpdate = null, abortSignal = null, onSpawn: onSpawnOpt = null, onContainer = null, memoryLimiter = null, resumePlan = null, secretMasker = null, deferMemoryRelease = null, logger = null, engineGuardRoot, denyReadFiles = [] } = opts;
   const logPrefix = `[job ${job.jobKey}]`;
   // #110: `protocol`/`permission` drive the ACP executor branch below. The
   // pipe/PTY paths are unchanged, so `protocol === 'pipe'` behaviour is identical.
@@ -274,6 +276,7 @@ export function runAgentJob(profile, job, opts = {}) {
       ? collectCredentialValues(stripList, [...(Array.isArray(credentialEnvLayers) ? credentialEnvLayers.map(normalizeEnvMap) : []), process.env, gitBaseEnv, normalizeEnvMap(profileEnv), normalizeEnvMap(envelope?.setup?.env), staticEnv, lockedEnv, secretEnv, agentEnv, extraEnv], credentialValues)
       : (credentialValues || []);
     scrubCredentialEnv(harnessEnv, { stripNames: stripList, secretValues: allCredentialValues });
+    withLaunchDenyRead(harnessEnv, denyReadFiles); // #745: after every env layer, so none can drop it
     const credentialLeak = credentialSentinel(harnessEnv, allCredentialValues);
     if (credentialLeak) {
       return Promise.resolve({ ok: false, exitCode: null, stdout: '', stderr: '', error: credentialLeak, truncated: false, stderrTruncated: false });

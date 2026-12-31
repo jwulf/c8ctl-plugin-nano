@@ -26,7 +26,8 @@ tar -xJf "$work/git.tar.xz" -C "$work"
 cd "$work/git-$version"
 jobs=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
 # The broker needs only git and its HTTP transport; NO_RUST keeps newer releases buildable without cargo.
-set -- prefix="$prefix" NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_RUST=1 NO_INSTALL_HARDLINKS=1 CFLAGS='-O1'
+# The C standard is pinned: GCC 15 defaults to C23, whose `unreachable()` macro breaks git 2.43 (reflog.c).
+set -- prefix="$prefix" NO_GETTEXT=1 NO_TCLTK=1 NO_PERL=1 NO_PYTHON=1 NO_RUST=1 NO_INSTALL_HARDLINKS=1 CFLAGS='-O1 -std=gnu17'
 make -s -j"$jobs" "$@" all
 make -s "$@" install
 "$prefix/bin/git" --version

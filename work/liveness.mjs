@@ -1,9 +1,9 @@
 // Process-tree and workspace CPU sampling for idle liveness. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
 import { spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
-import { resolve as resolvePath, sep } from 'node:path';
+import { readFileSync, readdirSync, readlinkSync } from 'node:fs';
 import { isPlainObject } from '../lib/hires.mjs';
+import { cwdInRoots, workspaceRoots } from '../lib/job-tags.mjs';
 import { MAX_TASK_HARD_CAP_MS, MAX_TASK_IDLE_TIMEOUT_MS, MAX_TASK_RECOVERY_WINDOW_MS } from './task-envelope.mjs';
 
 export function joinCapped(chunks) {
@@ -371,19 +371,6 @@ export function sampleSubtreeCpu(rootPid) {
 }
 
 export const WORKSPACE_CPU_SCAN_LIMIT = 4096;
-
-export function workspaceRoots(workspaceDir, realpath = realpathSync) {
-  if (typeof workspaceDir !== 'string' || !workspaceDir) return [];
-  const lexical = resolvePath(workspaceDir);
-  let physical = lexical;
-  try { physical = realpath(lexical); } catch { /* missing dir → lexical only */ }
-  return physical === lexical ? [lexical] : [physical, lexical];
-}
-
-export function cwdInRoots(cwd, roots) {
-  if (typeof cwd !== 'string' || !cwd) return false;
-  return roots.some((root) => cwd === root || cwd.startsWith(root.endsWith(sep) ? root : root + sep));
-}
 
 export function sampleWorkspaceCpuProc(workspaceDir, { readCwd, listPids, realpath, excludePids = [], scanLimit = WORKSPACE_CPU_SCAN_LIMIT } = {}) {
   const roots = workspaceRoots(workspaceDir, realpath);

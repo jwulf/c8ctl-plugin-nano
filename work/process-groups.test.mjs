@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { killAllProcessGroupsSync, liveProcessGroups, trackProcessGroup } from './liveness.mjs';
+import { spawnZombie } from '../test-support/spawn-zombie.mjs';
 import { alive, waitDead, zombie } from '../test-support/wait-dead.mjs';
 
 const skip = process.platform === 'win32';
@@ -162,14 +163,19 @@ test('reflectAbort settles a force-reaped success as aborted when the abort land
   assert.equal(r.forcedReap, true);
 });
 
-test('alive() treats a zombie as dead (Linux)', { skip: process.platform !== 'linux' }, async () => {
-  // sh backgrounds a short child then execs sleep, which never waits: the child becomes a zombie.
-  const parent = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 5'], { stdio: ['ignore', 'pipe', 'ignore'] });
-  try {
-    const pid = Number(await new Promise((r) => parent.stdout.once('data', (d) => r(String(d).trim()))));
-    const end = Date.now() + 3000;
-    while (!zombie(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
-    assert.ok(zombie(pid), 'child should be a zombie');
-    assert.equal(alive(pid), false);
-  } finally { parent.kill('SIGKILL'); }
-});
+// The second case holds the shell between starting the child and its exec: a shell that is still running
+// reaps a child that exits, so the fixture must not let the child die before the exec (issue #771).
+for (const [name, beforeExec] of [
+  ['alive() treats a zombie as dead (Linux)', undefined],
+  ['alive() treats a zombie as dead when the shell is slow to exec (Linux)', 'sleep 0.3'],
+]) {
+  test(name, { skip: process.platform !== 'linux' }, async () => {
+    const { pid, release } = await spawnZombie({ beforeExec });
+    try {
+      const end = Date.now() + 3000;
+      while (!zombie(pid) && Date.now() < end) await new Promise((r) => setTimeout(r, 20));
+      assert.ok(zombie(pid), 'child should be a zombie');
+      assert.equal(alive(pid), false);
+    } finally { release(); }
+  });
+}

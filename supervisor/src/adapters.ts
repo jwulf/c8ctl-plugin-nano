@@ -236,6 +236,7 @@ export const makeSupervisorDeps = (input: SupervisorDepsInput): SupervisorDepsIn
   if (input.agenticConfig !== undefined) deps.agenticConfig = input.agenticConfig;
   if (input.config !== undefined) deps.config = input.config;
   if (input.onFirstActivation !== undefined) deps.onFirstActivation = input.onFirstActivation;
+  if (input.onReconciled !== undefined) deps.onReconciled = input.onReconciled;
   if (input.admitPoll !== undefined) deps.admitPoll = input.admitPoll;
   return deps;
 };

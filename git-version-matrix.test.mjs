@@ -343,7 +343,9 @@ test(`the option tables match the options of this git (${VERSION})`, { skip }, a
           if (options.some((o) => o.name === abbr || (o.name !== name && o.name.startsWith(abbr)))) continue;
           assert.equal(local(sub, abbr, 'loc', 'net'), false, `git ${sub} ${abbr} loc net goes to net`);
           const a = policy[sub]([sub, abbr, 'loc', 'net'], { pushAllowed: true }, ctx);
-          assert.ok(!a.allow || a.remote === 'net', `git ${sub} ${abbr} loc net: the broker audited '${a.remote}'`);
+          // The push policy expands an abbreviation; the fetch policy wants a value option spelled out.
+          assert.equal(a.allow, sub === 'push' && !REFUSED.push.has(name), `git ${sub} ${abbr} loc net: ${a.reason}`);
+          if (a.allow) assert.deepEqual([a.remote, a.pushArgs], ['net', [abbr, 'loc', 'net']], `git ${sub} ${abbr} loc net is forwarded unchanged`);
         }
       }
       for (const name of [...NEVER_LOCAL[sub], ...REFUSED[sub], ...(sub === 'fetch' ? since(2, 56, ['--negotiation-include', '--negotiation-restrict'], []) : [])]) assert.ok(options.some((o) => o.name === name), `git ${sub} has no ${name}`);

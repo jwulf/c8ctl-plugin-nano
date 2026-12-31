@@ -1593,7 +1593,8 @@ Set these under `memoryLimits` in `config.json`, or with environment variables (
 
 On Linux, `auto` uses a systemd user scope per run under `nano-agents.slice` (`MemoryMax`,
 `MemorySwapMax=0`, whole-run OOM kill). Without systemd (macOS, or no cgroup delegation) a
-watchdog samples each run's process tree every second. Container sandboxes get
+watchdog samples each run's process tree every second. On macOS a process that left the
+tree is still counted when it inherited the job's environment and works inside the run's workspace. Container sandboxes get
 `--memory`/`--memory-swap`. The worker logs the effective limits at startup.
 
 For a host running a whole fleet, layer these limits with a fleet cap, `OOMPolicy=continue` and

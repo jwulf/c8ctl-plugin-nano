@@ -1796,7 +1796,7 @@ export async function workAgent(req, flags, ctx) {
         }
 
         const jobDenyReadFiles = isContainer ? [] : denyReadFiles(); // #745
-        reportSecretExposure({ files: jobDenyReadFiles, env: { ...process.env, ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env), ...resolved } });
+        reportSecretExposure({ files: jobDenyReadFiles, env: { ...process.env, ...normalizeEnvMap(profileEnv) }, jobEnv: { ...normalizeEnvMap(envelope?.setup?.env), ...resolved } });
 
         // Decision workers (protocol decide): one `nano-coder --decide -` run
         // answers the job; no workspace, git, AgentInstance, result nudge or

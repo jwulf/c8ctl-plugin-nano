@@ -371,7 +371,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `docs/supervisor-secret-files.md`).** Every HOST job (and decide run) gets the live `supervisorSecretFiles()` list in
   `NANO_CODER_SANDBOX_DENY_READ`, applied last (`withLaunchDenyRead`) so no env layer can drop it. Never claim confinement from the
   harness name alone: `assessReadConfinement` checks the version (>= 1.74.0), sandbox mode and `read_confine`, and any doubt keeps
-  the warning. Tests: `work/read-confinement.test.mjs`, `read-confinement.integration.test.mjs` (real nano-coder; "Read confinement" CI job).
+  the warning. The checks run unsandboxed in the worker, so job env (`jobEnv`) must never choose a file they run or read.
+  Tests: `work/read-confinement.test.mjs`, `read-confinement.integration.test.mjs` (real nano-coder; "Read confinement" CI job).
 - **Agent memory isolation (issue #717, `lib/agent-memory.mjs`).** Every HOST job (and decide run) gets
   `NANO_CODER_MEMORY_DIR=<stateHome>/agent-memory/memory` (created owner-only, 0700), so fleet jobs never recall or
   write the operator's interactive memory store. Isolation needs a nano-coder release that reads this variable

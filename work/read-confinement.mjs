@@ -5,12 +5,16 @@
 // its sandbox and read confinement on enforces it. Older releases ignore the variable silently, so the
 // worker checks before it claims anything. Every doubt resolves to "not confined": the operator then
 // keeps the start-up warning.
+//
+// The checks run in the worker, outside any sandbox, so a job must not steer them: they run and read only
+// what the worker's own configuration selects. A job env that would change that makes the answer unknown.
 
-import { accessSync, constants, readFileSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, isAbsolute, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { READ_CONFINED_HARNESSES, secretFilesExposureWarning, undeniableSecretFiles } from '../lib/supervisor-secret-files.mjs';
+import { tomlEntries } from '../lib/toml-scalars.mjs';
 import { tokenizeShellWords } from './harness-shell.mjs';
 
 /** The first nano-coder release that reads `NANO_CODER_SANDBOX_DENY_READ`. */
@@ -61,28 +65,32 @@ function harnessVersionText(exe, env, run) {
 /**
  * The `[sandbox]` `mode` and `read_confine` values set in nano-coder's config.toml, as lists (normally of
  * at most one entry). A value that is not a plain string is reported as `?`, which counts as "not on".
+ * Throws when the file can't be parsed.
  */
 export function sandboxSettings(toml) {
   const found = { mode: [], read_confine: [] };
-  const add = (key, raw) => { if (Object.hasOwn(found, key)) found[key].push(/^\s*(["'])([\w-]*)\1/.exec(raw)?.[2] ?? '?'); };
-  const bare = (s) => s.replace(/["'\s]/g, '');
-  let table = '';
-  let inString = false; // inside a multi-line string, where lines are text and not keys
-  for (const line of String(toml).split(/\r?\n/)) {
-    const toggles = (line.match(/"""|'''/g) || []).length % 2 === 1;
-    if (inString) { if (toggles) inString = false; continue; }
-    if (toggles) inString = true;
-    if (/^\s*#/.test(line)) continue;
-    const header = /^\s*\[+([^\]]+)\]/.exec(line);
-    if (header) { table = bare(header[1]); continue; }
-    const kv = /^\s*([^=]+?)\s*=(.*)$/.exec(line);
-    if (!kv) continue;
-    const key = (table ? `${table}.` : '') + bare(kv[1]);
-    if (key === 'sandbox') { // inline table
-      for (const m of kv[2].matchAll(/["']?(mode|read_confine)["']?\s*=([^,}]*)/g)) add(m[1], m[2]);
-    } else if (key.startsWith('sandbox.')) add(key.slice('sandbox.'.length), kv[2]);
+  for (const { path, value, table } of tomlEntries(toml)) {
+    if (path[0] !== 'sandbox') continue;
+    if (path.length === 1) { if (!table) found.mode.push('?'); continue; } // `sandbox` is not a table
+    if (Object.hasOwn(found, path[1])) found[path[1]].push(path.length === 2 && value !== undefined ? value : '?');
   }
   return found;
+}
+
+const MAX_CONFIG_BYTES = 1024 * 1024;
+/** Read a config file without waiting on a writer: only a regular file of a sane size, never a FIFO or device. */
+function readConfigText(path) {
+  const refuse = (code) => { throw Object.assign(new Error(code), { code }); };
+  if (!statSync(path).isFile()) refuse('not a regular file'); // opening a device can have side effects
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0)); // it may be a FIFO by now
+  try {
+    if (!fstatSync(fd).isFile()) refuse('not a regular file');
+    const buf = Buffer.alloc(MAX_CONFIG_BYTES + 1);
+    let len = 0;
+    for (let n; len < buf.length && (n = readSync(fd, buf, len, buf.length - len, null)) > 0;) len += n;
+    if (len > MAX_CONFIG_BYTES) refuse('too large');
+    return buf.toString('utf8', 0, len);
+  } finally { closeSync(fd); }
 }
 
 /** The last value of `--name VALUE` / `--name=VALUE` in `words`, or null. */
@@ -100,10 +108,12 @@ function sandboxGap(words, env, interactive) {
   const configPath = flagValue(words, '--config') || env.NANO_CODER_CONFIG
     || (env.XDG_CONFIG_HOME ? join(env.XDG_CONFIG_HOME, 'nano-coder', 'config.toml') : join(env.HOME || homedir(), '.config', 'nano-coder', 'config.toml'));
   if (!isAbsolute(configPath)) return 'its config path is relative, so its sandbox settings are unknown';
-  let settings = { mode: [], read_confine: [] };
-  try { settings = sandboxSettings(readFileSync(configPath, 'utf8')); } catch (e) {
+  let settings;
+  let text = '';
+  try { text = readConfigText(configPath); } catch (e) {
     if (e?.code !== 'ENOENT') return `its config could not be read (${e?.code || e?.message})`;
   }
+  try { settings = sandboxSettings(text); } catch { return 'its config could not be parsed'; }
   // nano-coder's order: flag, environment, config, then on for headless runs and off on a terminal.
   const explicit = flagValue(words, '--sandbox') || env.NANO_CODER_SANDBOX;
   const modes = explicit ? [explicit] : settings.mode;
@@ -113,13 +123,17 @@ function sandboxGap(words, env, interactive) {
   return null;
 }
 
+/** Variables that choose which program the command starts, or which config file it reads. */
+const STEERING_ENV = /^(PATH|HOME|XDG_CONFIG_HOME|NANO_CODER_CONFIG|BASH_ENV|ENV|LD_.*|DYLD_.*)$/;
+
 /**
  * Whether the harness this command line starts enforces the launch-time read-deny list.
- * @param {{ command?: string, args?: string[], env?: Record<string, string | undefined>, terminal?: string, protocol?: string, platform?: string, run?: any }} opts
- *   `command` is the profile command (a shell line), `args` its structured switches, `env` the job's env.
+ * @param {{ command?: string, args?: string[], env?: Record<string, string | undefined>, jobEnv?: Record<string, string | undefined>, terminal?: string, protocol?: string, platform?: string, run?: any }} opts
+ *   `command` is the profile command (a shell line), `args` its structured switches, `env` the worker's own
+ *   env (process and profile), `jobEnv` what the job adds to it (it never selects a file to run or read).
  * @returns {{ harness: string, confined: boolean, reason: string | null }}
  */
-export function assessReadConfinement({ command = '', args = [], env = process.env, terminal = 'pipe', protocol = 'pipe', platform = process.platform, run = spawnSync } = {}) {
+export function assessReadConfinement({ command = '', args = [], env = process.env, jobEnv = {}, terminal = 'pipe', protocol = 'pipe', platform = process.platform, run = spawnSync } = {}) {
   const line = String(command || '').trim();
   const own = tokenizeShellWords(line);
   const harness = basename(own[0] || '');
@@ -128,6 +142,8 @@ export function assessReadConfinement({ command = '', args = [], env = process.e
   if (platform !== 'darwin' && platform !== 'linux') return no('it has no sandbox on this platform');
   // A compound or expanded line may start something else, or carry switches that can't be read here.
   if (/[;&|<>()$`\\*?{}\n]/.test(line)) return no('its command is a compound shell line');
+  const steered = Object.keys(jobEnv).find((k) => STEERING_ENV.test(k) && jobEnv[k] !== env[k]);
+  if (steered) return no(`the job sets ${steered}, so what it runs was not checked`);
   const exe = resolveExecutable(own[0], env);
   if (!exe) return no('its executable could not be resolved');
   if (String(env.NANO_AGENT_CLI_PROBE || '').trim().toLowerCase() === 'off') return no('its version was not checked (NANO_AGENT_CLI_PROBE=off)');
@@ -136,7 +152,7 @@ export function assessReadConfinement({ command = '', args = [], env = process.e
   if (!supportsLaunchDenyRead(version)) return no(`${version.trim().split('\n')[0].slice(0, 64)} is older than ${NANO_CODER_DENY_READ_VERSION}, the first release with a launch-time read-deny option`);
   const words = [...own.slice(1), ...args.map(String)];
   const interactive = terminal === 'pty' && protocol === 'pipe' && !words.some((w) => /^(--acp|-p|--prompt(=.*)?)$/.test(w));
-  const gap = sandboxGap(words, env, interactive);
+  const gap = sandboxGap(words, { ...env, ...jobEnv }, interactive);
   return gap ? no(gap) : { harness, confined: true, reason: null };
 }
 
@@ -146,10 +162,10 @@ export function assessReadConfinement({ command = '', args = [], env = process.e
  */
 export function createSecretExposureReporter({ sandbox, logger, ...harness }) {
   const seen = new Set();
-  return ({ files, env, args = harness.args }) => {
+  return ({ files, env, jobEnv = {}, args = harness.args }) => {
     if (sandbox && sandbox !== 'none') return;
     try {
-      const a = assessReadConfinement({ ...harness, args, env });
+      const a = assessReadConfinement({ ...harness, args, env, jobEnv });
       const warning = secretFilesExposureWarning({ ...a, sandbox, files });
       const denied = files.length - undeniableSecretFiles(files).length;
       const line = warning || `supervisor secret files: ${a.harness} is told to deny reads of ${denied} file(s) and its sandbox enforces it`;

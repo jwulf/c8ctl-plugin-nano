@@ -37,9 +37,14 @@ reported as confined. The worker checks, at start and again for each job:
   else on for headless runs and off on a terminal (`terminal: pty`)
 - `[sandbox] read_confine`, which must not be `off`
 
-If any of these fails or can't be determined (for example a wrapper script or a
-compound shell command), `nano work` logs a warning with the reason and the files the
+If any of these fails or can't be determined (for example a wrapper script, a compound
+shell command, or a config that is not a regular file or can't be parsed), `nano work` logs a warning with the reason and the files the
 harness can read. Each distinct message is logged once per worker.
+
+The checks run in the worker, outside any sandbox, so they run and read only what the
+worker's and the profile's env select. A job env that changes `PATH`, `HOME`,
+`XDG_CONFIG_HOME`, `NANO_CODER_CONFIG`, or a loader or shell start-up variable gets the
+warning instead.
 
 On Linux, nano-coder refuses to run sandboxed commands when a denied path lies inside
 a directory they can write to. Keep secret files out of agent workspaces and temp

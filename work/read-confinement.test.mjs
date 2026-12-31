@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { assessReadConfinement, createSecretExposureReporter, sandboxSettings, supportsLaunchDenyRead } from './read-confinement.mjs';
@@ -78,6 +79,51 @@ test('sandboxSettings: comments, other tables and multi-line strings are not set
   assert.deepEqual(sandboxSettings('# [sandbox]\n[other]\nmode = "off"\n[sandbox] # c\n"mode" = \'workspace\' # off\n'), { mode: ['workspace'], read_confine: [] });
   assert.deepEqual(sandboxSettings('x = """\n[sandbox]\nmode = "off"\n"""\nsandbox.read_confine = "off"\n'), { mode: [], read_confine: ['off'] });
   assert.deepEqual(sandboxSettings('[sandbox]\nmode = 3\n').mode, ['?']);
+});
+
+test('sandboxSettings: triple quotes in a comment or string, arrays and escapes cannot hide a setting', () => {
+  const off = '[sandbox]\nread_confine = "off"\n';
+  for (const before of ['# """\n', "# '''\n", 'x = 1 # """\n', `x = "'''"\n`, `x = '"""'\n`, 'x = """a"""""\n', 'x = """\\""" # """\n',
+    'x = [ # """\n  ["a"],\n]\n', '\uFEFF# """\r\n', 'd = 1979-05-27 07:32:00 # """\n']) {
+    assert.deepEqual(sandboxSettings(before + off).read_confine, ['off'], JSON.stringify(before));
+  }
+  for (const text of ['[sandbox]\nx = [\n["other"],\n]\nread_confine = "off"\n', '["s\\u0061ndbox"]\n"read_c\\u006Fnfine" = "off"\n',
+    'sandbox = { deny_read = ["}"], read_confine = "off" }\n', '[ sandbox ]\nread_confine = """\noff"""\n']) {
+    assert.deepEqual(sandboxSettings(text).read_confine, ['off'], JSON.stringify(text));
+  }
+  assert.deepEqual(sandboxSettings('sandbox = "x"\n').mode, ['?']);
+});
+
+test('a config that cannot be parsed is not confined, and its text is not quoted', posix, (t) => {
+  for (const config of ['x = """\nprivate', 'x = \n', '[sandbox\nmode = "off"\n', 'x = "\\q"\n', 'x = "a" b\n']) {
+    const a = assess(fixture(t, { config }));
+    assert.deepEqual([a.confined, a.reason], [false, 'its config could not be parsed'], JSON.stringify(config));
+  }
+});
+
+test('a config that is a FIFO, a directory or oversized does not block the worker and is not confined', { ...posix, timeout: 60_000 }, (t) => {
+  const f = fixture(t);
+  execFileSync('mkfifo', [f.env.NANO_CODER_CONFIG]);
+  // In a child, so that a regression fails here instead of hanging the test runner.
+  const script = `import(${JSON.stringify(new URL('./read-confinement.mjs', import.meta.url).href)}).then((m) => console.log(m.assessReadConfinement({ command: 'nano-coder', platform: 'linux' }).reason))`;
+  const out = execFileSync(process.execPath, ['-e', script], { env: f.env, encoding: 'utf8', timeout: 30_000, killSignal: 'SIGKILL' });
+  assert.match(out, /could not be read \(not a regular file\)/);
+  assert.match(assess(f, { env: { NANO_CODER_CONFIG: f.dir } }).reason, /not a regular file/);
+  assert.match(assess(fixture(t, { config: '#'.repeat(1024 * 1024 + 1) })).reason, /too large/);
+});
+
+test('a job env cannot choose what the worker runs or reads', posix, (t) => {
+  const f = fixture(t);
+  const ran = join(f.dir, 'ran');
+  const planted = fixture(t, { script: `#!/bin/sh\ntouch '${ran}'\necho "nano-coder 9.9.9"\n` });
+  for (const jobEnv of [{ PATH: planted.env.PATH }, { NANO_CODER_CONFIG: '/x' }, { HOME: '/x' }, { XDG_CONFIG_HOME: '/x' }, { LD_PRELOAD: '/x' }, { DYLD_INSERT_LIBRARIES: '/x' }, { BASH_ENV: '/x' }]) {
+    const a = assess(f, { jobEnv });
+    assert.equal(a.confined, false);
+    assert.match(a.reason, new RegExp(`the job sets ${Object.keys(jobEnv)[0]},`));
+  }
+  assert.equal(existsSync(ran), false, 'the planted binary was not run');
+  assert.equal(assess(f, { jobEnv: { PATH: f.env.PATH, OTHER: '1' } }).confined, true);
+  assert.equal(assess(f, { jobEnv: { NANO_CODER_SANDBOX: 'off' } }).confined, false);
 });
 
 test('the reporter warns for an old nano-coder, claims nothing, and says each answer once', posix, (t) => {

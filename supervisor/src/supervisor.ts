@@ -80,6 +80,7 @@ export interface SupervisorConfig {
  * for a slow engine round trip. Paid at most once per wait: no answer ends the wait.
  * Also the length of the longer gather for unheard types. A tick does one or the other,
  * never both (issue #800), so it holds a free slot for at most this plus the normal window.
+ * When both are due the gather runs: it asks the overdue types too, for at least as long.
  */
 const OVERDUE_PROBE_MS = 1_000;
 
@@ -393,13 +394,10 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               }
             }
           }));
-        // `mayListen`: this round may use the longer gather. False once the tick probes.
-        const poll = (types: typeof targets, mayListen: boolean, until: Effect.Effect<unknown>): Effect.Effect<number> =>
+        // `long`: use the longer gather, so every polled type gets a fair chance to answer.
+        const poll = (types: typeof targets, long: boolean, until: Effect.Effect<unknown>): Effect.Effect<ReadonlyArray<ActivatedJob>> =>
           Effect.gen(function* () {
             const names = types.map((t) => t.type);
-            // Always ask `unheard` (it starts a type's clock). A longer gather skipped here stays due
-            // and happens in the next tick without a probe.
-            const long = types.length > 1 && priority.unheard(names, yield* Clock.currentTimeMillis) && mayListen;
             const windowMs = long ? longGatherMs : gatherMs;
             // What the round's jobs have left of their lock at worst: the window may have used some.
             const lockLeftMs = cfg.activation.initialLockMs - windowMs;
@@ -415,25 +413,33 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
             if (winners.length > 0) {
               priority.heard(long ? names : winners.map((j) => j.type), yield* Clock.currentTimeMillis);
             }
-            return winners.length;
+            return winners;
           }).pipe(
             Effect.catch((err) =>
-              Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return 0; }),
+              Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return []; }),
             ),
           );
         const probe = Effect.sleep(Duration.millis(OVERDUE_PROBE_MS));
         const activate: Effect.Effect<void> = Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
+          const names = targets.map((t) => t.type);
+          const overdue = priority.overdue(names, now);
+          // Decided once per tick: a gather that becomes due during the probe runs next tick. A due
+          // gather goes before the probe, so repeated probes can never starve an unheard type.
+          const long = priority.unheard(names, now) && targets.length > 1;
           // A type that waited long enough to be next must not lose the slot again just because
           // it answers a moment after the gather window: ask it alone first, briefly.
-          const overdue = priority.overdue(targets.map((t) => t.type), now);
-          if (overdue.length > 0) {
-            if ((yield* poll(targets.filter((t) => overdue.includes(t.type)), false, probe)) > 0) return;
+          if (overdue.length > 0 && !long) {
+            if ((yield* poll(targets.filter((t) => overdue.includes(t.type)), false, probe)).length > 0) return;
             // No work any more (another host took it): stop aging it, so the slot does not
             // sit through this probe again next round.
             for (const t of overdue) priority.served(t);
           }
-          yield* poll(targets, overdue.length === 0, pollSetChanged(typeSet));
+          const jobs = yield* poll(targets, long, pollSetChanged(typeSet));
+          // The longer gather asked the overdue types as well: no answer ends their wait here too.
+          if (long && jobs.length > 0) {
+            for (const t of overdue) if (!jobs.some((j) => j.type === t)) priority.served(t);
+          }
         });
         // Readiness is LEASING-gated (#253) AND activation-proven (#340 review):
         // the one-shot handshake fires only after the engine answers an

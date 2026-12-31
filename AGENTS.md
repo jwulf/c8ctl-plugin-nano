@@ -115,12 +115,17 @@ hold a free slot for at most 1s plus the normal gather window. The longer gather
 batch gets only the normal window), gives a rank tie to the overdue types (a round after an empty probe does not), and no answer ends a
 type's wait only if no late job of it arrived meanwhile (`mark`/`noAnswer`) and a small lease did not cap the gather below the
 probe's 1s or end it early (then the type is owed a probe, `probeOwed`, kept per type until it is asked that long or gives a job).
+Polls outlive their round (issue #822, `supervisor/src/open-polls.ts`): a request still unanswered when the round ends stays open, detached,
+at most one per type, and the next round that asks for the type takes it over. A detached poll never holds a job (it is handed back in the same step) and ends
+after its request; drain, a closed admission gate, a type no longer served and shutdown stop it (REST: the pool passes a late answer to `onLateJobs`; Falcon: the credit is revoked).
+A type whose last answer took longer than 1s is not probed. Once overdue it is asked AHEAD of the free slot, at varying intervals (5s, down to 1s per slot missed), and a tick that
+finds such a poll about to answer runs the longer gather. Each early answer costs a hand-back, so do not shorten the intervals lightly.
 These clocks start after the admission check, which runs once for the first polls of a round.
 Elapsed time here and every tracker time is monotonic (`supervisor/src/monotonic.ts`), never the wall clock. The gather window is
 capped at a third of the initial lock.
 A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice
 logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`,
-`supervisor-late-jobs.test.mjs`.
+`supervisor/test/open-polls.test.ts` (simulated hours), `supervisor-late-jobs.test.mjs` (both real clients).
 
 ## Cluster TLS (`nano tls`, `--cluster-tls`, issue #426)
 

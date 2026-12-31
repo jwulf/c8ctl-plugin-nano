@@ -17,10 +17,11 @@
  *    runs. A job that gets no slot goes straight back to the engine (`hand-back.ts`).
  */
 import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
-import { activateWinner, defaultActivationConfig, gatherWindowFor, type ActivationConfig, type RoundEnd } from "./activation.ts";
+import { activateWinner, defaultActivationConfig, gatherWindowFor, startPoll, type ActivationConfig, type RoundEnd } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
 import { makeHandBack } from "./hand-back.ts";
 import { monotonicMillis } from "./monotonic.ts";
+import { HEAD_START_SPACING_MS, makeHeadStarts, makeOpenPolls } from "./open-polls.ts";
 import { defaultPriorityConfig, describePriority, makePriorityTracker, type PriorityConfig } from "./priority.ts";
 import { DEFAULT_RECONCILE_CONCURRENCY, describeErrorWithCause, emptyCache, isAuthError, reconcile, type ReconcileCache } from "./reconcile.ts";
 
@@ -82,8 +83,10 @@ export interface SupervisorConfig {
  * Also the length of the longer gather for unheard types. A tick does one or the other,
  * never both (issue #800), so it holds a free slot for at most this plus the normal window.
  * When both are due the gather runs: it asks the overdue types too, for at least as long.
+ * A type known to need longer than this is not probed: it is asked ahead of the free slot
+ * (`open-polls.ts`, issue #822), and the tick that finds such a poll about to answer gathers.
  */
-const OVERDUE_PROBE_MS = 1_000;
+export const OVERDUE_PROBE_MS = 1_000;
 
 export const defaultSupervisorConfig: SupervisorConfig = {
   activation: defaultActivationConfig,
@@ -210,6 +213,18 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
     deps.engine.onLateJobs?.((jobs, lockRemainingMs) => {
       runFork(handBack(jobs, lockRemainingMs));
+    });
+    const headStarts = makeHeadStarts(OVERDUE_PROBE_MS);
+    // Polls that did not answer within their round (issue #822). They never hold a job either.
+    const openPolls = makeOpenPolls({
+      mark: priority.mark,
+      late: (jobs) => handBack(jobs, cfg.activation.initialLockMs),
+      answered: headStarts.answered,
+      empty: ({ type, asked, failed }, now) => {
+        headStarts.empty(type, now, failed);
+        // The engine had a whole request to answer: the work is gone. An error says nothing.
+        if (!failed) priority.noAnswer(type, asked);
+      },
     });
     logger.info(`job-type preference: ${describePriority(cfg.priority)}`);
     const cacheRef = yield* Ref.make<ReconcileCache>(emptyCache);
@@ -363,6 +378,35 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       );
     });
 
+    const onPollError = (type: string, err: { readonly message: string }, retryInMs: number) =>
+      logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`);
+
+    /**
+     * Look after the polls no round waits for: stop them when this worker may not lease or no
+     * longer serves their type, and ask overdue slow types ahead of the next free slot.
+     */
+    const tendOpenPolls: Effect.Effect<void> = Effect.gen(function* () {
+      const detached = openPolls.detached();
+      if (detached.length === 0 && !headStarts.any()) return;
+      const now = yield* monotonicMillis;
+      const { workers } = yield* deps.registry.get;
+      const served = new Set<string>();
+      const wanted = new Set<string>();
+      for (const w of workers.values()) {
+        for (const t of w.types) served.add(t);
+        for (const t of priority.overdue([...w.types], now)) if (headStarts.due(t, now)) wanted.add(t);
+      }
+      const gone = detached.filter((p) => !served.has(p.type));
+      if (gone.length > 0) yield* openPolls.close(gone);
+      for (const p of openPolls.detached()) wanted.delete(p.type);
+      if (openPolls.detached().length === 0 && wanted.size === 0) return;
+      if (!(yield* mayPoll)) return yield* openPolls.close(openPolls.detached());
+      for (const type of wanted) {
+        if (openPolls.get(type)) continue;
+        yield* startPoll(deps.engine, { type, freeSlots: 1 }, cfg.activation, openPolls, null, onPollError, fireReadinessOnce, mayPoll);
+      }
+    });
+
     // Completes when a round polling `polled` is out of date: a type it does not poll got a
     // free slot. Without it the round could sit behind an idle
     // type's endless empty long-polls while the freed slot stays unused.
@@ -371,6 +415,8 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         while (true) {
           yield* Effect.sleep(Duration.millis(cfg.idleSpacingMs));
           if ((yield* deps.registry.pollBatch).some((t) => !polled.has(t.type))) return;
+          // Another worker may be busy while this round waits.
+          yield* tendOpenPolls;
         }
       });
 
@@ -384,7 +430,8 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           // the next worker while this replacement has no pollers and cannot lease
           // anything — defeating the one-at-a-time guarantee. It becomes ready on
           // the first tick that actually has a poll set (below).
-          return Effect.sleep(Duration.millis(cfg.idleSpacingMs));
+          return tendOpenPolls.pipe(Effect.andThen(Effect.suspend(() =>
+            Effect.sleep(Duration.millis(headStarts.any() ? Math.min(cfg.idleSpacingMs, HEAD_START_SPACING_MS) : cfg.idleSpacingMs)))));
         }
         const typeSet = new Set(targets.map((t) => t.type));
         // Claim a worker per returned job and fork its dispatch; a job whose slot
@@ -404,6 +451,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               const worker = yield* deps.registry.claim(j.type);
               if (worker) {
                 priority.served(j.type);
+                headStarts.served(j.type);
                 yield* Effect.forkChild(restore(dispatch(dispatchDeps, j, worker)));
               } else {
                 yield* handBack([j], lockLeftMs);
@@ -418,8 +466,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
             const names = types.map((t) => t.type);
             // What the round's jobs have left of their lock at worst: the window may have used some.
             const lockLeftMs = cfg.activation.initialLockMs - (long ? longGatherMs : gatherMs);
-            const winners = yield* activateWinner(deps.engine, types, cfg.activation, (type, err, retryInMs) =>
-              logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
+            const winners = yield* activateWinner(deps.engine, types, cfg.activation, onPollError,
               fireReadinessOnce,
               mayPoll,
               gatherMs,
@@ -427,6 +474,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               (jobs) => handBack(jobs, lockLeftMs),
               long ? longGatherMs : 0,
               (e) => { end = e; },
+              openPolls,
               // Collected jobs belong to dispatchBatch from here on: no yield in between.
             ).pipe(Effect.tap((jobs) => dispatchBatch(jobs, lockLeftMs, overdue)));
             if (winners.length > 0) {
@@ -445,11 +493,16 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           const now = yield* monotonicMillis;
           const names = targets.map((t) => t.type);
           const asked = priority.mark();
-          const overdue = priority.overdue(names, now);
+          const top = priority.overdue(names, now);
+          // Asking a slow type only now cannot succeed within this tick. If its poll is
+          // running and should answer in time, gather: every type is asked at once, so the tick keeps to one budget.
+          const slow = top.filter(headStarts.isSlow);
+          const overdue = top.filter((t) => !slow.includes(t));
+          const headStarted = slow.some((t) => headStarts.ripe(openPolls.get(t), now));
           // Decided once per tick: a gather that becomes due during the probe runs next tick. A due
           // gather goes before the probe, so repeated probes can never starve an unheard type. A
           // type still owed a probe is probed first, so the two alternate.
-          const long = priority.unheard(names, now) && targets.length > 1 && !overdue.some((t) => probeOwed.has(t));
+          const long = (headStarted || priority.unheard(names, now)) && targets.length > 1 && !overdue.some((t) => probeOwed.has(t));
           // A type that waited long enough to be next must not lose the slot again just because
           // it answers a moment after the gather window: ask it alone first, briefly.
           if (overdue.length > 0 && !long) {
@@ -466,7 +519,10 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           }
           // Only a gather that replaces the probe gives the overdue types its tie-break: after an
           // empty probe their wait is over.
-          const { jobs, end } = yield* poll(targets, long, pollSetChanged(typeSet), long ? overdue : []);
+          const { jobs, end } = yield* poll(targets, long, pollSetChanged(typeSet), long ? top : []);
+          if (jobs.length > 0) {
+            for (const t of slow) if (!jobs.some((j) => j.type === t)) headStarts.missed(t);
+          }
           // The longer gather asked the overdue types as well: no answer ends their wait here too,
           // unless it was shorter than a probe (capped by a small lease, or cut short): then they are owed one.
           if (long && jobs.length > 0) {
@@ -529,7 +585,7 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
       // ready-timeout would rescue it) for a dependency leasing does not have — so
       // we intentionally do NOT do that (#253 review).
       return yield* tick.pipe(Effect.forever);
-    });
+    }).pipe(Effect.ensuring(openPolls.closeAll));
 
     const runWithAgentic: Effect.Effect<never> = deps.agenticEndpoint
       ? (superviseAgentic(

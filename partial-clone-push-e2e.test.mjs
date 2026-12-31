@@ -41,7 +41,7 @@ async function runJob(t, { transport, agent, prepare = () => '', rotate = false 
     if (engine) { engine.closeAllConnections(); engine.close(); }
     await servers?.close();
     spawnSync('chmod', ['-R', 'u+rwx', root]); // the engine-guard copies are read-only
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); // a killed job's children may still write
   });
   const ctl = join(root, 'ctl'); const home = join(root, 'home'); const srv = join(root, 'srv');
   for (const d of [ctl, home, srv]) mkdirSync(d);

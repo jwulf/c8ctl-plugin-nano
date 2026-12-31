@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { createGitRunner } from '../agent-checkpoint.mjs';
+import { dirname, join } from 'node:path';
+import { createGitRunner, fetchCheckpoint } from '../agent-checkpoint.mjs';
 import { appendGitConfigEnv } from '../lib/host-git-env.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { brokerPushUrlConfig } from '../gh-broker.mjs';
@@ -136,12 +136,40 @@ test('the guarded checkpoint runner contacts no remote while the object store le
   }
 });
 
+test('a guarded checkpoint fetch writes through no link the agent put in .git', posix, async (t) => {
+  const { dir, env, git } = repo(t);
+  const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+  const remote = join(dir, 'remote.git');
+  git(...id, 'commit', '-q', '--allow-empty', '-m', 'wip');
+  git('init', '-q', '--bare', remote);
+  git('push', '-q', remote, 'HEAD:refs/nano/wip/1');
+  git('config', 'remote.origin.url', remote);
+  git('config', 'core.logAllRefUpdates', 'always');
+  const victim = join(dir, 'victim');
+  writeFileSync(victim, 'keep\n');
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, originUrl: remote, _hostHttp: host });
+  symlinkSync(victim, join(dir, '.git', 'FETCH_HEAD'));
+  assert.equal((await fetchCheckpoint({ git: run, ref: 'refs/nano/wip/1' })).sha, git('rev-parse', 'HEAD'));
+  assert.equal(readFileSync(victim, 'utf8'), 'keep\n', 'FETCH_HEAD');
+  for (const [file, ref] of [['logs/refs/nano/wip/2', 'refs/nano/wip/2'], ['refs/nano/wip/3', 'refs/nano/wip/3']]) {
+    git('push', '-q', remote, `HEAD:${ref}`);
+    mkdirSync(dirname(join(dir, '.git', file)), { recursive: true });
+    symlinkSync(victim, join(dir, '.git', file));
+    await assert.rejects(fetchCheckpoint({ git: run, ref }), /refused — git metadata contains a symlink/, file);
+    assert.equal(readFileSync(victim, 'utf8'), 'keep\n', file);
+    rmSync(join(dir, '.git', file));
+  }
+});
+
 test('the askpass gives the token only to the https host it belongs to', posix, (t) => {
   const { dir } = repo(t);
   const askpass = writeAskpass(dir, 'throwaway');
   const ask = (prompt) => spawnSync(askpass, [prompt], { env: { PATH: process.env.PATH, GIT_TOKEN: 'throwaway', NANO_ASKPASS_HOST: 'github.com' }, encoding: 'utf8' });
-  for (const p of ["Password for 'https://x-access-token@github.com': ", "Username for 'https://github.com': ", "Password for 'https://x@github.com/acme/app.git': "]) assert.equal(ask(p).stdout, 'throwaway', p);
-  for (const p of ["Password for 'https://x@agent.example.com': ", "Password for 'http://x@github.com': ", "Password for 'https://github.com@agent.example.com': ", 'Password: ']) {
+  for (const p of ["Password for 'https://x-access-token@github.com': ", "Username for 'https://github.com': ", "Password for 'https://x@github.com/acme/app.git': ", "Username for 'https://GitHub.com:443': ", "Password for 'https://a%40b@github.com/it's.git': "]) assert.equal(ask(p).stdout, 'throwaway', p);
+  for (const p of ["Password for 'https://x@agent.example.com': ", "Password for 'http://x@github.com': ", "Password for 'https://github.com@agent.example.com': ",
+    // As older git prints them: nothing in the URL is encoded.
+    "Password for 'https://github.com'@agent.example.com': ", "Username for 'https://github.com'.agent.example.com': ", "Password for 'https://github.com': '@agent.example.com': ",
+    "Username for 'https://github.com\\.agent.example.com': ", "Password for 'https://github.com\\@agent.example.com': ", "Password for 'https://github.com#@agent.example.com': ", "Password for 'https://github.com?@agent.example.com': ", 'Password: ']) {
     const r = ask(p);
     assert.equal(r.status, 1, p); assert.equal(r.stdout, ''); assert.match(r.stderr, /only for https:\/\/github\.com/);
   }

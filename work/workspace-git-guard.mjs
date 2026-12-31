@@ -41,7 +41,7 @@ const FILTER_KEYS = '^filter\\..*\\.(clean|smudge|process|required)$';
 /**
  * Wrap a checkpoint git runner. `env` is read at every call (the job adds to it after setup); `originUrl` is the
  * remote recorded before the agent started. A remote command is refused when `origin` now leads anywhere else, or when
- * the object store of `workTree` leads outside it.
+ * the object store, refs or reflogs of `workTree` lead outside it. A fetch never writes FETCH_HEAD.
  */
 export function guardWorkspaceGit(git, { workTree, env, originUrl, _hostHttp = hostGitHttp }) {
   let route = null;
@@ -56,6 +56,8 @@ export function guardWorkspaceGit(git, { workTree, env, originUrl, _hostHttp = h
       if (bad) return { status: 1, stdout: '', stderr: `refused — ${bad}` };
       route ??= routePins([originUrl], env, { _hostHttp });
       safe = appendGitConfigEnv(safe, route);
+      // Git would write FETCH_HEAD through a link the agent put there. No checkpoint code reads it.
+      if (verb === 'fetch') args = args.toSpliced(args.indexOf(verb) + 1, 0, '--no-write-fetch-head');
     } else {
       // Filter drivers have arbitrary names, so the ones this repository defines are switched off by name. For every
       // command: even `write-tree` compares racily clean files through their filter.

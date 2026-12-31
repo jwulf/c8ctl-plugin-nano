@@ -178,7 +178,8 @@ export const ASKPASS_JS_SOURCE = [
   'if (only && !prompt.includes(only)) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (answers only " + only + "); the push URL lost its per-push nonce user\\n"); process.exit(1); }',
   'const host = process.env.NANO_ASKPASS_HOST;',
   // The whole prompt must match: older git prints a `'`, `\` or `#` of the URL as it is, and a partial match would read another host.
-  'if (host) { let at = null; try { at = new URL("https://" + /^(?:Username|Password) for \'https:\\/\\/(?:[^\\/@]*@)?([\\w.:[\\]-]+)(?:\\/.*)?\': ?$/i.exec(prompt)[1]).host; } catch { /* not an https prompt */ } if (at !== host) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (the token is only for https://" + host + ")\\n"); process.exit(1); } }',
+  // It also prints a `%2F` in the user name as a slash; the real host then follows an `@`, so no `@` may come after the first slash.
+  'if (host) { let at = null; try { at = new URL("https://" + /^(?:Username|Password) for \'https:\\/\\/(?:[^\\/@]*@)?([\\w.:[\\]-]+)(?:\\/[^@]*)?\': ?$/i.exec(prompt)[1]).host; } catch { /* not an https prompt */ } if (at !== host) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (the token is only for https://" + host + ")\\n"); process.exit(1); } }',
   'if (!process.env.GIT_TOKEN) { process.stderr.write("nano askpass: no GIT_TOKEN in the environment for prompt " + JSON.stringify(prompt) + "\\n"); process.exit(1); }',
   'process.stdout.write(process.env.GIT_TOKEN);',
   '',

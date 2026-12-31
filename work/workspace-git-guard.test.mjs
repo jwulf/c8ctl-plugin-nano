@@ -224,6 +224,9 @@ test('the askpass gives the token only to the https host it belongs to', posix, 
   for (const p of ["Password for 'https://x-access-token@github.com': ", "Username for 'https://github.com': ", "Password for 'https://x@github.com/acme/app.git': ", "Username for 'https://GitHub.com:443': ", "Password for 'https://a%40b@github.com/it's.git': "]) assert.equal(ask(p).stdout, 'throwaway', p);
   for (const p of ["Password for 'https://x@agent.example.com': ", "Password for 'http://x@github.com': ", "Password for 'https://github.com@agent.example.com': ",
     // As older git prints them: nothing in the URL is encoded.
+    // A `%2F` in the user name: older git prints a slash there, so the real host looks like a path.
+    "Password for 'https://github.com/@agent.example.com': ", "Password for 'https://github.com/x@agent.example.com': ", "Password for 'https://github.com:443/@agent.example.com': ",
+    "Password for 'https://x@github.com/@agent.example.com': ", "Password for 'https://github.com/@agent.example.com/acme/app.git': ", "Password for 'https://github.com%2F@agent.example.com': ",
     "Password for 'https://github.com'@agent.example.com': ", "Username for 'https://github.com'.agent.example.com': ", "Password for 'https://github.com': '@agent.example.com': ",
     "Username for 'https://github.com\\.agent.example.com': ", "Password for 'https://github.com\\@agent.example.com': ", "Password for 'https://github.com#@agent.example.com': ", "Password for 'https://github.com?@agent.example.com': ", 'Password: ']) {
     const r = ask(p);

@@ -1471,6 +1471,13 @@ fails open. No-op without the variable and outside Linux/macOS. The hermetic `af
 removes listener-less control sockets the run left and test temp dirs older than a day.
 Tests: `owner-watchdog.test.mjs`.
 
+## Linked prompts against a real broker (issue #694)
+
+`work/linked-prompt-broker-e2e.test.mjs` runs `c8ctl nano work` (the pinned `@camunda8/cli`, this checkout as its
+plugin) against a disposable engine on a random loopback port: a stub harness must receive the deployed `prompt.md`, read
+once through the SDK's typed `getResourceContentBinary`. It skips without a server binary (`NANO_E2E_BINARY` or the
+installed platform package) and is required in the "Linked prompt against a real broker" CI job (`NANO_E2E_REQUIRED=1`).
+
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 
 The SDK types come from c8ctl itself: `@camunda8/cli` is a **dev** dependency pinned exactly to

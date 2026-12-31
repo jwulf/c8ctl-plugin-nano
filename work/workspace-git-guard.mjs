@@ -1,0 +1,81 @@
+// Credentialed host git in a workspace whose `.git/config` the agent controls (issue #719).
+//
+// `hostGitEnv` keeps host git from running the agent's programs. It leaves the agent the ROUTE of the connection:
+// `http.proxy` plus `http.sslVerify=false` would show the token to a server of the agent's choice, and a plain
+// `http.proxy` makes every push fail. `routePins` puts the host's own HTTP settings back, for finalization and for
+// WIP checkpoints. `guardWorkspaceGit` is the whole protection for the checkpoint runner, which also works on the
+// worktree while the agent is still running.
+
+import { hostGitHttp } from '../lib/host-git-http.mjs';
+import { appendGitConfigEnv, hostGitEnv } from '../lib/host-git-env.mjs';
+
+const lines = (s) => String(s || '').split('\n').map((l) => l.trim()).filter(Boolean);
+
+/**
+ * Config pins that give connections to `urls` the host's proxy, CA and certificate checks. Each setting is pinned for
+ * the exact URL too: git prefers the most specific `http.<url>.*` entry, whichever file it is in.
+ */
+export function routePins(urls, env, { remote = 'origin', _hostHttp = hostGitHttp } = {}) {
+  const pins = [];
+  for (const url of new Set(urls)) {
+    if (!/^https:\/\//i.test(url)) continue;
+    const host = _hostHttp(url, env);
+    const values = [
+      ['proxy', host.hostProxy || ''], ['sslVerify', host.hostSslVerify === false ? 'false' : 'true'], ['curloptResolve', ''],
+      ['cookieFile', ''], ['saveCookies', 'false'], ['proxySSLCert', ''], ['proxySSLKey', ''], ['proxySSLCAInfo', ''],
+      ...(host.hostCaInfo ? [['sslCAInfo', host.hostCaInfo]] : []), ...(host.hostCaPath ? [['sslCAPath', host.hostCaPath]] : []),
+    ];
+    for (const [k, v] of values) pins.push([`http.${k}`, v], [`http.${url}.${k}`, v]);
+    pins.push([`remote.${remote}.proxy`, host.hostProxy || '']);
+  }
+  return pins;
+}
+
+/** `git remote get-url` arguments for every URL `origin` fetches from and pushes to, rewrites applied. */
+export const ORIGIN_URL_ARGS = Object.freeze([['remote', 'get-url', '--all', 'origin'], ['remote', 'get-url', '--push', '--all', 'origin']]);
+export const originUrls = (results) => results.flatMap((r) => (r?.status === 0 ? lines(r.stdout) : []));
+
+const FILTER_KEYS = '^filter\\..*\\.(clean|smudge|process|required)$';
+
+/**
+ * Wrap a checkpoint git runner. `env` is read at every call (the job adds to it after setup); `originUrl` is the
+ * remote recorded before the agent started. A remote command is refused when `origin` now leads anywhere else.
+ */
+export function guardWorkspaceGit(git, { env, originUrl, _hostHttp = hostGitHttp }) {
+  let route = null;
+  return async (args, opts = {}) => {
+    const verb = args.find((a) => !a.startsWith('-'));
+    let safe = hostGitEnv({ ...env, ...(opts.env || {}) });
+    const local = (a) => git(a, { ...opts, input: undefined, env: safe });
+    if (verb === 'push' || verb === 'fetch' || verb === 'ls-remote') {
+      const urls = originUrls([await local(ORIGIN_URL_ARGS[0]), await local(ORIGIN_URL_ARGS[1])]);
+      if (!urls.length || urls.some((u) => u !== originUrl)) return { status: 1, stdout: '', stderr: "refused — the agent changed the URL of remote 'origin'" };
+      route ??= routePins([originUrl], env, { _hostHttp });
+      safe = appendGitConfigEnv(safe, route);
+    } else {
+      // Filter drivers have arbitrary names, so the ones this repository defines are switched off by name. For every
+      // command: even `write-tree` compares racily clean files through their filter.
+      const r = await local(['config', '--show-scope', '-z', '--name-only', '--get-regexp', FILTER_KEYS]);
+      if (r.status !== 0 && r.status !== 1) return { status: 1, stdout: '', stderr: 'refused — could not read the filter drivers of the repository' };
+      const out = String(r.stdout || '').split('\0'); // scope, key, scope, key, …
+      const keys = new Set(out.filter((_, i) => i % 2 === 1 && ['local', 'worktree'].includes(out[i - 1])));
+      safe = appendGitConfigEnv(safe, [...keys].map((k) => [k, k.endsWith('.required') ? 'false' : '']));
+    }
+    // Git looks for changes inside a submodule by running itself there, WITHOUT the pins above, so it must not look.
+    if (verb === 'status' || verb === 'diff') {
+      const end = args.includes('--') ? args.indexOf('--') : args.length;
+      return git([...args.slice(0, end), '--ignore-submodules=dirty', ...args.slice(end)], { ...opts, env: safe });
+    }
+    if (verb === 'add') {
+      // `git add` has no such option: leave the submodules out, then record the commit each one is at.
+      const ls = await local(['ls-files', '-s', '-z']);
+      if (ls.status !== 0) return ls;
+      const links = String(ls.stdout || '').split('\0').filter((l) => l.startsWith('160000 ')).map((l) => l.slice(l.indexOf('\t') + 1));
+      if (links.length) {
+        const r = await git([...args, '--', '.', ...links.map((p) => `:(exclude,literal)${p}`)], { ...opts, env: safe });
+        return r.status === 0 ? git(['update-index', '--add', '--remove', '-z', '--stdin'], { ...opts, env: safe, input: links.join('\0') + '\0' }) : r;
+      }
+    }
+    return git(args, { ...opts, env: safe });
+  };
+}

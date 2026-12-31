@@ -62,6 +62,8 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   // only when we minted our own token-backed helper.
   delete gitEnv.GIT_ASKPASS;
   delete gitEnv.SSH_ASKPASS;
+  delete gitEnv.NANO_ASKPASS_HOST;
+  if (/^https:\/\//i.test(repo.url || '')) { try { gitEnv.NANO_ASKPASS_HOST = new URL(repo.url).host; } catch { /* the clone reports it */ } }
   if (askpass) {
     gitEnv.GIT_ASKPASS = askpass;
     gitEnv.GIT_TOKEN = token;

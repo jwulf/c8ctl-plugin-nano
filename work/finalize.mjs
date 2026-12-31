@@ -21,7 +21,8 @@ import { brokerProtectedBranches } from '../lib/broker-protected-branches.mjs';
 import { listStashEntries, stashInternalCommits, uncoveredStashes } from './stash-strays.mjs';
 import { scanPushForSecretsSteps, pushSecretScanEnabled, hydrateFetchArgs } from './push-secret-scan.mjs';
 import { NO_HAVES_ARGS, NO_HAVES_CONFIG, gitStderrText } from '../lib/partial-clone.mjs';
-import { hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
+import { ORIGIN_URL_ARGS, originUrls, routePins } from './workspace-git-guard.mjs';
+import { appendGitConfigEnv, hostGitEnv, hostRemoteRefusal, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
 
 /**
  * #439: add the coverage guard's config pins (counted GIT_CONFIG_* pairs, appended after any
@@ -402,6 +403,8 @@ export function finalizeGit({ workspaceDir, gitEnv, startSha, workingBranch, bas
   const netDeadline = budgetMs > 0 ? Date.now() + Math.floor(budgetMs * 0.8) : 0;
   const netTimeoutMs = () => (netDeadline ? Math.min(opTimeoutMs, Math.max(1, netDeadline - Date.now())) : opTimeoutMs);
   const remoteRefusal = hostRemoteRefusal((a) => runGit(a, { cwd: workspaceDir, env: gitEnv, timeoutMs: Math.min(10_000, netTimeoutMs()) }));
+  // Issue #719: the agent's config must not choose the proxy or switch certificate checks off.
+  if (!remoteRefusal) gitEnv = appendGitConfigEnv(gitEnv, routePins(originUrls(ORIGIN_URL_ARGS.map((a) => runGit(a, { cwd: workspaceDir, env: gitEnv, timeoutMs: Math.min(10_000, netTimeoutMs()) }))), gitEnv));
   const log = logger || getLogger(); // route observability through the injected logger (tests) or the host logger
   let fetchedBaseSha = null; // #481: the base tip the pre-push fetch resolved (FETCH_HEAD), excluded from recovered-PR commits
   // Test-only seam: the late remote-reachability FILTER scans (movedStray /

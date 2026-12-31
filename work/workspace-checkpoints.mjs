@@ -9,6 +9,7 @@ import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpoin
 import { fencePointerWrite } from './recovery-pointer.mjs';
 import { ghHasOpenPr } from './agent-pr.mjs';
 import { oneLineLog, redactToken, writeAskpass } from './git-exec.mjs';
+import { guardWorkspaceGit } from './workspace-git-guard.mjs';
 
 /** @param {AbortSignal | null | undefined} signal */
 const isAborted = (signal) => signal?.aborted === true;
@@ -74,7 +75,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     // drains inside the supervisor's SIGKILL window — without killing the recovery
     // before it can write the ref.
     const recoveryController = new AbortController();
-    const git = mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: recoveryController.signal });
+    const agentTimeGit = mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: recoveryController.signal });
     // The STARTUP git work (origin lookup, checkpoint fetch, restore) is cancellable:
     // if the runner is interrupted (lock loss / stop --force) mid-setup, the in-flight
     // git child is killed and later ops fail fast, so setup unwinds instead of holding
@@ -84,6 +85,8 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
     // Captured now: the ref is deleted only after the engine acks completion, by
     // which time the workspace (and its askpass helper) has been reaped.
     const originUrl = ((await startupGit(['remote', 'get-url', 'origin'])).stdout || '').trim();
+    // Issue #719: from here on the agent can write the repository config.
+    const git = guardWorkspaceGit(agentTimeGit, { env: gitEnv, originUrl });
 
     // Bound every checkpoint-path SDK call: a timed-out call rejects; a late settle is
     // swallowed so it can never surface as an unhandled rejection. Hoisted here (ahead
@@ -703,7 +706,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
           // tears the git down (whichever fires first). AbortSignal.any is Node 20+.
           const signals = [recoveryController.signal, signal].filter(Boolean);
           const combined = signals.length > 1 ? AbortSignal.any(signals) : (signals[0] || undefined);
-          const vgit = mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: combined });
+          const vgit = guardWorkspaceGit(mkGit({ cwd: provisioned.workspaceDir, env: gitEnv, timeoutMs: cfg.gitTimeoutMs, signal: combined }), { env: gitEnv, originUrl });
           const curSha = await observeRemoteRefSha({ git: vgit, ref: recRef });
           if (!curSha || curSha !== expectedSha) return false;
           let ownerRunId = '';

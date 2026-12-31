@@ -176,6 +176,8 @@ export const ASKPASS_JS_SOURCE = [
   'const only = process.env.NANO_ASKPASS_ONLY;',
   'const prompt = String(process.argv[2] || "");',
   'if (only && !prompt.includes(only)) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (answers only " + only + "); the push URL lost its per-push nonce user\\n"); process.exit(1); }',
+  'const host = process.env.NANO_ASKPASS_HOST;',
+  'if (host) { let at = null; try { at = new URL(/\'([^\']+)\'/.exec(prompt)[1]); } catch { /* no URL */ } if (!at || at.protocol !== "https:" || at.host !== host) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (the token is only for https://" + host + ")\\n"); process.exit(1); } }',
   'if (!process.env.GIT_TOKEN) { process.stderr.write("nano askpass: no GIT_TOKEN in the environment for prompt " + JSON.stringify(prompt) + "\\n"); process.exit(1); }',
   'process.stdout.write(process.env.GIT_TOKEN);',
   '',
@@ -186,6 +188,8 @@ export function writeAskpass(dir, token) {
   // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
   // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
   // its config after validation (no nonce) gets no token.
+  // NANO_ASKPASS_HOST (issue #719, set by provisioning): the token belongs to this https host, so a
+  // remote the agent pointed elsewhere gets none.
   // Issue #472: every refusal is LOUD on stderr (git relays it; the broker logs it), so an
   // "unable to read askpass response" names its cause. The prompt never carries a secret.
   writeFileSync(js, ASKPASS_JS_SOURCE, { mode: 0o600 });

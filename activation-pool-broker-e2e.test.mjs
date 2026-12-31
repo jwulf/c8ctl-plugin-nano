@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRawEngineClient } from './supervisor-engine.mjs';
 import { run, skip, sleep, startEngine, stop } from './test-support/broker-e2e.mjs';
+import { selectEngineTransport } from './work/falcon-engine.mjs';
 import { bindJobSettle } from './work/job-settle.mjs';
 
 const HOST_SDK = new URL('./node_modules/@camunda8/cli/dist/core/client.js', import.meta.url).href;
@@ -206,7 +207,7 @@ test('cancellation: the SDK ends an unpooled long-poll, and the gateway leases i
 // The runtime `nano work` composes (createSupervisorDeps + makeSupervisor), in its own process: it serves one job, so
 // that the other types' polls are detached, then stops the way a worker does. Nothing calls process.exit.
 const WORKER = `
-const [root, sdkModule, baseUrl, types] = [process.argv[1], process.argv[2], process.argv[3], process.argv[4].split(',')];
+const [root, sdkModule, baseUrl, types, transport] = [process.argv[1], process.argv[2], process.argv[3], process.argv[4].split(','), process.argv[5]];
 const { createClientFromConfig } = await import(sdkModule);
 const { createSupervisorDeps } = await import(new URL('work/supervisor-deps.mjs', root));
 const { bindJobSettle } = await import(new URL('work/job-settle.mjs', root));
@@ -216,7 +217,7 @@ camunda.activateJobs = (input, ...rest) => { console.log('lock=' + input.timeout
 let served;
 const first = new Promise((r) => { served = r; });
 const s = await createSupervisorDeps({
-  camunda, restConfig: { baseUrl }, worker: 'shutdown-e2e', transport: 'rest',
+  camunda, restConfig: { baseUrl }, worker: 'shutdown-e2e', transport,
   workers: [{ id: 'w', types, capacity: 1 }], xmlCacheRoot: null, env: {},
   config: { activation: { requestTimeoutMs: ${POLL_MS}, initialLockMs: ${LOCK_MS} } },
   runner: { run: async (job) => { await bindJobSettle(s.settle, job).complete({}); served(); } },
@@ -226,7 +227,6 @@ await first;
 process.once('SIGTERM', async () => {
   await s.Effect.runPromise(s.Fiber.interrupt(fiber));
   s.closeActivations();
-
   console.log('stopped');
 });
 `;
@@ -234,7 +234,7 @@ process.once('SIGTERM', async () => {
 test('shutdown: a stopping worker ends its detached long-polls, exits, and strands no later job', { skip, timeout: 90_000 }, async (t) => {
   const tap = await startTap();
   const types = Array.from({ length: 5 }, (_, i) => `shutdown-${i}`);
-  const worker = run(process.execPath, ['--input-type=module', '-e', WORKER, new URL('./', import.meta.url).href, HOST_SDK, tap.url, types.join(',')], { cwd: dir, env: { ...env, C8CTL_NANO_HOME: join(dir, 'state') } });
+  const worker = run(process.execPath, ['--input-type=module', '-e', WORKER, new URL('./', import.meta.url).href, HOST_SDK, tap.url, types.join(','), 'rest'], { cwd: dir, env: { ...env, C8CTL_NANO_HOME: join(dir, 'state') } });
   children.push(worker);
   t.after(() => stop([worker]));
   const early = worker.exited.then((code) => assert.fail(`the worker exited (${code})\n${worker.log.slice(-4000)}`));
@@ -425,3 +425,159 @@ test('lease recovery: a race interrupted in the tick two answers complete hands 
   t.diagnostic(`jobs: ${JSON.stringify(paths)}`);
   assert.ok(paths.collected > 0 && paths.sameTick > 0 && paths.detached > 0, `every side of the interruption was reached: ${JSON.stringify(paths)}`);
 });
+
+// Issue #846: the same promises over Falcon (the WebSocket the worker uses by default).
+
+/** A Falcon engine client; `handedBack` are its settled hand-backs, `asking` the types it is waiting for now. */
+async function falconClient() {
+  const camunda = sdk(engine.url);
+  const { client, transport } = await selectEngineTransport({ mode: 'falcon', camunda, rest: createRawEngineClient({ baseUrl: engine.url, camunda }), worker: 'falcon-e2e' });
+  assert.equal(transport, 'falcon');
+  const handedBack = [];
+  const asking = new Set();
+  const { activate, fail } = client;
+  client.activate = (req, signal) => { asking.add(req.type); return activate(req, signal).finally(() => asking.delete(req.type)); };
+  client.fail = async (jobKey, opts, signal) => { await fail(jobKey, opts, signal); handedBack.push({ jobKey, retries: opts.retries }); };
+  return { client, handedBack, asking };
+}
+
+/** The real supervisor over Falcon with one slot; the first job, of type `types[0]`, occupies it until `finish()`. */
+async function busyFalconSupervisor(types) {
+  const { Effect, Fiber, ...rt } = await import('./supervisor.dist.js');
+  const f = await falconClient();
+  const ran = [];
+  const slot = { finish: () => {} };
+  const registry = await Effect.runPromise(rt.makeRegistry());
+  await Effect.runPromise(registry.add('w', types, 1));
+  const supervisor = await Effect.runPromise(rt.makeSupervisor({
+    engine: rt.makeEngineClient(f.client),
+    runner: rt.makeJobRunner({ run: async (job) => {
+      ran.push(job);
+      await new Promise((r) => { slot.finish = r; });
+      await bindJobSettle(f.client, job).complete({});
+    } }),
+    registry,
+    reconcileReader: rt.makeReconcileReader({ searchProcessDefinitionKeys: async () => [], getProcessDefinitionXml: async () => '' }),
+    scan: () => [],
+    config: { idleSpacingMs: 10, activation: { requestTimeoutMs: POLL_MS, initialLockMs: LOCK_MS } },
+  }));
+  const fiber = Effect.runFork(supervisor.run);
+  let stopping;
+  const stopIt = () => (stopping ??= Effect.runPromise(Fiber.interrupt(fiber)).finally(() => f.client.close()));
+  try {
+    await until('both types to be polled', () => types.every((type) => f.asking.has(type)));
+    const first = work(types[0]);
+    await until('the slot to be taken', () => ran.length === 1);
+    await sleep(100); // past the gather window: the round is over
+    assert.deepEqual([...f.asking], [types[1]], 'the other type is still being asked');
+    return { ...f, ran, first, finish: () => slot.finish(), drain: async () => { await Effect.runPromise(registry.quiesce()); f.client.revokeAll(); }, stop: stopIt };
+  } catch (e) {
+    await stopIt();
+    throw e;
+  }
+}
+
+/** A job of `type` started now is leased, unused, by another worker, long before a lost lease could end. */
+async function reachesAnotherWorker(type) {
+  const other = createRawEngineClient({ baseUrl: engine.url, camunda: control });
+  try {
+    const done = work(type);
+    const [job] = await within(20_000, `${type} to reach another worker`, other.activate(request(type)));
+    assert.equal(job.retries, RETRIES);
+    await bindJobSettle(other, job).complete({});
+    await within(20_000, `the ${type} instance to complete`, done);
+  } finally {
+    other.close();
+  }
+}
+
+test('falcon: a job that arrives on an open poll while the slot is busy is handed back once, then runs', { skip, timeout: 60_000 }, async () => {
+  const s = await busyFalconSupervisor(['falcon-busy', 'falcon-open']);
+  try {
+    const second = work('falcon-open');
+    await until('the job to be handed back', () => s.handedBack.length > 0);
+    await sleep(500); // a second hand-back would come at once
+    assert.deepEqual([s.ran.length, s.handedBack.length, s.handedBack[0].retries], [1, 1, RETRIES]);
+    s.finish();
+    await until('the handed-back job to run', () => s.ran.length === 2);
+    assert.deepEqual([s.ran[1].jobKey, s.ran[1].type, s.ran[1].retries], [s.handedBack[0].jobKey, 'falcon-open', RETRIES], 'the same job, no retry used');
+    s.finish();
+    await within(20_000, 'both instances to complete', Promise.all([s.first, second]));
+    assert.equal(s.handedBack.length, 1);
+  } finally {
+    await s.stop();
+  }
+});
+
+test('falcon: after a drain with an open poll, a new job of its type reaches another worker', { skip, timeout: 60_000 }, async () => {
+  const s = await busyFalconSupervisor(['falcon-drain-busy', 'falcon-drain']);
+  try {
+    await s.drain();
+    await until('the open poll to end', () => s.asking.size === 0);
+    await reachesAnotherWorker('falcon-drain');
+    s.finish(); // the running job is not affected
+    await within(20_000, 'the running job to complete', s.first);
+    await reachesAnotherWorker('falcon-drain-busy');
+    assert.equal(s.ran.length, 1);
+  } finally {
+    await s.stop();
+  }
+});
+
+test('falcon: a stopping worker exits, and new jobs of its types reach another worker', { skip, timeout: 90_000 }, async (t) => {
+  const tap = await startTap();
+  const types = ['falcon-stop-a', 'falcon-stop-b'];
+  const worker = run(process.execPath, ['--input-type=module', '-e', WORKER, new URL('./', import.meta.url).href, HOST_SDK, tap.url, types.join(','), 'falcon'], { cwd: dir, env: { ...env, C8CTL_NANO_HOME: join(dir, 'state') } });
+  children.push(worker);
+  t.after(() => stop([worker]));
+  const early = worker.exited.then((code) => assert.fail(`the worker exited (${code})\n${worker.log.slice(-4000)}`));
+  early.catch(() => {});
+  await Promise.race([early, within(30_000, 'the worker to serve a job', work(types[0]))]);
+  await sleep(200); // it asks for both types again
+  assert.equal(tap.polls, 0, 'no REST poll');
+  worker.kill('SIGTERM');
+  const code = await within(15_000, 'the worker to exit', worker.exited);
+  assert.equal(code, 0, worker.log);
+  assert.match(worker.log, /stopped/);
+  await until('its connections to close', () => tap.open.size === 0);
+  for (const type of types) await reachesAnotherWorker(type);
+});
+
+for (const how of ['revoke', 'close']) {
+  test(`falcon: a job the engine pushes while the worker ${how === 'revoke' ? 'revokes its credit' : 'closes the stream'} is handed back`, { skip, timeout: 100_000 }, async (t) => {
+    const other = createRawEngineClient({ baseUrl: engine.url, camunda: control });
+    let f = await falconClient();
+    let crossed = 0;
+    let rounds = 0;
+    try {
+      // The delay sweeps the time a push takes, until enough jobs met the revoke on the way.
+      for (; crossed < 5 && rounds < 400; rounds++) {
+        const { client, handedBack } = f;
+        client.onLateJobs((jobs) => { for (const j of jobs) client.fail(j.jobKey, { retries: j.retries, errorMessage: 'not started', leaseToken: j.leaseToken }).catch(() => {}); });
+        const type = `falcon-${how}-${rounds}`;
+        const ac = new AbortController();
+        const before = handedBack.length;
+        const poll = client.activate(request(type), ac.signal);
+        await sleep(20);
+        const done = work(type);
+        await sleep((rounds % 30) * 0.25);
+        if (how === 'revoke') ac.abort();
+        else client.close();
+        const direct = await poll;
+        // Delivered in time, unless it was aborted in that very tick: then it is handed back as well.
+        const mine = direct.length > 0 && !ac.signal.aborted;
+        const [job] = mine ? direct : await within(20_000, `round ${rounds}: the job to be offered again`, other.activate(request(type)));
+        assert.equal(job.retries, RETRIES);
+        await other.complete(job.jobKey, {}, job.leaseToken);
+        await within(20_000, `round ${rounds}: the instance to complete`, done);
+        if (direct.length === 0 && handedBack.length > before) crossed += 1;
+        if (how === 'close') f = await falconClient();
+      }
+    } finally {
+      f.client.close();
+      other.close();
+    }
+    t.diagnostic(`${crossed} of ${rounds} jobs crossed`);
+    assert.ok(crossed > 0, 'no job crossed: the test did not reach the race');
+  });
+}

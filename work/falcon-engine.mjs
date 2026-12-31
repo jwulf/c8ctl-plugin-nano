@@ -10,8 +10,10 @@
 // the scheduler is actually asking for that type, exactly the REST race's semantics: the
 // scheduler decides which types may receive, and never more than their free-slot batch.
 //
-// The SDK guarantees nothing is delivered after `revoke()` (a job dispatched before the server
-// saw it is left to time out and re-activate). A job is buffered only while an `activate` of its
+// The engine can push a job just before it sees a revoke. The SDK drops such a job (it logs
+// `falcon.stream.overBudget`), so it would wait for its lock; `reportUncredited` passes it to the
+// late-jobs receiver instead, and a subscription or stream whose credits were revoked a moment ago
+// stays open for `revokeGraceMs`, so the job can still arrive (issue #846). A job is buffered only while an `activate` of its
 // type is in progress to take it. Any other one (it arrived between the grant and the revoke, or its
 // `activate` was interrupted) goes to the late-jobs receiver at once (`onLateJobs`), which hands it
 // back to the engine, as for REST (issue #797).
@@ -53,13 +55,30 @@ export function resolveWorkerTransport({ flags, profile, env = process.env } = {
 }
 
 /**
+ * Pass a leased job that the SDK subscription would drop for want of a credit to `onUncredited`
+ * (issue #846). The SDK has no public report of it
+ * (https://github.com/camunda/orchestration-cluster-api-js/issues/1187), so this wraps the subscription's own push
+ * handler; with an SDK that has none, the job waits for its lock as before. Returns whether it could.
+ */
+function reportUncredited(sub, onUncredited) {
+  if (typeof sub?.onPush !== 'function') return false;
+  const push = sub.onPush;
+  sub.onPush = (raw) => {
+    const leased = Boolean(raw?.jobLeaseToken || raw?.leaseToken);
+    if (leased && raw.jobKey && raw.type && sub.credits === 0 && !sub.closed) onUncredited(raw);
+    else push.call(sub, raw);
+  };
+  return true;
+}
+
+/**
  * Wrap a Falcon {@link JobStream} into the raw engine surface `createRawEngineClient` exposes.
  * `rest` is the REST client used for `extendLock` and as the settle fallback for a job this
  * stream did not deliver.
  * @param {{ stream?: any, rest?: any, worker?: string, withLease?: boolean, maxPushed?: number,
  *   typeIdleMs?: number, stallMs?: number, pingTimeoutMs?: number, reopen?: (() => any) | null,
  *   reopenBackoffMs?: number, maxReopenBackoffMs?: number, persistentStalls?: number,
- *   maxPingTimeoutMs?: number, logger?: any, now?: () => number }} [opts]
+ *   maxPingTimeoutMs?: number, revokeGraceMs?: number, logger?: any, now?: () => number }} [opts]
  */
 export function createFalconEngineClient({
   stream, rest, worker, withLease = true, maxPushed = 1024,
@@ -74,6 +93,8 @@ export function createFalconEngineClient({
   // raises the effective ping timeout (capped at `maxPingTimeoutMs`) so a slow but live
   // stream is not closed again.
   reopenBackoffMs = 1_000, maxReopenBackoffMs = 60_000, persistentStalls = 3, maxPingTimeoutMs = 60_000,
+  // Issue #846: how long a job pushed before the engine saw a revoke may take to arrive.
+  revokeGraceMs = 1_000,
   logger = null, now = Date.now,
 } = {}) {
   if (!stream || typeof stream.subscribe !== 'function') throw new TypeError('createFalconEngineClient: `stream` must be a job stream');
@@ -145,6 +166,30 @@ export function createFalconEngineClient({
     for (const { job, at } of entries) onLate([mapActivatedJob(job)], (lockMs > 0 ? lockMs : 0) - (Date.now() - at));
   };
 
+  /** Take back a type's credits. */
+  const revoke = (e) => {
+    e.creditOwner = null;
+    if (e.reports && e.sub.credits > 0) e.revokedAt = Date.now();
+    try { e.sub.revoke(); } catch { /* stream closing */ }
+  };
+  /** How long a job that crossed the revoke of one of `entries` may still arrive (ms). */
+  const graceLeft = (entries) => Math.max(0, ...entries.map((e) => (e.revokedAt ?? -Infinity) + revokeGraceMs - Date.now()));
+  /** type -> dropped entry whose subscription is still open for its grace time. */
+  const retiring = new Map();
+  const unsubscribe = (type, e) => {
+    if (retiring.get(type) === e) retiring.delete(type);
+    clearTimeout(e.retireTimer);
+    try { e.sub.unsubscribe?.(); } catch { /* closed */ }
+  };
+  /** Close a stream, but not before a job that crossed a revoke on it could arrive. */
+  const closeStream = (s) => {
+    const mine = [...types.values(), ...retiring.values()].filter((e) => e.stream === s);
+    const wait = s.isOpen === false || s.closed === true ? 0 : graceLeft(mine);
+    const end = () => { try { s.close(); } catch { /* idempotent */ } };
+    if (wait > 0) setTimeout(end, wait);
+    else end();
+  };
+
   /** Unsubscribe a type and pass on its buffered jobs. */
   const dropType = (type, why) => {
     const e = types.get(type);
@@ -154,7 +199,12 @@ export function createFalconEngineClient({
     const dropped = e.buffer.splice(0);
     emitLate(dropped, e.lockMs);
     const keys = dropped.map(({ job }) => String(job?.jobKey ?? '?'));
-    try { e.sub.unsubscribe?.(); } catch { /* closed */ }
+    revoke(e);
+    const wait = graceLeft([e]);
+    if (wait > 0) {
+      retiring.set(type, e);
+      e.retireTimer = setTimeout(() => unsubscribe(type, e), wait);
+    } else unsubscribe(type, e);
     if (keys.length > 0) log(`[falcon] handed back ${keys.length} buffered job(s) of type ${type} (${why}): ${keys.join(', ')}`);
     return keys;
   };
@@ -243,7 +293,7 @@ export function createFalconEngineClient({
         for (const type of [...types.keys()]) dropType(type, 'stream refreshed');
         // Jobs still running settle over REST (lease-fenced), never via the closed stream.
         pushed.clear();
-        try { stream.close(); } catch { /* ignore */ }
+        closeStream(stream);
         adopt(next);
         log(`[falcon] stream idle for ${Math.round(stallMs / 1000)}s without ping support; refreshed`);
         return;
@@ -268,7 +318,7 @@ export function createFalconEngineClient({
           pushed.clear();
           const old = stream;
           adopt(next);
-          try { old.close(); } catch { /* ignore */ }
+          closeStream(old);
           reopened = true;
         }
       } catch { /* report below */ }
@@ -279,6 +329,16 @@ export function createFalconEngineClient({
   const entryFor = (type, lockMs) => {
     let e = types.get(type);
     if (e && !e.sub.closed) return e;
+    // Asked for again within its grace time: a stream takes one subscription per type, so go on with it.
+    const old = retiring.get(type);
+    if (old) {
+      retiring.delete(type);
+      if (old.stream === stream && !old.sub.closed) {
+        clearTimeout(old.retireTimer);
+        types.set(type, old);
+        return old;
+      }
+    }
     const buffer = e ? e.buffer : [];
     const waiters = e ? e.waiters : new Set();
     // `active`: `activate` calls of this type in progress; without one nobody takes the buffer.
@@ -286,7 +346,8 @@ export function createFalconEngineClient({
     const opts = { type, credits: 0, withLease, onJob: (job) => { lastFrame = now(); healthy(); const item = { job, at: Date.now() }; if (state.active === 0) return emitLate([item], Number(lockMs)); buffer.push(item); for (const w of [...waiters]) w(); } };
     if (worker) opts.worker = worker;
     if (Number.isFinite(lockMs) && lockMs > 0) opts.timeout = lockMs;
-    e = { sub: stream.subscribe(opts), buffer, waiters, state, lockMs: Number(lockMs) };
+    e = { sub: stream.subscribe(opts), buffer, waiters, state, lockMs: Number(lockMs), stream };
+    e.reports = reportUncredited(e.sub, (job) => { lastFrame = now(); healthy(); emitLate([{ job, at: Date.now() }], Number(lockMs)); });
     types.set(type, e);
     return e;
   };
@@ -339,11 +400,8 @@ export function createFalconEngineClient({
         clearTimeout(timer);
         e.waiters.delete(done);
         if (signal) signal.removeEventListener('abort', done);
-        if (e.creditOwner === owner) {
-          e.creditOwner = null;
-          // No credit outlives the request: the scheduler re-grants on its next round.
-          try { e.sub.revoke(); } catch { /* stream closing */ }
-        }
+        // No credit outlives the request: the scheduler re-grants on its next round.
+        if (e.creditOwner === owner) revoke(e);
       };
       const done = () => { cleanup(); resolve(); };
       e.waiters.add(done);
@@ -385,7 +443,7 @@ export function createFalconEngineClient({
     },
     /** Drain: drop every outstanding credit (jobs already pushed run to completion). */
     revokeAll() {
-      for (const e of types.values()) { e.creditOwner = null; try { e.sub.revoke(); } catch { /* closed */ } }
+      for (const e of types.values()) revoke(e);
     },
     extendLock: (jobKey, ms, leaseToken, signal) => rest.extendLock(jobKey, ms, leaseToken, signal),
     async complete(jobKey, variables, leaseToken) {
@@ -422,10 +480,11 @@ export function createFalconEngineClient({
     /** Drop the cached SDK job of an activation that will not be settled here. */
     releaseJob(jobKey, leaseToken) { const ent = entryOf(jobKey, leaseToken); if (ent) forget(jobKey, ent); },
     close() {
+      if (closed) return;
       closed = true;
       if (sweepTimer) clearInterval(sweepTimer);
-      for (const e of types.values()) for (const w of [...e.waiters]) w();
-      try { stream.close(); } catch { /* idempotent */ }
+      for (const e of types.values()) { for (const w of [...e.waiters]) w(); revoke(e); }
+      closeStream(stream);
       try { rest.close?.(); } catch { /* best effort */ }
     },
   };

@@ -187,6 +187,100 @@ test('revokeAll (drain) drops every credit; close settles later jobs over REST',
   assert.equal(log[0][0], 'complete');
 });
 
+// Issue #846: like the SDK's stream: `onPush` takes what the server sends, and drops a job without a credit.
+function crossingStream() {
+  const f = fakeStream();
+  const subscribe = f.stream.subscribe.bind(f.stream);
+  const dropped = [];
+  let subscribed = 0;
+  f.stream.subscribe = (o) => {
+    if (f.subs.get(o.type) && !f.subs.get(o.type).closed) throw new Error('already subscribed');
+    subscribed += 1;
+    const s = subscribe(o);
+    s.onPush = (raw) => {
+      if (s.closed || s.credits <= 0 || !raw.jobLeaseToken) return void dropped.push(raw.jobKey);
+      s.credits -= 1;
+      o.onJob(raw);
+    };
+    return s;
+  };
+  const job = (jobKey, lease = 'l') => ({ jobKey, type: 'a', retries: 3, jobLeaseToken: lease });
+  return { ...f, dropped, job, subscribed: () => subscribed };
+}
+const lateOf = (c) => { const late = []; c.onLateJobs((jobs, left) => late.push(...jobs.map((j) => [j.jobKey, j.retries, j.leaseToken, left > 900]))); return late; };
+
+test('a job that crosses a credit revoke goes to the late-jobs receiver', async () => {
+  const f = crossingStream();
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest() });
+  const late = lateOf(c);
+  const ac = new AbortController();
+  const p = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5000, lockMs: 1000 }, ac.signal);
+  await new Promise((r) => setImmediate(r));
+  ac.abort();
+  assert.deepEqual(await p, []);
+  f.subs.get('a').onPush(f.job('1'));
+  assert.deepEqual(late, [['1', 3, 'l', true]]);
+  // Without a lease token nothing fences a hand-back: left to the SDK.
+  f.subs.get('a').onPush(f.job('2', ''));
+  assert.deepEqual([late.length, f.dropped], [1, ['2']]);
+  // The crossing job uses the credit of the next request; the job that one was for has none left and is passed on.
+  const q = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  await new Promise((r) => setImmediate(r));
+  for (const k of ['3', '4']) f.subs.get('a').onPush(f.job(k));
+  assert.deepEqual((await q).map((j) => j.jobKey), ['3']);
+  assert.deepEqual(late.map((l) => l[0]), ['1', '4']);
+  c.close();
+});
+
+test('close keeps the stream open just long enough for a job that crosses the revoke', async () => {
+  const f = crossingStream();
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), revokeGraceMs: 50 });
+  const late = lateOf(c);
+  const p = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 5000, lockMs: 1000 });
+  await new Promise((r) => setImmediate(r));
+  c.close();
+  assert.deepEqual([await p, f.outstanding(), f.stream.closed], [[], 0, false]);
+  f.subs.get('a').onPush(f.job('1'));
+  assert.deepEqual(late, [['1', 3, 'l', true]]);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(f.stream.closed, true);
+  // Nothing can be on its way when no credit was taken back: closed at once.
+  const g = crossingStream();
+  const idle = createFalconEngineClient({ stream: g.stream, rest: fakeRest() });
+  const q = idle.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+  await new Promise((r) => setImmediate(r));
+  g.subs.get('a').onPush(g.job('1'));
+  assert.equal((await q).length, 1);
+  idle.close();
+  assert.equal(g.stream.closed, true);
+});
+
+test('a removed type gives back a crossing job, and can be asked for again meanwhile', async () => {
+  const f = crossingStream();
+  const c = createFalconEngineClient({ stream: f.stream, rest: fakeRest(), revokeGraceMs: 50 });
+  const late = lateOf(c);
+  const ask = async (jobKey) => {
+    const p = c.activate({ type: 'a', maxJobsToActivate: 1, requestTimeoutMs: 1000, lockMs: 1000 });
+    await new Promise((r) => setImmediate(r));
+    if (jobKey) f.subs.get('a').onPush(f.job(jobKey));
+    else c.retainTypes([]);
+    return (await p).map((j) => j.jobKey);
+  };
+  assert.deepEqual(await ask(), []);
+  f.subs.get('a').onPush(f.job('1'));
+  assert.deepEqual(late.map((l) => l[0]), ['1']);
+  assert.deepEqual(await ask('2'), ['2']);
+  assert.equal(f.subscribed(), 1, 'the same subscription');
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(f.subs.get('a').closed, false, 'in use again, so it stays');
+  assert.deepEqual(await ask(), []);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(f.subs.get('a').closed, true);
+  assert.deepEqual(await ask('3'), ['3']);
+  assert.equal(f.subscribed(), 2);
+  c.close();
+});
+
 // The supervisor's own race (activateWinner) over both transports: K types, S slots. A round keeps every
 // batch that answered (issue #797), so the bound here is S per TYPE; the slot bound is asserted below.
 async function raceRounds({ engineRaw, push, K, S, perType, rt }) {

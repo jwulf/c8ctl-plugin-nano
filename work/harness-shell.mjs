@@ -1,10 +1,25 @@
 // Capture cap, PTY loading, shell-word parsing of harness command lines and ACP protocol helpers. Moved from c8ctl-plugin.js (work harness base layer, issue #496).
 
+import { accessSync, chmodSync, constants, existsSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { requireFromHere } from '../lib/runtime.mjs';
 import { isPlainObject } from '../lib/hires.mjs';
 
 // ---- One-shot capture (shared by host + container executors) ---------------
 export const MAX_CAPTURE_BYTES = 1_048_576; // 1 MiB per stream
+
+// macOS: node-pty starts every child through its `spawn-helper`, which the npm tarball ships without
+// the execute bit, so each spawn fails with "posix_spawnp failed" (issue #637). Set the bit; false when
+// it cannot be set (e.g. a root-owned install), so the caller falls back to a pipe.
+export function ensurePtyHelperExecutable(ptyDir, { platform = process.platform, arch = process.arch } = {}) {
+  if (platform !== 'darwin') return true;
+  // Same order as node-pty's own native-module lookup.
+  const dir = ['build/Release', 'build/Debug', `prebuilds/${platform}-${arch}`].map((d) => join(ptyDir, d)).find((d) => existsSync(join(d, 'pty.node')));
+  if (!dir) return true; // a layout we don't know: let node-pty decide
+  const helper = join(dir, 'spawn-helper');
+  try { accessSync(helper, constants.X_OK); return true; } catch { /* not executable */ }
+  try { chmodSync(helper, 0o755); return true; } catch { return false; }
+}
 
 // ---- PTY capture (C3 #42 — full terminal for roles opted into `terminal: pty`)
 // node-pty is a NATIVE, OPTIONAL dependency: a role that runs its harness on a
@@ -17,7 +32,8 @@ export let ptyModuleCache; // undefined = not tried; null = unavailable; object 
 export function loadPtyModule() {
   if (ptyModuleCache !== undefined) return ptyModuleCache;
   try {
-    ptyModuleCache = requireFromHere('node-pty');
+    const pty = requireFromHere('node-pty');
+    ptyModuleCache = ensurePtyHelperExecutable(dirname(requireFromHere.resolve('node-pty/package.json'))) ? pty : null;
   } catch {
     ptyModuleCache = null;
   }

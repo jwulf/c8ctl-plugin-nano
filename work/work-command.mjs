@@ -3929,8 +3929,6 @@ export async function workAgent(req, flags, ctx) {
         }
       },
       onExit: () => {
-        process.removeListener('SIGINT', onSigint);
-        process.removeListener('SIGTERM', onSigterm);
         // #735: drop the sleep assertion and any pending retry; late sync() calls cannot re-arm it.
         try { sleepGuard.dispose('worker exit'); } catch { /* best effort */ }
         // #631: cancel queued/in-flight container stats (incl. other workers' shared
@@ -3946,6 +3944,10 @@ export async function workAgent(req, flags, ctx) {
         // in-flight run dir by cwd, without deleting it (recovery data stays).
         // The worker logger lacks each job's secret masker, so omit argv here.
         for (const dir of liveRunDirs) { killContainedOrphans(dir, { logger, what: 'run dir at exit', includeCommand: false }); }
+        // Only now: without a handler, a repeated signal would end the worker in the middle of the
+        // sweep above and leave the rest running (#637).
+        process.removeListener('SIGINT', onSigint);
+        process.removeListener('SIGTERM', onSigterm);
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });

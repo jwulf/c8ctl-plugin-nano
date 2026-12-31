@@ -166,8 +166,11 @@ service (one per port, reusing the builders of `supervisor/js/service.mjs`). Inv
   destroys every connection to that node.
 - Never log request data, headers or node response bodies.
 
-Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, and `commands/proxy.integration.test.mjs`
-(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped).
+Tests: `commands/proxy-core.test.mjs`, `commands/proxy.test.mjs`, `commands/proxy.integration.test.mjs`
+(real RF=3 cluster, node killed under a Falcon worker; needs `NANOBPMN_BINARY`, else skipped), and
+`commands/proxy-service.integration.test.mjs` (issue #799: install and uninstall through the real `c8ctl` CLI and the real
+launchd / `systemd --user`; opt-in `NANO_LAUNCHD_IT=1` / `NANO_SYSTEMD_IT=1`, required in the CI jobs
+`process-sweep-macos` and `systemd-it`; uses its own throwaway label only).
 
 ## Runtime APIs
 
@@ -295,7 +298,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (not runnable, timeout, killed) → exit 0 + `friction` (126/127 from an existing repo script is reported as a command
   inside it not being runnable, with the first `not found` output line). The hook runs in the harness sandbox and cannot write outside the
   workspace, so the attempt state lives in the WORKER (`work/stop-gate-state.mjs`), reached over a per-job socket in the
-  short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. Every result of an
+  short job TMPDIR; the hook blocks only when the worker answered "block", so lost state never blocks. A hook that cannot read its copied script or config cannot reach that socket, so
+  the hook's shell command also records its exit code as the target of the symlink `.git/nano-stop-gate-status` (never opened, so a planted link or FIFO is harmless); `cleanup()` reads it and turns any code but 0/2 into
+  `stopGate: error` + `friction` (issue #784). Every result of an
   installed gate gets `stopGate`/`stopGateAttempts` (every check started, passes included; `maxAttempts` counts failures
   only) (+`stopGateSummary` when exhausted), merged at settlement, after the empty-job guard judged the agent's own
   variables. Project hooks need a trusted repo (`--acp`/`--yolo` trust it).
@@ -553,6 +558,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   stuck force abort with the hang injected, and a SIGTERM during the exit sweep, whose handlers stay installed
   until the sweep is done; opt-in with `NANO_PTY_IT=1`, run by CI on Linux and macOS). On macOS `loadPtyModule` sets the
   execute bit node-pty's `spawn-helper` is published without; if it can't, PTY roles fall back to a pipe.
+- **Yield on a force stop (issue #814, `yieldJobs` in `work/worker-lifecycle.mjs`).** SIGTERM/SIGINT hands every
+  in-flight job back (`settle.fail`, retries preserved) in parallel and waits for the answers, at most
+  `WORKER_YIELD_TIMEOUT_MS` (5s, below `STOP_GRACE_MS`). At the deadline only that request is cancelled; the process is
+  not force-exited then, because a recovery checkpoint may still be running. Only a stuck runtime interrupt or a
+  repeated signal forces the exit, and `createWorkerStopLifecycle` arms that backstop after the yields and `onExit` (orphan
+  sweep), never before. `settle.*` returns promises, never Effects.
+  Tests: `work/force-stop-yield.test.mjs`.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
   `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.
@@ -849,8 +861,8 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   and on a failed run, stopped before `finalizeGit`, the ref deleted after a clean
   finalize (kept on any push failure), and `close()` drains in-flight git work before
   the run dir is reaped. A background `sweepStaleCheckpoints` (throttled per remote by
-  `shouldSweep`) deletes other stale refs in **both** the `refs/nano/wip/*` and
-  `refs/nano/recovered/*` namespaces (`SWEPT_REF_PREFIXES`) past
+  `shouldSweep`) deletes other stale `refs/nano/wip/*` refs (recovery refs have their own
+  rule, see issue #297 below) past
   `NANO_AGENT_CHECKPOINT_TTL_MS` (7d) or >1h old
   whose element instance `getElementInstance` reports COMPLETED/TERMINATED (an error/404
   is never treated as terminal). It then runs `sweepStaleAgentWorkBranches` for stale
@@ -906,15 +918,17 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `preserveRecovery` promotes the latest snapshot to `refs/nano/recovered/<eik>`
   (`recoveredCheckpointRef`) — **outside** the `refs/nano/wip/*` namespace, so it
   survives the per-checkpoint WIP cleanup (`discardAfterAck`) that only deletes WIP
-  refs. It is **not immortal**, though: the orphan sweep enumerates **both**
-  `refs/nano/wip/*` and `refs/nano/recovered/*` (`SWEPT_REF_PREFIXES`) and reclaims a
-  recovery ref under the **same** process-terminal / TTL policy as a WIP ref (Copilot
-  review on #296) — a recovery ref whose process is COMPLETED/TERMINATED/CANCELED (or
-  aged past the 7d TTL) is reclaimed so recovery refs cannot grow without bound once
-  their escalation resolves, while an **active escalation** (process still ACTIVE) is
-  spared (and a freshly-written one is inside the GC grace window). This degrades with
-  `makeOrphanProbe` to the legacy element-only check when the host SDK lacks
-  `getProcessInstance`, exactly as the WIP sweep does. How the recovery point is
+  refs. Its cleanup is explicit (issue #297): the sweep deletes a recovery ref (>1h old)
+  only when `makeRecoveredRefProbe` answers `finished` (element, process and every calling
+  process terminal). **Age never authorises it**, and there is no element-only fallback:
+  an active run, a failed/404 lookup or an SDK without `getProcessInstance` keeps the ref.
+  Refs whose run is `unknown` go only if the operator sets
+  `NANO_AGENT_RECOVERED_UNKNOWN_TTL_MS` (default 0 = keep). At most `maxLookups` are looked
+  up per sweep, in random order so kept refs can't starve the rest; `maxDeletes` is shared with
+  the WIP refs, and the sweep's abort signal cancels a lookup in flight. The process-scoped
+  pointer writes made after an abort (WIP and recovery) go through `findNewerPointer`
+  (`work/recovery-pointer.mjs`): skipped when the slot names a newer activation, where this
+  run's own WIP/recovery refs and the ref it was activated with don't count as newer. How the recovery point is
   *reported*
   depends on HOW the run ended. A **non-aborted failed** run (a non-ok result that
   did NOT interrupt the runner — e.g. a harness non-zero exit) settles normally and
@@ -1498,12 +1512,16 @@ fails open. No-op without the variable and outside Linux/macOS. The hermetic `af
 removes listener-less control sockets the run left and test temp dirs older than a day.
 Tests: `owner-watchdog.test.mjs`.
 
-## Linked prompts against a real broker (issue #694)
+## `nano work` against a real broker (issues #694, #772)
 
 `work/linked-prompt-broker-e2e.test.mjs` runs `c8ctl nano work` (the pinned `@camunda8/cli`, this checkout as its
 plugin) against a disposable engine on a random loopback port: a stub harness must receive the deployed `prompt.md`, read
 once through the SDK's typed `getResourceContentBinary`. It skips without a server binary (`NANO_E2E_BINARY` or the
 installed platform package) and is required in the "Linked prompt against a real broker" CI job (`NANO_E2E_REQUIRED=1`).
+The engine, the isolated c8ctl environment and the skip rule are `startBroker`/`skip` in `test-support/broker-e2e.mjs`;
+use them for new tests of this kind. `work/terminal-resume-broker-e2e.test.mjs` (same CI job) loses a settlement: the
+worker dies after setting its AgentInstance to `IDLE`, and the redelivered job must raise an incident without running
+the harness (issue #250), unless `NANO_AGENT_RESUME_TERMINAL=rerun` is set.
 
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 

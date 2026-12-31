@@ -61,6 +61,15 @@ for (const fdPaths of process.platform === 'linux' ? [true, false] : [false]) {
     assert.equal(readFileSync(join(outside, 'f'), 'utf8'), 'host');
   });
 
+  test(`readLink returns a link's own target, never what it points at (fdPaths=${fdPaths})`, (t) => {
+    const { root, outside } = setup(t);
+    symlinkSync('78', join(root, 'code')); symlinkSync(join(outside, 'f'), join(root, 'out')); writeFileSync(join(root, 'file'), '78');
+    withConfinedDir(root, [], { fdPaths }, (d) => {
+      assert.equal(d.readLink('code'), '78'); assert.equal(d.readLink('out'), join(outside, 'f'));
+      assert.equal(d.readLink('file'), null); assert.equal(d.readLink('missing'), null);
+    });
+  });
+
   test(`a replaced root is refused (fdPaths=${fdPaths})`, (t) => {
     const { root } = setup(t);
     const rootId = dirIdentity(root);

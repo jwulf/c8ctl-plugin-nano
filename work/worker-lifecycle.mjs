@@ -96,6 +96,31 @@ export function raceTeardown(promise, ms, signal) {
   });
 }
 
+// #814: how long a force stop waits for the engine to answer its yields. Below
+// STOP_GRACE_MS, so the wait fits in the supervisor's window before SIGKILL.
+export const WORKER_YIELD_TIMEOUT_MS = 5_000;
+
+/**
+ * Give every in-flight job back to the engine, all at once, and wait (bounded) for the answers.
+ * At the deadline the request is cancelled through the signal passed to `fail`, so it cannot keep the
+ * process alive; nothing else is stopped (a recovery checkpoint may still be running). Never throws.
+ * @param {Array<{ jobKey: string }>} jobs
+ * @param {(job: any, signal: AbortSignal) => Promise<unknown>} fail
+ * @param {{ logger?: any, timeoutMs?: number }} [opts]
+ */
+export async function yieldJobs(jobs, fail, { logger = console, timeoutMs = WORKER_YIELD_TIMEOUT_MS } = {}) {
+  await Promise.all(jobs.map(async (job) => {
+    const cancel = new AbortController();
+    const r = await raceTeardown(Promise.resolve().then(() => fail(job, cancel.signal)), timeoutMs);
+    if (r.timedOut) {
+      cancel.abort();
+      logger.warn(`  yield of job ${job.jobKey} not confirmed (no answer from the engine within ${timeoutMs}ms); if the engine did not receive it, its lock will lapse and the broker will reclaim it.`);
+    } else if (r.error) {
+      logger.warn(`  could not yield job ${job.jobKey} (${r.error?.message || r.error}); its lock will lapse and the broker will reclaim it.`);
+    } else logger.info(`  yielded job ${job.jobKey} for immediate retry.`);
+  }));
+}
+
 export async function flushCheckpointersBeforeAbort(checkpointers, { timeoutMs = PRE_ABORT_CHECKPOINT_MS } = {}) {
   return Promise.all((Array.isArray(checkpointers) ? checkpointers : []).map(async (cp) => {
     try { return await cp.flush('pre-abort', { timeoutMs }); } catch { return null; }
@@ -115,6 +140,8 @@ export function createWorkerStopLifecycle({
   inFlightCount = () => 0, onDrainStart = () => {}, onDrainIdle = () => {}, onTeardownStart = () => {},
   onCleanTeardown = () => {}, onAbortStart = () => [], yieldInflight = async () => {},
   beforeAbort = async () => {}, beforeAbortMs = PRE_ABORT_HOOK_MS, snapshotInflight = null,
+  // `yieldInflight` bounds its own requests; this bounds the call itself (#814).
+  yieldMs = WORKER_YIELD_TIMEOUT_MS + 1_000,
   onExit = () => {}, pollMs = 200, backstopMs = 2_000,
   exitProcess = (code) => process.exit(code),
   // #339: the worker-LOCAL in-flight count (the jobs this process is actually
@@ -133,12 +160,6 @@ export function createWorkerStopLifecycle({
   // Cancels any pending teardown deadline once we exit, so an abandoned
   // interrupt's timer can't hold the event loop open.
   const raceAbort = new AbortController();
-  const exitNow = () => {
-    if (exited) return;
-    exited = true;
-    raceAbort.abort();
-    onExit();
-  };
   // After a timed-out/abandoned interrupt the stuck fiber (and its sockets) can
   // keep the event loop alive. Force the process out shortly after, unref'd so a
   // loop that drains naturally wins.
@@ -147,11 +168,20 @@ export function createWorkerStopLifecycle({
     backstopArmed = true;
     try { setTimeout(() => exitProcess(process.exitCode ?? 0), backstopMs).unref(); } catch { /* best effort */ }
   };
+  // The ONLY place that arms the forced exit, and only after `onExit`: a deadline that runs any
+  // earlier can end the process before the yields and the orphan sweep are done (#814).
+  let forceExit = false;
+  const exitNow = () => {
+    if (exited) return;
+    exited = true;
+    raceAbort.abort();
+    try { onExit(); } finally { if (forceExit) forceProcessExitSoon(); }
+  };
   const interruptRuntime = async (what) => {
     const r = await raceTeardown(Promise.resolve().then(() => interrupt()), teardownMs, raceAbort.signal);
     if (r.timedOut) {
       logger.warn(`${what}: runtime interrupt did not complete within ${teardownMs}ms (a stuck in-flight call?) — exiting anyway (issue #328; tune ${WORKER_TEARDOWN_TIMEOUT_ENV}).`);
-      forceProcessExitSoon();
+      forceExit = true;
     }
     return r;
   };
@@ -174,7 +204,7 @@ export function createWorkerStopLifecycle({
       // repeated signal instead of ignoring it (persistent handlers mean the
       // signal's default terminate action no longer applies).
       logger.warn(`Received ${signal} during a stuck ${aborting ? 'force abort' : 'graceful teardown'} — exiting now.`);
-      forceProcessExitSoon();
+      forceExit = true;
       exitNow();
       return;
     }
@@ -193,7 +223,7 @@ export function createWorkerStopLifecycle({
     const r = await interruptRuntime('force abort');
     if (exited) return;
     if (r.error) logger.warn(`supervisor abort error — runtime loop may not have shut down cleanly: ${r.error?.message || r.error}`);
-    try { await yieldInflight(inflight, signal); } catch { /* best effort */ }
+    await raceTeardown(Promise.resolve().then(() => yieldInflight(inflight, signal)), yieldMs, raceAbort.signal);
     finished = true;
     if (exited) return;
     logger.info('Worker stopped.');

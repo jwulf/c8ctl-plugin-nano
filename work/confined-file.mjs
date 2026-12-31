@@ -6,7 +6,7 @@
 // (`/proc/self/fd/<fd>/<name>`), so swapping a component afterwards has no effect. Node has no
 // openat(), so elsewhere the directory chain's identity is re-checked right before each operation:
 // that rejects a planted link but leaves a very small check-to-use window.
-import { closeSync, constants as fsc, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, constants as fsc, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readlinkSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 
@@ -30,6 +30,7 @@ export function dirIdentity(path) {
 
 /**
  * Run `fn(dir)` on the directory `root/<parts…>`; `dir` offers `read(name)` (null when absent),
+ * `readLink(name)` (a symlink's target text, never followed; null when absent or not a symlink),
  * `write(name, text, mode)` (atomic replace) and `remove(name)`. Throws when a component is a
  * symlink or not a directory, or when `root` is no longer the directory `rootId` names.
  * @param {string} root
@@ -76,6 +77,7 @@ export function withConfinedDir(root, parts, { create = false, rootId = null, fd
           return { text: readFileSync(fd, 'utf8'), mode: st.mode & 0o777 };
         } finally { closeSync(fd); }
       },
+      readLink(name) { try { return readlinkSync(at(name)); } catch (e) { if (e?.code === 'ENOENT' || e?.code === 'EINVAL') return null; throw e; } },
       // A fresh file renamed over the name: an existing link (symbolic or hard) is replaced, never written through.
       write(name, text, mode = 0o600) {
         const tmp = `.${name}.${randomBytes(6).toString('hex')}.tmp`;

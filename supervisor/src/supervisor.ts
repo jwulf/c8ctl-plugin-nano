@@ -376,10 +376,10 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
         // The whole hand-off is uninterruptible: a stop arriving between claims must not leave the
         // rest of the batch neither dispatched nor handed back. Each dispatch itself stays
         // interruptible (`restore`), and a hand-back is bounded by the lease left.
-        const dispatchBatch = (jobs: ReadonlyArray<ActivatedJob>, lockLeftMs: number): Effect.Effect<void> =>
+        const dispatchBatch = (jobs: ReadonlyArray<ActivatedJob>, lockLeftMs: number, overdue: ReadonlyArray<string>): Effect.Effect<void> =>
           Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
             const now = yield* Clock.currentTimeMillis;
-            const ordered = priority.order(jobs, (j) => j.type, now);
+            const ordered = priority.order(jobs, (j) => j.type, now, overdue);
             const types = [...new Set(jobs.map((j) => j.type))];
             if (types.length > 1 && preferenceOn) {
               logger.info(`job-type preference: ${priority.explain(ordered[0]!.type, types, now)}`);
@@ -395,21 +395,22 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
             }
           }));
         // `long`: use the longer gather, so every polled type gets a fair chance to answer.
-        const poll = (types: typeof targets, long: boolean, until: Effect.Effect<unknown>): Effect.Effect<ReadonlyArray<ActivatedJob>> =>
+        // `overdue`: types that win a tie on rank, as they would have won a probe.
+        const poll = (types: typeof targets, long: boolean, until: Effect.Effect<unknown>, overdue: ReadonlyArray<string> = []): Effect.Effect<ReadonlyArray<ActivatedJob>> =>
           Effect.gen(function* () {
             const names = types.map((t) => t.type);
-            const windowMs = long ? longGatherMs : gatherMs;
             // What the round's jobs have left of their lock at worst: the window may have used some.
-            const lockLeftMs = cfg.activation.initialLockMs - windowMs;
+            const lockLeftMs = cfg.activation.initialLockMs - (long ? longGatherMs : gatherMs);
             const winners = yield* activateWinner(deps.engine, types, cfg.activation, (type, err, retryInMs) =>
               logger.warn(`activation error — ${err.message} (type ${type} stays subscribed; retrying in ${retryInMs}ms)`),
               fireReadinessOnce,
               mayPoll,
-              windowMs,
+              gatherMs,
               until,
               (jobs) => handBack(jobs, lockLeftMs),
+              long ? longGatherMs : 0,
               // Collected jobs belong to dispatchBatch from here on: no yield in between.
-            ).pipe(Effect.tap((jobs) => dispatchBatch(jobs, lockLeftMs)));
+            ).pipe(Effect.tap((jobs) => dispatchBatch(jobs, lockLeftMs, overdue)));
             if (winners.length > 0) {
               priority.heard(long ? names : winners.map((j) => j.type), yield* Clock.currentTimeMillis);
             }
@@ -433,12 +434,12 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
             if ((yield* poll(targets.filter((t) => overdue.includes(t.type)), false, probe)).length > 0) return;
             // No work any more (another host took it): stop aging it, so the slot does not
             // sit through this probe again next round.
-            for (const t of overdue) priority.served(t);
+            for (const t of overdue) priority.noAnswer(t, now);
           }
-          const jobs = yield* poll(targets, long, pollSetChanged(typeSet));
+          const jobs = yield* poll(targets, long, pollSetChanged(typeSet), overdue);
           // The longer gather asked the overdue types as well: no answer ends their wait here too.
           if (long && jobs.length > 0) {
-            for (const t of overdue) if (!jobs.some((j) => j.type === t)) priority.served(t);
+            for (const t of overdue) if (!jobs.some((j) => j.type === t)) priority.noAnswer(t, now);
           }
         });
         // Readiness is LEASING-gated (#253) AND activation-proven (#340 review):

@@ -142,14 +142,21 @@ export interface PriorityTracker {
   waiting(type: string, now: number): void;
   /** `type` got a slot: its wait is over. */
   served(type: string): void;
-  /** Stable sort of `items` by effective rank (best first). */
-  order<T>(items: ReadonlyArray<T>, typeOf: (t: T) => string, now: number): T[];
+  /**
+   * `type` was asked from `askedAt` on and gave no job: its wait is over, unless a job of it
+   * was seen waiting after `askedAt` (a late delivery that was handed back).
+   */
+  noAnswer(type: string, askedAt: number): void;
+  /** Stable sort of `items` by effective rank (best first). On equal rank the `first` types win. */
+  order<T>(items: ReadonlyArray<T>, typeOf: (t: T) => string, now: number, first?: ReadonlyArray<string>): T[];
   /** Why `type` was chosen over `others`, for the log. */
   explain(type: string, others: ReadonlyArray<string>, now: number): string;
 }
 
 export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
   const waitingSince = new Map<string, number>();
+  /** When a job of the type was last seen waiting (`waitingSince` keeps the first time). */
+  const lastSeenAt = new Map<string, number>();
   const heardAt = new Map<string, number>();
   const listenEveryMs = Math.max(cfg.agingMs, MIN_LISTEN_INTERVAL_MS);
   const waited = (type: string, now: number): number => now - (waitingSince.get(type) ?? now);
@@ -175,15 +182,19 @@ export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
       for (const t of types) heardAt.set(t, now);
     },
     waiting: (type, now) => {
+      lastSeenAt.set(type, now);
       if (!waitingSince.has(type)) waitingSince.set(type, now);
     },
     served: (type) => {
       waitingSince.delete(type);
     },
-    order: (items, typeOf, now) =>
+    noAnswer: (type, askedAt) => {
+      if ((lastSeenAt.get(type) ?? -Infinity) <= askedAt) waitingSince.delete(type);
+    },
+    order: (items, typeOf, now, first = []) =>
       items
-        .map((item, i) => ({ item, i, r: rank(typeOf(item), now) }))
-        .sort((a, b) => a.r - b.r || a.i - b.i)
+        .map((item, i) => ({ item, i, r: rank(typeOf(item), now), tie: first.includes(typeOf(item)) ? 0 : 1 }))
+        .sort((a, b) => a.r - b.r || a.tie - b.tie || a.i - b.i)
         .map((x) => x.item),
     explain: (type, others, now) => {
       const base = baseRank(type, cfg);

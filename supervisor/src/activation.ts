@@ -187,6 +187,9 @@ export const gatherWindowFor = (gatherWindowMs: number, cfg: ActivationConfig): 
  * work before a slot goes elsewhere, and a capacity watch to end a round whose poll set
  * went out of date (a slot freed on a type this round does not poll).
  *
+ * `minListenMs` lengthens the gather so that polling lasts at least this long from its
+ * START; a first batch that arrives later than that only gets the `gatherWindowMs`.
+ *
  * `onInterrupted` receives the jobs already collected when the round itself is
  * interrupted (the worker stops during the gather window).
  */
@@ -200,13 +203,16 @@ export const activateWinner = (
   gatherWindowMs = 0,
   until?: Effect.Effect<unknown>,
   onInterrupted: (jobs: ReadonlyArray<ActivatedJob>) => Effect.Effect<void> = () => Effect.void,
+  minListenMs = 0,
 ): Effect.Effect<ReadonlyArray<ActivatedJob>, SupervisorError> => {
   if (targets.length === 0) {
     return Effect.die(new Error("activateWinner: no serviceable-with-capacity types to poll"));
   }
-  const gatherMs = gatherWindowFor(gatherWindowMs, cfg);
+  const windowMs = gatherWindowFor(gatherWindowMs, cfg);
+  const listenMs = gatherWindowFor(minListenMs, cfg);
   const collected: ActivatedJob[] = [];
   return Effect.gen(function* () {
+    const startedAt = yield* Clock.currentTimeMillis;
     const first = yield* Deferred.make<boolean>();
     const fibers = [];
     for (const t of targets) {
@@ -228,6 +234,7 @@ export const activateWinner = (
     const gotJobs = yield* until === undefined
       ? Deferred.await(first)
       : Effect.raceFirst(Deferred.await(first), until.pipe(Effect.as(false)));
+    const gatherMs = Math.max(windowMs, listenMs - ((yield* Clock.currentTimeMillis) - startedAt));
     if (gotJobs && gatherMs > 0 && targets.length > 1) {
       yield* Effect.sleep(Duration.millis(gatherMs));
     } else if (targets.length > 1) {

@@ -141,7 +141,7 @@ export function createFalconEngineClient({
   let onLate = () => {};
   /** Pass on jobs no `activate` will take. They are not remembered: they settle over REST, lease-fenced. */
   const emitLate = (entries, lockMs) => {
-    if (closed) return;
+    // Also after `close()`: they settle over REST.
     for (const { job, at } of entries) onLate([mapActivatedJob(job)], (lockMs > 0 ? lockMs : 0) - (Date.now() - at));
   };
 
@@ -308,7 +308,7 @@ export function createFalconEngineClient({
   /** Take up to `max` buffered jobs for a caller; what it is interrupted before receiving is passed on. */
   const deliver = (e, max, signal) => {
     const jobs = take(e, max);
-    onLostDelivery(jobs, signal, () => { if (!closed) onLate(jobs, e.lockMs); });
+    onLostDelivery(jobs, signal, () => onLate(jobs, e.lockMs));
     return jobs;
   };
 

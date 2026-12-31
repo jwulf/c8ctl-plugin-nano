@@ -28,7 +28,8 @@ const alwaysWork = (types: Record<string, number>) => {
   let n = 0;
   return (req: ActivateRequest) => {
     const delayMs = types[req.type];
-    if (delayMs === undefined) return Effect.never as never;
+    // As the engine: a long-poll without work ends empty after its request timeout.
+    if (delayMs === undefined) return Effect.sleep(Duration.millis(req.requestTimeoutMs)).pipe(Effect.as([]));
     return Effect.sleep(Duration.millis(delayMs)).pipe(Effect.map(() => [job(`${req.type}#${++n}`, req.type)]));
   };
 };
@@ -387,7 +388,7 @@ test("an overdue type whose work is gone costs one probe, not one per round", as
 });
 
 test("a type whose slower delivery is cancelled by every gather window is still found and served", async () => {
-  // analysis needs 80ms; the 50ms window interrupts its poll, which then delivers NOTHING (a revoked credit).
+  // analysis needs 80ms, longer than the 50ms window; an interrupted poll delivers NOTHING (a revoked credit).
   const engine = makeEngine({ activate: alwaysWork({ "fix-ci": 1, analysis: 80 }) });
   await withSupervisor(
     { engine, runMs: 1_000, types: ["fix-ci", "analysis"], config: { idleSpacingMs: 10, priority: { ...defaultPriorityConfig, agingMs: 2_000 } } },
@@ -397,7 +398,8 @@ test("a type whose slower delivery is cancelled by every gather window is still 
         const analysis = ran.filter((k) => typeOf(k) === "analysis").length;
         assert.ok(analysis >= 2, `analysis was served (${analysis} of ${ran.length})`);
         assert.ok(ran.length >= 100, `slot kept busy (ran ${ran.length})`);
-        assert.ok(analysis < ran.length / 10, "fix-ci keeps the larger share");
+        // Aging lifts it to the top every 4 steps (8 jobs): the share of a type that answers at once.
+        assert.ok(analysis < ran.length / 8, "fix-ci keeps the larger share");
       }),
   );
 });
@@ -534,7 +536,7 @@ test("a longer gather that becomes due during an empty probe waits for the next 
   // The slot frees after ~29.5s: rebase is overdue (10s) but not yet unheard (30s) until the probe has ended.
   const { waits, polled } = await laterRounds({
     types: ["fix-ci", "rebase"], waiting: ["rebase"], delays: { "fix-ci": 1 }, rounds: 2, agingMs: 10_000, runMs: 29_500 });
-  assert.deepEqual(polled[0], ["rebase", "fix-ci", "rebase"], "the probe, then every type");
+  assert.deepEqual(polled[0], ["rebase", "fix-ci"], "the probe, then every type; the open rebase poll is taken over");
   assertWait(waits[0]!, 1_050, "probe plus the normal window");
   assert.deepEqual(polled[1], ["fix-ci", "rebase"], "the next tick gathers instead of probing");
   assertWait(waits[1]!, 1_000, "the longer gather");
@@ -578,12 +580,12 @@ test("a late delivery while an overdue type is asked keeps its wait", async () =
   // During the probe of round 0: round 1 probes again.
   const probe = { ...base, runMs: 12_000, rounds: 2, waitingRounds: 1 };
   assert.deepEqual((await laterRounds(probe)).polled[1], types, "no answer and no late job: the wait ended");
-  assert.deepEqual((await laterRounds({ ...probe, lateDuring: 0 })).polled[1], ["rebase", ...types]);
+  assert.deepEqual((await laterRounds({ ...probe, lateDuring: 0 })).polled[1], ["rebase", "fix-ci"]);
   // During the longer gather of round 1: round 2 probes.
   const gather = { ...base, runMs: 29_500, rounds: 3, waitingRounds: 2 };
   const without = await laterRounds(gather);
   assert.deepEqual(without.polled.slice(1), [types, types], "round 1 gathers, then the wait ended");
-  assert.deepEqual((await laterRounds({ ...gather, lateDuring: 1 })).polled.slice(1), [types, ["rebase", ...types]]);
+  assert.deepEqual((await laterRounds({ ...gather, lateDuring: 1 })).polled.slice(1), [types, ["rebase", "fix-ci"]]);
 });
 
 test("a late delivery in the same millisecond as the tick start keeps the type's wait", async () => {
@@ -591,15 +593,15 @@ test("a late delivery in the same millisecond as the tick start keeps the type's
   const { polled } = await laterRounds({
     types, waiting: ["rebase"], delays: { "fix-ci": 1 }, agingMs: 10_000, runMs: 12_000, rounds: 2, waitingRounds: 1,
     onPoll: ({ round, polls, deliverLate }) => { if (round === 0 && polls.length === 1) deliverLate(); } });
-  assert.deepEqual(polled[1], ["rebase", ...types], "still overdue: probed again");
+  assert.deepEqual(polled[1], ["rebase", "fix-ci"], "still overdue: probed again");
 });
 
 test("after an empty probe the type no longer wins a rank tie", async () => {
-  // rebase work turns up only once the probe has ended, and answers after fix-ci.
+  // The poll of the empty probe stays open and answers 20ms later, after fix-ci.
   const { picked, polled } = await laterRounds({
     types: ["fix-ci", "rebase"], waiting: ["rebase"], delays: { "fix-ci": 1 }, agingMs: 10_000, runMs: 12_000, rounds: 1,
-    onPoll: ({ polls, delays }) => { if (polls.at(-1) === "fix-ci") delays.rebase = 20; } });
-  assert.deepEqual(polled[0], ["rebase", "fix-ci", "rebase"]);
+    onPoll: ({ delays }) => { delays.rebase = 1_020; } });
+  assert.deepEqual(polled[0], ["rebase", "fix-ci"]);
   assert.deepEqual(picked, ["fix-ci", "fix-ci"]);
 });
 
@@ -627,7 +629,7 @@ test("a type stays owed its probe while ticks poll only other types", async () =
   const { picked, polled } = await laterRounds({
     types: ["fix-ci", "analysis"], waiting: ["analysis"], delays: { "fix-ci": 1, analysis: 500 }, rounds: 2, waitingRounds: 1,
     initialLockMs: 600, extra: "unrelated" });
-  assert.deepEqual(polled[1]!.slice(0, 1), ["analysis"], "the probe follows");
+  assert.equal(polled[1]!.find((t) => t !== "unrelated"), "analysis", "the probe follows");
   assert.deepEqual(picked, ["fix-ci", "fix-ci", "analysis"]);
 });
 

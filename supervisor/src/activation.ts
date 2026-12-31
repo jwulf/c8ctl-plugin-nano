@@ -9,9 +9,9 @@
  * saturate a hot type's idle workers instead of filling them one-per-round by
  * pipelining. We race those K polls: the first to hand back a **batch** ends the
  * round (after an optional preference gather window, issue #797), every batch that
- * arrived by then is returned, and the remaining polls are **interrupted** (Effect
- * fiber interruption cancels the pending long-poll — the backpressure that
- * collapses the polling storm).
+ * arrived by then is returned, and the remaining polls are detached to finish their
+ * current request (`open-polls.ts`, issue #822) or, without that registry, **interrupted**
+ * (Effect fiber interruption cancels the pending long-poll).
  *
  * The over-pull bound is **per type** "at most that type's own batch"
  * (`maxBatchPerType`). Since issue #797 no batch a poll handed back is dropped:
@@ -20,9 +20,10 @@
  * at once (`hand-back.ts`). A poll that resolves with jobs after it was interrupted
  * comes back through `EngineClient.onLateJobs` and is handed back the same way.
  */
-import { Deferred, Duration, Effect, Fiber } from "effect";
+import { Deferred, Duration, Effect } from "effect";
 import { monotonicMillis } from "./monotonic.ts";
-import type { ActivatedJob, EngineClient, SupervisorError } from "./ports.ts";
+import { makeOpenPolls, type OpenPoll, type OpenPolls } from "./open-polls.ts";
+import { SupervisorError, type ActivatedJob, type EngineClient } from "./ports.ts";
 
 export interface ActivationConfig {
   /** Long-poll request timeout per activation call (ms). */
@@ -95,12 +96,13 @@ export interface PollTarget {
 
 /**
  * One type's long-poll, repeating on an empty return until it yields a non-empty
- * batch. `maxJobs` is the per-type batch size (already clamped by the caller).
+ * batch. `poll.maxJobs` is the per-type batch size (already clamped by the caller). Once
+ * the poll is detached (no round waits for it) it ends after its current request.
  */
 const activateType = (
   engine: EngineClient,
-  type: string,
-  maxJobs: number,
+  poll: OpenPoll,
+  mark: () => number,
   cfg: ActivationConfig,
   onPollError: PollErrorHandler,
   onPollSuccess: Effect.Effect<void>,
@@ -115,6 +117,7 @@ const activateType = (
   // of hammered. Interruption (this type lost the race) is not a failure and
   // still ends the loop immediately.
   Effect.gen(function* () {
+    const type = poll.type;
     let consecutiveFailures = 0;
     let admitted = true; // `activateWinner` checked the gate for the first poll.
     while (true) {
@@ -124,19 +127,26 @@ const activateType = (
       if (!admitted && !(yield* mayPoll)) return [];
       admitted = false;
       const startedAt = yield* monotonicMillis;
+      poll.startedAt = startedAt;
+      poll.asked = mark();
+      poll.onWire = true;
       const result = yield* engine
         .activate({
           type,
-          maxJobsToActivate: maxJobs,
+          maxJobsToActivate: poll.maxJobs,
           requestTimeoutMs: cfg.requestTimeoutMs,
           lockMs: cfg.initialLockMs,
         })
-        .pipe(Effect.result);
+        // A defect is one more way to fail: the poll must not die and stay registered.
+        .pipe(Effect.catchDefect((d) => Effect.fail(new SupervisorError(String(d), d))), Effect.result);
+      poll.onWire = false;
+      poll.failed = result._tag === "Failure";
       if (result._tag === "Failure") {
         consecutiveFailures += 1;
         const random = yield* Effect.sync(() => Math.random());
         const retryInMs = jitteredErrorBackoff(consecutiveFailures, cfg, random);
         onPollError(type, result.failure, retryInMs);
+        if (poll.take === null) return [];
         yield* Effect.sleep(Duration.millis(retryInMs));
         continue;
       }
@@ -152,12 +162,33 @@ const activateType = (
       // #340 review: a SUCCESSFUL activation response (empty included) is the
       // only proof this worker can actually lease — fire the readiness hook here.
       yield* onPollSuccess;
+      if (poll.take === null) return [];
       const elapsedMs = (yield* monotonicMillis) - startedAt;
       const waitMs = Math.max(cfg.emptyPollBackoffMs, cfg.minEmptyPollIntervalMs - elapsedMs);
       if (waitMs > 0) {
         yield* Effect.sleep(Duration.millis(waitMs));
       }
     }
+  });
+
+/** Start a poll of `target` for `take` (`null`: ahead of any round) and register it in `open`. */
+export const startPoll = (
+  engine: EngineClient,
+  target: PollTarget,
+  cfg: ActivationConfig,
+  open: OpenPolls,
+  take: OpenPoll["take"],
+  onPollError: PollErrorHandler,
+  onPollSuccess: Effect.Effect<void>,
+  mayPoll: Effect.Effect<boolean>,
+): Effect.Effect<OpenPoll> =>
+  Effect.suspend(() => {
+    const poll: OpenPoll = {
+      type: target.type, ahead: take === null, maxJobs: batchSizeFor(target.freeSlots, cfg), onWire: false, startedAt: 0, asked: 0, failed: false, take,
+    };
+    return open
+      .start(poll, activateType(engine, poll, open.mark, cfg, onPollError, onPollSuccess, mayPoll))
+      .pipe(Effect.as(poll));
   });
 
 /** Scheduler turns a round waits after the first batch for polls that answered in the same instant. */
@@ -190,7 +221,7 @@ export type RoundEnd = "jobs" | "until" | "closed";
  * be compared). A batch is recorded the instant its poll returns, so two types
  * answering together both reach the caller: an activated job is never dropped
  * because another type won (the caller dispatches by preference and hands back
- * the rest). Polls still pending at the end are interrupted. `targets` MUST be
+ * the rest). `targets` MUST be
  * non-empty — the caller gates on capacity and only polls when there is a slot.
  *
  * `until` bounds the wait for the FIRST batch (default: none): when it completes first,
@@ -206,6 +237,10 @@ export type RoundEnd = "jobs" | "until" | "closed";
  * interrupted (the worker stops during the gather window).
  *
  * `onEnd` is told why the round ended, before it resolves.
+ *
+ * With `open`, a type that already has a poll running is not asked again: the round takes
+ * that poll over. Requests still unanswered at the end stay open, detached, unless the
+ * admission gate closed. Without it they are interrupted.
  */
 export const activateWinner = (
   engine: EngineClient,
@@ -219,6 +254,7 @@ export const activateWinner = (
   onInterrupted: (jobs: ReadonlyArray<ActivatedJob>) => Effect.Effect<void> = () => Effect.void,
   minListenMs = 0,
   onEnd: (end: RoundEnd) => void = () => {},
+  open?: OpenPolls,
 ): Effect.Effect<ReadonlyArray<ActivatedJob>, SupervisorError> => {
   if (targets.length === 0) {
     return Effect.die(new Error("activateWinner: no serviceable-with-capacity types to poll"));
@@ -226,6 +262,8 @@ export const activateWinner = (
   const windowMs = gatherWindowFor(gatherWindowMs, cfg);
   const listenMs = gatherWindowFor(minListenMs, cfg);
   const collected: ActivatedJob[] = [];
+  const registry = open ?? makeOpenPolls({ mark: () => 0, late: onInterrupted, answered: () => {}, empty: () => {} });
+  const polls: OpenPoll[] = [];
   return Effect.gen(function* () {
     // One admission check for the first poll of every type, before any clock starts: time spent
     // here is not time a type had to answer.
@@ -235,22 +273,20 @@ export const activateWinner = (
     }
     const startedAt = yield* monotonicMillis;
     const first = yield* Deferred.make<RoundEnd>();
-    const fibers = [];
+    const take = (jobs: ReadonlyArray<ActivatedJob>) => {
+      // Record synchronously, in the same step the poll returned.
+      collected.push(...jobs);
+      return Deferred.succeed(first, jobs.length > 0 ? "jobs" : "closed");
+    };
     for (const t of targets) {
-      fibers.push(
-        yield* Effect.forkChild(
-          activateType(engine, t.type, batchSizeFor(t.freeSlots, cfg), cfg, onPollError, onPollSuccess, mayPoll).pipe(
-            Effect.flatMap((jobs) =>
-              Effect.suspend(() => {
-                // Record synchronously, in the same step the poll returned.
-                collected.push(...jobs);
-                return Deferred.succeed(first, jobs.length > 0 ? "jobs" : "closed");
-              }),
-            ),
-          ),
-          { startImmediately: true },
-        ),
-      );
+      const running = registry.get(t.type);
+      if (running) {
+        running.maxJobs = batchSizeFor(t.freeSlots, cfg);
+        running.take = take;
+        polls.push(running);
+      } else {
+        polls.push(yield* startPoll(engine, t, cfg, registry, take, onPollError, onPollSuccess, mayPoll));
+      }
     }
     const end = yield* until === undefined
       ? Deferred.await(first)
@@ -263,11 +299,20 @@ export const activateWinner = (
       // rest are interrupted, so two types answering together both reach us.
       for (let i = 0; i < SAME_INSTANT_YIELDS; i++) yield* Effect.yieldNow;
     }
-    yield* Fiber.interruptAll(fibers);
+    // From here on nothing is added to `collected`.
+    const unanswered = polls.filter((p) => registry.get(p.type) === p);
+    for (const p of unanswered) p.take = null;
+    yield* registry.close(unanswered.filter((p) => open === undefined || end === "closed" || !p.onWire));
     onEnd(end);
     // Inside the interruption guard: a stop while the success hook runs still hands the
     // collected jobs back instead of dropping them.
     if (collected.length > 0) yield* onPollSuccess;
     return collected.slice();
-  }).pipe(Effect.onInterrupt(() => onInterrupted(collected)));
+  }).pipe(Effect.onInterrupt(() =>
+    Effect.suspend(() => {
+      // First, so that no job is added to `collected` after it was passed on.
+      for (const p of polls) p.take = null;
+      return onInterrupted(collected).pipe(Effect.andThen(registry.close(polls.filter((p) => registry.get(p.type) === p))));
+    }),
+  ));
 };

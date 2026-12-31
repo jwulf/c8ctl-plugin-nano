@@ -8,17 +8,19 @@ import { createFalconEngineClient } from './work/falcon-engine.mjs';
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 const until = async (ok, ms = 10_000) => { for (let t = 0; t < ms && !ok(); t += 10) await wait(10); };
 
-/** An engine whose types answer `delays[type]` ms after a poll; fix-ci always has work, others `left[type]` jobs. */
-function engine({ delays, left }) {
+/** An engine whose types answer `delays[type]` ms after a poll; fix-ci always has work, others `left[type]` jobs.
+ *  `dropRevoked`: a revoked Falcon credit brings nothing. */
+function engine({ delays, left, dropRevoked = false }) {
   let n = 0;
-  const log = { failed: [], extended: [] };
+  const log = { failed: [], extended: [], leased: [], handedBack: [] };
   const typeOf = {};
   // A handed-back job is offered again.
-  const handedBack = (key, retries) => { log.failed.push([typeOf[key], retries]); left[typeOf[key]] += 1; };
+  const handedBack = (key, retries) => { log.failed.push([typeOf[key], retries]); log.handedBack.push(key); left[typeOf[key]] += 1; };
   const next = (type) => {
     if (!(left[type] > 0)) return null;
     left[type] -= 1;
     typeOf[++n] = type;
+    log.leased.push(`${n}`);
     return { jobKey: `${n}`, type, retries: 3, jobLeaseToken: `l${n}` };
   };
   const fetchImpl = async (url, init) => {
@@ -34,43 +36,54 @@ function engine({ delays, left }) {
     else if (init?.method === 'PATCH') log.extended.push(path.split('/').at(-1));
     return new Response(null, { status: 204 });
   };
-  const rest = createRawEngineClient({ baseUrl: 'http://engine.example.com', fetchImpl: /** @type {any} */ (fetchImpl) });
+  const newRest = () => createRawEngineClient({ baseUrl: 'http://engine.example.com', fetchImpl: /** @type {any} */ (fetchImpl) });
   const falcon = () => {
     const stream = {
       transport: 'falcon', leaseSupported: true, isOpen: true, closed: false,
-      subscribe: (o) => ({
-        closed: false,
-        // Delivered even when revoked meanwhile: the server dispatched it before it saw the revoke.
-        grant: () => { setTimeout(() => { const j = next(o.type); if (j) o.onJob({ ...j, fail: async (o) => handedBack(j.jobKey, o.retries) }); }, delays[o.type]); },
-        revoke() {}, unsubscribe() {},
-      }),
+      subscribe: (o) => {
+        let credit = 0;
+        return {
+          closed: false,
+          // Unless `dropRevoked`, delivered even when revoked meanwhile: the server dispatched it before it saw the revoke.
+          grant: () => {
+            const mine = ++credit;
+            setTimeout(() => {
+              if (dropRevoked && mine !== credit) return;
+              const j = next(o.type);
+              if (j) o.onJob({ ...j, fail: async (o) => handedBack(j.jobKey, o.retries) });
+            }, delays[o.type]);
+          },
+          revoke() { credit += 1; }, unsubscribe() { credit += 1; },
+        };
+      },
       close() {},
     };
-    return createFalconEngineClient({ stream, rest, stallMs: 0 });
+    return createFalconEngineClient({ stream, rest: newRest(), stallMs: 0 });
   };
-  return { log, rest, falcon };
+  return { log, rest: newRest(), falcon, client: (transport) => (transport === 'rest' ? newRest() : falcon()) };
 }
 
-async function supervise(client, { runMs, agingMs, initialLockMs }, body) {
+async function supervise(client, { runMs, agingMs, initialLockMs, requestTimeoutMs = 200 }, body) {
   const rt = await import('./supervisor.dist.js');
   const { Effect, Fiber } = rt;
   const ran = [];
+  const keys = [];
   const registry = await Effect.runPromise(rt.makeRegistry());
   await Effect.runPromise(registry.add('w', ['fix-ci', 'analysis'], 1));
   const sup = await Effect.runPromise(rt.makeSupervisor({
     engine: rt.makeEngineClient(client),
-    runner: rt.makeJobRunner({ run: async (job) => { ran.push(job.type); await wait(runMs); } }),
+    runner: rt.makeJobRunner({ run: async (job) => { ran.push(job.type); keys.push(job.jobKey); await wait(runMs); } }),
     registry,
     reconcileReader: rt.makeReconcileReader({ searchProcessDefinitionKeys: async () => [], getProcessDefinitionXml: async () => '' }),
     scan: () => [],
     config: {
       idleSpacingMs: 10,
-      activation: { requestTimeoutMs: 200, minEmptyPollIntervalMs: 10, initialLockMs },
+      activation: { requestTimeoutMs, minEmptyPollIntervalMs: 10, initialLockMs },
       priority: { order: [['fix-ci'], ['*'], ['analysis']], agingMs, gatherWindowMs: 20 },
     },
   }));
   const fiber = Effect.runFork(sup.run);
-  try { await body(ran); } finally { await Effect.runPromise(Fiber.interrupt(fiber)); client.close(); }
+  try { await body(ran, { keys, drain: () => Effect.runPromise(registry.quiesce()) }); } finally { await Effect.runPromise(Fiber.interrupt(fiber)); client.close(); }
 }
 
 for (const transport of ['rest', 'falcon']) {
@@ -89,6 +102,56 @@ for (const transport of ['rest', 'falcon']) {
       await until(() => ran.includes('analysis'));
       assert.ok(ran.includes('analysis'), ran.join(','));
       assert.equal(ran[0], 'fix-ci');
+    });
+  });
+
+  // Issue #822: polls that stay open after their round.
+  const slow = { runMs: 1_500, agingMs: 300, initialLockMs: 15_000, requestTimeoutMs: 5_000 };
+  /** Every job leased was run or handed back, once. */
+  const assertAccounted = (e, ...keys) => {
+    const settled = [...keys.flat(), ...e.log.handedBack];
+    assert.equal(new Set(settled).size, settled.length, 'settled once');
+    assert.deepEqual(settled.map(Number).sort((a, b) => a - b), e.log.leased.map(Number), 'none left leased');
+  };
+
+  test(`${transport}: a type that needs longer than a tick may wait is served under constant preferred work`, async () => {
+    const e = engine({ delays: { 'fix-ci': 1, analysis: 1_200 }, left: { 'fix-ci': 1e6, analysis: 1e6 }, dropRevoked: true });
+    await supervise(e.client(transport), slow, async (ran) => {
+      await until(() => ran.includes('analysis'), 40_000);
+      assert.ok(ran.includes('analysis'), ran.join(','));
+      assert.equal(ran[0], 'fix-ci');
+    });
+  });
+
+  for (const how of ['drain', 'shutdown']) {
+    test(`${transport}: ${how} with an open poll leaves no job leased without a slot`, async () => {
+      const e = engine({ delays: { 'fix-ci': 1, analysis: 600 }, left: { 'fix-ci': 1e6, analysis: 1e6 } });
+      let keys = [];
+      await supervise(e.client(transport), slow, async (ran, h) => {
+        keys = h.keys;
+        await until(() => ran.length === 1);
+        await wait(200); // the round is over, analysis is still being asked
+        assert.equal(e.log.leased.length, 1);
+        if (how === 'drain') { await h.drain(); await wait(1_000); assertAccounted(e, keys); }
+      });
+      await wait(800);
+      assert.equal(keys.length, 1);
+      assertAccounted(e, keys);
+    });
+  }
+
+  test(`${transport}: handoff to a replacement worker runs every job once and leaves none leased`, async () => {
+    const e = engine({ delays: { 'fix-ci': 1, analysis: 600 }, left: { 'fix-ci': 1, analysis: 1 } });
+    await supervise(e.client(transport), slow, async (ran, old) => {
+      await until(() => ran.length === 1);
+      await wait(200);
+      await old.drain();
+      await supervise(e.client(transport), slow, async (ran2, next) => {
+        await until(() => ran2.length === 1);
+        await wait(800);
+        assert.deepEqual([...ran, ...ran2], ['fix-ci', 'analysis']);
+        assertAccounted(e, old.keys, next.keys);
+      });
     });
   });
 }

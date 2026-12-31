@@ -7,6 +7,7 @@ import { countEngineRead, markCachedRead } from '../lib/engine-read-stats.mjs';
 
 import { DEFAULT_XML_FETCH_CONCURRENCY, mapSettledBounded } from '../xml-cache.mjs';
 import { AUTO_ENGINE_READ_TIMEOUT_MS, DEFAULT_NANO_URL } from '../lib/paths.mjs';
+import { searchDefinitionKeys } from './definition-search.mjs';
 import { combineSignals, createEngineAuthResolver, profileTokenAllowedFor, readerSignalScope, resolveSameOriginAgenticSecret, withTransientFetchRetry, withXmlCacheRoot } from './engine-fetch.mjs';
 import { AGENT_TASK_AUTO_SUBSCRIBE_PROP, AGENT_TASK_PROTOCOL_PROP, externalAgentElementIds, serviceTaskElementIds, serviceTaskIsDecision, serviceTaskOptsOutOfAutoSubscribe } from './auto-enrol.mjs';
 
@@ -483,7 +484,7 @@ export async function defaultC8RestReader(restConfig, { camunda, authHeaders, fe
   // the retry boundary, not once per reader call.
   return withDefinitionSearchCache(withXmlCacheRoot({
     searchProcessDefinitionKeys: (callSignal) =>
-      withStatus(callSignal, () => inner.searchProcessDefinitionKeys()),
+      withStatus(callSignal, () => searchDefinitionKeys({ restAddress: `${base}/v2`, fetch: scopedFetch })),
     getProcessDefinitionXml: (key, callSignal) => {
       return withStatus(callSignal, () => inner.getProcessDefinitionXml(key));
     },

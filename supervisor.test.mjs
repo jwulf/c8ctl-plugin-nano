@@ -1939,6 +1939,18 @@ test('awaitSnapshotCompat: a delayed CURRENT marker is accepted (#331 review)', 
   assert.deepEqual(r, { incompatible: [], unknown: [], state });
 });
 
+test('awaitSnapshotCompat: markers that appear one after another re-arm the deadline, a stall still fails closed (#768)', async () => {
+  const state = { workers: [1, 2, 3].map((pid) => ({ id: `w${pid}`, pid })) };
+  const run = async (appearsAt) => {
+    let t = 0; let progress = 0;
+    const readActivity = (file) => { const pid = Number(/w(\d)/.exec(file)[1]); return t >= appearsAt[pid] ? { pid, signalReadyAt: 1 } : null; };
+    const r = await awaitSnapshotCompat(() => state, { isAlive: () => true, readActivity, now: () => t, sleep: async (ms) => { t += ms; }, timeoutMs: 1000, pollMs: 100, onProgress: () => { progress++; } });
+    return { unknown: r.unknown, t, progress };
+  };
+  assert.deepEqual(await run({ 1: 800, 2: 1600, 3: 2400 }), { unknown: [], t: 2400, progress: 2 });
+  assert.deepEqual(await run({ 1: 800, 2: Infinity, 3: Infinity }), { unknown: ['w2', 'w3'], t: 1800, progress: 1 });
+});
+
 test('classifySnapshotCompat: an unavailable snapshot is NOT an empty fleet (#331 review)', () => {
   const deps = { isAlive: () => true, readActivity: () => null };
   assert.equal(classifySnapshotCompat(null, deps), null);

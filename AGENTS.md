@@ -109,7 +109,14 @@ config.json `jobTypePriority`:
 job of it waits for a slot, so low types are not starved; a type with no waiting work does not age. A type aged past
 every preferred type is asked alone first (`overdue`, up to 1s; no answer ends its wait), so a slow answer cannot cost it the slot.
 A type whose polls are always cut off before they answer (e.g. revoked Falcon credits) never shows waiting work, so once per `agingMs`
-(at least 30s) without having been heard a round gathers up to 1s (`unheard`); that round still dispatches by the order. The gather window is
+(at least 30s) without having been heard a round gathers up to 1s (`unheard`); that round still dispatches by the order. A tick
+does the probe or the longer gather, never both (issue #800): when both are due the gather runs (it asks the overdue types too), so these waits
+hold a free slot for at most 1s plus the normal gather window. The longer gather counts from the start of polling (a later first
+batch gets only the normal window), gives a rank tie to the overdue types (a round after an empty probe does not), and no answer ends a
+type's wait only if no late job of it arrived meanwhile (`mark`/`noAnswer`) and a small lease did not cap the gather below the
+probe's 1s or end it early (then the type is owed a probe, `probeOwed`, kept per type until it is asked that long or gives a job).
+These clocks start after the admission check, which runs once for the first polls of a round.
+Elapsed time here and every tracker time is monotonic (`supervisor/src/monotonic.ts`), never the wall clock. The gather window is
 capped at a third of the initial lock.
 A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice
 logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`,
@@ -541,7 +548,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   spawn (pipe + ACP capture) is registered with `trackProcessGroup` until its whole group is gone;
   the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
   `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
-  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
+  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`, and
+  `work/pty-teardown.integration.test.mjs` (issue #637: real worker, real node-pty harness, both exits of a
+  stuck force abort with the hang injected, and a SIGTERM during the exit sweep, whose handlers stay installed
+  until the sweep is done; opt-in with `NANO_PTY_IT=1`, run by CI on Linux and macOS). On macOS `loadPtyModule` sets the
+  execute bit node-pty's `spawn-helper` is published without; if it can't, PTY roles fall back to a pipe.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
   `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.
@@ -677,6 +688,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   only the missing keys. The startup read (`resolveAutoJobTypes`) uses the same disk cache
   and returns partial types (`onPartial`); it throws only when every fetch fails, and on its deadline returns the job types of the XML that already landed. The cache key folds only scheme/host case; `nano clean`/`stop --purge` delete it (a data reset re-mints keys). A reconcile pass with every fetch failed and nothing cached FAILS (keeps the running set); `keySetHash` "" never short-circuits. Tests:
   `xml-cache.test.mjs`, `supervisor/test/reconcile.test.ts`.
+- **Cold-start listing and discovery state (issue #453, `work/definition-search.mjs`).** The key list is read
+  8 pages at a time (`searchDefinitionKeys`, not the package's sequential one). `page.totalItems` only sizes a round;
+  the end is always a page that is not full, and any failed page fails the listing (a short list would drop live types).
+  Until a pass has read every definition, the activity marker carries `discovery: { state: 'partial'|'failed', read, total }`
+  (cleared through the runtime's `onReconciled`), and `supervisor status` shows it in the JOB cell. Readiness does not
+  wait for it: a partial worker is ready on the types it has, a failed one has no types and so is not. Measure with
+  `node scripts/bench-auto-discovery.mjs` (in-process fake engine). Tests: `work/definition-search.test.mjs`.
 - **Resume on re-activation (issue #239, `agent-resume.mjs`).** A re-activated
   agent job **resumes from the prior agent's state** instead of cold-rerunning, so
   at-least-once re-delivery is a *continuation*, not a duplicate of external side
@@ -1097,6 +1115,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
      which persists a final snapshot and exits 0 WITHOUT touching the workers or
      clearing the state file. A SIGUSR1 outside a quiesce is ignored (it must
      never strand the fleet with no daemon).
+  **Deadlines (issues #342, #768)** are budgets without PROGRESS (`lib/quiesce-deadline.mjs`), so they hold
+  after a Ctrl-C detach too: the quiesce re-arms per finished admitted stop/mutation, the worker-marker gate
+  (`awaitSnapshotCompat`) per marker that appears, the ack wait per worker signalled/acked/exited. The successor records
+  each in `supervisor-upgrade-progress.json`, which re-arms the CLI wait and the detached console's
+  (`awaitDetachedHandoff`, which also ends when the successor dies). Fixed on purpose, because none spans a quiesce:
+  the anchor spawn wait, the console's 10s reattach and `SUPERVISOR_HANDOFF_RETIRE_WAIT_MS`.
+  Tests: `lib/quiesce-deadline.test.mjs`, `supervisor-detached-upgrade.test.mjs`.
   Workers never die mid-job; only the parent is swapped. A successor that cannot
   reach a quiesced old daemon in time exits 1 and leaves the fleet untouched; an
   old daemon that crashes mid-handoff leaves its workers adopted by the successor
@@ -1470,6 +1495,13 @@ start identity. Probes are three-way (`gone`/`changed`/`unreadable`); `unreadabl
 fails open. No-op without the variable and outside Linux/macOS. The hermetic `after` hook also
 removes listener-less control sockets the run left and test temp dirs older than a day.
 Tests: `owner-watchdog.test.mjs`.
+
+## Linked prompts against a real broker (issue #694)
+
+`work/linked-prompt-broker-e2e.test.mjs` runs `c8ctl nano work` (the pinned `@camunda8/cli`, this checkout as its
+plugin) against a disposable engine on a random loopback port: a stub harness must receive the deployed `prompt.md`, read
+once through the SDK's typed `getResourceContentBinary`. It skips without a server binary (`NANO_E2E_BINARY` or the
+installed platform package) and is required in the "Linked prompt against a real broker" CI job (`NANO_E2E_REQUIRED=1`).
 
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)
 

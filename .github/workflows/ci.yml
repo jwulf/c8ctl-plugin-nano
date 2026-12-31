@@ -48,6 +48,12 @@ jobs:
           # Issue #410: fail (not skip) the Ctrl-C-in-a-terminal handoff test; npm ci builds node-pty here.
           NANO_PTY_TEST_REQUIRED: '1'
 
+      # Issue #637: forced worker exits against a real PTY harness (npm ci builds node-pty here).
+      - name: PTY teardown integration test (Linux)
+        env:
+          NANO_PTY_IT: '1'
+        run: node --test --test-timeout=120000 work/pty-teardown.integration.test.mjs
+
   # Issue #560: the end-of-job/startup process sweeps use `ps eww` + `lsof` on
   # macOS (and /proc on Linux, covered by the job above), so run them on macOS too.
   process-sweep-macos:
@@ -67,6 +73,12 @@ jobs:
 
       - name: Test
         run: node --test job-sweep.test.mjs
+
+      # Issue #637: the lsof orphan sweep and group kill of a forced worker exit, with a real PTY harness.
+      - name: PTY teardown integration test (macOS)
+        env:
+          NANO_PTY_IT: '1'
+        run: node --test --test-timeout=120000 work/pty-teardown.integration.test.mjs
 
   # Issue #371: the daemon handover (upgrade/stop races) against a REAL
   # `systemd --user` manager — not the modelled tests. Enables lingering so the
@@ -202,5 +214,26 @@ jobs:
         run: npm install --no-save --no-package-lock @nanobpm/c8ctl-plugin-nano-linux-x64@latest
       - name: Multi-host end-to-end test
         run: node --test --test-force-exit multi-host-e2e.test.mjs
+        env:
+          NANO_E2E_REQUIRED: '1'
+
+  # Issue #694: `c8ctl nano work` serves a job whose prompt is a linked resource on a real broker (the
+  # published server binary) and reads it through the SDK's typed getResourceContentBinary.
+  linked-prompt-broker:
+    name: Linked prompt against a real broker
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22.x
+          cache: 'npm'
+      - name: Install deps
+        run: npm ci
+      - name: Install the published server binary
+        run: npm install --no-save --no-package-lock @nanobpm/c8ctl-plugin-nano-linux-x64@latest
+      - name: Linked prompt end-to-end test
+        run: node --test --test-force-exit work/linked-prompt-broker-e2e.test.mjs
         env:
           NANO_E2E_REQUIRED: '1'

@@ -6,7 +6,7 @@ import { platform as osPlatform } from 'node:os';
 import { createInterface as createReadline } from 'node:readline';
 import { FORCE_STOP_DAEMON_GRACE_MS, getLogger } from '../../lib/paths.mjs';
 import { getSupervisorLogDir, getSupervisorSocketPath, getSupervisorUpgradeProgressFile, parseReloadSurge, supervisorUpgradeCliWaitBudgetMs } from '../../lib/supervisor-state.mjs';
-import { clearQuiesceProgress, createQuiesceDeadline, readQuiesceProgress, trackQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
+import { awaitDetachedHandoff, clearQuiesceProgress, createQuiesceDeadline, readQuiesceProgress, trackQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
 import { pluginPackage } from '../../lib/config.mjs';
 import { isPidAlive } from '../../lib/process.mjs';
 import { formatDuration } from '../../lib/format.mjs';
@@ -446,9 +446,10 @@ export async function supervisorUpgradeCmd() {
  * 'upgraded' (the successor serves the socket and the old daemon is gone),
  * 'detached' (`detached()` turned true; the handoff completes in the
  * background) or 'error' (already logged). Without `detached`, Ctrl-C (SIGINT)
- * detaches, as the CLI always did.
+ * detaches, as the CLI always did. `onSuccessor(pid)` reports the successor's
+ * pid, for a caller that keeps following the handoff after a detach.
  */
-export async function runSupervisorUpgrade({ logger, detached: isDetached = null }) {
+export async function runSupervisorUpgrade({ logger, detached: isDetached = null, onSuccessor = () => {} }) {
   if (osPlatform() === 'win32') {
     logger.error('supervisor upgrade is not supported on Windows (its worker watchdog retarget relies on SIGUSR2, which Windows cannot deliver) — use `supervisor stop` + `start` to adopt new supervisor code.');
     return 'error';
@@ -523,6 +524,8 @@ export async function runSupervisorUpgrade({ logger, detached: isDetached = null
     logger.info(`Upgrading the supervisor daemon (pid ${oldPid}${fromVersion ? `, v${fromVersion}` : ''}) → successor pid ${successorPid}${toVersion ? ` (v${toVersion})` : ''}. Workers keep serving; only the parent process is swapped. Press Ctrl-C to detach.`);
   }
 
+  onSuccessor(successorPid);
+
   // 2. Wait for the swap to land: the successor takes the socket (status names
   //    its pid) and the old daemon exits (released by the successor's SIGUSR1
   //    once the workers' watchdogs are retargeted). Ctrl-C detaches — the
@@ -536,10 +539,12 @@ export async function runSupervisorUpgrade({ logger, detached: isDetached = null
   const progressFile = getSupervisorUpgradeProgressFile();
   const deadline = createQuiesceDeadline({ budgetMs: supervisorUpgradeCliWaitBudgetMs() });
   let lastProgressAt = Date.now();
+  let leftRunning = false;
   try {
     for (;;) {
       lastProgressAt = trackQuiesceProgress(deadline, readQuiesceProgress(progressFile), successorPid, lastProgressAt);
       if (detachedNow()) {
+        leftRunning = true;
         logger.info('Detached — the daemon upgrade completes in the background. Rerun `nano supervisor status` to confirm.');
         return 'detached';
       }
@@ -566,7 +571,8 @@ export async function runSupervisorUpgrade({ logger, detached: isDetached = null
     }
   } finally {
     try { process.removeListener('SIGINT', onSigint); } catch { /* ignore */ }
-    clearQuiesceProgress(progressFile);
+    // After a detach the handoff still records progress; the successor removes the marker.
+    if (!leftRunning) clearQuiesceProgress(progressFile);
   }
 }
 
@@ -1002,7 +1008,8 @@ export async function attachSupervisorConsole(state, io = {}) {
 
   // After an upgrade: attach to whichever daemon now owns the socket (the
   // successor, or the old one after a rollback). Bounded retries ride out the
-  // socket handoff.
+  // socket handoff. A fixed bound is enough: the quiesce is over by now, and a
+  // rollback re-opens the socket within one successor poll.
   const reattach = async () => {
     const deadline = Date.now() + 10_000;
     for (;;) {
@@ -1046,6 +1053,7 @@ export async function attachSupervisorConsole(state, io = {}) {
     detachBusy = () => { detachRequested = true; };
     upgrading = true;
     const oldPid = runningSupervisor()?.pid ?? null;
+    let successorPid = null;
     let outcome = 'error';
     // Reattach to the daemon that now serves (successor, or the old one on a
     // failure/rollback) — unless the console session already ended.
@@ -1061,17 +1069,18 @@ export async function attachSupervisorConsole(state, io = {}) {
       else out(`• Attached to supervisor pid ${pid}.`);
     };
     try {
-      outcome = await runSupervisorUpgrade({ logger: consoleLogger, detached: () => detachRequested });
+      outcome = await runSupervisorUpgrade({ logger: consoleLogger, detached: () => detachRequested, onSuccessor: (pid) => { successorPid = pid; } });
     } finally {
       if (outcome === 'detached' && !sessionOver && oldPid != null) {
         // The user stopped waiting but the swap may still be in flight: stay
         // handoff-aware (the old socket closing is expected) until the old
-        // daemon exits or the upgrade budget runs out, then reattach.
+        // daemon exits, the successor dies (rollback) or the handoff makes no
+        // progress for a whole budget (#768), then reattach.
         void (async () => {
-          const until = Date.now() + supervisorUpgradeCliWaitBudgetMs();
-          while (!sessionOver && isPidAlive(oldPid) && Date.now() < until) {
-            await new Promise((r) => setTimeout(r, 200));
-          }
+          await awaitDetachedHandoff({
+            oldPid, successorPid, progressFile: getSupervisorUpgradeProgressFile(),
+            budgetMs: supervisorUpgradeCliWaitBudgetMs(), isAlive: isPidAlive, cancelled: () => sessionOver,
+          });
           await settle();
         })().catch((err) => { upgrading = false; out(`! upgrade reattach failed: ${err?.message || err}`); });
       } else {

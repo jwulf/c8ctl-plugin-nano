@@ -256,6 +256,15 @@ test('#550: Windows defaults use %LOCALAPPDATA%\\alire\\{settings,cache} with ba
   assert.equal(t('', { XDG_DATA_HOME: '/d' }, '/h', 'linux'), '/d/alire/toolchains');
 });
 
+test('#763: settingsSetKey counts nested keys as setting the key (fail closed), not siblings', async () => {
+  const { settingsSetKey, hostToolchainDir: t } = await import('./alire-provision.mjs');
+  assert.equal(settingsSetKey('cache.dir.x = 1', 'cache.dir'), true);
+  assert.equal(settingsSetKey('cache.dirx = 1', 'cache.dir'), false);
+  // The effect on the pin: a nested key disables it, a sibling leaves it on the host store.
+  assert.equal(t('cache.dir.x = 1', {}, '/h', 'linux'), null);
+  assert.equal(t('cache.dirx = 1', {}, '/h', 'linux'), '/h/.local/share/alire/toolchains');
+});
+
 test('#550: quoted/escaped TOML keys and tool names with dots or dashes', async () => {
   const { settingsSetKey, hostToolchainDir: t, parseTomlKey } = await import('./alire-provision.mjs');
   assert.deepEqual(parseTomlKey('toolchain . use."gnat.x"'), ['toolchain', 'use', 'gnat.x']);

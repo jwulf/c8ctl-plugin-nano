@@ -96,6 +96,14 @@ test('limiter: falls back to the watchdog when cgroups are unavailable; off on W
   assert.equal(createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'win32' }).mode, 'off');
 });
 
+test('limiter: runs start in the fleet slice unless a test names its own', () => {
+  const conf = resolveMemoryLimitsConfig({ mode: 'cgroup' }, {});
+  const line = (o) => createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: true }), ...o }).wrapHost('x', 'r1');
+  assert.match(line({}), /'--slice=nano-agents\.slice'/);
+  assert.match(line({ slice: 'other.slice' }), /'--slice=other\.slice'/);
+  assert.doesNotMatch(line({ slice: 'other.slice' }), /nano-agents/);
+});
+
 test('limiter admission control', () => {
   const conf = { ...resolveMemoryLimitsConfig({ mode: 'auto' }, {}), reserve: '2G', admissionFree: '4G' };
   const l = createMemoryLimiter({ conf, totalBytes: 16 * G, platform: 'linux', probe: () => ({ ok: false }) });
@@ -884,7 +892,9 @@ test('cgroup mode: a failed ps sample keeps PID-based registrations and member i
 test('the worker stops its memory limiter on the common exit path (issue #631)', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('./work/work-command.mjs', import.meta.url), 'utf8');
-  const onExit = src.slice(src.indexOf('onExit: () => {\n        process.removeListener'));
+  const at = src.indexOf('      onExit: () => {\n');
+  assert.ok(at >= 0, 'the exit path is found');
+  const onExit = src.slice(at);
   assert.match(onExit.slice(0, 800), /memoryLimiter\.stop\(\)/);
 });
 

@@ -541,7 +541,11 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   spawn (pipe + ACP capture) is registered with `trackProcessGroup` until its whole group is gone;
   the worker's `onExit` (including the "exiting now" path of a stuck force abort) and a
   `process.on('exit')` hook call `killAllProcessGroupsSync`, which SIGKILLs every remaining group so
-  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`.
+  no descendant outlives the worker. Tests: `work/process-groups.test.mjs`, and
+  `work/pty-teardown.integration.test.mjs` (issue #637: real worker, real node-pty harness, both exits of a
+  stuck force abort with the hang injected, and a SIGTERM during the exit sweep, whose handlers stay installed
+  until the sweep is done; opt-in with `NANO_PTY_IT=1`, run by CI on Linux and macOS). On macOS `loadPtyModule` sets the
+  execute bit node-pty's `spawn-helper` is published without; if it can't, PTY roles fall back to a pipe.
 - **First-token deadline (issue #155, `work/first-token-deadline.mjs`).** `spawnCaptureAcp` arms a
   deadline at spawn (`NANO_FIRST_TOKEN_TIMEOUT_MS`, default 10 min, `0`/`off` disables, option
   `firstTokenTimeoutMs` wins); the first real `session/update` (or a resolved prompt) disarms it.
@@ -578,7 +582,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   OOM kill fails the job retryably with `out-of-memory: run used X GB, limit Y`. Optional:
   `admissionFree` (`NANO_MEMORY_ADMISSION_FREE`) sheds new jobs while the pool is short;
   `nodeHeap` (`NANO_MEMORY_NODE_HEAP`, size or `auto`) adds `--max-old-space-size` to the harness
-  `NODE_OPTIONS`. Never `RLIMIT_AS`. Tests: `memory-limits.test.mjs`.
+  `NODE_OPTIONS`. Never `RLIMIT_AS`. Tests: `memory-limits.test.mjs`;
+  `memory-scope-oom.integration.test.mjs` (real scope, kernel OOM; opt-in `NANO_SYSTEMD_IT=1`, required in the CI
+  `systemd-it` job; runs in its own throwaway slice, never in `nano-agents.slice`).
 - **Engine reachability (issue #543, `work/engine-health.mjs`).** Every raw `activate` outcome
   feeds `createEngineHealth`: N consecutive failures (`NANO_ENGINE_UNREACHABLE_FAILURES` / profile
   `engine.unreachableFailures`, default 5) or failures with no successful poll for
@@ -677,6 +683,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   only the missing keys. The startup read (`resolveAutoJobTypes`) uses the same disk cache
   and returns partial types (`onPartial`); it throws only when every fetch fails, and on its deadline returns the job types of the XML that already landed. The cache key folds only scheme/host case; `nano clean`/`stop --purge` delete it (a data reset re-mints keys). A reconcile pass with every fetch failed and nothing cached FAILS (keeps the running set); `keySetHash` "" never short-circuits. Tests:
   `xml-cache.test.mjs`, `supervisor/test/reconcile.test.ts`.
+- **Cold-start listing and discovery state (issue #453, `work/definition-search.mjs`).** The key list is read
+  8 pages at a time (`searchDefinitionKeys`, not the package's sequential one). `page.totalItems` only sizes a round;
+  the end is always a page that is not full, and any failed page fails the listing (a short list would drop live types).
+  Until a pass has read every definition, the activity marker carries `discovery: { state: 'partial'|'failed', read, total }`
+  (cleared through the runtime's `onReconciled`), and `supervisor status` shows it in the JOB cell. Readiness does not
+  wait for it: a partial worker is ready on the types it has, a failed one has no types and so is not. Measure with
+  `node scripts/bench-auto-discovery.mjs` (in-process fake engine). Tests: `work/definition-search.test.mjs`.
 - **Resume on re-activation (issue #239, `agent-resume.mjs`).** A re-activated
   agent job **resumes from the prior agent's state** instead of cold-rerunning, so
   at-least-once re-delivery is a *continuation*, not a duplicate of external side

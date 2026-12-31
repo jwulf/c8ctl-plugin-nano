@@ -282,6 +282,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
   let transport = null; // #548: 'falcon' | 'rest' job transport the worker reported
   let blocked = null; // #467: { reason, sinceMs } while the worker's secret preflight blocks leasing
   let servingNothing = null; // #333: { jobTypes, deployed } when no polled type is a deployed agent job type
+  let discovery = null; // #453: { state, read, total } while `--auto` discovery is not complete
   if (alive) {
     const act = readActivity(w.id, w.activityFile);
     if (act && act.pid === w.pid) {
@@ -325,6 +326,10 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
       servingNothing = act.servingNothing && typeof act.servingNothing === 'object' && Array.isArray(act.servingNothing.jobTypes)
         ? { jobTypes: act.servingNothing.jobTypes.filter((t) => typeof t === 'string').slice(0, 64), deployed: (Array.isArray(act.servingNothing.deployed) ? act.servingNothing.deployed : []).filter((t) => typeof t === 'string').slice(0, 256) }
         : null;
+      // #453 (untrusted marker → coerce).
+      const d = act.discovery;
+      const count = (n) => (Number.isInteger(n) && n >= 0 ? n : null);
+      discovery = d && (d.state === 'partial' || d.state === 'failed') ? { state: d.state, read: count(d.read), total: count(d.total) } : null;
       engineHealth = coerceEngineHealth(act.engineHealth);
       transport = act.transport === 'falcon' || act.transport === 'rest' ? act.transport : null; // #548
       // #293: the gh token identity rides the same marker. Re-age the ticking
@@ -372,6 +377,7 @@ export function summarizeSupervisorWorker(w, now = Date.now(), { readActivity = 
     ghAuth,
     blocked,
     servingNothing,
+    discovery,
     engineHealth,
     // #502: engine credential health, derived from engineHealth (JSON consumers).
     engineAuth: engineAuthOf(engineHealth),
@@ -448,6 +454,7 @@ export function supervisorStatusSignature(workers) {
       // #543: an engine-reachability transition repaints attached consoles.
       w.engineHealth ? `${w.engineHealth.state}\u0000${w.engineHealth.sinceMs ?? ''}` : null,
       // #333: a serving-nothing flip (and the types it shows) repaints attached consoles.
+      w.discovery ? `${w.discovery.state} ${w.discovery.read}/${w.discovery.total}` : '',
       w.servingNothing
         ? `${(w.servingNothing.jobTypes || []).join(',')}\u0000${(w.servingNothing.deployed || []).join(',')}`
         : null,
@@ -494,6 +501,10 @@ export function supervisorJobCell(w) {
     // #333: an idle worker that polls no deployed agent job type is NOT a healthy idle.
     if (pending.length === 0 && w.servingNothing && typeof w.servingNothing === 'object') {
       return `serving-nothing (polls ${(w.servingNothing.jobTypes || []).join(',') || 'none'}; not deployed — re-add with --auto)`;
+    }
+    // #453: `--auto` types may be missing until a pass has read every definition.
+    if (pending.length === 0 && w.discovery) {
+      return w.discovery.state === 'failed' ? 'idle (discovery failed, retrying)' : `idle (discovery partial: ${w.discovery.read ?? '?'}/${w.discovery.total ?? '?'} definitions)`;
     }
     if (pending.length === 0) return 'idle';
     const [first] = pending;

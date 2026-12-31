@@ -48,6 +48,12 @@ jobs:
           # Issue #410: fail (not skip) the Ctrl-C-in-a-terminal handoff test; npm ci builds node-pty here.
           NANO_PTY_TEST_REQUIRED: '1'
 
+      # Issue #637: forced worker exits against a real PTY harness (npm ci builds node-pty here).
+      - name: PTY teardown integration test (Linux)
+        env:
+          NANO_PTY_IT: '1'
+        run: node --test --test-timeout=120000 work/pty-teardown.integration.test.mjs
+
   # Issue #560: the end-of-job/startup process sweeps use `ps eww` + `lsof` on
   # macOS (and /proc on Linux, covered by the job above), so run them on macOS too.
   process-sweep-macos:
@@ -67,6 +73,12 @@ jobs:
 
       - name: Test
         run: node --test job-sweep.test.mjs
+
+      # Issue #637: the lsof orphan sweep and group kill of a forced worker exit, with a real PTY harness.
+      - name: PTY teardown integration test (macOS)
+        env:
+          NANO_PTY_IT: '1'
+        run: node --test --test-timeout=120000 work/pty-teardown.integration.test.mjs
 
   # Issue #371: the daemon handover (upgrade/stop races) against a REAL
   # `systemd --user` manager — not the modelled tests. Enables lingering so the
@@ -111,6 +123,15 @@ jobs:
           NANO_SYSTEMD_IT: '1'
           NANO_SYSTEMD_IT_DUMP: '1'
         run: node --test --test-timeout=600000 supervisor-legacy-handover.integration.test.mjs
+
+      # Issue #677: the per-run memory scope against the real kernel — memory.oom.group armed
+      # before the harness starts, and an OOM in one child killing the whole run.
+      - name: Memory scope OOM integration test (real systemd)
+        env:
+          NANO_SYSTEMD_IT: '1'
+          # Fail (not skip) when the runner has no memory-delegated systemd user scope.
+          NANO_SYSTEMD_IT_REQUIRED: '1'
+        run: node --test --test-timeout=180000 memory-scope-oom.integration.test.mjs
 
       - name: Dump user journal on failure
         if: failure()

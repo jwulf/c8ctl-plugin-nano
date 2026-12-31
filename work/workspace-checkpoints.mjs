@@ -5,7 +5,8 @@
 import { appendFileSync, existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpointer, createGitRunner, createWorkspaceCheckpoint, credentialsFromUrl, deleteCheckpointRef, fetchCheckpoint, isPriorFallbackBranch, makeOrphanProbe, normalizeSecretValues, observeRemoteRefSha, predecessorCheckpointRef, pushNamedRef, recoveredCheckpointRef, restoreCheckpoint, resumeRefIsExplicit, WORKSPACE_GONE_MESSAGE, shouldSweep, sweepStaleAgentWorkBranches, sweepStaleCheckpoints } from '../agent-checkpoint.mjs';
+import { checkpointConfig, checkpointEligibility, checkpointRef, createCheckpointer, createGitRunner, createWorkspaceCheckpoint, credentialsFromUrl, deleteCheckpointRef, fetchCheckpoint, isPriorFallbackBranch, makeOrphanProbe, makeRecoveredRefProbe, normalizeSecretValues, observeRemoteRefSha, predecessorCheckpointRef, pushNamedRef, recoveredCheckpointRef, restoreCheckpoint, resumeRefIsExplicit, WORKSPACE_GONE_MESSAGE, shouldSweep, sweepStaleAgentWorkBranches, sweepStaleCheckpoints } from '../agent-checkpoint.mjs';
+import { fencePointerWrite } from './recovery-pointer.mjs';
 import { ghHasOpenPr } from './agent-pr.mjs';
 import { oneLineLog, redactToken, writeAskpass } from './git-exec.mjs';
 
@@ -296,21 +297,23 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
       // cancelled by an SLA boundary timer, inside a process that is still active (human
       // escalation pending), must NOT be reclaimed — the TTL is the final backstop.
       // `makeOrphanProbe` encodes that; it degrades to the legacy element-only check when
-      // the host SDK exposes no `getProcessInstance`. The sweep applies this to BOTH the
-      // `refs/nano/wip/*` and `refs/nano/recovered/*` namespaces so recovery refs cannot
-      // grow without bound once their escalation is resolved.
-      const isTerminal = makeOrphanProbe({
+      // the host SDK exposes no `getProcessInstance`. That covers `refs/nano/wip/*`;
+      // `refs/nano/recovered/*` has a stricter probe and no TTL (issue #297).
+      // The sweep's signal cancels a lookup in flight when the sweep is aborted.
+      const readers = {
         getElementInstance: typeof camunda?.getElementInstance === 'function'
-          ? (key) => withDeadline(
+          ? (key, signal) => withDeadline(
               camunda.getElementInstance({ elementInstanceKey: key }, { consistency: { waitUpToMs: 0 } }),
-              CP_SDK_TIMEOUT_MS, 'getElementInstance')
+              CP_SDK_TIMEOUT_MS, 'getElementInstance', signal)
           : undefined,
         getProcessInstance: typeof camunda?.getProcessInstance === 'function'
-          ? (pik) => withDeadline(
+          ? (pik, signal) => withDeadline(
               camunda.getProcessInstance({ processInstanceKey: String(pik) }, { consistency: { waitUpToMs: 0 } }),
-              CP_SDK_TIMEOUT_MS, 'getProcessInstance')
+              CP_SDK_TIMEOUT_MS, 'getProcessInstance', signal)
           : null,
-      });
+      };
+      const isTerminal = makeOrphanProbe(readers);
+      const recoveredState = makeRecoveredRefProbe(readers);
       // Run the sweep in an ISOLATED throwaway scratch repo (its own `.git`), NEVER the
       // job workspace. The sweep fetches remote WIP refs, writes local throwaway refs and
       // push-deletes stale ones, while the workspace is concurrently driven by the harness
@@ -342,7 +345,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
         // `gc` is tied to the sweep's ACTUAL completion (not a race that abandons it),
         // so `close()`/`discard()` — which await `gc` — never reap the scratch repo while
         // the sweep's git is still live. The deadline only bounds it by aborting the git.
-        gc = Promise.resolve(sweep({ git: sweepGit, ownRef: ref, ttlMs: cfg.ttlMs, graceMs: cfg.gcGraceMs, isTerminal, now, signal: sweepAbort.signal }))
+        gc = Promise.resolve(sweep({ git: sweepGit, ownRef: ref, ttlMs: cfg.ttlMs, graceMs: cfg.gcGraceMs, isTerminal, recoveredState, recoveredUnknownTtlMs: cfg.recoveredUnknownTtlMs, now, signal: sweepAbort.signal }))
           .then((r) => {
             if (r?.deleted?.length) logger.info?.(`${prefix} (${corr}): reclaimed ${r.deleted.length} orphaned checkpoint ref(s): ${r.deleted.map((d) => `${d.ref}@${String(d.sha || '') || '?'} [${d.why}]`).join(', ')}.`);
             else if (sweepAbort.signal.aborted) log.debug(`checkpoint GC bounded at ${GC_OVERALL_TIMEOUT_MS}ms — aborted its in-flight git and drained; leftover refs reclaimed on a later sweep.`);
@@ -437,11 +440,16 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
         // checkpoint via `resumeFromCheckpoint`. Best-effort and independent of the
         // local write; a failure never blocks the push.
         if (job?.processInstanceKey) {
-          const rawProcess = camunda.createElementInstanceVariables({
+          const writePointer = () => camunda.createElementInstanceVariables({
             elementInstanceKey: String(job.processInstanceKey),
             variables: { resumeFromCheckpoint: { ref, sha: res.sha, elementInstanceKey: String(job.elementInstanceKey ?? ''), elementId: job.elementId ?? null, branch, at: res.at } },
             local: true,
           });
+          // An abort flush runs after the lease may be gone, so a newer activation can
+          // already own the slot: look before writing (issue #297).
+          const rawProcess = res.reason === 'abort'
+            ? fencePointerWrite({ camunda, job, write: writePointer, onSkip: (newer) => log.warn(`the resumeFromCheckpoint slot already names a newer activation's ref ${newer}; not overwriting it with ${ref}.`) })
+            : writePointer();
           rawWrites.push(rawProcess);
           writes.push(withDeadline(rawProcess, CP_SDK_TIMEOUT_MS, 'createElementInstanceVariables', signal || undefined).catch((err) => {
             if (!resumeVarWarned) { resumeVarWarned = true; log.warn(`could not set the resumeFromCheckpoint variable — ${oneLineLog(err?.message || err)}; a resumed run may not auto-find ${ref}.`); }
@@ -593,9 +601,8 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
       // lives OUTSIDE the `refs/nano/wip/*` namespace, so it survives the
       // per-checkpoint WIP cleanup (`discardAfterAck`, which only deletes WIP refs)
       // and workspace reaping — long enough for the human escalation to be answered
-      // and the work recovered. It is NOT exempt from the orphan GC, though: the
-      // sweep reclaims it under the same process-terminal / 7d-TTL policy as a WIP
-      // ref (#296), sparing it only while its process is still ACTIVE. Returns
+      // and the work recovered. The orphan GC reclaims it only once the engine confirms
+      // that its run is finished; its age alone never does (#297). Returns
       // `{ ref, sha }` (surfaced in the job outcome) or
       // null when there is nothing durable to preserve / the push failed. Best-effort;
       // never throws. The live WIP ref is kept too (this is an additional durable copy).
@@ -651,7 +658,7 @@ export async function setupWorkspaceCheckpoints({ liveEnv = null, provisioned, e
           }
           const r = await pushNamedRef({ git, ref: recRef, sha: ownedSha, expectSha: prevRecSha });
           if (r?.ok) {
-            logger.info?.(`${prefix} (${corr}): preserved a durable recovery checkpoint ${recRef}@${ownedSha.slice(0, 12)} (${reason}) — it survives the per-checkpoint WIP cleanup and workspace reaping (the orphan GC spares it while its process stays active, up to the ${Math.round(cfg.ttlMs / 86400000)}d TTL backstop, which reclaims it regardless of process state) so the SLA-cancelled/force-stopped run can be recovered and resumed.`);
+            logger.info?.(`${prefix} (${corr}): preserved a durable recovery checkpoint ${recRef}@${ownedSha.slice(0, 12)} (${reason}) — it survives the per-checkpoint WIP cleanup and workspace reaping (the orphan GC deletes it only after its process has finished) so the SLA-cancelled/force-stopped run can be recovered and resumed.`);
             return { ref: recRef, sha: ownedSha };
           }
           if (r?.staleLease) {

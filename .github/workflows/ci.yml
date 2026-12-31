@@ -192,6 +192,7 @@ jobs:
 
   # Issue #694: `c8ctl nano work` serves a job whose prompt is a linked resource on a real broker (the
   # published server binary) and reads it through the SDK's typed getResourceContentBinary.
+  # Issue #772: a job redelivered after its AgentInstance finished raises an incident, no second agent run.
   linked-prompt-broker:
     name: Linked prompt against a real broker
     runs-on: ubuntu-latest
@@ -208,5 +209,10 @@ jobs:
         run: npm install --no-save --no-package-lock @nanobpm/c8ctl-plugin-nano-linux-x64@latest
       - name: Linked prompt end-to-end test
         run: node --test --test-force-exit work/linked-prompt-broker-e2e.test.mjs
+        env:
+          NANO_E2E_REQUIRED: '1'
+      - name: Terminal AgentInstance resume end-to-end test
+        if: ${{ !cancelled() }}
+        run: node --test --test-force-exit work/terminal-resume-broker-e2e.test.mjs
         env:
           NANO_E2E_REQUIRED: '1'

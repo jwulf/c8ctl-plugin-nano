@@ -264,6 +264,9 @@ export function checkpointConfig(env = process.env) {
     intervalMs: intOr(env.NANO_AGENT_CHECKPOINT_INTERVAL_MS, DEFAULTS.intervalMs),
     maxFileBytes: intOr(env.NANO_AGENT_CHECKPOINT_MAX_FILE_BYTES, DEFAULTS.maxFileBytes),
     ttlMs: intOr(env.NANO_AGENT_CHECKPOINT_TTL_MS, DEFAULTS.ttlMs),
+    // Age after which a recovery ref whose run the engine does not know is deleted.
+    // 0 (default) keeps it; a ref of an active run is kept whatever this says (#297).
+    recoveredUnknownTtlMs: intOr(env.NANO_AGENT_RECOVERED_UNKNOWN_TTL_MS, 0),
     // 0 disables purging archived agent-work tips (they are then kept forever).
     agentWorkArchiveTtlMs: intOr(env.NANO_AGENT_WORK_ARCHIVE_TTL_MS, DEFAULTS.agentWorkArchiveTtlMs),
     gcGraceMs: DEFAULTS.gcGraceMs,
@@ -329,10 +332,9 @@ export function checkpointRef(elementInstanceKey) {
 // Durable "recovery" refs (#295) live OUTSIDE the WIP namespace so a snapshot promoted
 // here on an SLA-cancel or force-stop is GC-PROOF against the per-checkpoint reap — it
 // survives the WIP cleanup so the human escalation can be answered and the run resumed.
-// It is NOT immortal: the orphan sweep reclaims it under the SAME process-terminal /
-// TTL policy as a WIP ref (see `sweepStaleCheckpoints`), so a recovery ref whose process
-// has finished (or aged past the TTL) is reclaimed instead of pinning a ref forever,
-// while an active escalation (process still ACTIVE) stays protected.
+// It is NOT immortal: the orphan sweep reclaims it once the engine confirms that the run
+// is finished (`makeRecoveredRefProbe`). Unlike a WIP ref, its age alone never authorises
+// deleting it (issue #297): an escalation can wait for a human longer than any TTL.
 export const RECOVERED_REF_PREFIX = 'refs/nano/recovered/';
 // Shared root of every nano-managed ref namespace, and the full set the orphan GC reaps.
 export const NANO_REF_ROOT = 'refs/nano/';
@@ -443,15 +445,19 @@ export async function observeRemoteRefSha({ git, ref, remote = 'origin' }) {
 // injected (key → instance object with a `state`), so this is deterministically
 // unit-testable without the SDK. Returns null when element lookups are unavailable
 // (the sweep then reclaims purely by TTL).
+// The probe takes the sweep's abort signal: it is handed to each reader, and no further
+// lookup starts once it has fired (the answer is then false).
 /**
- * @param {{ getElementInstance?: (key: string) => Promise<any>, getProcessInstance?: ((pik: string) => Promise<any>) | null }} [readers]
+ * @param {{ getElementInstance?: (key: string, signal?: AbortSignal | null) => Promise<any>, getProcessInstance?: ((pik: string, signal?: AbortSignal | null) => Promise<any>) | null }} [readers]
+ * @returns {((key: string, signal?: AbortSignal | null) => Promise<boolean>) | null}
  */
 export function makeOrphanProbe({ getElementInstance, getProcessInstance = null } = {}) {
   if (typeof getElementInstance !== 'function') return null;
   const terminal = (s) => s === 'COMPLETED' || s === 'TERMINATED' || s === 'CANCELED';
-  return async (key) => {
+  return async (key, signal = null) => {
+    if (signal?.aborted) return false;
     let ei;
-    try { ei = await getElementInstance(key); } catch { return false; }
+    try { ei = await getElementInstance(key, signal); } catch { return false; }
     if (!(ei?.state === 'COMPLETED' || ei?.state === 'TERMINATED')) return false;
     // Element is terminal. Without a process reader, keep the legacy element-only
     // behaviour; with one, require the process to be finished too.
@@ -459,10 +465,44 @@ export function makeOrphanProbe({ getElementInstance, getProcessInstance = null 
     const pik = ei?.processInstanceKey ?? ei?.processInstanceId ?? null;
     // Can't identify / reach the process → cannot PROVE it is finished, so spare the
     // ref (recoverable until the TTL) rather than delete a possibly-active run's WIP.
-    if (pik == null) return false;
+    if (pik == null || signal?.aborted) return false;
     let pi;
-    try { pi = await getProcessInstance(pik); } catch { return false; }
+    try { pi = await getProcessInstance(pik, signal); } catch { return false; }
     return terminal(pi?.state);
+  };
+}
+
+// The state of the run behind a recovery ref (issue #297): 'finished', 'active' or
+// 'unknown'. Stricter than `makeOrphanProbe`, because a recovery ref may be the only copy
+// a resume can use: 'finished' needs a terminal element AND a terminal process AND, for a
+// called process, terminal callers up to the root. Every failed, missing or incomplete
+// lookup is 'unknown', and a host SDK without process lookup can never answer 'finished'.
+// The sweep's abort signal is handed to each reader and stops the walk between lookups.
+const MAX_CALLER_DEPTH = 16;
+/**
+ * @param {{ getElementInstance?: (key: string, signal?: AbortSignal | null) => Promise<any>, getProcessInstance?: ((pik: string, signal?: AbortSignal | null) => Promise<any>) | null }} [readers]
+ * @returns {(key: string, signal?: AbortSignal | null) => Promise<'finished' | 'active' | 'unknown'>}
+ */
+export function makeRecoveredRefProbe({ getElementInstance, getProcessInstance = null } = {}) {
+  const stateOf = (s, terminal) => (terminal.includes(s) ? 'finished' : (s ? 'active' : 'unknown'));
+  return async (key, signal = null) => {
+    if (signal?.aborted || typeof getElementInstance !== 'function' || typeof getProcessInstance !== 'function') return 'unknown';
+    try {
+      const ei = await getElementInstance(key, signal);
+      const element = stateOf(ei?.state, ['COMPLETED', 'TERMINATED']);
+      if (element !== 'finished') return element;
+      let pik = ei?.processInstanceKey ?? null;
+      for (let depth = 0; pik != null && depth < MAX_CALLER_DEPTH; depth++) {
+        if (signal?.aborted) return 'unknown';
+        const pi = await getProcessInstance(String(pik), signal);
+        const process = stateOf(pi?.state, ['COMPLETED', 'TERMINATED', 'CANCELED']);
+        if (process !== 'finished') return process;
+        const caller = pi.rootProcessInstanceKey ?? pi.parentProcessInstanceKey ?? null;
+        if (caller == null || String(caller) === String(pik)) return 'finished';
+        pik = caller;
+      }
+    } catch { /* unreachable, 404, foreign engine */ }
+    return 'unknown';
   };
 }
 
@@ -1272,6 +1312,12 @@ export function createCheckpointer({ checkpoint, minIntervalMs = DEFAULTS.minInt
 // `graceMs` whose element instance the engine reports terminal. An unknown /
 // unreachable element (404, another engine sharing the repo) is NOT treated as
 // terminal — only the TTL reclaims those.
+//
+// Recovery refs (`refs/nano/recovered/*`) have their own rule (issue #297): one is deleted
+// only when `recoveredState` answers 'finished', never because of its age. A ref whose run
+// is 'unknown' is kept unless the operator set `recoveredUnknownTtlMs`. They have their own
+// lookup budget per sweep, spent in random order so refs that must be kept cannot stop the
+// others from ever being looked at.
 const lastSweepAt = new Map();
 
 export function shouldSweep(key, { everyMs = DEFAULTS.gcEveryMs, now = Date.now(), registry = lastSweepAt } = {}) {
@@ -1281,15 +1327,9 @@ export function shouldSweep(key, { everyMs = DEFAULTS.gcEveryMs, now = Date.now(
   return true;
 }
 
-export async function sweepStaleCheckpoints({ git, ownRef = null, ttlMs = DEFAULTS.ttlMs, graceMs = DEFAULTS.gcGraceMs, isTerminal = null, now = () => Date.now(), maxDeletes = 50, maxLookups = 20, remote = 'origin', signal = null, prefixes = SWEPT_REF_PREFIXES }) {
-  // Sweep EVERY nano-managed ref namespace, not just the WIP one. The GC-proof
-  // recovery refs (`refs/nano/recovered/*`, #295) are deliberately excluded from the
-  // WIP-only orphan reap so an SLA-cancelled escalation survives — but if nothing ever
-  // reclaims them they grow without bound (one snapshot ref/commit pinned per element
-  // instance, even for a transient failure later retried successfully). Reclaim both
-  // namespaces under the SAME policy: the `isTerminal` orphan probe spares a ref whose
-  // PROCESS is still active (the escalation is still pending), so an active escalation
-  // stays protected while a finished one — and the TTL backstop — is reclaimed.
+export async function sweepStaleCheckpoints({ git, ownRef = null, ttlMs = DEFAULTS.ttlMs, graceMs = DEFAULTS.gcGraceMs, isTerminal = null, now = () => Date.now(), maxDeletes = 50, maxLookups = 20, remote = 'origin', signal = null, prefixes = SWEPT_REF_PREFIXES, recoveredState = null, recoveredUnknownTtlMs = 0, random = Math.random }) {
+  // Sweep EVERY nano-managed ref namespace, not just the WIP one: recovery refs would
+  // otherwise grow without bound (one pinned snapshot per element instance).
   const prefixList = (Array.isArray(prefixes) ? prefixes : [prefixes]).filter((p) => typeof p === 'string' && p);
   if (!prefixList.length) return { scanned: 0, deleted: [] };
   const prefixOf = (r) => prefixList.find((p) => r.startsWith(p)) || null;
@@ -1308,8 +1348,13 @@ export async function sweepStaleCheckpoints({ git, ownRef = null, ttlMs = DEFAUL
   if (!ok(fetch)) return { error: errText(fetch), deleted: [] };
   const doomed = [];
   let lookups = 0;
+  const isRecovered = (e) => e.ref.startsWith(RECOVERED_REF_PREFIX);
+  const ageOf = async (ref) => {
+    const at = Number(out(await git(['log', '-1', '--format=%ct', local(ref)]))) * 1000;
+    return Number.isFinite(at) && at > 0 ? now() - at : null;
+  };
   try {
-    for (const { ref, sha } of entries) {
+    for (const { ref, sha } of entries.filter((e) => !isRecovered(e))) {
       if (doomed.length >= maxDeletes) break;
       // The overall GC deadline (the caller's abort signal) bounds the WHOLE sweep, not
       // just its git ops: each `isTerminal` engine lookup carries its own per-call
@@ -1318,16 +1363,31 @@ export async function sweepStaleCheckpoints({ git, ownRef = null, ttlMs = DEFAUL
       // far past it. Stop scheduling any further lookups/git ops once it fires; unreached
       // refs are reclaimed on a later sweep.
       if (signal?.aborted) break;
-      const at = Number(out(await git(['log', '-1', '--format=%ct', local(ref)]))) * 1000;
-      if (!Number.isFinite(at) || at <= 0) continue;
-      const age = now() - at;
+      const age = await ageOf(ref);
+      if (age == null) continue;
       if (ttlMs > 0 && age > ttlMs) { doomed.push({ ref, sha, why: 'ttl' }); continue; }
       if (isTerminal && age > graceMs && lookups < maxLookups && !signal?.aborted) {
         lookups++;
         let terminal = false;
-        try { terminal = await isTerminal(keyOf(ref)); } catch { terminal = false; }
+        try { terminal = await isTerminal(keyOf(ref), signal); } catch { terminal = false; }
         if (terminal) doomed.push({ ref, sha, why: 'element-terminal' });
       }
+    }
+    const recovered = entries.filter(isRecovered)
+      .map((e) => ({ e, order: random() })).sort((a, b) => a.order - b.order).map(({ e }) => e);
+    let recoveredLookups = 0;
+    for (const { ref, sha } of recovered) {
+      // `maxDeletes` is one limit for the whole sweep, shared with the WIP refs above.
+      if (doomed.length >= maxDeletes || recoveredLookups >= maxLookups || signal?.aborted) break;
+      const age = await ageOf(ref);
+      if (age == null || age <= graceMs) continue;
+      recoveredLookups++;
+      let state = 'unknown';
+      try { state = recoveredState ? await recoveredState(keyOf(ref), signal) : 'unknown'; } catch { state = 'unknown'; }
+      // A lookup cut short by the GC deadline says nothing about the run.
+      if (signal?.aborted) break;
+      if (state === 'finished') doomed.push({ ref, sha, why: 'process-finished' });
+      else if (state === 'unknown' && recoveredUnknownTtlMs > 0 && age > recoveredUnknownTtlMs) doomed.push({ ref, sha, why: 'unknown-ttl' });
     }
     if (!doomed.length) return { scanned: refs.length, deleted: [] };
     // Lease each delete against the SHA we observed at ls-remote time so a newer

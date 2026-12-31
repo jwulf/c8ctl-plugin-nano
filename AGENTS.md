@@ -112,8 +112,10 @@ A type whose polls are always cut off before they answer (e.g. revoked Falcon cr
 (at least 30s) without having been heard a round gathers up to 1s (`unheard`); that round still dispatches by the order. A tick
 does the probe or the longer gather, never both (issue #800): when both are due the gather runs (it asks the overdue types too), so these waits
 hold a free slot for at most 1s plus the normal gather window. The longer gather counts from the start of polling (a later first
-batch gets only the normal window), gives a rank tie to the overdue types, and no answer ends a type's wait only if no late job of it
-arrived meanwhile (`noAnswer`). The gather window is
+batch gets only the normal window), gives a rank tie to the overdue types (a round after an empty probe does not), and no answer ends a
+type's wait only if no late job of it arrived meanwhile (`mark`/`noAnswer`) and a small lease did not cap the gather below the
+probe's 1s (then the next tick probes first, `probeOwed`).
+Elapsed time here and every tracker time is monotonic (`supervisor/src/monotonic.ts`), never the wall clock. The gather window is
 capped at a third of the initial lock.
 A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice
 logs `job-type preference: chose X (tier n) over Y (tier m)`. Tests: `supervisor/test/priority.test.ts`,

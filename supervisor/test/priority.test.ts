@@ -16,6 +16,7 @@ import {
   resolvePriorityConfig,
   type PriorityConfig,
 } from "../src/priority.ts";
+import { defaultActivationConfig } from "../src/activation.ts";
 import { makeRegistry } from "../src/registry.ts";
 import { makeSupervisor } from "../src/supervisor.ts";
 import { failing, job, makeEngine, makeReader, makeRunner } from "./fakes.ts";
@@ -434,11 +435,14 @@ test("unheard: a type polled for a whole aging step without a fair chance to ans
  * are handed back, then taken by another host. `delays` = how long a type takes to answer (absent = never).
  * `waitingRounds` limits the late jobs to the first rounds; `lateDuring` delivers one 750ms after that round's first poll.
  * `laterDelays` replaces `delays` after the first round; `order` replaces the single shared tier.
+ * `onPoll` runs at every poll of a later round, before it is answered. `initialLockMs` shortens the lease.
  * Resolves with, per later round, the types polled in order and the time from its first poll to the dispatch.
  */
 const laterRounds = async (o: {
   types: string[]; waiting: string[]; delays: Record<string, number>; rounds: number; agingMs?: number; runMs?: number;
   waitingRounds?: number; lateDuring?: number; laterDelays?: Record<string, number>; order?: string[][];
+  initialLockMs?: number;
+  onPoll?: (p: { round: number; polls: string[]; delays: Record<string, number>; deliverLate: () => void }) => void;
 }) => {
   const runMs = o.runMs ?? 40_000;
   let late: LateJobsHandler | undefined;
@@ -446,28 +450,35 @@ const laterRounds = async (o: {
   const waits: number[] = [];
   const polled: string[][] = [];
   const delays = { ...o.delays };
+  let current = -1;
+  const deliverLate = () => late!(o.waiting.map((t) => job(`${t}#late`, t, "L")), 5_000);
   const answer = alwaysWork(delays);
   const engine = {
     ...makeEngine({
       activate: (req) =>
         Effect.clockWith((c) => c.currentTimeMillis).pipe(
-          Effect.andThen((at) => { polls.push({ type: req.type, at }); return answer(req); }),
+          Effect.andThen((at) => { 
+            polls.push({ type: req.type, at });
+            if (current >= 0) o.onPoll?.({ round: current, polls: polls.map((p) => p.type), delays, deliverLate });
+            return answer(req);
+          }),
         ),
     }),
     onLateJobs: (h: LateJobsHandler) => { late = h; },
   };
   const priority = { ...defaultPriorityConfig, order: o.order ?? [o.types], agingMs: o.agingMs ?? 30_000 };
+  const activation = { ...defaultActivationConfig, initialLockMs: o.initialLockMs ?? defaultActivationConfig.initialLockMs };
   let picked: string[] = [];
-  await withSupervisor({ engine, runMs, types: o.types, config: { idleSpacingMs: 10, priority } }, ({ advance, ran }) =>
+  await withSupervisor({ engine, runMs, types: o.types, config: { idleSpacingMs: 10, priority, activation } }, ({ advance, ran }) =>
     Effect.gen(function* () {
       yield* advance(200, 10);
       assert.equal(ran.length, 1);
       Object.assign(delays, o.laterDelays);
       for (let round = 0; round < o.rounds; round++) {
-        const deliverLate = () => late!(o.waiting.map((t) => job(`${t}#late`, t, "L")), 5_000);
         if (round < (o.waitingRounds ?? o.rounds)) deliverLate();
         yield* advance(runMs - 1_000, 100);
         polls = [];
+        current = round;
         const before: number = ran.length;
         let now = 0;
         let sent = false;
@@ -558,4 +569,30 @@ test("a late delivery while an overdue type is asked keeps its wait", async () =
   const without = await laterRounds(gather);
   assert.deepEqual(without.polled.slice(1), [types, types], "round 1 gathers, then the wait ended");
   assert.deepEqual((await laterRounds({ ...gather, lateDuring: 1 })).polled.slice(1), [types, ["rebase", ...types]]);
+});
+
+test("a late delivery in the same millisecond as the tick start keeps the type's wait", async () => {
+  const types = ["fix-ci", "rebase"];
+  const { polled } = await laterRounds({
+    types, waiting: ["rebase"], delays: { "fix-ci": 1 }, agingMs: 10_000, runMs: 12_000, rounds: 2, waitingRounds: 1,
+    onPoll: ({ round, polls, deliverLate }) => { if (round === 0 && polls.length === 1) deliverLate(); } });
+  assert.deepEqual(polled[1], ["rebase", ...types], "still overdue: probed again");
+});
+
+test("after an empty probe the type no longer wins a rank tie", async () => {
+  // rebase work turns up only once the probe has ended, and answers after fix-ci.
+  const { picked, polled } = await laterRounds({
+    types: ["fix-ci", "rebase"], waiting: ["rebase"], delays: { "fix-ci": 1 }, agingMs: 10_000, runMs: 12_000, rounds: 1,
+    onPoll: ({ polls, delays }) => { if (polls.at(-1) === "fix-ci") delays.rebase = 20; } });
+  assert.deepEqual(polled[0], ["rebase", "fix-ci", "rebase"]);
+  assert.deepEqual(picked, ["fix-ci", "fix-ci"]);
+});
+
+test("a longer gather cut short by a small lease does not end an overdue type's wait", async () => {
+  // A 600ms lease caps the gather at 200ms; analysis needs 500ms, which its 1s probe allows.
+  const { waits, picked, polled } = await laterRounds({
+    types: ["fix-ci", "analysis"], waiting: ["analysis"], delays: { "fix-ci": 1, analysis: 500 }, rounds: 2, waitingRounds: 1, initialLockMs: 600 });
+  assertWait(waits[0]!, 200, "the capped gather");
+  assert.deepEqual(polled[1], ["analysis"], "the probe follows");
+  assert.deepEqual(picked, ["fix-ci", "fix-ci", "analysis"]);
 });

@@ -123,6 +123,7 @@ export const MIN_LISTEN_INTERVAL_MS = 30_000;
  * Tracks since when each type has work waiting, so waiting types age upward.
  * The mark survives the job being handed back to the engine (the work still
  * waits); if another host then ran it, the type is ahead of its tier at most once.
+ * Every `now` is on the monotonic clock (`monotonic.ts`).
  */
 export interface PriorityTracker {
   rank(type: string, now: number): number;
@@ -142,11 +143,13 @@ export interface PriorityTracker {
   waiting(type: string, now: number): void;
   /** `type` got a slot: its wait is over. */
   served(type: string): void;
+  /** A point in the sequence of `waiting` calls, for `noAnswer`. Not a time: two events can share a millisecond. */
+  mark(): number;
   /**
-   * `type` was asked from `askedAt` on and gave no job: its wait is over, unless a job of it
-   * was seen waiting after `askedAt` (a late delivery that was handed back).
+   * `type` was asked from `asked` (a `mark`) on and gave no job: its wait is over, unless a job
+   * of it was seen waiting since (a late delivery that was handed back).
    */
-  noAnswer(type: string, askedAt: number): void;
+  noAnswer(type: string, asked: number): void;
   /** Stable sort of `items` by effective rank (best first). On equal rank the `first` types win. */
   order<T>(items: ReadonlyArray<T>, typeOf: (t: T) => string, now: number, first?: ReadonlyArray<string>): T[];
   /** Why `type` was chosen over `others`, for the log. */
@@ -155,8 +158,9 @@ export interface PriorityTracker {
 
 export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
   const waitingSince = new Map<string, number>();
-  /** When a job of the type was last seen waiting (`waitingSince` keeps the first time). */
-  const lastSeenAt = new Map<string, number>();
+  /** Counts `waiting` calls; `lastSeen` keeps the latest one per type. */
+  let seq = 0;
+  const lastSeen = new Map<string, number>();
   const heardAt = new Map<string, number>();
   const listenEveryMs = Math.max(cfg.agingMs, MIN_LISTEN_INTERVAL_MS);
   const waited = (type: string, now: number): number => now - (waitingSince.get(type) ?? now);
@@ -182,14 +186,15 @@ export const makePriorityTracker = (cfg: PriorityConfig): PriorityTracker => {
       for (const t of types) heardAt.set(t, now);
     },
     waiting: (type, now) => {
-      lastSeenAt.set(type, now);
+      lastSeen.set(type, ++seq);
       if (!waitingSince.has(type)) waitingSince.set(type, now);
     },
     served: (type) => {
       waitingSince.delete(type);
     },
-    noAnswer: (type, askedAt) => {
-      if ((lastSeenAt.get(type) ?? -Infinity) <= askedAt) waitingSince.delete(type);
+    mark: () => seq,
+    noAnswer: (type, asked) => {
+      if ((lastSeen.get(type) ?? 0) <= asked) waitingSince.delete(type);
     },
     order: (items, typeOf, now, first = []) =>
       items

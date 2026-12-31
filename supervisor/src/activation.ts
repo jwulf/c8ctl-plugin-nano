@@ -20,7 +20,8 @@
  * at once (`hand-back.ts`). A poll that resolves with jobs after it was interrupted
  * comes back through `EngineClient.onLateJobs` and is handed back the same way.
  */
-import { Clock, Deferred, Duration, Effect, Fiber } from "effect";
+import { Deferred, Duration, Effect, Fiber } from "effect";
+import { monotonicMillis } from "./monotonic.ts";
 import type { ActivatedJob, EngineClient, SupervisorError } from "./ports.ts";
 
 export interface ActivationConfig {
@@ -120,7 +121,7 @@ const activateType = (
       // worker that becomes blocked (drain latch, secret preflight) mid-round ends
       // the round with an empty batch instead of polling on and leasing jobs.
       if (!(yield* mayPoll)) return [];
-      const startedAt = yield* Clock.currentTimeMillis;
+      const startedAt = yield* monotonicMillis;
       const result = yield* engine
         .activate({
           type,
@@ -149,7 +150,7 @@ const activateType = (
       // #340 review: a SUCCESSFUL activation response (empty included) is the
       // only proof this worker can actually lease — fire the readiness hook here.
       yield* onPollSuccess;
-      const elapsedMs = (yield* Clock.currentTimeMillis) - startedAt;
+      const elapsedMs = (yield* monotonicMillis) - startedAt;
       const waitMs = Math.max(cfg.emptyPollBackoffMs, cfg.minEmptyPollIntervalMs - elapsedMs);
       if (waitMs > 0) {
         yield* Effect.sleep(Duration.millis(waitMs));
@@ -212,7 +213,7 @@ export const activateWinner = (
   const listenMs = gatherWindowFor(minListenMs, cfg);
   const collected: ActivatedJob[] = [];
   return Effect.gen(function* () {
-    const startedAt = yield* Clock.currentTimeMillis;
+    const startedAt = yield* monotonicMillis;
     const first = yield* Deferred.make<boolean>();
     const fibers = [];
     for (const t of targets) {
@@ -234,7 +235,7 @@ export const activateWinner = (
     const gotJobs = yield* until === undefined
       ? Deferred.await(first)
       : Effect.raceFirst(Deferred.await(first), until.pipe(Effect.as(false)));
-    const gatherMs = Math.max(windowMs, listenMs - ((yield* Clock.currentTimeMillis) - startedAt));
+    const gatherMs = Math.max(windowMs, listenMs - ((yield* monotonicMillis) - startedAt));
     if (gotJobs && gatherMs > 0 && targets.length > 1) {
       yield* Effect.sleep(Duration.millis(gatherMs));
     } else if (targets.length > 1) {

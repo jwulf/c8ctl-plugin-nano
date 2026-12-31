@@ -1097,6 +1097,13 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
      which persists a final snapshot and exits 0 WITHOUT touching the workers or
      clearing the state file. A SIGUSR1 outside a quiesce is ignored (it must
      never strand the fleet with no daemon).
+  **Deadlines (issues #342, #768)** are budgets without PROGRESS (`lib/quiesce-deadline.mjs`), so they hold
+  after a Ctrl-C detach too: the quiesce re-arms per finished admitted stop/mutation, the worker-marker gate
+  (`awaitSnapshotCompat`) per marker that appears, the ack wait per worker signalled/acked/exited. The successor records
+  each in `supervisor-upgrade-progress.json`, which re-arms the CLI wait and the detached console's
+  (`awaitDetachedHandoff`, which also ends when the successor dies). Fixed on purpose, because none spans a quiesce:
+  the anchor spawn wait, the console's 10s reattach and `SUPERVISOR_HANDOFF_RETIRE_WAIT_MS`.
+  Tests: `lib/quiesce-deadline.test.mjs`, `supervisor-detached-upgrade.test.mjs`.
   Workers never die mid-job; only the parent is swapped. A successor that cannot
   reach a quiesced old daemon in time exits 1 and leaves the fleet untouched; an
   old daemon that crashes mid-handoff leaves its workers adopted by the successor

@@ -1806,7 +1806,8 @@ Workers never die mid-job — only the parent process is swapped. While the roll
 is in flight `supervisor status` shows it
 (`upgrade: rolling <old-version> → <new-version>`), the same visibility the
 worker roll has. **Ctrl-C detaches** the client — the swap completes in the
-background. A successor that can't reach a quiesced old daemon exits and leaves
+background, however many busy workers the old daemon still has to stop first: every
+wait in it is limited by time without progress, not by total time. A successor that can't reach a quiesced old daemon exits and leaves
 the fleet untouched, so a failed upgrade never strands the workers.
 
 - **Not supported on Windows** (the watchdog retarget relies on `SIGUSR2`,
@@ -1857,7 +1858,9 @@ the fleet untouched, so a failed upgrade never strands the workers.
   mutation, so a `restart all` over several busy workers completes; the old daemon's log names
   how long the quiesce waited on admitted mutations and the CPU affinity pass),
   `NANO_SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS` (how long the handoff waits for the
-  workers' watchdog-retarget acks, default 15s), `NANO_SUPERVISOR_ADOPT_POLL_MS`
+  workers' watchdog-retarget acks without progress, default 15s; it re-arms each
+  time a worker is signalled, acks or exits, and on expiry the handoff is
+  reported as incomplete but goes on), `NANO_SUPERVISOR_ADOPT_POLL_MS`
   (how often an adopted worker's pid is polled for liveness, default 2s).
 
 ### Surviving SSH logout: `supervisor install` / `uninstall`

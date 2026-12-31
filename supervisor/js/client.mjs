@@ -993,7 +993,7 @@ export async function attachSupervisorConsole(state, io = {}) {
     s.on('error', () => { /* 'close' follows */ });
     s.on('close', () => {
       if (s !== sock || upgrading) return; // replaced, or reattached after the swap
-      if (!stopping) out('\nSupervisor connection closed.');
+      if (!stopping && !sessionOver) out('\nSupervisor connection closed.');
       finish();
     });
     s.write(encodeFrame({ op: 'attach' }));
@@ -1116,6 +1116,7 @@ export async function attachSupervisorConsole(state, io = {}) {
     });
 
     rl.on('line', (line) => {
+      if (!rl) return; // the rest of a paste after "detach"
       const a = parseSupervisorConsoleCommand(line);
       if (a.error) { out(a.error); rl.prompt(); return; }
       // An upgrade handoff (even one detached with Ctrl-C) closes the attached
@@ -1168,6 +1169,9 @@ export async function attachSupervisorConsole(state, io = {}) {
     // Ctrl-D (EOF) detaches, leaving the daemon running — after a running
     // reload/upgrade's console wait, which detaches too.
     rl.on('close', () => {
+      // Every later prompt is guarded by `if (rl)`: prompting a closed readline
+      // resumes stdin on Node 22, so the detached client would never exit (#410).
+      rl = null;
       if (stopping || finished) return;
       out('\nDetaching — supervisor keeps running. Reattach with: c8ctl nano supervisor');
       finish();

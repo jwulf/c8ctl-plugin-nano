@@ -10,6 +10,7 @@ import { buildDecideRequest, decideArgs, interpretDecideRun } from '../decide.mj
 import { brokerTokenStripNames, collectCredentialValues, credentialSentinel, ghBrokerEnabled, scrubCredentialEnv } from '../gh-broker.mjs';
 import { CONTAINER_SANDBOXES, normalizeArgList, normalizeEnvMap } from '../lib/hires.mjs';
 import { getLogger } from '../lib/paths.mjs';
+import { JOB_RUN_ENV } from '../lib/job-tags.mjs';
 import { providerTimeoutEnv } from '../lib/provider-timeout.mjs';
 import { buildAgentCommandLine } from './agent-command.mjs';
 import { killTreeFor } from './liveness.mjs';
@@ -103,7 +104,7 @@ export async function runDecideJob(profile, job, opts = {}) {
   run = await spawnCaptureOneShot({
     command: memoryLimiter ? memoryLimiter.wrapHost(decideLine, memRunId) : decideLine,
     shell: true,
-    onSpawn: memoryLimiter ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid); } : undefined,
+    onSpawn: memoryLimiter ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid, { tag: env[JOB_RUN_ENV], cwd: opts.cwd }); } : undefined,
     detached: process.platform !== 'win32',
     // #560 review: run inside the private decision dir so the per-job sweep's
     // workspace-cwd corroboration (macOS) covers the harness and its children.
@@ -289,7 +290,7 @@ export function runAgentJob(profile, job, opts = {}) {
     // runId still tags the processes for the sweep (jobRunEnv).
     const memRunId = `${runId || memFallbackId}-${randomUUID().slice(0, 8)}`;
     const onSpawn = memoryLimiter
-      ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid); onSpawnOpt?.(pid); }
+      ? (pid) => { memHandle = memoryLimiter.track(memRunId, pid, { tag: lockedEnv?.[JOB_RUN_ENV], cwd }); onSpawnOpt?.(pid); }
       : onSpawnOpt;
     // #565 review: a caller that sweeps the job's detached descendants later
     // (workAgent) passes `deferMemoryRelease` (an array) so the run stays tracked —

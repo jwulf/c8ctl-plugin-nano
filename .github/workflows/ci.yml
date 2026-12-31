@@ -80,6 +80,12 @@ jobs:
           NANO_PTY_IT: '1'
         run: node --test --test-timeout=120000 work/pty-teardown.integration.test.mjs
 
+      # Issue #678: the memory watchdog must find a reparented grandchild it never sampled (no session id in BSD ps).
+      - name: Memory watchdog orphan integration test (macOS)
+        env:
+          NANO_MACOS_MEMORY_IT: '1'
+        run: node --test --test-timeout=180000 memory-orphans.integration.test.mjs
+
   # Issue #371: the daemon handover (upgrade/stop races) against a REAL
   # `systemd --user` manager — not the modelled tests. Enables lingering so the
   # runner user has a user manager, then runs the opt-in integration test.

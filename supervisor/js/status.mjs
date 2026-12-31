@@ -690,31 +690,30 @@ export function clampToWidth(line, width) {
 }
 
 /**
- * A pinned in-place status "block" for the attached `supervisor>` console
- * (issue #83). Instead of appending a fresh table on every change, it keeps a
- * single block just above the readline prompt and *mutates it in place*:
- * `status()` / `repaint()` erase the previously-painted rows (cursor up N +
- * clear-to-end) and redraw, so the table updates without scrolling a new copy
- * into the backlog. `write()` emits scrolling history (events, command replies)
- * above the block. Durations are re-aged to `now()` on every paint (see
- * reageSupervisorStatus) so a ~5s tick advances UPTIME / job-age with no
- * re-broadcast. On a non-TTY (`isTty === false`) there is no cursor addressing:
- * `status()` appends the table and `write()` is a plain line — the classic
- * behavior. Each block line is clamped to the terminal width so one logical
- * line is exactly one terminal row, keeping the erase cursor-math exact.
- *
- * Dependencies are injected (stream, columns getter, prompt refresh, clock) so
- * the render orchestration is unit-testable against a fake capturing stream.
+ * Issue #839: make readline echo a paste as it echoes typing. Inside a pasted
+ * chunk it turns `isCompletionEnabled` off and then writes characters without
+ * its wrap handling: a line that exactly fills the width takes one row fewer
+ * than when typed, and `prevRows` stays stale. The console has no completer, so
+ * the flag does nothing else here; keep it on and both row counts are exact.
  */
+export function uniformReadlineEcho(rl) {
+  Object.defineProperty(rl, 'isCompletionEnabled', { get: () => true, set() {}, configurable: true });
+  return rl;
+}
+
 /**
- * Issue #839: terminal rows an echoed input line (prompt included) occupies
- * before Enter moves to the next row: at least one, more when it wraps.
+ * Issue #839: terminal rows the echo of a submitted `line` (prompt included)
+ * took before Enter moved to the next row. `rl` is the readline interface that
+ * echoed it, and its own `getCursorPos()` gives the answer, so wide, combining
+ * and tab characters count as readline drew them, and a line that exactly fills
+ * the width counts the extra row readline allocates (`rl` must have been through
+ * `uniformReadlineEcho`, or a pasted line does not get that row). Asked of a derived object:
+ * by the 'line' event readline has already cleared its own line.
  */
-export function inputEchoRows(text, cols) {
-  const visible = String(text).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-  const width = [...visible].length;
-  const c = Number.isFinite(cols) && cols > 0 ? Math.floor(cols) : 80;
-  return Math.max(1, Math.ceil(width / c));
+export function inputEchoRows(rl, line) {
+  const text = String(line ?? '');
+  const at = Object.create(rl, { line: { value: text }, cursor: { value: text.length } });
+  return at.getCursorPos().rows + 1;
 }
 
 /**
@@ -729,12 +728,30 @@ export function upgradeStatusSignature(block) {
   return JSON.stringify(rest, Object.keys(rest).sort());
 }
 
+/**
+ * A pinned in-place status "block" for the attached `supervisor>` console
+ * (issue #83). Instead of appending a fresh table on every change, it keeps a
+ * single block just above the readline prompt and *mutates it in place*:
+ * `status()` / `repaint()` erase the previously-painted rows (cursor up N +
+ * clear-to-end) and redraw, so the table updates without scrolling a new copy
+ * into the backlog. `write()` emits scrolling history (events, command replies)
+ * above the block. Durations are re-aged to `now()` on every paint (see
+ * reageSupervisorStatus) so a ~5s tick advances UPTIME / job-age with no
+ * re-broadcast. On a non-TTY (`isTty === false`) there is no cursor addressing:
+ * `status()` appends the table and `write()` is a plain line — the classic
+ * behavior. Each block line is clamped to the terminal width so one logical
+ * line is exactly one terminal row, keeping the erase cursor-math exact.
+ *
+ * Dependencies are injected (stream, columns getter, prompt refresh, the console's
+ * readline interface once it exists, clock) so
+ * the render orchestration is unit-testable against a fake capturing stream.
+ */
 export function createSupervisorLiveView({
   stream,
   isTty,
   columns = () => 80,
   refreshPrompt = () => {},
-  promptText = () => '',
+  getReadline = () => null,
   now = () => Date.now(),
 }) {
   let lastStatus = null;
@@ -757,10 +774,15 @@ export function createSupervisorLiveView({
   // column 0 on the row where the block should restart.
   const erase = () => {
     rlCursorTo(stream, 0);
-    const up = blockLines + inputRows;
+    // Unsubmitted input may wrap too: readline keeps the cursor's row within it
+    // in `prevRows` (0 right after Enter). The rows are erased here, so reset it,
+    // or the next prompt refresh climbs them again, into the new block.
+    const rl = getReadline();
+    const up = blockLines + inputRows + (rl?.prevRows || 0);
     if (up > 0) rlMoveCursor(stream, 0, -up);
     rlClearScreenDown(stream);
     inputRows = 0;
+    if (rl) rl.prevRows = 0;
   };
 
   // Draw the (re-aged) block, then re-render the prompt below it.
@@ -796,7 +818,8 @@ export function createSupervisorLiveView({
      */
     inputEntered(line) {
       if (!isTty) return;
-      inputRows += inputEchoRows(String(promptText() ?? '') + String(line ?? ''), columns());
+      const rl = getReadline();
+      inputRows += rl ? inputEchoRows(rl, line) : 1;
     },
     /** Rows the block currently occupies (test/inspection). */
     blockRows() { return blockLines; },

@@ -1,16 +1,73 @@
 // Host git provisioning of a job's repository (issue #8). Moved from c8ctl-plugin.js.
 
+import { closeSync, fstatSync, openSync, readSync, unlinkSync, writeFileSync } from 'node:fs';
 import { devNull } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { isAuthenticatedRemote, sanitizeBranchSegment } from '../agent-checkpoint.mjs';
 import { getLogger } from '../lib/paths.mjs';
+import { githubRepoOfUrl } from '../recovered-pr.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { EDITOR_NOOP_ENV } from './agent-result.mjs';
 import { ProvisionError, authUrl, trackWorkBranch, credArgs, describeGitFailure, gitErrorDetail, redactToken, runGit, writeAskpass } from './git-exec.mjs';
 import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { CONVENTIONAL_BASE_BRANCHES, isGitAuthFailure, resolveCommitterIdentity } from './git-identity.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
+import { missingRemoteBranch } from './merged-pr-noop.mjs';
 import { hydratePartialClone, runHydrateSync, describeHydrate, HYDRATE_LIST_MAX_BUFFER, NO_HAVES_ARGS } from '../lib/partial-clone.mjs';
+
+// The trace of a clone whose branch is missing is a few KB: git stops before it fetches anything.
+const MAX_CLONE_TRACE_BYTES = 1024 * 1024;
+
+/**
+ * Run `git clone` and add `clonedUrl` to its result: `https://github.com/<owner>/<name>` of the repository this git
+ * really contacted, after every config rewrite, read from its own trace of the transport it started. Never derived
+ * afterwards: the config can change, and a second git can read it differently. Null for a clone that succeeded, any
+ * other host or transport, or without a readable trace.
+ * The trace holds raw URLs, and a rewrite can embed a credential in one. So git writes it to a file that has no name
+ * (other jobs can read the run dir), each attempt has its own, and only the repository leaves this function. A pipe
+ * would not do: spawnSync kills the clone when one overflows. It replaces an operator's GIT_TRACE2_EVENT.
+ */
+function runClone(runGitFn, args, { env, timeoutMs, runDir }) {
+  // LC_ALL: missingRemoteBranch (#835) and isGitAuthFailure read git's English errors.
+  const opts = { env: { ...env, LC_ALL: 'C' }, timeoutMs };
+  const trace = openUnnamedFile(join(runDir, 'clone-trace'));
+  if (trace === null) return { ...runGitFn(args, opts), clonedUrl: null };
+  try {
+    // GIT_TRACE2_EVENT=3: write to the inherited descriptor 3.
+    const result = runGitFn(args, { ...opts, env: { ...opts.env, GIT_TRACE2_EVENT: '3' }, stdio: ['pipe', 'pipe', 'pipe', trace] });
+    return { ...result, clonedUrl: result.status === 0 ? null : tracedGithubUrl(trace) };
+  } finally {
+    closeSync(trace);
+  }
+}
+
+/** A descriptor of a new file that is already unlinked, or null. */
+function openUnnamedFile(path) {
+  let fd = null;
+  try {
+    fd = openSync(path, 'wx+', 0o600);
+    unlinkSync(path);
+    return fd;
+  } catch {
+    if (fd !== null) closeSync(fd);
+    return null;
+  }
+}
+
+function tracedGithubUrl(fd) {
+  try {
+    const { size } = fstatSync(fd);
+    if (size > MAX_CLONE_TRACE_BYTES) return null;
+    const buf = Buffer.alloc(size);
+    const text = buf.toString('utf8', 0, readSync(fd, buf, 0, size, 0));
+    const events = text.split('\n').filter(Boolean).map((line) => JSON.parse(line));
+    // The first event is the clone's own; its children have longer session ids.
+    const urls = events.filter((e) => e.event === 'child_start' && e.sid === events[0].sid && e.argv?.[1] === 'remote-https').map((e) => e.argv[3]);
+    // The helper's name does not prove the scheme: `https::http://…` hands it a plain http URL.
+    const repo = urls.length === 1 && /^https:\/\//i.test(urls[0]) ? githubRepoOfUrl(urls[0]) : null;
+    return repo && `https://github.com/${repo}`;
+  } catch { return null; /* unreadable: the URL stays unknown */ }
+}
 
 export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, logger = null, corr = '', abortSignal = null, credentialSource = null, _runGit = null }) {
   // Test-only seam mirroring finalizeGit: route every git call through `runGitFn` so a
@@ -109,7 +166,9 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   // / baseSnapshotUnknown) when they cannot complete.
   const provDeadline = Date.now() + effectiveTimeoutMs;
   const provTimeoutMs = () => Math.max(1, Math.min(effectiveTimeoutMs, provDeadline - Date.now()));
-  const cloneArgs = [...credArgs(), 'clone', '--no-tags'];
+  // `--origin`: a user's clone.defaultRemoteName must not rename the remote; everything after the clone,
+  // and missingRemoteBranch (#835), expects `origin`.
+  const cloneArgs = [...credArgs(), 'clone', '--no-tags', '--origin', 'origin'];
   if (repo.depth && repo.depth > 0) cloneArgs.push('--depth', String(repo.depth));
   // `--single-branch` restricts the fetch to just `ref` — a plain `clone --branch`
   // still downloads every branch and all history. `--depth` implies this, but
@@ -123,7 +182,7 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   const remote = authUrl(repo.url, repo.provider || 'github', !!token);
   cloneArgs.push(remote, workspaceDir);
 
-  const clone = runGitFn(cloneArgs, { env: gitEnv, timeoutMs: provTimeoutMs() });
+  const clone = runClone(runGitFn, cloneArgs, { env: gitEnv, timeoutMs: provTimeoutMs(), runDir });
   if (clone.status !== 0) {
     if (clone.timedOut) {
       // Preserve whatever git managed to print before SIGTERM (plus exit/signal
@@ -185,7 +244,7 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
         // argument immediately before it (cloneArgs.push(remote, workspaceDir)).
         const retryCloneArgs = cloneArgs.slice();
         retryCloneArgs[retryCloneArgs.length - 2] = authUrl(repo.url, repo.provider || 'github', true);
-        const retry = runGitFn(retryCloneArgs, { env: retryEnv, timeoutMs: provTimeoutMs() });
+        const retry = runClone(runGitFn, retryCloneArgs, { env: retryEnv, timeoutMs: provTimeoutMs(), runDir });
         if (retry.status === 0) {
           // Adopt the fresh token for the REST of provisioning + the returned
           // gitEnv (finalizeGit pushes with it) so the whole job runs on the
@@ -194,12 +253,17 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
           gitEnv = retryEnv;
           return provisionRepoAfterClone();
         }
-        throw new ProvisionError(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`);
+        throw cloneFailure(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`, retry);
       }
     }
-    throw new ProvisionError(`git clone failed: ${detail}`);
+    throw cloneFailure(`git clone failed: ${detail}`, clone);
   }
   return provisionRepoAfterClone();
+
+  // #835: a missing branch also names the URL git really cloned, so the PR is matched against that repository.
+  function cloneFailure(message, result) {
+    return Object.assign(new ProvisionError(message), { missingRemoteBranch: missingRemoteBranch(result, branchName), clonedUrl: result.clonedUrl });
+  }
 
   // Everything after a successful clone — hoisted into a closure so the
   // auth-retry path above re-enters it without duplicating the body. The clone

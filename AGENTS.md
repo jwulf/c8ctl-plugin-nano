@@ -271,6 +271,16 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   (age-gated, in-flight skipped) and deleted per-job unless `--keep-runs`.
   Container-side cloning
   (strong isolation) is a later increment; container jobs don't clone yet.
+- **Merged PR, deleted head branch (issue #835, `work/merged-pr-noop.mjs`).** When the clone fails because the requested
+  branch is not on the remote and the job (`fix-ci`, `rebase`, `pr-review`) names a PR (`prUrl`, or `repo` + `prNumber`), the
+  worker reads the PR with `gh`. Only a confirmed `MERGED` PR whose head is that branch of the cloned repository (`err.clonedUrl`: the github.com repository of the https URL in the failing clone's own git trace (an unlinked file, since the URL can hold a credential), so after `insteadOf` rewrites, never the requested one nor one looked up afterwards; null for SSH and plain http, which keeps the failure) completes the job, with no agent run
+  (the AgentInstance is minted only after provisioning, so none is left `INITIALIZING`):
+  `{ status: null, prGone: "merged", summary, question: null, dependsOn: null, pushed: false }`. `status` stays null: the
+  nano-workforce loops then re-read the PR and end as merged, while an unknown token is an invalid review round there.
+  Everything else (open, closed, unreadable, no PR, timeout, auth) fails as before. Setup failures before the mint settle through
+  `failBeforeMint`, which first looks (read-only) for a finished AgentInstance (#250): its zero-retry incident wins.
+  A rejected no-op completion never spends a retry on throttling or an unknown outcome (`settleMergedPrNoop`): 429 hands the job back, retries unchanged; no status, 408 or 5xx sends nothing more.
+  Tests: `work/merged-pr-noop.test.mjs`, `disk-gate-wiring.test.mjs` (real worker).
 - **Adopting a rebase left off the work branch (issue #673, `work/adopt-rebase.mjs`).** When the harness
   rebased on a scratch branch / detached HEAD and checked the work branch back out, `finalizeGit` moves the
   work branch to the stray tip (`adoptRebasedStray`) only when it is unambiguous: exactly one stray tip, no

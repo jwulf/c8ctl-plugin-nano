@@ -75,18 +75,25 @@ export async function load(url, context, next) {
 }
 `;
 
-const driverSource = (home, port, stuck) => `
-import { appendFileSync, readFileSync } from 'node:fs';
+// `pauseSweep`: the worker stops inside the exit sweep, just before the SIGKILL of the descendant only that
+// sweep reaches, until the test releases it (or a deadline passes, so an aborted test cannot wedge it).
+const driverSource = (home, port, { stuck, pauseSweep }) => `
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { register } from 'node:module';
 if (${stuck}) register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(stuckInterruptHook)}`)});
 const realKill = process.kill.bind(process);
 process.kill = (pid, sig) => {
   if (sig === 0) return realKill(pid, 0);
-  let ours = [];
-  try { const { pids, leader } = JSON.parse(readFileSync(${JSON.stringify(join(home, 'ready.json'))}, 'utf8')); ours = [...Object.values(pids), leader, -leader]; } catch { /* no fixture yet */ }
+  let ours = [], swept;
+  try { const { pids, leader } = JSON.parse(readFileSync(${JSON.stringify(join(home, 'ready.json'))}, 'utf8')); ours = [...Object.values(pids), leader, -leader]; swept = pids.ownSession; } catch { /* no fixture yet */ }
   const allowed = ours.includes(pid);
   appendFileSync(${JSON.stringify(join(home, 'kills'))}, JSON.stringify({ pid, sig: sig ?? 'SIGTERM', allowed }) + '\\n');
   if (!allowed) throw Object.assign(new Error('refused: not a fixture'), { code: 'ESRCH' });
+  if (${pauseSweep} && pid === swept && sig === 'SIGKILL' && !existsSync(${JSON.stringify(join(home, 'sweeping'))})) {
+    writeFileSync(${JSON.stringify(join(home, 'sweeping'))}, '');
+    const cell = new Int32Array(new SharedArrayBuffer(4));
+    for (const end = Date.now() + 30_000; Date.now() < end && !existsSync(${JSON.stringify(join(home, 'release'))});) Atomics.wait(cell, 0, 0, 20);
+  }
   return realKill(pid, sig);
 };
 const log = (...a) => console.log(...a);
@@ -107,8 +114,9 @@ function workerEnv(home, extra) {
 /**
  * A real worker whose one job is running on a PTY, plus a bystander the worker must leave alone.
  * `stuck`: the runtime interrupt never completes, so a force abort cannot finish.
+ * `pauseSweep`: the exit sweep waits for `releaseSweep()` once it is under way (`sweeping()`).
  */
-async function startJob(t, { stuck = false, env = {} } = {}) {
+async function startJob(t, { stuck = false, pauseSweep = false, env = {} } = {}) {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'nano-pty-it-')));
   const seen = { out: '', failures: [], offered: false };
   const children = [];
@@ -147,7 +155,7 @@ async function startJob(t, { stuck = false, env = {} } = {}) {
   writeFileSync(join(home, 'descendant.cjs'), `${idleSource(home)}\nprocess.stdout.write('armed');\n`);
   writeFileSync(join(home, 'harness.cjs'), harnessSource(home));
   writeFileSync(join(home, 'harness.sh'), `#!/bin/sh\nexec "${process.execPath}" "${join(home, 'harness.cjs')}" harness\n`, { mode: 0o755 });
-  writeFileSync(join(home, 'driver.mjs'), driverSource(home, server.address().port, stuck));
+  writeFileSync(join(home, 'driver.mjs'), driverSource(home, server.address().port, { stuck, pauseSweep }));
   writeFileSync(join(home, 'config.json'), JSON.stringify({
     hires: { faker: { name: 'faker', rank: 'senior', command: join(home, 'harness.sh'), model: '', capabilities: [], terminal: 'pty' } },
   }));
@@ -170,11 +178,15 @@ async function startJob(t, { stuck = false, env = {} } = {}) {
 
   return {
     seen, job, worker,
-    async assertNothingLeft({ cleanExit = true } = {}) {
+    sweeping: () => existsSync(join(home, 'sweeping')),
+    releaseSweep: () => writeFileSync(join(home, 'release'), ''),
+    async assertNothingLeft() {
       const context = () => `\nsignals sent: ${read(join(home, 'kills'))}\nworker output:\n${seen.out}`;
-      const exit = await Promise.race([worker.exited, sleep(30_000)]);
+      let timer;
+      const exit = await Promise.race([worker.exited, new Promise((r) => { timer = setTimeout(r, 30_000); })]);
+      clearTimeout(timer);
       assert.ok(exit, `the worker never exited${context()}`);
-      if (cleanExit) assert.deepEqual(exit, { code: 0, signal: null }, context());
+      assert.deepEqual(exit, { code: 0, signal: null }, context());
       for (const [name, pid] of Object.entries(job.pids)) assert.ok(await waitDead(pid), `${name} (${pid}) outlived the worker${context()}`);
 
       // The exit path ended them: the group kill for the PTY group, the cwd sweep for the other session.
@@ -210,10 +222,12 @@ test('a stuck force abort that hits its teardown deadline leaves no PTY descenda
 });
 
 test('a SIGTERM that lands during the exit sweep does not cut it short (#637)', { skip, timeout: 90_000 }, async (t) => {
-  const { seen, worker, assertNothingLeft } = await startJob(t);
+  const { seen, worker, sweeping, releaseSweep, assertNothingLeft } = await startJob(t, { pauseSweep: true });
   worker.child.kill('SIGTERM');
-  // Logged just before the orphan sweep, which blocks the worker (on macOS for an lsof scan or two).
-  while (!/still running at exit/.test(seen.out) && worker.child.exitCode === null && worker.child.signalCode === null) await sleep(1);
-  worker.child.kill('SIGTERM');
-  await assertNothingLeft({ cleanExit: false }); // after the sweep the signal may end the worker
+  await until(sweeping, () => `the exit sweep never reached the descendant in its own session:\n${seen.out}`);
+  assert.equal(worker.child.exitCode ?? worker.child.signalCode, null, 'the worker is still in its sweep');
+  assert.ok(worker.child.kill('SIGTERM'), 'the second signal is sent while the sweep is paused');
+  await sleep(200); // without a handler the signal ends the worker here, before the paused SIGKILL
+  releaseSweep();
+  await assertNothingLeft();
 });

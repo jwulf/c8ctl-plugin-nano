@@ -2063,7 +2063,7 @@ export async function workAgent(req, flags, ctx) {
             // #835: the head branch is gone because the PR merged — nothing left to do, so no incident.
             const noop = await mergedPrNoop({
               err, jobType, variables: job.variables, provider, signal: abortSignal, logger, label: `[${jobType}] job ${job.jobKey}`,
-              repoUrl: envelope.repository.url,
+              repoUrl: err.clonedUrl, // not the requested url: the git config can rewrite that to another repository
               // The clone's own credential, never a re-resolved one; only a cached gh token may have been replaced by the clone's auth retry.
               token: () => (cred.source === 'gh-cache' ? primedGhAuthTokenValue() : cred.token),
             });

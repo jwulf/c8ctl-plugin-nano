@@ -13,6 +13,19 @@ import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
 import { missingRemoteBranch } from './merged-pr-noop.mjs';
 import { hydratePartialClone, runHydrateSync, describeHydrate, HYDRATE_LIST_MAX_BUFFER, NO_HAVES_ARGS } from '../lib/partial-clone.mjs';
 
+/**
+ * The URL a failed clone of `remote` contacted, after the git config's `url.*.insteadOf` rewrites; null when git
+ * cannot tell. Asked from a fresh repository at the clone's own path: git then reads the config the clone read
+ * (`includeIf` conditions included), and none from a repository around the worker. No network. Never log it: a
+ * rewrite can embed a credential.
+ */
+function effectiveCloneUrl(runGitFn, remote, dir, env, timeoutMs) {
+  const git = (...args) => runGitFn(args, { env, timeoutMs: timeoutMs() });
+  if (git('init', '-q', dir).status !== 0 || git('-C', dir, 'remote', 'add', 'origin', remote).status !== 0) return null;
+  const url = git('-C', dir, 'remote', 'get-url', 'origin');
+  return url.status === 0 ? url.stdout.trim() || null : null;
+}
+
 export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_000, logger = null, corr = '', abortSignal = null, credentialSource = null, _runGit = null }) {
   // Test-only seam mirroring finalizeGit: route every git call through `runGitFn` so a
   // deterministic test can observe the per-call timeouts drawn from the shared
@@ -198,12 +211,19 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
           gitEnv = retryEnv;
           return provisionRepoAfterClone();
         }
-        throw Object.assign(new ProvisionError(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`), { missingRemoteBranch: missingRemoteBranch(retry, branchName) });
+        throw cloneFailure(`git clone failed after a fresh gh token retry: ${gitErrorDetail(retry, fresh)}`, retry, retryCloneArgs, retryEnv);
       }
     }
-    throw Object.assign(new ProvisionError(`git clone failed: ${detail}`), { missingRemoteBranch: missingRemoteBranch(clone, branchName) });
+    throw cloneFailure(`git clone failed: ${detail}`, clone, cloneArgs, gitEnv);
   }
   return provisionRepoAfterClone();
+
+  // #835: a missing branch also names the URL git really cloned, so the PR is matched against that repository.
+  function cloneFailure(message, result, args, env) {
+    const missing = missingRemoteBranch(result, branchName);
+    const clonedUrl = missing ? effectiveCloneUrl(runGitFn, args[args.length - 2], workspaceDir, env, provTimeoutMs) : null;
+    return Object.assign(new ProvisionError(message), { missingRemoteBranch: missing, clonedUrl });
+  }
 
   // Everything after a successful clone — hoisted into a closure so the
   // auth-retry path above re-enters it without duplicating the body. The clone

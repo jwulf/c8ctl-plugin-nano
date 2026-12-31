@@ -25,7 +25,7 @@ test('provisionRepo marks the missing branch on its error, and a timeout or auth
   const errOf = (clone) => {
     try {
       provisionRepo({ envelope: { repository: { url: 'https://github.com/acme/app.git', ref: 'feat/a' } }, token: 't', runDir, runId: 'r',
-        _runGit: (args, { env }) => { assert.equal(env.LC_ALL, 'C'); return { stdout: '', ...clone }; } });
+        _runGit: (args, { env }) => { if (args.includes('clone')) assert.equal(env.LC_ALL, 'C'); return { stdout: '', ...clone }; } });
     } catch (err) { return err; }
     return assert.fail('must throw');
   };

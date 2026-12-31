@@ -182,7 +182,7 @@ const GH = {
 };
 const PR_VARS = { prUrl: 'https://github.com/acme/app/pull/7', repo: 'acme/app', prNumber: 7 };
 
-async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, agentInstances = [], completionStatus, retries = 3, setup = () => {}, env = () => ({}) }) {
+async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'https://github.com/acme/app.git', ref = 'feat/gone', agentRuns = false, agentInstances = [], completionStatus, retries = 3, setup = () => {}, onClone = () => ':', env = () => ({}) }) {
   const git = (...args) => assert.equal(spawnSync('git', args).status, 0, args.join(' '));
   const run = await startWorker(t, {
     jobType: `senior:${task}`,
@@ -195,9 +195,14 @@ async function goneBranchJob(t, { task = 'fix-ci', gh, pr = PR_VARS, url = 'http
       writeFileSync(join(home, 'free-gib'), '100');
       // The clone of a github.com URL reads the local remote, with or without the token user authUrl adds.
       writeFileSync(join(home, 'gitconfig'), `[url "file://${home}/remote"]\n${['', 'x-access-token@'].flatMap((u) => ['acme', 'contrib'].map((o) => `\tinsteadOf = https://${u}github.com/${o}/app.git\n`)).join('')}`);
+      writeFileSync(join(home, 'operator-rewrites'), '');
       git('init', '-q', '-b', 'main', join(home, 'remote'));
       git('-C', join(home, 'remote'), '-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'base');
       mkdirSync(join(home, 'bin'));
+      // The redirect above stands in for the network, so the lookup of the effective URL must not see it: that reads
+      // only the rewrites the test gives the operator.
+      const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
+      writeFileSync(join(home, 'bin', 'git'), `#!/bin/sh\ncase " $* " in *" get-url "*) export GIT_CONFIG_GLOBAL="${home}/operator-rewrites";; *" clone "*) ${onClone(home)};; esac\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
       writeFileSync(join(home, 'bin', 'gh'), `#!/bin/sh\necho "$*" >> "${home}/gh-calls"\n${gh}\n`, { mode: 0o755 });
       setup(home);
     },
@@ -238,10 +243,8 @@ test('#835: the PR is read with the credential of the clone, not one resolved la
     gh: `[ "$1" = auth ] && { echo operator-login; exit 0; }\necho "$GH_TOKEN" > "$(dirname "$0")/pr-credential"\n${GH.merged}`,
     setup(home) {
       writeFileSync(join(home, 'secrets.env'), 'GITHUB_TOKEN=clone-credential\n', { mode: 0o600 });
-      const realGit = spawnSync('sh', ['-c', 'command -v git'], { encoding: 'utf8' }).stdout.trim();
-      // The file goes away while the clone runs.
-      writeFileSync(join(home, 'bin', 'git'), `#!/bin/sh\ncase " $* " in *" clone "*) rm -f "${home}/secrets.env";; esac\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
     },
+    onClone: (home) => `rm -f "${home}/secrets.env"`, // the file goes away while the clone runs
     env: () => ({ GITHUB_TOKEN: '', GH_TOKEN: '' }),
   });
   assert.deepEqual(seen.failures, [], seen.out);
@@ -305,6 +308,34 @@ test('#835: a clone failure reads the status of an unfinished earlier run, not i
 
 test('#835: a clone.defaultRemoteName in the git config does not hide the missing branch', { skip: process.platform === 'win32' }, async (t) => {
   const { seen } = await goneBranchJob(t, { gh: GH.merged, setup: (home) => appendFileSync(join(home, 'gitconfig'), '[clone]\n\tdefaultRemoteName = upstream\n') });
+  assert.deepEqual(seen.failures, [], seen.out);
+  assert.equal(seen.results[0].prGone, 'merged');
+});
+
+// The missing branch says something only about the repository git contacted, which the operator's config can change.
+const rewrite = (to) => `[url "${to}"]\n\tinsteadOf = https://x-access-token@github.com/acme/app.git\n`;
+for (const [name, to, viaInclude = false] of [
+  ['another github.com repository', 'https://github.com/contrib/app.git'],
+  ['a mirror', 'https://mirror.example.com/acme/app.git'],
+  ['a mirror, from an includeIf on the clone path', 'https://mirror.example.com/acme/app.git', true],
+]) {
+  test(`#835: the clone failure stands when the git config rewrites the clone to ${name}`, { skip: process.platform === 'win32' }, async (t) => {
+    const { seen, ghCalls } = await goneBranchJob(t, {
+      gh: GH.merged,
+      setup(home) {
+        writeFileSync(join(home, 'rewrite'), rewrite(to));
+        writeFileSync(join(home, 'operator-rewrites'), viaInclude ? `[includeIf "gitdir:**/workspace/.git"]\n\tpath = ${home}/rewrite\n` : rewrite(to));
+      },
+    });
+    assert.equal(seen.completed, 0, seen.out);
+    assert.equal(seen.failures[0].retries, 2);
+    assert.match(seen.failures[0].errorMessage, /Remote branch feat\/gone not found/);
+    if (!to.includes('github.com')) assert.doesNotMatch(ghCalls, /headRepository/);
+  });
+}
+
+test('#835: a rewrite to another address of the same repository still completes as a no-op', { skip: process.platform === 'win32' }, async (t) => {
+  const { seen } = await goneBranchJob(t, { gh: GH.merged, setup: (home) => writeFileSync(join(home, 'operator-rewrites'), rewrite('git@github.com:acme/app.git')) });
   assert.deepEqual(seen.failures, [], seen.out);
   assert.equal(seen.results[0].prGone, 'merged');
 });

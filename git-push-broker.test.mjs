@@ -1027,3 +1027,13 @@ test('issue #518 r2: a brokered gh-cache auth failure rebinds the fresh token in
     assert.throws(() => readFileSync(seen[0].file), /ENOENT/, 'credential dir removed');
   } finally { resetGhAuthTokenReader(); invalidateGhAuthToken?.(); rmSync(ws, { recursive: true, force: true }); }
 });
+
+test('push policy: --end-of-options ends the options like `--`, and is forwarded as `--` (issue #630)', () => {
+  const d = pol(['push', '-q', '--end-of-options', 'origin', '--delete']);
+  assert.equal(d.allow, true, d.reason);
+  assert.equal(d.remote, 'origin');
+  assert.deepEqual(d.pushArgs, ['-q', '--', 'origin', '--delete']); // `--delete` is a refspec here, not an option
+  assert.deepEqual(d.branches, ['--delete']);
+  assert.deepEqual(pol(['push', '-o', '--end-of-options', 'origin', 'feat/x']).pushArgs, ['-o', '--end-of-options', 'origin', 'feat/x']); // a value
+  assert.equal(pol(['push', '--end-of-options', 'https://example.com/a/b.git', 'x']).allow, false);
+});

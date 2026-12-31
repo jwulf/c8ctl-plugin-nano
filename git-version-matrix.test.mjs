@@ -166,6 +166,12 @@ const CASES = [
   { args: ['fetch', '--no-tags', '-q', 'loc'], expect: 'local' },
   { args: ['fetch', '--jobs', '2', '--progr', 'loc'], expect: 'local' },
   { args: ['push', '--porcelain', '--dry-run', '-u', 'loc', 'main'], expect: 'local' },
+  // `--end-of-options` ends the options like `--`
+  { args: ['fetch', '--end-of-options', 'loc'], expect: 'local' },
+  { args: ['fetch', '--end-of-options', 'net'], raw: 'net', expect: 'brokered' },
+  { args: ['fetch', '-o', '--end-of-options', 'net'], raw: 'net', expect: 'brokered' }, // here it is a value
+  { args: ['push', '--dry-run', '--end-of-options', 'loc', 'main'], expect: 'local' },
+  { args: ['push', '--end-of-options', 'net', 'main'], raw: 'net', expect: 'brokered' },
   // a bundle URI is downloaded even when the remote is local
   { args: ['fetch', 'loc'], cfg: '[fetch]\n\tbundleURI = https://127.0.0.1:1/b.bundle\n', raw: NEWER, expect: 'brokered' },
   // global options that take the next word do not hide the subcommand from the shim
@@ -205,21 +211,26 @@ test(`shim vs real git: network destinations reach the broker, local ones do not
   } finally { await f.close(); }
 });
 
-/** The long options of `git <sub>`, from its own usage (older git prints it only inside a repository): [{ name, value }], `value` = takes the next word. */
+/** The options of `git <sub>`, long and short, from its own usage (older git prints it only inside a repository): [{ name, value }], `value` = takes the next word. */
 function realOptions(sub, cwd) {
   const r = spawnSync(REAL, [sub, '--help-all'], { cwd, encoding: 'utf8' });
   const out = [];
   for (const line of `${r.stdout}${r.stderr}`.split('\n')) {
-    const m = /^ {4}(?:-\w, )?--(\[no-\])?([a-z][a-z0-9-]*)(\[=| [<(])?/.exec(line);
-    if (m) out.push({ name: `--${m[2]}`, value: / /.test(m[3] || ''), negatable: !!m[1] });
+    const m = /^ {4}(?:(-\w), )?--(\[no-\])?([a-z][a-z0-9-]*)(\[=| [<(])?/.exec(line);
+    if (!m) continue;
+    const value = / /.test(m[4] || '');
+    out.push({ name: `--${m[3]}`, value, negatable: !!m[2] });
+    if (m[1]) out.push({ name: m[1], value, negatable: false });
   }
-  assert.ok(out.length > 20 && out.some((o) => o.value) && out.some((o) => !o.value), `could not read the options of git ${sub}`);
+  const kinds = new Set(out.map((o) => `${o.name.startsWith('--') ? 'long' : 'short'} ${o.value}`));
+  assert.ok(out.length > 20 && kinds.size === 4, `could not read the options of git ${sub}`);
   return out;
 }
 
-// Options that keep a transfer brokered even when its destination is local, because they can reach another repository.
+// Options that keep a transfer brokered even when its destination is local, because they can reach another repository
+// (`fetch -u` is a harmless flag, but is often meant as --upload-pack).
 const NEVER_LOCAL = {
-  fetch: new Set(['--all', '--multiple', '--stdin', '--recurse-submodules']),
+  fetch: new Set(['--all', '--multiple', '-m', '--stdin', '--recurse-submodules', '-u']),
   push: new Set(['--repo', '--recurse-submodules']),
 };
 
@@ -246,7 +257,8 @@ test(`the option tables match the options of this git (${VERSION})`, { skip }, a
         // With a local destination the same option runs directly, unless it can reach another repository.
         const toLoc = value ? [sub, name, '1', 'loc'] : [sub, name, 'loc'];
         assert.equal(local(...toLoc), !NEVER_LOCAL[sub].has(name), `git ${toLoc.join(' ')}`);
-        if (value) assert.equal(local(sub, `${name}=1`, 'loc'), !NEVER_LOCAL[sub].has(name), `git ${sub} ${name}=1 loc`);
+        const inline = name.startsWith('--') ? `${name}=1` : `${name}1`;
+        if (value) assert.equal(local(sub, inline, 'loc'), !NEVER_LOCAL[sub].has(name), `git ${sub} ${inline} loc`);
         if (negatable) assert.equal(local(sub, `--no-${name.slice(2)}`, 'loc'), true, `git ${sub} --no-${name.slice(2)} loc`);
         const d = policy[sub](argv, { pushAllowed: true }, ctx);
         assert.ok(!d.allow || d.remote === 'net', `git ${argv.join(' ')}: the broker audited '${d.remote}', git uses 'net'`);

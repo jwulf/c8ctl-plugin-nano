@@ -1644,6 +1644,8 @@ export function canonicalPushOption(name) {
   const known = [...PUSH_KNOWN_LONG].filter((k) => name.length > 2 && k.startsWith(name));
   return known.length === 1 ? known[0] : name;
 }
+/** Does this word end the options of a git command? Git treats `--end-of-options` as `--` (issue #630); it accepts no abbreviation of it. */
+const endsGitOptions = (a) => a === '--' || a === '--end-of-options';
 /** Upper bound on refspecs in one brokered push (bounds synchronous broker-side preparation). */
 export const MAX_PUSH_REFSPECS = 64;
 const PUSH_VALUE_OPTS = new Set(['-o', '--push-option', '--repo']);
@@ -1681,10 +1683,11 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
   if (argv[i0] !== 'push') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered push (use \`cd\` instead)` : 'only `git push` is brokered');
   if (!scope || scope.pushAllowed === false) return deny('this task does not allow pushing (branch.push=false)');
   if (!ctx.cwd) return deny('the current directory is outside the job workspace');
-  const flags = []; const pos = []; let del = false; let repoOpt = null;
+  const flags = []; const pos = []; let del = false; let repoOpt = null; let pushArgs = argv.slice(i0 + 1);
   for (let i = i0 + 1; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    // Forwarded as `--`, the one spelling the host's own argv parsers (secret scan, hydration) know.
+    if (endsGitOptions(a)) { pos.push(...argv.slice(i + 1)); pushArgs = [...argv.slice(i0 + 1, i), '--', ...argv.slice(i + 1)]; break; }
     if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
     const name = canonicalPushOption(a.includes('=') ? a.slice(0, a.indexOf('=')) : a);
     if (name.startsWith('--receive-pack') || name.startsWith('--exec')) return deny(PUSH_DENY[name.startsWith('--exec') ? '--exec' : '--receive-pack']);
@@ -1770,7 +1773,7 @@ export function evaluatePushPolicy(argv, scope, ctx = {}) {
     if (hit.length) return deny(`forced update or deletion of protected branch '${hit[0]}' is not allowed; force-push only the job's own work branch`);
   }
   // The agent's own argv after `push` (harmless `-c` overrides dropped; the host pins its config).
-  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs: argv.slice(i0 + 1), remote, branches: heads, repo, trackingRemote };
+  return { allow: true, kind: GIT_PUSH_REQUEST, reason: 'pass-through', pushArgs, remote, branches: heads, repo, trackingRemote };
 }
 
 export const GIT_FETCH_REQUEST = 'git-fetch';
@@ -1811,10 +1814,11 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
   if (argv[i0] !== 'fetch') return deny(argv[i0]?.startsWith?.('-') ? `git global option ${argv[i0]} is not supported on a brokered fetch (use \`cd\` instead)` : 'only `git fetch` is brokered');
   if (!scope) return deny('no repository scope for this job');
   if (!ctx.cwd) return deny('the current directory is outside the job workspace');
-  const pos = [];
+  const pos = []; let fetchArgs = argv.slice(i0 + 1);
   for (let i = i0 + 1; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--') { pos.push(...argv.slice(i + 1)); break; }
+    // Forwarded as `--`, the one spelling the host's own argv parsers (secret scan, hydration) know.
+    if (endsGitOptions(a)) { pos.push(...argv.slice(i + 1)); fetchArgs = [...argv.slice(i0 + 1, i), '--', ...argv.slice(i + 1)]; break; }
     if (!a.startsWith('-') || a === '-') { pos.push(a); continue; }
     if (!a.startsWith('--')) {
       // short cluster: -u (--upload-pack) is refused, -j takes a value
@@ -1845,7 +1849,7 @@ export function evaluateFetchPolicy(argv, scope, ctx = {}) {
   const repo = repos[remote];
   if (!repo) return deny(`remote '${remote}' does not point (every URL) at a single github.com repository`);
   if (pos.length > MAX_PUSH_REFSPECS) return deny(`too many refspecs (${pos.length}); fetch at most ${MAX_PUSH_REFSPECS} refs at once`);
-  return { allow: true, kind: GIT_FETCH_REQUEST, reason: 'pass-through', fetchArgs: argv.slice(i0 + 1), remote, repo, trackingRemote: remote };
+  return { allow: true, kind: GIT_FETCH_REQUEST, reason: 'pass-through', fetchArgs, remote, repo, trackingRemote: remote };
 }
 
 /** The remote a bare `git fetch` uses: the branch's `branch.<b>.remote`, else origin (as git does). */
@@ -2031,7 +2035,7 @@ export function gitDestinationIsLocal(argv, git, exists = null) {
   let dest = null; let endOpts = false;
   for (let j = i + 1; j < argv.length; j++) {
     const a = argv[j];
-    if (!endOpts && a === '--') { endOpts = true; continue; }
+    if (!endOpts && endsGitOptions(a)) { endOpts = true; continue; }
     if (!endOpts && a.startsWith('--')) {
       if (reaches(a, '--multiple') || reaches(a, '--stdin') || reaches(a, '--repo') || (sub === 'fetch' && reaches(a, '--all'))) return false;
       if (reaches(a, '--recurse-submodules') && !/^--recurse-submodules=no$/.test(a) && !a.startsWith('--recurse-submodules-')) return false;

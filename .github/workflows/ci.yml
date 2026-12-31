@@ -196,12 +196,16 @@ jobs:
           cache: 'npm'
       - name: Install deps
         run: npm ci
+      # The build links against the image's libraries, and `runner.os` is `Linux` on every Ubuntu image.
+      - name: Identify the runner image
+        id: image
+        run: echo "os=${ImageOS:?not set on this runner}" >> "$GITHUB_OUTPUT"
       - name: Cache the git build
         id: git-build
         uses: actions/cache@v4
         with:
           path: ~/git-under-test
-          key: git-${{ matrix.git }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-git.sh') }}
+          key: git-${{ matrix.git }}-${{ steps.image.outputs.os }}-${{ runner.arch }}-${{ hashFiles('scripts/build-git.sh') }}
       - name: Build git ${{ matrix.git }}
         if: steps.git-build.outputs.cache-hit != 'true'
         run: |

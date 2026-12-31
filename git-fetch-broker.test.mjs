@@ -25,6 +25,8 @@ test('fetch policy: pass-through for a configured github.com remote', () => {
     [['fetch', '--depth', '5', 'fork'], ['--depth', '5', 'fork'], 'fork'],
     [['fetch', '-q', '--no-tags', '--recurse-submodules=no'], ['-q', '--no-tags', '--recurse-submodules=no'], 'origin'],
     [['-c', 'color.ui=never', 'fetch', 'origin'], ['origin'], 'origin'],
+    [['fetch', '-q', '--end-of-options', 'fork', 'main'], ['-q', '--', 'fork', 'main'], 'fork'], // #630: forwarded as `--`
+    [['fetch', '-o', '--end-of-options', 'fork'], ['-o', '--end-of-options', 'fork'], 'fork'], // here it is a value
   ]) {
     const d = pol(argv);
     assert.equal(d.allow, true, `${argv.join(' ')}: ${d.reason}`);

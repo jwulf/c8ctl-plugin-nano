@@ -1010,7 +1010,9 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   the CLI `supervisorUpgradeCmd` maps `error` to exit 1), then **reattaches** to
   whichever daemon owns the socket; the old socket's close is expected and not
   reported as a lost connection. Tests: the `attach console` cases in
-  `supervisor-daemon.test.mjs` (a real daemon driven over pipes).
+  `supervisor-daemon.test.mjs` (a real daemon driven over pipes);
+  Ctrl-C during the handoff in a real terminal (node-pty) in `supervisor-handoff-pty.test.mjs`, which
+  skips without a usable PTY and is required in CI (`NANO_PTY_TEST_REQUIRED=1`).
 - **Bounded worker teardown (issue #328).** A worker's runtime interrupt
   (`SupervisorFiber.interrupt`) is raced against `NANO_WORKER_TEARDOWN_TIMEOUT_MS`
   (default 30s, `raceTeardown`) on both graceful drain and force abort; on expiry it

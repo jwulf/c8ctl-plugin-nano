@@ -228,6 +228,8 @@ export function settingsSetKey(text, key) {
   return tomlKeyPaths(text).some((k) => {
     if (k.header) return false;
     const flat = k.path.join('.');
+    // Intentionally conservative: a key nested under `want` (`cache.dir.x`) counts as setting it, so
+    // the caller fails closed (hostToolchainDir pins no host store). A sibling (`cache.dirx`) does not.
     return flat === want || flat.startsWith(`${want}.`);
   });
 }

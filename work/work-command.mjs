@@ -769,15 +769,20 @@ export async function workAgent(req, flags, ctx) {
   // auto pollers and the poll reconcile below fills them in on the next pass,
   // rather than refusing to start.
   let jobTypes;
+  let discovery = null; // #453: { state: 'partial'|'failed', read, total } until a pass is complete
   if (autoMode) {
     try {
       const autoTypes = await resolveAutoJobTypes({
         restConfig, camunda, scope: autoScope, protocol: roleProtocol,
         xmlCacheRoot: defaultXmlCacheRoot(),
-        onPartial: ({ failed, total, error }) => logger.warn(`--auto: initial engine read partial — ${failed}/${total} definition(s) not fetched (${error?.message || error}); starting with the job types found, the reconcile fetches the rest.`),
+        onPartial: ({ failed, total, error }) => {
+          discovery = { state: 'partial', read: total - failed, total };
+          logger.warn(`--auto: initial engine read partial — ${failed}/${total} definition(s) not fetched (${error?.message || error}); starting with the job types found, the reconcile fetches the rest.`);
+        },
       });
       jobTypes = [...new Set([...autoTypes, ...extraJobTypes])];
     } catch (err) {
+      discovery = { state: 'failed', read: 0, total: null };
       if (isEngineAuthError(err)) {
         logger.warn(`--auto: ENGINE AUTH FAILED (${err?.message || err}) — check your c8ctl profile credentials / NANO_REST_TOKEN. Starting with 0 auto job types; this worker will serve NO auto-discovered jobs until auth is fixed.`);
       } else {
@@ -1237,7 +1242,7 @@ export async function workAgent(req, flags, ctx) {
     // #293: publish the cached gh token's identity (fingerprint/scopes/age —
     // never the value) so `supervisor status` can answer "is this worker holding
     // a stale token?" in one line.
-    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: [secretPreflight, diskGate].map((g) => g?.state()).find((s) => s?.blocked) ?? null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport, servingNothing: servingChecker ? servingChecker.state() : null });
+    const payload = buildActivityPayload({ pid: process.pid, updatedAt: Date.now(), jobs, engine: workerEngine, agentic: agenticState, readyAt, signalReadyAt, drainIdleAt, jobTypeCount: (() => { try { return pollTypeCount(); } catch { return undefined; } })(), version: workerCodeVersion, drainStartedAt, ghAuth: ghAuthTokenInfo(), watchdogPid: parentWatchdog && typeof parentWatchdog.watchedPid === 'function' ? parentWatchdog.watchedPid() : null, blocked: [secretPreflight, diskGate].map((g) => g?.state()).find((s) => s?.blocked) ?? null, engineHealth: engineHealthPayload(engineHealth), transport: workerTransport, servingNothing: servingChecker ? servingChecker.state() : null, discovery });
     const tmp = `${activityFile}.${process.pid}.tmp`;
     try {
       mkdirSync(dirname(activityFile), { recursive: true });
@@ -3606,6 +3611,14 @@ export async function workAgent(req, flags, ctx) {
     // `runFork` return (which only schedules the fiber) is NOT readiness.
     // Best-effort — a marker write never fails the worker.
     onFirstActivation: () => { readyAt = Date.now(); writeActivity(); },
+    onReconciled: ({ failed, total }) => {
+      if (!autoMode) return;
+      const was = discovery;
+      discovery = failed > 0 ? { state: 'partial', read: total - failed, total } : null;
+      if (JSON.stringify(was) === JSON.stringify(discovery)) return;
+      if (was && !discovery) logger.info(`--auto: job-type discovery complete (${total} definition(s)).`);
+      writeActivity();
+    },
     // #467: the secret preflight's pre-activation check (before EVERY poll).
     // #801: and the disk gate's.
     admitPoll: () => (secretPreflight ? secretPreflight.admit() : true) && (diskGate ? diskGate.admit() : true),
@@ -3938,8 +3951,6 @@ export async function workAgent(req, flags, ctx) {
         }
       },
       onExit: () => {
-        process.removeListener('SIGINT', onSigint);
-        process.removeListener('SIGTERM', onSigterm);
         // #735: drop the sleep assertion and any pending retry; late sync() calls cannot re-arm it.
         try { sleepGuard.dispose('worker exit'); } catch { /* best effort */ }
         // #631: cancel queued/in-flight container stats (incl. other workers' shared
@@ -3955,6 +3966,10 @@ export async function workAgent(req, flags, ctx) {
         // in-flight run dir by cwd, without deleting it (recovery data stays).
         // The worker logger lacks each job's secret masker, so omit argv here.
         for (const dir of liveRunDirs) { killContainedOrphans(dir, { logger, what: 'run dir at exit', includeCommand: false }); }
+        // Only now: without a handler, a repeated signal would end the worker in the middle of the
+        // sweep above and leave the rest running (#637).
+        process.removeListener('SIGINT', onSigint);
+        process.removeListener('SIGTERM', onSigterm);
         // #339: a supervised worker must actually EXIT once stopped — a leftover
         // handle would otherwise leave it in `stopping` forever.
         if (activityFile) armWorkerExitBackstop({ ms: workerExitBackstopMs(), logger });

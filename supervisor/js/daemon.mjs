@@ -9,7 +9,7 @@ import { createLogRing, resolveLogMaxBytes } from '../../supervisor-log-ring.mjs
 import { WORKER_LOG_FILE_ENV } from '../../worker-stdio.mjs';
 import { createCpuAffinityBalancer, pinnedSpawnCommand } from '../../lib/cpu-affinity.mjs';
 import { credentialIsolationStatus, fleetCredentialIsolation, staleAdoptedWorkerIds } from '../../gh-broker.mjs';
-import { createQuiesceDeadline, writeQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
+import { clearQuiesceProgress, createQuiesceDeadline, writeQuiesceProgress } from '../../lib/quiesce-deadline.mjs';
 import { STOP_GRACE_MS, SUPERVISOR_ADOPT_POLL_MS, SUPERVISOR_DRAIN_SIGNAL, SUPERVISOR_FLEET_FILE, SUPERVISOR_RELOAD_READY_POLL_MS, SUPERVISOR_SOCKET_CHECK_MS, SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS, SUPERVISOR_UPGRADE_QUIESCE_TIMEOUT_MS, WORKER_FORCE_STOP_BACKSTOP_MS, advanceRetargetSignal, agentRunsWhitespaceWarning, getLogger, reloadReadyTimeoutMsFor, writeRetargetSidecar } from '../../lib/paths.mjs';
 import { SUPERVISOR_RELOAD_SURGE_ENV, SUPERVISOR_UPGRADE_MARKER_WAIT_MS, activityMarkerReadyFor, awaitSnapshotCompat, drainSignalReadyFor, getSupervisorActivityDir, getSupervisorLogDir, getSupervisorSocketPath, getSupervisorStateFile, getSupervisorUpgradeProgressFile, parseReloadSurge, readWorkerActivity, reloadCredentialsReady, runSurgeRoll, stoppingWorkerEscalation, supervisorStoppingIdleMs, supervisorWorkerActivityFile, workerPredatesSignalReady } from '../../lib/supervisor-state.mjs';
 import { pluginPackage, readConfig } from '../../lib/config.mjs';
@@ -120,6 +120,8 @@ export async function runSupervisorDaemon() {
   if (upgradeMode) {
     for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(sig, bootStopHandler);
   }
+  // Recorded for the waiting client: the CLI, or a console detached with Ctrl-C (#768).
+  const recordHandoffProgress = () => writeQuiesceProgress(getSupervisorUpgradeProgressFile(), { successorPid: process.pid });
   if (upgradeMode) {
     // #342 review: progress-based — every admitted stop the predecessor
     // finishes re-arms a full budget (see lib/quiesce-deadline.mjs).
@@ -149,7 +151,7 @@ export async function runSupervisorDaemon() {
         const onFrame = (frame) => {
           if (!frame || frame.type !== 'quiesce-progress') return undefined;
           quiesceDeadline.progress();
-          writeQuiesceProgress(getSupervisorUpgradeProgressFile(), { successorPid: process.pid });
+          recordHandoffProgress();
           dlogBoot(`upgrade mode: predecessor pid ${st.pid} finished admitted work (${frame.pendingOps ?? '?'} mutation(s) still queued) — deadline re-armed`);
           return Math.max(SUPERVISOR_PROBE_RESPONSE_TIMEOUT_MS, quiesceDeadline.remainingMs());
         };
@@ -193,7 +195,7 @@ export async function runSupervisorDaemon() {
       // Wait BOUNDEDLY for each live worker's marker: a missing/unreadable one
       // means compatibility is unknown, and adopting on unknown could wedge the
       // retarget gate forever if the late marker turns out legacy (fail closed).
-      const compat = await awaitSnapshotCompat(readSupervisorState);
+      const compat = await awaitSnapshotCompat(readSupervisorState, { onProgress: recordHandoffProgress });
       if (!compat.state) {
         // The snapshot itself never became readable — an absent/torn state file
         // is NOT an empty fleet. Refuse the handoff rather than adopt zero (or
@@ -206,7 +208,7 @@ export async function runSupervisorDaemon() {
         process.exit(1);
       }
       if (compat.unknown.length > 0) {
-        dlogBoot(`upgrade mode: worker(s) ${compat.unknown.join(', ')} published no activity marker within ${SUPERVISOR_UPGRADE_MARKER_WAIT_MS}ms, so their signal-readiness compatibility is unknown — exiting so predecessor pid ${predecessorPid} rolls back; retry the daemon upgrade once workers are up`);
+        dlogBoot(`upgrade mode: worker(s) ${compat.unknown.join(', ')} published no activity marker (none appeared for ${SUPERVISOR_UPGRADE_MARKER_WAIT_MS}ms), so their signal-readiness compatibility is unknown — exiting so predecessor pid ${predecessorPid} rolls back; retry the daemon upgrade once workers are up`);
         process.exit(1);
       }
       // Reuse THIS validated snapshot for the adoption below — never re-read it
@@ -2268,7 +2270,13 @@ export async function runSupervisorDaemon() {
       // monitoring (#309 review) so a late ack / drain still releases the
       // predecessor and its keepalive — a retried upgrade would target this
       // successor, never the retained predecessor.
-      const ackDeadline = Date.now() + SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS;
+      // #768: re-armed each time a worker is signalled, acks or exits — at most
+      // twice per worker — so workers that ack one after another are not reported
+      // as an incomplete handoff.
+      const ackDeadline = createQuiesceDeadline({ budgetMs: SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS });
+      const outstanding = () => [...pending.values()].reduce((n, p) => n + (p.signalled ? 1 : 2), 0);
+      let fewestOutstanding = outstanding();
+      recordHandoffProgress(); // adopted: a new phase for the waiting client
       let reportedIncomplete = false;
       while (pending.size > 0) {
         // #367 review: do NOT stop this loop when a graceful shutdown starts —
@@ -2304,10 +2312,12 @@ export async function runSupervisorDaemon() {
             log: (err) => dlog(`upgrade: retarget sidecar retry for worker '${id}' failed (${err})`),
           });
         }
+        const left = outstanding();
+        if (left < fewestOutstanding) { fewestOutstanding = left; ackDeadline.progress(); recordHandoffProgress(); }
         if (pending.size === 0) break;
-        if (!reportedIncomplete && !shutdownStarted && Date.now() >= ackDeadline) {
+        if (!reportedIncomplete && !shutdownStarted && ackDeadline.remainingMs() <= 0) {
           reportedIncomplete = true;
-          dlog(`upgrade: ${pending.size} worker(s) have not acked the watchdog retarget within ${SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS}ms (${[...pending.keys()].join(', ')}) — NOT releasing the predecessor yet; handoff INCOMPLETE, still monitoring until they ack or exit`);
+          dlog(`upgrade: ${pending.size} worker(s) have not acked the watchdog retarget and none did for ${SUPERVISOR_UPGRADE_ACK_TIMEOUT_MS}ms (${[...pending.keys()].join(', ')}) — NOT releasing the predecessor yet; handoff INCOMPLETE, still monitoring until they ack or exit`);
           upgradeInfo = { state: 'incomplete', fromVersion: upgradeFromVersion, toVersion: daemonVersion, predecessorPid, unacked: [...pending.keys()], sinceEpochMs: upgradeStartedMs };
           persist();
         }
@@ -2364,6 +2374,7 @@ export async function runSupervisorDaemon() {
         // The roll is complete — drop the validated adoption inventory too, so
         // no stale upgrade state outlives the handoff it belonged to.
         validatedUpgradeSnapshot = null;
+        clearQuiesceProgress(getSupervisorUpgradeProgressFile(), { successorPid: process.pid }); // a detached client leaves it to us
         // #309 review: a handoff reported INCOMPLETE that later completed (late
         // acks/drains released the predecessor) must not keep reporting
         // 'incomplete' forever — currentUpgradeBlock() returns upgradeInfo first.

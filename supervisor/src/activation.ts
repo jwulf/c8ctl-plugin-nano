@@ -116,11 +116,13 @@ const activateType = (
   // still ends the loop immediately.
   Effect.gen(function* () {
     let consecutiveFailures = 0;
+    let admitted = true; // `activateWinner` checked the gate for the first poll.
     while (true) {
-      // Issue #467: re-check the admission gate before EVERY poll and retry, so a
+      // Issue #467: re-check the admission gate before EVERY later poll and retry, so a
       // worker that becomes blocked (drain latch, secret preflight) mid-round ends
       // the round with an empty batch instead of polling on and leasing jobs.
-      if (!(yield* mayPoll)) return [];
+      if (!admitted && !(yield* mayPoll)) return [];
+      admitted = false;
       const startedAt = yield* monotonicMillis;
       const result = yield* engine
         .activate({
@@ -173,6 +175,14 @@ export const gatherWindowFor = (gatherWindowMs: number, cfg: ActivationConfig): 
   Math.max(0, Math.min(gatherWindowMs, Math.floor(cfg.initialLockMs / 3)));
 
 /**
+ * Why a round ended: a batch arrived and the whole gather ran (`jobs`), `until` completed
+ * first (`until`), or the admission gate closed (`closed`). A batch that arrives in the same
+ * instant as `until` is still returned, but without a gather: a silent type was then not
+ * given the time to answer.
+ */
+export type RoundEnd = "jobs" | "until" | "closed";
+
+/**
  * Hold one long-poll per serviceable-with-capacity target and race them. Resolves
  * with **every batch collected** by the round: the first type to answer with jobs
  * ends the round, after an optional `gatherWindowMs` in which other types' answers
@@ -189,10 +199,13 @@ export const gatherWindowFor = (gatherWindowMs: number, cfg: ActivationConfig): 
  * went out of date (a slot freed on a type this round does not poll).
  *
  * `minListenMs` lengthens the gather so that polling lasts at least this long from its
- * START; a first batch that arrives later than that only gets the `gatherWindowMs`.
+ * START (the first requests, after the admission check; `until` starts there too); a first
+ * batch that arrives later than that only gets the `gatherWindowMs`.
  *
  * `onInterrupted` receives the jobs already collected when the round itself is
  * interrupted (the worker stops during the gather window).
+ *
+ * `onEnd` is told why the round ended, before it resolves.
  */
 export const activateWinner = (
   engine: EngineClient,
@@ -205,6 +218,7 @@ export const activateWinner = (
   until?: Effect.Effect<unknown>,
   onInterrupted: (jobs: ReadonlyArray<ActivatedJob>) => Effect.Effect<void> = () => Effect.void,
   minListenMs = 0,
+  onEnd: (end: RoundEnd) => void = () => {},
 ): Effect.Effect<ReadonlyArray<ActivatedJob>, SupervisorError> => {
   if (targets.length === 0) {
     return Effect.die(new Error("activateWinner: no serviceable-with-capacity types to poll"));
@@ -213,8 +227,14 @@ export const activateWinner = (
   const listenMs = gatherWindowFor(minListenMs, cfg);
   const collected: ActivatedJob[] = [];
   return Effect.gen(function* () {
+    // One admission check for the first poll of every type, before any clock starts: time spent
+    // here is not time a type had to answer.
+    if (!(yield* mayPoll)) {
+      onEnd("closed");
+      return [];
+    }
     const startedAt = yield* monotonicMillis;
-    const first = yield* Deferred.make<boolean>();
+    const first = yield* Deferred.make<RoundEnd>();
     const fibers = [];
     for (const t of targets) {
       fibers.push(
@@ -224,7 +244,7 @@ export const activateWinner = (
               Effect.suspend(() => {
                 // Record synchronously, in the same step the poll returned.
                 collected.push(...jobs);
-                return Deferred.succeed(first, jobs.length > 0);
+                return Deferred.succeed(first, jobs.length > 0 ? "jobs" : "closed");
               }),
             ),
           ),
@@ -232,11 +252,11 @@ export const activateWinner = (
         ),
       );
     }
-    const gotJobs = yield* until === undefined
+    const end = yield* until === undefined
       ? Deferred.await(first)
-      : Effect.raceFirst(Deferred.await(first), until.pipe(Effect.as(false)));
+      : Effect.raceFirst(Deferred.await(first), until.pipe(Effect.as<RoundEnd>("until")));
     const gatherMs = Math.max(windowMs, listenMs - ((yield* monotonicMillis) - startedAt));
-    if (gotJobs && gatherMs > 0 && targets.length > 1) {
+    if (end === "jobs" && gatherMs > 0 && targets.length > 1) {
       yield* Effect.sleep(Duration.millis(gatherMs));
     } else if (targets.length > 1) {
       // Let polls that answered in the same instant record their batch before the
@@ -244,6 +264,7 @@ export const activateWinner = (
       for (let i = 0; i < SAME_INSTANT_YIELDS; i++) yield* Effect.yieldNow;
     }
     yield* Fiber.interruptAll(fibers);
+    onEnd(end);
     // Inside the interruption guard: a stop while the success hook runs still hands the
     // collected jobs back instead of dropping them.
     if (collected.length > 0) yield* onPollSuccess;

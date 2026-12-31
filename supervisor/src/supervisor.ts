@@ -17,7 +17,7 @@
  *    runs. A job that gets no slot goes straight back to the engine (`hand-back.ts`).
  */
 import { Clock, Duration, Effect, Fiber, Ref, Schedule } from "effect";
-import { activateWinner, defaultActivationConfig, gatherWindowFor, type ActivationConfig } from "./activation.ts";
+import { activateWinner, defaultActivationConfig, gatherWindowFor, type ActivationConfig, type RoundEnd } from "./activation.ts";
 import { defaultDispatchConfig, dispatch, type DispatchConfig } from "./dispatch.ts";
 import { makeHandBack } from "./hand-back.ts";
 import { monotonicMillis } from "./monotonic.ts";
@@ -197,8 +197,12 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
     const gatherMs = preferenceOn ? gatherWindowFor(cfg.priority.gatherWindowMs, cfg.activation) : 0;
     /** The gather window of a round that listens for types whose polls keep being cut off. */
     const longGatherMs = gatherWindowFor(Math.max(gatherMs, OVERDUE_PROBE_MS), cfg.activation);
-    /** A small lease capped the last longer gather below the probe's time: the overdue types are still owed their probe. */
-    let probeOwed = false;
+    /**
+     * Overdue types a longer gather did not give the probe's time (capped by a small lease, or cut
+     * short). Each stays owed its probe until it was asked that long or gave a job: ticks that do
+     * not poll it (its worker is busy) change nothing.
+     */
+    const probeOwed = new Set<string>();
     // The single owner of every activated job without a slot, however it got here.
     const handBack = makeHandBack(deps.engine, logger, priority.waiting);
     const runFork = Effect.runForkWith(yield* Effect.context<never>());
@@ -399,8 +403,9 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           }));
         // `long`: use the longer gather, so every polled type gets a fair chance to answer.
         // `overdue`: types that win a tie on rank, as they would have won a probe.
-        const poll = (types: typeof targets, long: boolean, until: Effect.Effect<unknown>, overdue: ReadonlyArray<string> = []): Effect.Effect<ReadonlyArray<ActivatedJob>> =>
+        const poll = (types: typeof targets, long: boolean, until: Effect.Effect<unknown>, overdue: ReadonlyArray<string> = []): Effect.Effect<{ readonly jobs: ReadonlyArray<ActivatedJob>; readonly end: RoundEnd }> =>
           Effect.gen(function* () {
+            let end = "closed" as RoundEnd;
             const names = types.map((t) => t.type);
             // What the round's jobs have left of their lock at worst: the window may have used some.
             const lockLeftMs = cfg.activation.initialLockMs - (long ? longGatherMs : gatherMs);
@@ -412,15 +417,18 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
               until,
               (jobs) => handBack(jobs, lockLeftMs),
               long ? longGatherMs : 0,
+              (e) => { end = e; },
               // Collected jobs belong to dispatchBatch from here on: no yield in between.
             ).pipe(Effect.tap((jobs) => dispatchBatch(jobs, lockLeftMs, overdue)));
             if (winners.length > 0) {
-              priority.heard(long ? names : winners.map((j) => j.type), yield* monotonicMillis);
+              // A silent type counts as heard only when the longer gather ran to its end.
+              priority.heard(long && end === "jobs" ? names : winners.map((j) => j.type), yield* monotonicMillis);
+              for (const j of winners) probeOwed.delete(j.type);
             }
-            return winners;
+            return { jobs: winners, end };
           }).pipe(
             Effect.catch((err) =>
-              Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return []; }),
+              Effect.sync(() => { logger.warn(`activation error — ${err.message}`); return { jobs: [], end: "closed" as const }; }),
             ),
           );
         const probe = Effect.sleep(Duration.millis(OVERDUE_PROBE_MS));
@@ -431,26 +439,34 @@ export const makeSupervisor = (deps: SupervisorDeps): Effect.Effect<Supervisor> 
           const overdue = priority.overdue(names, now);
           // Decided once per tick: a gather that becomes due during the probe runs next tick. A due
           // gather goes before the probe, so repeated probes can never starve an unheard type. A
-          // probe owed by a capped gather goes first once, so the two alternate.
-          const long = priority.unheard(names, now) && targets.length > 1 && !(probeOwed && overdue.length > 0);
-          probeOwed = false;
+          // type still owed a probe is probed first, so the two alternate.
+          const long = priority.unheard(names, now) && targets.length > 1 && !overdue.some((t) => probeOwed.has(t));
           // A type that waited long enough to be next must not lose the slot again just because
           // it answers a moment after the gather window: ask it alone first, briefly.
           if (overdue.length > 0 && !long) {
-            if ((yield* poll(targets.filter((t) => overdue.includes(t.type)), false, probe)).length > 0) return;
+            const probed = yield* poll(targets.filter((t) => overdue.includes(t.type)), false, probe);
+            if (probed.jobs.length > 0) return;
             // No work any more (another host took it): stop aging it, so the slot does not
-            // sit through this probe again next round.
-            for (const t of overdue) priority.noAnswer(t, asked);
+            // sit through this probe again next round. Not when the admission gate cut the probe off.
+            if (probed.end === "until") {
+              for (const t of overdue) {
+                probeOwed.delete(t);
+                priority.noAnswer(t, asked);
+              }
+            }
           }
           // Only a gather that replaces the probe gives the overdue types its tie-break: after an
           // empty probe their wait is over.
-          const jobs = yield* poll(targets, long, pollSetChanged(typeSet), long ? overdue : []);
+          const { jobs, end } = yield* poll(targets, long, pollSetChanged(typeSet), long ? overdue : []);
           // The longer gather asked the overdue types as well: no answer ends their wait here too,
-          // unless a small lease capped it below the time a probe gives them (then the next tick probes).
+          // unless it was shorter than a probe (capped by a small lease, or cut short): then they are owed one.
           if (long && jobs.length > 0) {
-            const silent = overdue.filter((t) => !jobs.some((j) => j.type === t));
-            if (longGatherMs < OVERDUE_PROBE_MS) probeOwed = silent.length > 0;
-            else for (const t of silent) priority.noAnswer(t, asked);
+            const full = end === "jobs" && longGatherMs >= OVERDUE_PROBE_MS;
+            for (const t of overdue) {
+              if (jobs.some((j) => j.type === t)) continue;
+              if (full) priority.noAnswer(t, asked);
+              else probeOwed.add(t);
+            }
           }
         });
         // Readiness is LEASING-gated (#253) AND activation-proven (#340 review):

@@ -182,7 +182,7 @@ test("only waiting work ages: a quiet hour does not lift a background type over 
 
 /** One worker, one slot, driven by `run` in `stepMs` steps; `body` gets a clock helper. */
 const withSupervisor = (
-  opts: { engine: ReturnType<typeof makeEngine>; runMs: number; types: string[]; config?: Record<string, unknown>; log?: string[] },
+  opts: { engine: ReturnType<typeof makeEngine>; runMs: number; types: string[]; admitPoll?: Effect.Effect<boolean>; config?: Record<string, unknown>; log?: string[] },
   body: (h: {
     advance: (ms: number, stepMs?: number) => Effect.Effect<void>;
     ran: string[];
@@ -203,6 +203,7 @@ const withSupervisor = (
         scan,
         logger: opts.log ? { info: (m) => opts.log!.push(m), warn: (m) => opts.log!.push(m) } : noopLogger,
         config: opts.config,
+        ...(opts.admitPoll ? { admitPoll: opts.admitPoll } : {}),
       });
       const fiber = yield* Effect.forkChild(sup.run);
       const advance = (ms: number, stepMs = 50) =>
@@ -436,12 +437,15 @@ test("unheard: a type polled for a whole aging step without a fair chance to ans
  * `waitingRounds` limits the late jobs to the first rounds; `lateDuring` delivers one 750ms after that round's first poll.
  * `laterDelays` replaces `delays` after the first round; `order` replaces the single shared tier.
  * `onPoll` runs at every poll of a later round, before it is answered. `initialLockMs` shortens the lease.
+ * `admitMs` = how long the admission check takes in later rounds. `admit` = its answer.
+ * `extra` adds a second worker of a type without work;
+ * `extraAt` adds it only that long after the first poll of round 0.
  * Resolves with, per later round, the types polled in order and the time from its first poll to the dispatch.
  */
 const laterRounds = async (o: {
   types: string[]; waiting: string[]; delays: Record<string, number>; rounds: number; agingMs?: number; runMs?: number;
   waitingRounds?: number; lateDuring?: number; laterDelays?: Record<string, number>; order?: string[][];
-  initialLockMs?: number;
+  initialLockMs?: number; admitMs?: number; admit?: (round: number) => boolean; extra?: string; extraAt?: number;
   onPoll?: (p: { round: number; polls: string[]; delays: Record<string, number>; deliverLate: () => void }) => void;
 }) => {
   const runMs = o.runMs ?? 40_000;
@@ -460,7 +464,9 @@ const laterRounds = async (o: {
           Effect.andThen((at) => { 
             polls.push({ type: req.type, at });
             if (current >= 0) o.onPoll?.({ round: current, polls: polls.map((p) => p.type), delays, deliverLate });
-            return answer(req);
+            // With `extraAt`, the answer comes a few scheduler turns after the new worker was noticed.
+            const turns = o.extraAt === undefined ? 0 : 2;
+            return answer(req).pipe(Effect.tap(() => Effect.repeat(Effect.yieldNow, { times: turns })));
           }),
         ),
     }),
@@ -469,8 +475,13 @@ const laterRounds = async (o: {
   const priority = { ...defaultPriorityConfig, order: o.order ?? [o.types], agingMs: o.agingMs ?? 30_000 };
   const activation = { ...defaultActivationConfig, initialLockMs: o.initialLockMs ?? defaultActivationConfig.initialLockMs };
   let picked: string[] = [];
-  await withSupervisor({ engine, runMs, types: o.types, config: { idleSpacingMs: 10, priority, activation } }, ({ advance, ran }) =>
+  const admitPoll = Effect.suspend(() => (current >= 0 && o.admitMs ? Effect.sleep(Duration.millis(o.admitMs)) : Effect.void)).pipe(
+    Effect.map(() => o.admit?.(current) ?? true));
+  await withSupervisor({ engine, runMs, types: o.types, admitPoll, config: { idleSpacingMs: 10, priority, activation } }, ({ advance, ran, reg }) =>
     Effect.gen(function* () {
+      const addExtra = reg.add("w2", [o.extra ?? "extra"], 1);
+      let added = false;
+      if (o.extra && o.extraAt === undefined) yield* addExtra;
       yield* advance(200, 10);
       assert.equal(ran.length, 1);
       Object.assign(delays, o.laterDelays);
@@ -485,6 +496,10 @@ const laterRounds = async (o: {
         for (let i = 0; i < 500 && ran.length === before; i++) {
           yield* advance(10, 10);
           now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+          if (o.extraAt !== undefined && !added && polls.length > 0 && now - polls[0]!.at >= o.extraAt) {
+            added = true;
+            yield* addExtra;
+          }
           if (round === o.lateDuring && !sent && polls.length > 0 && now - polls[0]!.at >= 750) {
             sent = true;
             deliverLate();
@@ -594,5 +609,44 @@ test("a longer gather cut short by a small lease does not end an overdue type's 
     types: ["fix-ci", "analysis"], waiting: ["analysis"], delays: { "fix-ci": 1, analysis: 500 }, rounds: 2, waitingRounds: 1, initialLockMs: 600 });
   assertWait(waits[0]!, 200, "the capped gather");
   assert.deepEqual(polled[1], ["analysis"], "the probe follows");
+  assert.deepEqual(picked, ["fix-ci", "fix-ci", "analysis"]);
+});
+
+test("a slow admission check does not shorten the time an overdue type has to answer", async () => {
+  const base = { types: ["fix-ci", "analysis"], waiting: ["analysis"], delays: { "fix-ci": 1, analysis: 900 }, rounds: 1, admitMs: 200 };
+  const gather = await laterRounds(base);
+  assert.deepEqual(gather.polled[0], ["fix-ci", "analysis"], "the longer gather");
+  assert.deepEqual(gather.picked, ["fix-ci", "analysis"]);
+  const probe = await laterRounds({ ...base, agingMs: 10_000, runMs: 12_000 });
+  assert.deepEqual(probe.polled[0], ["analysis"], "the probe");
+  assert.deepEqual(probe.picked, ["fix-ci", "analysis"]);
+});
+
+test("a type stays owed its probe while ticks poll only other types", async () => {
+  // As above with a 600ms lease, but a second worker keeps the scheduler polling while the first one is busy.
+  const { picked, polled } = await laterRounds({
+    types: ["fix-ci", "analysis"], waiting: ["analysis"], delays: { "fix-ci": 1, analysis: 500 }, rounds: 2, waitingRounds: 1,
+    initialLockMs: 600, extra: "unrelated" });
+  assert.deepEqual(polled[1]!.slice(0, 1), ["analysis"], "the probe follows");
+  assert.deepEqual(picked, ["fix-ci", "fix-ci", "analysis"]);
+});
+
+test("a longer gather cut short by a freed slot does not end a silent overdue type's wait", async () => {
+  // The new worker is noticed in the instant fix-ci answers, 100ms into the round; analysis needs 500ms.
+  const { waits, picked, polled } = await laterRounds({
+    types: ["fix-ci", "analysis"], waiting: ["analysis"], delays: { "fix-ci": 1, analysis: 500 }, laterDelays: { "fix-ci": 100 },
+    rounds: 2, waitingRounds: 1, extra: "unrelated", extraAt: 90 });
+  assertWait(waits[0]!, 100, "cut short, no gather");
+  assert.deepEqual(polled[1]!.slice(0, 1), ["analysis"], "the probe follows");
+  assert.deepEqual(picked, ["fix-ci", "fix-ci", "analysis"]);
+});
+
+test("an overdue probe refused by the admission gate does not end the type's wait", async () => {
+  let refuse = 0;
+  const { polled, picked } = await laterRounds({
+    types: ["fix-ci", "analysis"], waiting: ["analysis"], delays: { "fix-ci": 1, analysis: 500 }, rounds: 2, waitingRounds: 1,
+    agingMs: 10_000, runMs: 12_000, admit: (round) => round !== 0 || ++refuse > 1 });
+  assert.deepEqual(polled[0], ["fix-ci", "analysis"], "the refused probe asked nobody");
+  assert.deepEqual(polled[1], ["analysis"], "still overdue: probed");
   assert.deepEqual(picked, ["fix-ci", "fix-ci", "analysis"]);
 });

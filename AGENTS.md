@@ -114,7 +114,8 @@ does the probe or the longer gather, never both (issue #800): when both are due 
 hold a free slot for at most 1s plus the normal gather window. The longer gather counts from the start of polling (a later first
 batch gets only the normal window), gives a rank tie to the overdue types (a round after an empty probe does not), and no answer ends a
 type's wait only if no late job of it arrived meanwhile (`mark`/`noAnswer`) and a small lease did not cap the gather below the
-probe's 1s (then the next tick probes first, `probeOwed`).
+probe's 1s or end it early (then the type is owed a probe, `probeOwed`, kept per type until it is asked that long or gives a job).
+These clocks start after the admission check, which runs once for the first polls of a round.
 Elapsed time here and every tracker time is monotonic (`supervisor/src/monotonic.ts`), never the wall clock. The gather window is
 capped at a third of the initial lock.
 A round ends when a type it does not poll gets a free slot (`pollSetChanged`). Capability checks are unchanged. The order is logged at start and every multi-type choice

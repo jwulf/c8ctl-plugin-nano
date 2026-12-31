@@ -1,0 +1,120 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { delimiter, join } from 'node:path';
+import { assessReadConfinement, createSecretExposureReporter, sandboxSettings, supportsLaunchDenyRead } from './read-confinement.mjs';
+import { runAgentJob, runDecideJob } from './run-agent-job.mjs';
+import { DENY_READ_ENV } from '../lib/supervisor-secret-files.mjs';
+
+const posix = { skip: process.platform === 'win32' ? 'POSIX only' : false };
+
+/** A stand-in nano-coder in its own bin dir, with an isolated HOME; `config` is its config.toml. */
+function fixture(t, { version = '1.83.2', config = null, script = null } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'nano-745-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const exe = join(dir, 'nano-coder');
+  writeFileSync(exe, script ?? `#!/bin/sh\necho "nano-coder ${version}"\n`);
+  chmodSync(exe, 0o755);
+  const cfg = join(dir, 'config.toml');
+  if (config !== null) writeFileSync(cfg, config);
+  return { dir, exe, env: { PATH: [dir, '/usr/bin', '/bin'].join(delimiter), HOME: dir, NANO_CODER_CONFIG: cfg } };
+}
+const assess = (f, opts = {}) => assessReadConfinement({ command: 'nano-coder', platform: 'linux', ...opts, env: { ...f.env, ...opts.env } });
+
+test('supportsLaunchDenyRead: 1.74.0 is the first release', () => {
+  for (const v of ['1.74.0', '1.74.1', '1.83.2', '2.0.0', '1.75.0-rc.1']) assert.equal(supportsLaunchDenyRead(`nano-coder ${v}\n`), true, v);
+  for (const v of ['1.73.4', '1.9.99', '0.99.0', '1.74.0-rc.1']) assert.equal(supportsLaunchDenyRead(`nano-coder ${v}\n`), false, v);
+  for (const v of ['', null, 'nano-coder dev', 'other 9.9.9']) assert.equal(supportsLaunchDenyRead(v), false, String(v));
+});
+
+test('a supporting nano-coder with its default headless sandbox is confined', posix, (t) => {
+  assert.deepEqual(assess(fixture(t)), { harness: 'nano-coder', confined: true, reason: null });
+});
+
+test('an old, unreadable or unchecked version is not confined', posix, (t) => {
+  assert.match(assess(fixture(t, { version: '1.73.4' })).reason, /1\.73\.4 is older than 1\.74\.0/);
+  assert.match(assess(fixture(t, { script: '#!/bin/sh\nexit 3\n' })).reason, /version could not be read/);
+  assert.match(assess(fixture(t), { env: { NANO_AGENT_CLI_PROBE: 'off' } }).reason, /not checked/);
+  assert.match(assess(fixture(t), { env: { PATH: '/nonexistent' } }).reason, /could not be resolved/);
+});
+
+test('an upgrade in place is noticed', posix, (t) => {
+  const f = fixture(t, { version: '1.73.4' });
+  assert.equal(assess(f).confined, false);
+  writeFileSync(f.exe, '#!/bin/sh\necho "nano-coder 1.74.0"\n# upgraded\n');
+  assert.equal(assess(f).confined, true);
+});
+
+test('sandbox settings that leave reads open are not confined; flag > env > config', posix, (t) => {
+  const f = fixture(t);
+  const off = fixture(t, { config: '[sandbox]\nmode = "off"\n' });
+  assert.equal(assess(f, { args: ['--sandbox', 'off'] }).confined, false);
+  assert.equal(assess(f, { command: 'nano-coder --sandbox=off' }).confined, false);
+  assert.equal(assess(f, { env: { NANO_CODER_SANDBOX: 'off' } }).confined, false);
+  assert.equal(assess(off).confined, false);
+  assert.equal(assess(off, { env: { NANO_CODER_SANDBOX: 'workspace' } }).confined, true);
+  assert.equal(assess(off, { env: { NANO_CODER_SANDBOX: 'workspace' }, args: ['--sandbox', 'off'] }).confined, false);
+  assert.equal(assess(fixture(t, { config: 'sandbox = { mode = "workspace", read_confine = "off" }\n' })).confined, false);
+  assert.equal(assess(fixture(t, { config: '[sandbox]\nread_confine = "workspace"\n' })).confined, true);
+});
+
+test('an interactive terminal has no sandbox by default', posix, (t) => {
+  const f = fixture(t);
+  assert.match(assess(f, { terminal: 'pty' }).reason, /terminal/);
+  assert.equal(assess(f, { terminal: 'pty', args: ['--sandbox', 'workspace'] }).confined, true);
+  assert.equal(assess(f, { terminal: 'pty', protocol: 'acp' }).confined, true);
+});
+
+test('other harnesses, compound commands and platforms without a sandbox are not confined', posix, (t) => {
+  const f = fixture(t);
+  assert.deepEqual(assess(f, { command: 'claude -p' }), { harness: 'claude', confined: false, reason: null });
+  assert.equal(assess(f, { command: 'nano-coder; cat x' }).confined, false);
+  assert.equal(assess(f, { command: 'nano-coder $FLAGS' }).confined, false);
+  assert.equal(assess(f, { platform: 'win32' }).confined, false);
+});
+
+test('sandboxSettings: comments, other tables and multi-line strings are not settings', () => {
+  assert.deepEqual(sandboxSettings('# [sandbox]\n[other]\nmode = "off"\n[sandbox] # c\n"mode" = \'workspace\' # off\n'), { mode: ['workspace'], read_confine: [] });
+  assert.deepEqual(sandboxSettings('x = """\n[sandbox]\nmode = "off"\n"""\nsandbox.read_confine = "off"\n'), { mode: [], read_confine: ['off'] });
+  assert.deepEqual(sandboxSettings('[sandbox]\nmode = 3\n').mode, ['?']);
+});
+
+test('the reporter warns for an old nano-coder, claims nothing, and says each answer once', posix, (t) => {
+  const files = [{ path: '/s/secrets.env', kind: 'secrets-file' }];
+  const run = (f, sandbox = 'none') => {
+    const out = { warn: [], info: [] };
+    const report = createSecretExposureReporter({ sandbox, logger: { warn: (m) => out.warn.push(m), info: (m) => out.info.push(m) }, command: 'nano-coder', platform: 'linux' });
+    report({ files, env: f.env }); report({ files, env: f.env });
+    return out;
+  };
+  const old = run(fixture(t, { version: '1.73.4' }));
+  assert.equal(old.warn.length, 1);
+  assert.match(old.warn[0], /can read: \/s\/secrets\.env/);
+  assert.deepEqual(old.info, []);
+  const current = run(fixture(t));
+  assert.deepEqual(current.warn, []);
+  assert.equal(current.info.length, 1);
+  assert.deepEqual(run(fixture(t), 'docker'), { warn: [], info: [] });
+});
+
+test('runAgentJob: the child gets the list, and no job env layer can drop it', posix, async (t) => {
+  const f = fixture(t, { script: `#!/bin/sh\nprintf '%s' "$${DENY_READ_ENV}"\n` });
+  const r = await runAgentJob({ name: 'w', command: f.exe }, { jobKey: '1', variables: {} }, {
+    cwd: f.dir, timeoutMs: 20_000, denyReadFiles: [{ path: '/s/secrets.env', kind: 'secrets-file' }],
+    profileEnv: { [DENY_READ_ENV]: '/mine' }, envelope: { setup: { env: { [DENY_READ_ENV]: '/job' } } },
+  });
+  assert.equal(r.stdout, ['/s/secrets.env', '/job'].join(delimiter), r.stderr);
+});
+
+test('runDecideJob: the child gets the list', posix, async (t) => {
+  const f = fixture(t);
+  const seen = join(f.dir, 'seen');
+  writeFileSync(f.exe, `#!/bin/sh\nprintf '%s' "$${DENY_READ_ENV}" > '${seen}'\necho '{}'\n`);
+  await runDecideJob({ name: 'd', command: f.exe, model: 'm' }, { jobKey: '1', variables: {} }, {
+    timeoutMs: 20_000, denyReadFiles: [{ path: '/s/secrets.env', kind: 'secrets-file' }], env: f.env,
+    envelope: { task: { prompt: JSON.stringify({ questions: [{ id: 'q', question: 'ok?', type: 'boolean' }] }) } },
+  });
+  const { readFileSync } = await import('node:fs');
+  assert.equal(readFileSync(seen, 'utf8'), '/s/secrets.env');
+});

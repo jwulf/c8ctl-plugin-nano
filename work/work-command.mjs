@@ -62,7 +62,8 @@ import { armWorkerExitBackstop, computeRelayCloseReason, createWorkerStopLifecyc
 import { RECOVERY_HOLD, allocateWorkerNamespace, killContainedOrphans, newIncarnationId, reapOwnedNamespace, reclaimOrphanNamespaces, recordHarnessPid, removeJobMarker, removeRunTree, unrecordHarnessPid, writeJobMarker } from '../lib/worker-namespace.mjs';
 import { resultVarsFromAcpOutcome } from './harness-shell.mjs';
 import { installStopGate, mergeStopGateResult, stopGateApplies } from './stop-gate.mjs';
-import { mergeSecretFiles, secretFilesExposureWarning, supervisorSecretFiles, takeInheritedSecretFiles } from '../lib/supervisor-secret-files.mjs';
+import { createSecretExposureReporter } from './read-confinement.mjs';
+import { mergeSecretFiles, supervisorSecretFiles, takeInheritedSecretFiles } from '../lib/supervisor-secret-files.mjs';
 import { buildResultEnvelope, buildWorldMarker } from './agent-payload.mjs';
 import { resolveWorkerTransport } from './falcon-engine.mjs';
 import { agenticStateForTarget, buildActivityPayload, createAgenticAuthAliasRegistry, normalizeAgenticMessage, resolveAgenticConfig } from './agentic.mjs';
@@ -800,12 +801,27 @@ export async function workAgent(req, flags, ctx) {
     if (ptWarn) logger.warn(`  ${ptWarn}`);
     else if (deriveProviderTimeoutSecs(idleTimeoutMs) != null && !(PROVIDER_TIMEOUT_ENV in profileEnv)) logger.info(`  harness provider timeout: ${PROVIDER_TIMEOUT_ENV}=${deriveProviderTimeoutSecs(idleTimeoutMs)}s (derived from idle budget ${idleTimeoutMs}ms)`);
   }
-  try {
-    // #729: say once at start when this host-mode harness can read supervisor secret files.
-    const files = mergeSecretFiles(inheritedSecretFiles, supervisorSecretFiles({ config: readConfig(), secretsFiles: [secretResolver?.filePath].filter(Boolean) }));
-    const w = secretFilesExposureWarning({ harness: String(profile.command || '').split(/[\\/]/).pop(), sandbox, files });
-    if (w) logger.warn(`  ${w}`);
-  } catch { /* advisory only */ }
+  // C3 (#42): the role's live-terminal mode — a full PTY (streamed on the relay
+  // lane when a relay session exists, steerable) or a plain pipe. Honors the
+  // vocab's per-role opt-in read off the hire profile (`terminal: pty|pipe`),
+  // with an env override for a one-off worker (`NANO_AGENTIC_TERMINAL`). The PTY
+  // itself is allocated locally regardless of enrollment; relay streaming (and
+  // steer-in) only engages when the worker is enrolled (a live agentic endpoint),
+  // so without it there's simply no relay tap — the harness still runs on the
+  // chosen local transport.
+  const envTerminal = (process.env.NANO_AGENTIC_TERMINAL || '').trim().toLowerCase();
+  const roleTerminal = (envTerminal === 'pty' || envTerminal === 'pipe')
+    ? envTerminal
+    : roleTerminalMode(profile);
+  // #729/#745: the live secret-file list goes to every host job; say whether this harness enforces it.
+  const denyReadFiles = () => {
+    const secretsFiles = [secretResolver?.filePath].filter(Boolean);
+    let files;
+    try { files = supervisorSecretFiles({ config: readConfig(), secretsFiles }); } catch { files = supervisorSecretFiles({ secretsFiles }); }
+    return mergeSecretFiles(inheritedSecretFiles, files);
+  };
+  const reportSecretExposure = createSecretExposureReporter({ sandbox, logger, command: profile.command, args: effectiveArgs, terminal: roleTerminal, protocol: roleProtocol });
+  reportSecretExposure({ files: denyReadFiles(), env: { ...process.env, ...profileEnv } });
   if (autoMode) {
     logger.info(`  enrolment: --auto (zero-config engine read${autoScope ? `, scope "${autoScope}"` : ', all agent job types'}) — no capability gate; serves any deployed ${roleProtocol === 'decide' ? 'decision task (io.nanobpm.agentTask.protocol=decide)' : 'agent job except decision tasks'} on this engine.`);
   }
@@ -1537,18 +1553,6 @@ export async function workAgent(req, flags, ctx) {
       logger.warn(`  agentic endpoint unavailable (${err?.message || err}); continuing without visibility.`);
     }
   }
-  // C3 (#42): the role's live-terminal mode — a full PTY (streamed on the relay
-  // lane when a relay session exists, steerable) or a plain pipe. Honors the
-  // vocab's per-role opt-in read off the hire profile (`terminal: pty|pipe`),
-  // with an env override for a one-off worker (`NANO_AGENTIC_TERMINAL`). The PTY
-  // itself is allocated locally regardless of enrollment; relay streaming (and
-  // steer-in) only engages when the worker is enrolled (a live agentic endpoint),
-  // so without it there's simply no relay tap — the harness still runs on the
-  // chosen local transport.
-  const envTerminal = (process.env.NANO_AGENTIC_TERMINAL || '').trim().toLowerCase();
-  const roleTerminal = (envTerminal === 'pty' || envTerminal === 'pipe')
-    ? envTerminal
-    : roleTerminalMode(profile);
   if (agenticEndpoint) {
     logger.info(`  live terminal: ${roleTerminal === 'pty' ? 'PTY (streamed + steerable)' : 'pipe (streamed)'} on the supervised connection.`);
   }
@@ -1786,6 +1790,9 @@ export async function workAgent(req, flags, ctx) {
           logger.info(`[${jobType}] job ${job.jobKey} liveness (envelope override) → idle timeout: ${effectiveIdleTimeoutMs}ms; recovery window: ${effectiveRecoveryWindowMs}ms; hard cap: ${effectiveHardCapMs > 0 ? `${effectiveHardCapMs}ms` : 'off'}`);
         }
 
+        const jobDenyReadFiles = isContainer ? [] : denyReadFiles(); // #745
+        reportSecretExposure({ files: jobDenyReadFiles, env: { ...process.env, ...normalizeEnvMap(profileEnv), ...normalizeEnvMap(envelope?.setup?.env), ...resolved } });
+
         // Decision workers (protocol decide): one `nano-coder --decide -` run
         // answers the job; no workspace, git, AgentInstance, result nudge or
         // empty-job guard. The task prompt is the decision document.
@@ -1832,6 +1839,7 @@ export async function workAgent(req, flags, ctx) {
             idleTimeoutMs: effectiveIdleTimeoutMs,
             recoveryWindowMs: effectiveRecoveryWindowMs,
             memoryLimiter, // #565: decide runs share the pool and ceiling
+            denyReadFiles: jobDenyReadFiles, // #745
             deferMemoryRelease: decideMemReleases, // released after the sweep below
             abortSignal,
             logger,
@@ -2645,6 +2653,7 @@ export async function workAgent(req, flags, ctx) {
             // and graceful-drain paths, where the harness runs to completion.
             abortSignal,
             memoryLimiter, // #565
+            denyReadFiles: jobDenyReadFiles, // #745
             deferMemoryRelease: memReleases,
             // #239: the resume-seeded envelope when this is a re-activation with a
             // prior transcript (else the original envelope). Only the task prompt is

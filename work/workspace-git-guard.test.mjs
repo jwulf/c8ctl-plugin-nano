@@ -236,6 +236,36 @@ test('local checkpoint git gets no repository token; remote git does (#840)', po
   for (const [verb, names] of seen) assert.deepEqual(names, ['push', 'fetch', 'ls-remote'].includes(verb) ? Object.keys(secrets) : [], verb);
 });
 
+test('local checkpoint git gets no variable that wraps the repository token, and environment config still works (#840)', posix, async (t) => {
+  const { dir, env } = repo(t);
+  const tok = ['fake', 'repository', 'value+1'].join('-');
+  const basic = `Basic ${Buffer.from(`user:${tok}`).toString('base64')}`;
+  const wrapped = { AUTHORIZATION: `Bearer ${tok}`, BASIC: basic, REMOTE: `https://u:${encodeURIComponent(tok)}@example.com/`, [`N_${tok}`]: '', GIT_CONFIG_PARAMETERS: `'http.extraheader=Bearer ${tok}'` };
+  const excludes = join(dir, '.git', 'host-excludes');
+  writeFileSync(excludes, 'skip\n'); writeFileSync(join(dir, 'skip'), 'x\n'); writeFileSync(join(dir, 'a.txt'), 'a\n');
+  // The rewrite changes what `origin` fetches from, so the baseline holds the token as well.
+  const entries = [['http.extraheader', `Authorization: ${basic}`], [`url.https://u:${tok}@github.com/.insteadOf`, 'https://x-access-token@github.com/'], ['core.excludesFile', excludes]];
+  for (const name of ['GIT_TOKEN', 'GITHUB_TOKEN']) {
+    const jobEnv = appendGitConfigEnv({ ...env, ...wrapped, [name]: tok, KEEP: 'plain value' }, entries);
+    const real = createGitRunner({ cwd: dir, env: jobEnv });
+    const origin = await readOrigin(real, jobEnv);
+    assert.match(origin.fetch[0], /^https:\/\/u:fake/);
+    const seen = [];
+    const run = guardWorkspaceGit((a, o) => {
+      const eff = { ...jobEnv, ...o.env };
+      const remote = ['push', 'fetch', 'ls-remote'].includes(a[0]);
+      if (a[0] !== 'remote') seen.push([a[0], remote, Object.keys(eff).filter((k) => eff[k] !== undefined && [k, eff[k]].some((x) => [tok, basic, encodeURIComponent(tok)].some((s) => String(x).includes(s)))), eff.KEEP]);
+      return remote ? { status: 0, stdout: '', stderr: '' } : real(a, o);
+    }, { workTree: dir, env: jobEnv, origin, _hostHttp: host });
+    const st = await run(['status', '--porcelain']);
+    assert.deepEqual([st.status, st.stdout], [0, '?? a.txt\n'], st.stderr);
+    assert.equal((await run(['add', '-A'], { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } })).status, 0);
+    assert.equal((await run(['symbolic-ref', 'HEAD'])).status, 0);
+    for (const verb of ['fetch', 'ls-remote', 'push']) { const r = await run([verb, 'origin', 'HEAD:x']); assert.equal(r.status, 0, r.stderr); }
+    for (const [verb, remote, names, keep] of seen) { assert.equal(names.length > 0, remote, `${verb}: ${names.length}`); assert.equal(keep, 'plain value'); }
+  }
+});
+
 test('the private git directory keeps what decides which files git sees, and is removed (#840)', posix, async (t) => {
   const { dir, env, git } = repo(t);
   const dirs = new Set();

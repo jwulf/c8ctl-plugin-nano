@@ -6,7 +6,7 @@
 // WIP checkpoints. `guardWorkspaceGit` is the whole protection for the checkpoint runner, which also works on the
 // worktree while the agent is still running.
 
-import { GH_TOKEN_ENV_NAMES } from '../gh-broker.mjs';
+import { GH_TOKEN_ENV_NAMES, MIN_SECRET_MATCH_LEN } from '../gh-broker.mjs';
 import { objectStoreRefusal } from '../lib/fetch-head-isolation.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { appendGitConfigEnv, hostGitEnv, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
@@ -49,12 +49,32 @@ const FILTER_KEYS = '^filter\\..*\\.(clean|smudge|process|required)$';
 
 const refused = (why) => ({ status: 1, stdout: '', stderr: `refused — ${why}` });
 
-/** `env` for a command that contacts no remote: without the job's repository token, under any name, or SSH agent. */
-function withoutCredentials(env) {
+const TOKEN_NAMES = ['GIT_TOKEN', ...GH_TOKEN_ENV_NAMES];
+
+/** Whether `text` holds one of `secrets`, also inside base64 (`Authorization: Basic …`) or percent-encoding. */
+function holdsSecret(text, secrets) {
+  const decoded = (text.match(/[A-Za-z0-9+/_-]{8,}/g) || []).map((run) => Buffer.from(run, 'base64').toString());
+  return secrets.some((s) => text.includes(s) || text.includes(encodeURIComponent(s)) || decoded.some((d) => d.includes(s)));
+}
+
+/**
+ * `env` for a command that contacts no remote: without the SSH agent and without any variable that holds the job's
+ * repository token, under any name and inside any text. An environment config entry that holds it becomes an empty one,
+ * because git refuses a numbered list with a gap. `keepRewrites` leaves `url.*.insteadOf` entries alone: `readOrigin`
+ * must see the same URLs as before the agent started, and the command it runs starts no program.
+ */
+function withoutCredentials(env, { keepRewrites = false } = {}) {
   const out = { ...env };
+  const secrets = TOKEN_NAMES.map((k) => String(env[k] ?? '').trim()).filter((v) => v.length >= MIN_SECRET_MATCH_LEN);
   // `undefined`, not deleted: the runner lays this over the job's environment.
-  for (const k of ['GIT_TOKEN', 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_AUTH_SOCK', 'GIT_EXTERNAL_DIFF', ...GH_TOKEN_ENV_NAMES]) out[k] = undefined;
-  if (env.GIT_TOKEN) for (const k of Object.keys(env)) if (env[k] === env.GIT_TOKEN) out[k] = undefined;
+  for (const k of [...TOKEN_NAMES, 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_AUTH_SOCK', 'GIT_EXTERNAL_DIFF']) out[k] = undefined;
+  for (const [k, v] of Object.entries(env)) {
+    if (typeof v !== 'string' || !(holdsSecret(v, secrets) || holdsSecret(k, secrets) || (v && v === env.GIT_TOKEN))) continue;
+    const n = /^GIT_CONFIG_(?:KEY|VALUE)_(\d+)$/.exec(k)?.[1];
+    if (keepRewrites && /insteadof/i.test((n ? env[`GIT_CONFIG_KEY_${n}`] : k === 'GIT_CONFIG_PARAMETERS' && v) || '')) continue;
+    if (n) Object.assign(out, { [`GIT_CONFIG_KEY_${n}`]: 'nano.removed', [`GIT_CONFIG_VALUE_${n}`]: '' });
+    else out[k] = undefined;
+  }
   return out;
 }
 
@@ -78,7 +98,7 @@ export function guardWorkspaceGit(git, { workTree, env, origin, _hostHttp = host
     const bare = withoutCredentials(full);
     const local = (a, more) => git(a, { ...opts, ...more, input: undefined, env: bare });
     if (verb === 'push' || verb === 'fetch' || verb === 'ls-remote') {
-      const now = await readOrigin(git, bare);
+      const now = await readOrigin(git, withoutCredentials(full, { keepRewrites: true }));
       if (!sameUrls(now.fetch, origin.fetch) || !sameUrls(now.push, origin.push)) return refused("the agent changed the URL of remote 'origin'");
       const bad = objectStoreRefusal(workTree);
       if (bad) return refused(bad);

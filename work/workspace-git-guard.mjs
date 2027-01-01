@@ -10,7 +10,7 @@ import { GH_TOKEN_ENV_NAMES } from '../gh-broker.mjs';
 import { objectStoreRefusal } from '../lib/fetch-head-isolation.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { appendGitConfigEnv, hostGitEnv, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
-import { createPrivateGitDir, INERT_CONFIG_ARGS, privateConfig } from './private-git-dir.mjs';
+import { createPrivateGitDir, INERT_CONFIG_ARGS, MAX_METADATA_BYTES, privateConfig } from './private-git-dir.mjs';
 
 const lines = (s) => String(s || '').split('\n').map((l) => l.trim()).filter(Boolean);
 
@@ -76,7 +76,7 @@ export function guardWorkspaceGit(git, { workTree, env, origin, _hostHttp = host
     // `core.worktree` in the repository would make `add` read any directory the worker can; the variable beats it.
     const full = { ...hostGitEnv({ ...env, ...(opts.env || {}) }), GIT_WORK_TREE: workTree };
     const bare = withoutCredentials(full);
-    const local = (a) => git(a, { ...opts, input: undefined, env: bare });
+    const local = (a, more) => git(a, { ...opts, ...more, input: undefined, env: bare });
     if (verb === 'push' || verb === 'fetch' || verb === 'ls-remote') {
       const now = await readOrigin(git, bare);
       if (!sameUrls(now.fetch, origin.fetch) || !sameUrls(now.push, origin.push)) return refused("the agent changed the URL of remote 'origin'");
@@ -105,7 +105,7 @@ export function guardWorkspaceGit(git, { workTree, env, origin, _hostHttp = host
 
     const head = await local(['rev-parse', '--verify', '-q', 'HEAD']);
     if (head.status !== 0 && head.status !== 1) return head; // 1: no commit yet
-    const settings = await local(INERT_CONFIG_ARGS);
+    const settings = await local(INERT_CONFIG_ARGS, { maxStdoutBytes: MAX_METADATA_BYTES });
     if (settings.status !== 0 && settings.status !== 1) return settings;
     let priv;
     try {

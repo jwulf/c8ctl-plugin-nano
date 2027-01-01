@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createGitRunner, fetchCheckpoint, snapshotWorktree } from '../agent-checkpoint.mjs';
@@ -10,6 +10,8 @@ import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { brokerPushUrlConfig } from '../gh-broker.mjs';
 import { askpassHost, writeAskpass } from './git-exec.mjs';
 import { provisionRepo } from './provision.mjs';
+import { readRegularFileNoFollow } from '../lib/fetch-head-isolation.mjs';
+import { MAX_METADATA_BYTES } from './private-git-dir.mjs';
 import { guardWorkspaceGit, readOrigin, routePins } from './workspace-git-guard.mjs';
 
 const posix = { skip: process.platform === 'win32' && 'POSIX shell scripts' };
@@ -256,6 +258,61 @@ test('the private git directory keeps what decides which files git sees, and is 
   assert.match((await run(['add', '-A'])).stderr, /needs an index of its own/);
   assert.ok(dirs.size >= 2);
   for (const d of dirs) assert.equal(existsSync(d), false);
+});
+
+test('the private git directory keeps host settings whose includeIf matches only the workspace (#840)', posix, async (t) => {
+  for (const scope of ['global', 'system', 'environment']) for (const when of ['gitdir', 'onbranch']) {
+    const { dir, env, git } = repo(t);
+    const inc = join(dir, '.git', 'included');
+    writeFileSync(join(dir, '.git', 'ignore'), 'skip\n');
+    writeFileSync(join(dir, '.git', 'attrs'), 'a.txt text eol=lf\n');
+    writeFileSync(inc, `[core]\n\texcludesFile = ${join(dir, '.git', 'ignore')}\n\tattributesFile = ${join(dir, '.git', 'attrs')}\n\tautocrlf = input\n[extensions]\n\tobjectFormat = sha256\n`);
+    HOST_SCOPES[scope](dir, env, [[`includeIf.${when === 'gitdir' ? `gitdir:${git('rev-parse', '--absolute-git-dir')}` : 'onbranch:main'}.path`, inc]]);
+    git('config', 'core.autocrlf', 'false'); // the repository's own value still wins over an included global one
+    for (const f of ['skip', 'a.txt', 'b.txt']) writeFileSync(join(dir, f), 'x\r\n');
+    assert.equal(git('status', '--porcelain'), '?? a.txt\n?? b.txt', `control (${scope}, ${when})`);
+    const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
+    const opts = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } };
+    const add = await run(['add', '-A'], opts);
+    assert.equal(add.status, 0, add.stderr);
+    assert.equal((await run(['ls-files'], opts)).stdout, 'a.txt\nb.txt\n', `${scope}, ${when}`);
+    assert.equal((await run(['cat-file', 'blob', ':a.txt'], opts)).stdout, 'x\n', `${scope}, ${when}: attributes`);
+    // The environment beats the repository, so there the included value holds.
+    assert.equal((await run(['cat-file', 'blob', ':b.txt'], opts)).stdout, scope === 'environment' ? 'x\n' : 'x\r\n', `${scope}, ${when}: autocrlf`);
+  }
+});
+
+test('a checkpoint refuses git metadata too large to read into the worker (#840)', posix, async (t) => {
+  const { dir, env } = repo(t);
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
+  for (const name of ['info/exclude', 'info/attributes', 'info/sparse-checkout', 'shallow']) {
+    const file = join(dir, '.git', name);
+    writeFileSync(file, ''); truncateSync(file, MAX_METADATA_BYTES + 1);
+    const r = await run(['status', '--porcelain']);
+    assert.notEqual(r.status, 0, name); assert.match(r.stderr, /is larger than \d+ bytes/, name);
+    rmSync(file);
+  }
+  const config = join(dir, '.git', 'config');
+  const before = readFileSync(config);
+  writeFileSync(config, `${before}[core]\n\texcludesFile = ${'x'.repeat(MAX_METADATA_BYTES)}\n`);
+  const big = await run(['status', '--porcelain']);
+  assert.notEqual(big.status, 0); assert.match(big.stderr, /bytes of output/); assert.equal(big.stdout, '');
+  writeFileSync(config, before);
+  for (let i = 0; i <= 10000; i++) writeFileSync(join(dir, '.git', `sharedindex.${i}`), '');
+  assert.match((await run(['status', '--porcelain'])).stderr, /more than 10000 entries/);
+  for (let i = 0; i <= 10000; i++) rmSync(join(dir, '.git', `sharedindex.${i}`));
+  assert.equal((await run(['status', '--porcelain'])).status, 0);
+});
+
+test('a bounded read accepts a file of exactly the limit and does not trust the reported size (#840)', posix, (t) => {
+  const { dir } = repo(t);
+  const file = join(dir, 'f');
+  writeFileSync(file, 'x'.repeat(70000));
+  assert.equal(readRegularFileNoFollow(file, { maxBytes: 70000 }).length, 70000);
+  assert.throws(() => readRegularFileNoFollow(file, { maxBytes: 69999 }), /larger than 69999 bytes/);
+  assert.equal(readRegularFileNoFollow(join(dir, 'missing'), { maxBytes: 1 }), null);
+  // A procfs file reports size 0, like a file that grows after its size was read.
+  if (process.platform === 'linux') assert.throws(() => readRegularFileNoFollow('/proc/self/status', { maxBytes: 10 }), /larger than 10 bytes/);
 });
 
 test('the private git directory works for a SHA-256 repository (#840)', posix, async (t) => {

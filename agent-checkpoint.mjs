@@ -674,7 +674,15 @@ export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.g
     let aborted = false;
     const onAbort = () => { if (aborted) return; aborted = true; stderr += '\n[aborted]'; terminate(); };
     signal?.addEventListener?.('abort', onAbort, { once: true });
-    child.stdout.on('data', (d) => { stdout += d; });
+    // `maxStdoutBytes` ends a command whose output the agent decides and the worker holds in memory.
+    let stdoutBytes = 0;
+    let tooMuch = false;
+    child.stdout.on('data', (d) => {
+      if (tooMuch) return;
+      stdoutBytes += d.length;
+      if (stdoutBytes > (opts.maxStdoutBytes ?? Infinity)) { tooMuch = true; stdout = ''; stderr += `\n[more than ${opts.maxStdoutBytes} bytes of output]`; terminate(); return; }
+      stdout += d;
+    });
     child.stderr.on('data', (d) => { stderr += d; });
     let workspaceGone = false;
     child.on('error', (err) => {
@@ -695,7 +703,7 @@ export function createGitRunner({ cwd, env = process.env, timeoutMs = DEFAULTS.g
       signal?.removeEventListener?.('abort', onAbort);
       // An aborted op never reports success, even if the child won the race and
       // exited 0 before the SIGTERM landed.
-      resolve({ status: aborted ? null : code, stdout, stderr, ...(workspaceGone ? { workspaceGone: true } : {}) });
+      resolve({ status: aborted || tooMuch ? null : code, stdout, stderr, ...(workspaceGone ? { workspaceGone: true } : {}) });
     });
     // An `AbortSignal` does NOT replay an abort that already fired: one that lands in
     // the window between the fast-path guard at entry and `addEventListener` above is

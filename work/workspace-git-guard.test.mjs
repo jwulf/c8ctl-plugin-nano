@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { createGitRunner, fetchCheckpoint } from '../agent-checkpoint.mjs';
+import { createGitRunner, fetchCheckpoint, snapshotWorktree } from '../agent-checkpoint.mjs';
 import { appendGitConfigEnv } from '../lib/host-git-env.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { brokerPushUrlConfig } from '../gh-broker.mjs';
@@ -99,9 +99,10 @@ test('the guarded checkpoint runner runs no filter driver the host defines: its 
     assert.equal(existsSync(ran), true, `control: plain git runs it (${scope})`);
     rmSync(ran);
     const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
-    const add = await run(['add', '-A']);
+    const opts = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } };
+    const add = await run(['add', '-A'], opts);
     assert.equal(add.status, 0, `${scope}: ${add.stderr}`);
-    assert.equal(git('cat-file', 'blob', ':a.txt'), 'a');
+    assert.equal((await run(['cat-file', 'blob', ':a.txt'], opts)).stdout, 'a\n');
     assert.equal(existsSync(ran), false, scope);
   }
 });
@@ -164,11 +165,109 @@ test('the guarded checkpoint runner records a submodule without running a progra
   const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
   assert.match((await run(['status', '--porcelain'])).stdout, /^ M sub$/m, 'a moved submodule still shows');
   assert.equal((await run(['diff', '--name-only', '--ignore-submodules=none', 'HEAD'])).stdout.trim(), 'sub');
-  const add = await run(['add', '-A']);
+  const opts = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } };
+  await run(['read-tree', 'HEAD'], opts);
+  const add = await run(['add', '-A'], opts);
   assert.equal(add.status, 0, add.stderr);
   assert.equal(existsSync(ran), false);
-  assert.equal(git('rev-parse', ':sub'), git('-C', 'sub', 'rev-parse', 'HEAD'));
-  assert.equal(git('ls-files', 'new.txt'), 'new.txt');
+  assert.equal((await run(['rev-parse', ':sub'], opts)).stdout.trim(), git('-C', 'sub', 'rev-parse', 'HEAD'));
+  assert.equal((await run(['ls-files', 'new.txt'], opts)).stdout, 'new.txt\n');
+});
+
+test('what the agent adds to the repository while a checkpoint runs starts no program (#840)', posix, async (t) => {
+  const { dir, env, git } = repo(t);
+  const id = ['-c', 'user.name=t', '-c', 'user.email=t@example.com'];
+  const ran = join(dir, '.git', 'ran');
+  const plant = join(dir, '.git', 'plant.sh');
+  writeFileSync(plant, `#!/bin/sh\necho x >> '${ran}'\nexit 1\n`, { mode: 0o755 });
+  writeFileSync(join(dir, '.gitattributes'), '*.txt filter=late diff=late\n'); writeFileSync(join(dir, 'a.txt'), 'a\n');
+  git('add', '-A'); git(...id, 'commit', '-qm', 'one');
+  git('init', '-q', 'sub'); git(...id, '-C', 'sub', 'commit', '-q', '--allow-empty', '-m', 'one');
+  git('-C', 'sub', 'config', 'core.fsmonitor', plant);
+  writeFileSync(join(dir, 'a.txt'), 'b\n');
+  const config = readFileSync(join(dir, '.git', 'config'));
+  const index = readFileSync(join(dir, '.git', 'index'));
+  const clean = () => { writeFileSync(join(dir, '.git', 'config'), config); writeFileSync(join(dir, '.git', 'index'), index); rmSync(ran, { force: true }); };
+  git('update-index', '--add', '--cacheinfo', `160000,${git('-C', 'sub', 'rev-parse', 'HEAD')},sub`);
+  for (const k of ['filter.late.clean', 'filter.late.process', 'diff.late.command', 'diff.late.textconv', 'core.fsmonitor']) git('config', k, plant);
+  git('config', 'filter.late.required', 'true');
+  const planted = [readFileSync(join(dir, '.git', 'config')), readFileSync(join(dir, '.git', 'index'))];
+  const attack = () => { writeFileSync(join(dir, '.git', 'config'), planted[0]); writeFileSync(join(dir, '.git', 'index'), planted[1]); };
+  attack(); spawnSync('git', ['status'], { cwd: dir, env });
+  assert.equal(existsSync(ran), true, 'control: plain git runs it');
+  Object.assign(env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' });
+  const real = createGitRunner({ cwd: dir, env });
+  // The worst case of the race: the agent acts after the guard's last look, right before git starts.
+  for (const verb of ['add', 'status', 'diff', 'write-tree', 'reset']) {
+    clean();
+    let hit = 0;
+    const run = guardWorkspaceGit((a, o) => { if (a.includes(verb)) { hit += 1; attack(); rmSync(ran, { force: true }); } return real(a, o); }, { workTree: dir, env, origin: at(U), _hostHttp: host });
+    if (verb === 'status') assert.match((await run(['status', '--porcelain'])).stdout, /^ M a\.txt$/m);
+    else if (verb === 'reset') {
+      const opts = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } };
+      await run(['read-tree', 'HEAD'], opts); await run(['add', '-A'], opts);
+      assert.equal((await run(['--literal-pathspecs', 'reset', '-q', 'HEAD', '--', 'a.txt'], opts)).status, 0);
+    } else {
+      const snap = await snapshotWorktree({ git: run });
+      assert.ok(snap.sha, `${verb}: ${snap.skipped}`);
+      assert.equal(git('show', `${snap.sha}:a.txt`), 'b');
+    }
+    assert.ok(hit > 0, verb);
+    assert.equal(existsSync(ran), false, verb);
+  }
+});
+
+test('local checkpoint git gets no repository token; remote git does (#840)', posix, async (t) => {
+  const { dir, env } = repo(t);
+  const secrets = { GIT_TOKEN: 'job-tok', GIT_ASKPASS: '/askpass', GITHUB_TOKEN: 'job-tok', GH_PAT: 'other', CUSTOM_REPO_KEY: 'job-tok' };
+  Object.assign(env, secrets);
+  const seen = [];
+  const real = createGitRunner({ cwd: dir, env });
+  const run = guardWorkspaceGit((a, o) => {
+    const eff = { ...env, ...o.env };
+    seen.push([a[0], Object.keys(secrets).filter((k) => eff[k] !== undefined)]);
+    return ['push', 'fetch', 'ls-remote'].includes(a[0]) ? { status: 0, stdout: '', stderr: '' } : real(a, o);
+  }, { workTree: dir, env, origin: at(U), _hostHttp: host });
+  writeFileSync(join(dir, 'a.txt'), 'a\n');
+  const opts = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } };
+  for (const c of [['add', '-A'], ['status', '--porcelain'], ['cat-file', 'blob', ':a.txt'], ['push', 'origin', 'HEAD:x'], ['fetch', 'origin', 'x'], ['ls-remote', 'origin']]) assert.equal((await run(c, opts)).status, 0, c[0]);
+  for (const [verb, names] of seen) assert.deepEqual(names, ['push', 'fetch', 'ls-remote'].includes(verb) ? Object.keys(secrets) : [], verb);
+});
+
+test('the private git directory keeps what decides which files git sees, and is removed (#840)', posix, async (t) => {
+  const { dir, env, git } = repo(t);
+  const dirs = new Set();
+  const real = createGitRunner({ cwd: dir, env });
+  const run = guardWorkspaceGit((a, o) => { if (o.env.GIT_DIR) dirs.add(o.env.GIT_DIR); return real(a, o); }, { workTree: dir, env, origin: at(U), _hostHttp: host });
+  writeFileSync(join(dir, '.git', 'info', 'exclude'), 'skip-info\n');
+  writeFileSync(join(dir, '.git', 'my "excludes"'), 'skip-file\n');
+  git('config', 'core.excludesFile', join(dir, '.git', 'my "excludes"'));
+  git('config', 'core.fileMode', 'false');
+  git('config', 'core.autocrlf', 'input');
+  for (const f of ['skip-info', 'skip-file']) writeFileSync(join(dir, f), 'x\n');
+  writeFileSync(join(dir, 'a.txt'), 'a\r\n');
+  assert.equal((await run(['status', '--porcelain'])).stdout, '?? a.txt\n', 'unborn HEAD');
+  git('add', '-A'); git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-qm', 'one');
+  chmodSync(join(dir, 'a.txt'), 0o755);
+  git('update-index', '--split-index');
+  const before = readFileSync(join(dir, '.git', 'index'));
+  assert.deepEqual(await run(['status', '--porcelain']), { status: 0, stdout: '', stderr: '' });
+  assert.deepEqual(readFileSync(join(dir, '.git', 'index')), before, "the agent's index is not rewritten");
+  assert.match((await run(['add', '-A'])).stderr, /needs an index of its own/);
+  assert.ok(dirs.size >= 2);
+  for (const d of dirs) assert.equal(existsSync(d), false);
+});
+
+test('the private git directory works for a SHA-256 repository (#840)', posix, async (t) => {
+  const { dir, env, git } = repo(t);
+  rmSync(join(dir, '.git'), { recursive: true });
+  git('init', '-q', '--object-format=sha256');
+  git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '-q', '--allow-empty', '-m', 'one');
+  writeFileSync(join(dir, 'a.txt'), 'a\n');
+  Object.assign(env, { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.com' });
+  const snap = await snapshotWorktree({ git: guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host }) });
+  assert.match(snap.sha || snap.skipped, /^[0-9a-f]{64}$/);
+  assert.equal(git('show', `${snap.sha}:a.txt`), 'a');
 });
 
 test('the guarded checkpoint runner refuses a remote command once origin leads elsewhere', posix, async (t) => {

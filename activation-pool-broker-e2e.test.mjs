@@ -15,6 +15,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createRawEngineClient } from './supervisor-engine.mjs';
 import { run, skip, sleep, startEngine, stop } from './test-support/broker-e2e.mjs';
+import { falconGate, frameDecoder } from './test-support/falcon-gate.mjs';
 import { selectEngineTransport } from './work/falcon-engine.mjs';
 import { bindJobSettle } from './work/job-settle.mjs';
 
@@ -74,8 +75,31 @@ test('the tap counts activation requests however TCP splits them', () => {
   assert.equal(total(Array.from(wire, (b) => Buffer.from([b]))), 2, 'one byte at a time');
 });
 
-/** A TCP pass-through to the engine: `opened` connections, those still `open`, and activation requests seen. */
-async function startTap() {
+test('the gate reads WebSocket frames however TCP splits them', () => {
+  const frame = (op, text, mask) => {
+    const data = Buffer.from(text);
+    const n = data.length;
+    const size = n < 126 ? [n] : n < 65_536 ? [126, n >> 8, n & 255] : [127, 0, 0, 0, 0, 0, n >> 16, (n >> 8) & 255, n & 255];
+    if (mask) size[0] |= 0x80;
+    return Buffer.concat([Buffer.from([0x80 | op, ...size, ...(mask ?? [])]), mask ? data.map((b, i) => b ^ mask[i % 4]) : data]);
+  };
+  const head = Buffer.from('GET / HTTP/1.1\r\nUpgrade: websocket\r\n\r\n');
+  const messages = [{ a: 1 }, { b: 'x'.repeat(300) }, { c: 'y'.repeat(70_000) }];
+  for (const mask of [null, [1, 2, 3, 250]]) {
+    const wire = Buffer.concat([head, ...messages.map((m) => frame(1, JSON.stringify(m), mask)), frame(8, '\x03\xe8bye', mask)]);
+    const expected = [...messages.map((json) => ({ op: 1, json })), { op: 8, json: null }];
+    const read = (chunks) => { const decode = frameDecoder(); return chunks.flatMap((c) => decode(c)); };
+    assert.deepEqual(read([wire]), expected);
+    for (let i = 1; i < 400; i++) assert.deepEqual(read([wire.subarray(0, i), wire.subarray(i)]), expected, `split at byte ${i}`);
+  }
+  assert.deepEqual(frameDecoder()(Buffer.from('GET / HTTP/1.1\r\n\r\n\x81\x02{}', 'latin1')), [], 'not a WebSocket');
+});
+
+/**
+ * A TCP pass-through to the engine: `opened` connections, those still `open`, and activation requests seen. A `gate`
+ * decides when the worker gets what the engine sends over Falcon.
+ */
+async function startTap(gate) {
   const tap = { opened: 0, open: new Set(), polls: 0, url: '' };
   const server = createServer((client) => {
     tap.opened += 1;
@@ -87,7 +111,8 @@ async function startTap() {
     upstream.on('close', () => client.destroy());
     client.on('error', () => {});
     upstream.on('error', () => {});
-    client.pipe(upstream).pipe(client);
+    if (gate) gate.wire(client, upstream);
+    else client.pipe(upstream).pipe(client);
   });
   await new Promise((resolve, reject) => { server.once('error', reject).listen(0, '127.0.0.1', resolve); });
   tap.url = `http://127.0.0.1:${server.address().port}`;
@@ -429,9 +454,9 @@ test('lease recovery: a race interrupted in the tick two answers complete hands 
 // Issue #846: the same promises over Falcon (the WebSocket the worker uses by default).
 
 /** A Falcon engine client; `handedBack` are its settled hand-backs, `asking` the types it is waiting for now. */
-async function falconClient() {
-  const camunda = sdk(engine.url);
-  const { client, transport } = await selectEngineTransport({ mode: 'falcon', camunda, rest: createRawEngineClient({ baseUrl: engine.url, camunda }), worker: 'falcon-e2e' });
+async function falconClient(baseUrl = engine.url) {
+  const camunda = sdk(baseUrl);
+  const { client, transport } = await selectEngineTransport({ mode: 'falcon', camunda, rest: createRawEngineClient({ baseUrl, camunda }), worker: 'falcon-e2e' });
   assert.equal(transport, 'falcon');
   const handedBack = [];
   const asking = new Set();
@@ -543,48 +568,70 @@ test('falcon: a stopping worker exits, and new jobs of its types reach another w
   for (const type of types) await reachesAnotherWorker(type);
 });
 
+/** A Falcon client behind a gate; like the supervisor, it hands back every job that comes too late. */
+async function gatedFalconClient() {
+  const gate = falconGate();
+  const tap = await startTap(gate);
+  const f = await falconClient(tap.url);
+  f.client.onLateJobs((jobs) => {
+    for (const j of jobs) f.client.fail(j.jobKey, { retries: j.retries, errorMessage: 'not started', leaseToken: j.leaseToken }).catch(() => {});
+  });
+  return { ...f, gate };
+}
+
 for (const how of ['revoke', 'close']) {
-  test(`falcon: a job the engine pushes while the worker ${how === 'revoke' ? 'revokes its credit' : 'closes the stream'} is handed back`, { skip, timeout: 100_000 }, async (t) => {
+  const ending = how === 'revoke' ? 'revokes its credit' : 'closes the stream';
+  const end = (client, ac) => (how === 'revoke' ? ac.abort() : client.close());
+
+  test(`falcon: a job the engine pushes while the worker ${ending} is handed back`, { skip, timeout: 100_000 }, async () => {
     const other = createRawEngineClient({ baseUrl: engine.url, camunda: control });
-    let f = await falconClient();
-    let crossed = 0;
-    let rounds = 0;
+    let f = await gatedFalconClient();
     try {
-      // The delay sweeps the time a push takes, until enough jobs met the revoke on the way.
-      for (; crossed < 5 && rounds < 400; rounds++) {
-        const { client, handedBack } = f;
-        const late = new Set();
-        client.onLateJobs((jobs) => {
-          for (const j of jobs) {
-            late.add(j.jobKey);
-            client.fail(j.jobKey, { retries: j.retries, errorMessage: 'not started', leaseToken: j.leaseToken }).catch(() => {});
-          }
-        });
-        const type = `falcon-${how}-${rounds}`;
+      for (let round = 0; round < 5; round++) {
+        const { client, gate } = f;
+        f.handedBack.length = 0;
+        const type = `falcon-${how}-${round}`;
         const ac = new AbortController();
-        const before = handedBack.length;
+        const pushed = gate.hold(type);
         const poll = client.activate(request(type), ac.signal);
-        await sleep(20);
         const done = work(type);
-        if (rounds === 0) { await within(20_000, 'the job to be delivered', poll); await sleep(5); } // delivered well before the revoke: the caller's to complete
-        await sleep((rounds % 30) * 0.25);
-        if (how === 'revoke') ac.abort();
-        else client.close();
-        const direct = await poll;
-        // A delivered job is the caller's, unless the abort came in that very tick: then it is handed back as well.
-        const mine = direct.length > 0 && !late.has(direct[0].jobKey);
-        const [job] = mine ? direct : await within(20_000, `round ${rounds}: the job to be offered again`, other.activate(request(type)));
-        assert.equal(job.retries, RETRIES);
-        await other.complete(job.jobKey, {}, job.leaseToken);
-        await within(20_000, `round ${rounds}: the instance to complete`, done);
-        if (direct.length === 0 && handedBack.length > before) crossed += 1;
-        if (how === 'close') f = await falconClient();
+        // The job is on the wire: the engine has leased and sent it, the worker has not seen it.
+        const { jobKey } = await within(20_000, `round ${round}: the engine to push the job`, pushed);
+        end(client, ac);
+        assert.deepEqual(await within(20_000, `round ${round}: the poll to end`, poll), [], 'the worker had no job yet');
+        await until(`round ${round}: the gate to see the worker ${how}`, () => !gate.holding);
+        await until(`round ${round}: the job to be handed back`, () => f.handedBack.length > 0);
+        const [job] = await within(20_000, `round ${round}: the job to be offered again`, other.activate(request(type)));
+        assert.deepEqual([job.jobKey, job.retries], [jobKey, RETRIES], 'the same job, no retry used');
+        await bindJobSettle(other, job).complete({});
+        await within(20_000, `round ${round}: the instance to complete`, done);
+        assert.deepEqual(f.handedBack, [{ jobKey, retries: RETRIES }], 'handed back once');
+        if (how === 'close') f = await gatedFalconClient();
       }
     } finally {
       f.client.close();
       other.close();
     }
-    t.diagnostic(`${crossed} of ${rounds} jobs crossed`);
-    assert.ok(crossed > 0, 'no job crossed: the test did not reach the race');
+  });
+
+  test(`falcon: a job delivered before the worker ${ending} stays with its caller`, { skip, timeout: 60_000 }, async () => {
+    const { client, handedBack } = await falconClient();
+    const late = [];
+    client.onLateJobs((jobs) => late.push(...jobs));
+    try {
+      const type = `falcon-delivered-${how}`;
+      const ac = new AbortController();
+      const poll = client.activate(request(type), ac.signal);
+      const done = work(type);
+      const [job] = await within(20_000, 'the job to be delivered', poll);
+      await sleep(5); // past the tick of the delivery, in which an abort still hands the job back
+      end(client, ac);
+      assert.equal(job.retries, RETRIES);
+      await bindJobSettle(client, job).complete({});
+      await within(20_000, 'the instance to complete', done);
+      assert.deepEqual([late, handedBack], [[], []]);
+    } finally {
+      client.close();
+    }
   });
 }

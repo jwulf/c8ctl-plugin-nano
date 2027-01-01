@@ -1567,7 +1567,8 @@ unless `NANO_AGENT_RESUME_TERMINAL=rerun` is set.
 `activation-pool-broker-e2e.test.mjs` runs the activation pool through the host SDK (the client c8ctl builds) against a
 disposable engine, behind a TCP tap that counts connections and activation requests: long-poll reuse, cancellation,
 worker shutdown, and lease recovery when the Effect race is interrupted before, in and after the tick two answers
-complete. Same skip rule; required in the "Activation pool against a real gateway" CI job. The raw-`fetch` unit
+complete. The Falcon revoke/close crossing is forced, not timed (issue #849): `test-support/falcon-gate.mjs` keeps the engine's
+pushed job back until the worker's revoke or close is on the wire. Same skip rule; required in the "Activation pool against a real gateway" CI job. The raw-`fetch` unit
 regression stays in `activation-connection-churn.test.mjs`.
 
 ## SDK type checking (`npm run typecheck:worker`, issues #686, #712)

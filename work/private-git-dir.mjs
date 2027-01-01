@@ -5,7 +5,7 @@
 // a throwaway GIT_DIR (in the worker's temp directory) whose config holds only the inert settings below, copied as
 // values, and use the workspace for its files and its object store only.
 
-import { mkdirSync, mkdtempSync, opendirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, opendirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readRegularFileNoFollow } from '../lib/fetch-head-isolation.mjs';
@@ -62,6 +62,20 @@ function sharedIndexes(store) {
 }
 
 /**
+ * A metadata file's text, or null only when it is absent. Anything present that cannot be copied as a regular file (a
+ * symlink, a FIFO, a directory, unreadable) throws: leaving it out would silently drop ignore or sparse rules.
+ */
+export function readMetadata(path) {
+  try { lstatSync(path); } catch (err) {
+    if (err?.code === 'ENOENT' || err?.code === 'ENOTDIR') return null;
+    throw new Error(`cannot inspect ${path}: ${err?.code || err}`);
+  }
+  const text = readRegularFileNoFollow(path, { maxBytes: MAX_METADATA_BYTES });
+  if (text == null) throw new Error(`${path} is not a readable regular file`);
+  return text;
+}
+
+/**
  * Create the directory. `head` is the commit of the workspace's HEAD, '' when unborn. Returns `{ env, remove() }`; `env`
  * names the workspace's own index, which a caller's GIT_INDEX_FILE replaces.
  */
@@ -75,7 +89,7 @@ export function createPrivateGitDir({ workTree, head, config }) {
     writeFileSync(join(dir, 'config'), config);
     writeFileSync(join(dir, 'HEAD'), head ? `${head}\n` : 'ref: refs/heads/unborn\n');
     for (const name of ['info/exclude', 'info/attributes', 'info/sparse-checkout', 'shallow']) {
-      const text = readRegularFileNoFollow(join(store, name), { maxBytes: MAX_METADATA_BYTES });
+      const text = readMetadata(join(store, name));
       if (text != null) writeFileSync(join(dir, name), text);
     }
     // A split index names a second file, which git looks for in GIT_DIR.

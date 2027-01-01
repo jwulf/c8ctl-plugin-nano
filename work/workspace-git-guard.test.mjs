@@ -304,6 +304,25 @@ test('a checkpoint refuses git metadata too large to read into the worker (#840)
   assert.equal((await run(['status', '--porcelain'])).status, 0);
 });
 
+test('a checkpoint refuses git metadata present but not copyable as a regular file (#840)', posix, async (t) => {
+  const { dir, env } = repo(t);
+  const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
+  const target = join(dir, 'rules.txt');
+  writeFileSync(target, 'ignored.txt\n');
+  for (const name of ['info/exclude', 'info/attributes', 'info/sparse-checkout', 'shallow']) {
+    const file = join(dir, '.git', name);
+    rmSync(file, { force: true });
+    symlinkSync(target, file);
+    const r = await run(['status', '--porcelain']);
+    assert.notEqual(r.status, 0, name); assert.match(r.stderr, /not a readable regular file/, name);
+    rmSync(file);
+    mkdirSync(file);
+    assert.notEqual((await run(['status', '--porcelain'])).status, 0, `${name} as a directory`);
+    rmSync(file, { recursive: true });
+  }
+  assert.equal((await run(['status', '--porcelain'])).status, 0);
+});
+
 test('a bounded read accepts a file of exactly the limit and does not trust the reported size (#840)', posix, (t) => {
   const { dir } = repo(t);
   const file = join(dir, 'f');

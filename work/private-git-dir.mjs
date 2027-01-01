@@ -2,8 +2,7 @@
 //
 // Git runs the filter drivers its config names. Listing the drivers of `.git/config` and switching them off by name
 // leaves a window in which a running agent adds another one. So such commands do not read `.git/config` at all: they get
-// a throwaway GIT_DIR (in the worker's temp directory) whose config holds only the inert settings below, copied as
-// values, and use the workspace for its files and its object store only.
+// a throwaway GIT_DIR (in the worker's temp directory), get only the inert settings below, copied as values, and use the workspace for its files and its object store only.
 
 import { lstatSync, mkdirSync, mkdtempSync, opendirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -19,17 +18,23 @@ export const MAX_METADATA_BYTES = 4 * 1024 * 1024;
 const MAX_STORE_ENTRIES = 10000;
 const PROMISOR = /^(remote\..*\.promisor|extensions\.partialclone)$/s;
 
-/** `git config` arguments (run in the workspace) whose output `privateConfig` reads. */
+/** `git config` arguments (run in the workspace) whose output `privateSettings` reads. */
 export const INERT_CONFIG_ARGS = Object.freeze(['config', '-z', '--show-scope', '--get-regexp',
   `^(${INERT_KEYS.join('|').replaceAll('.', '\\.')}|remote\\..*\\.promisor|extensions\\.partialclone)$`]);
 
+const sqQuote = (s) => `'${s.replace(/['!]/g, "'\\$&'")}'`; // as git quotes: `'` and `!` end the quotes for a moment
+
 /**
- * The text of the private config file. Every scope is copied, in git's order of precedence: git still reads the host's
- * config, but an `includeIf` there (`gitdir:`, `onbranch:`) matches the workspace and not the private directory.
+ * From the workspace's settings, in git's order of precedence: `{ config, parameters }`. `config` is the text of the
+ * private config file. `parameters` is `inherited` (the env's GIT_CONFIG_PARAMETERS) followed by the value in force of
+ * every inert setting. They go there, and not into the file, because git still reads the host's config and environment
+ * without the `includeIf` entries (`gitdir:`, `onbranch:`) that match only the workspace: what such an entry overrides
+ * would come back. GIT_CONFIG_PARAMETERS beats all other config, GIT_CONFIG_COUNT entries included, and its last entry wins.
  */
-export function privateConfig(stdout) {
+export function privateSettings(stdout, inherited) {
   const fields = String(stdout || '').split('\0');
   const out = ['[core]\n\trepositoryformatversion = 1\n\tbare = false\n'];
+  const inForce = new Map();
   let promisor = false;
   for (let i = 0; i + 1 < fields.length; i += 2) {
     const nl = fields[i + 1].indexOf('\n');
@@ -37,14 +42,16 @@ export function privateConfig(stdout) {
     const value = nl < 0 ? 'true' : fields[i + 1].slice(nl + 1); // a key without `=` is true
     if (PROMISOR.test(key)) { promisor ||= !/^(false|no|off|0|)$/i.test(value); continue; }
     if (!INERT_KEYS.includes(key)) continue;
-    // Git ignores `extensions.*` outside the repository's own config; a copy would put it in force.
-    if (key.startsWith('extensions.') && fields[i] !== 'local' && fields[i] !== 'worktree') continue;
+    if (!key.startsWith('extensions.')) { inForce.set(key, value); continue; }
+    // Git reads `extensions.*` only from the repository's own config file; a copy from elsewhere would put it in force.
+    if (fields[i] !== 'local' && fields[i] !== 'worktree') continue;
     const [section, name] = key.split('.');
     out.push(`[${section}]\n\t${name} = "${value.replace(/["\\]/g, '\\$&').replaceAll('\n', '\\n')}"\n`);
   }
   // Tells git that a missing object is expected in a partial clone. No URL, so there is nothing to fetch it from.
   if (promisor) out.push('[remote "origin"]\n\tpromisor = true\n');
-  return out.join('');
+  const parameters = [...(inherited ? [inherited] : []), ...[...inForce].map(([k, v]) => sqQuote(`${k}=${v}`))].join(' ');
+  return { config: out.join(''), parameters: parameters || undefined };
 }
 
 function sharedIndexes(store) {

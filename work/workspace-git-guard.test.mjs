@@ -353,6 +353,28 @@ test('the private git directory keeps host settings whose includeIf matches only
   }
 });
 
+test('a host setting that a workspace-only includeIf overrides stays overridden (#840)', posix, async (t) => {
+  const q = (s) => `'${s.replace(/['!]/g, "'\\$&'")}'`;
+  const scopes = { ...HOST_SCOPES, parameters: (dir, env, pairs) => { env.GIT_CONFIG_PARAMETERS = pairs.map(([k, v]) => q(`${k}=${v}`)).join(' '); } };
+  for (const scope of Object.keys(scopes)) for (const when of ['gitdir', 'onbranch']) {
+    const { dir, env, git } = repo(t);
+    const inc = join(dir, '.git', 'included');
+    const ignore = join(dir, '.git', "it's an ignore!"); // characters git quotes in GIT_CONFIG_PARAMETERS
+    writeFileSync(ignore, 'skip\n');
+    writeFileSync(inc, `[core]\n\texcludesFile = "${ignore}"\n\tautocrlf = input\n`);
+    const cond = `includeIf.${when === 'gitdir' ? `gitdir:${git('rev-parse', '--absolute-git-dir')}` : 'onbranch:main'}.path`;
+    scopes[scope](dir, env, [['core.excludesFile', '/dev/null'], ['core.autocrlf', 'false'], [cond, inc]]);
+    for (const f of ['skip', 'a.txt']) writeFileSync(join(dir, f), 'x\r\n');
+    assert.equal(git('status', '--porcelain'), '?? a.txt', `control (${scope}, ${when})`);
+    const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });
+    const opts = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } };
+    const add = await run(['add', '-A'], opts);
+    assert.equal(add.status, 0, add.stderr);
+    assert.equal((await run(['ls-files'], opts)).stdout, 'a.txt\n', `${scope}, ${when}`);
+    assert.equal((await run(['cat-file', 'blob', ':a.txt'], opts)).stdout, 'x\n', `${scope}, ${when}: autocrlf`);
+  }
+});
+
 test('a checkpoint refuses git metadata too large to read into the worker (#840)', posix, async (t) => {
   const { dir, env } = repo(t);
   const run = guardWorkspaceGit(createGitRunner({ cwd: dir, env }), { workTree: dir, env, origin: at(U), _hostHttp: host });

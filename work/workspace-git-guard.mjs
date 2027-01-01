@@ -10,7 +10,7 @@ import { GH_TOKEN_ENV_NAMES, MIN_SECRET_MATCH_LEN } from '../gh-broker.mjs';
 import { objectStoreRefusal } from '../lib/fetch-head-isolation.mjs';
 import { hostGitHttp } from '../lib/host-git-http.mjs';
 import { appendGitConfigEnv, hostGitEnv, HOST_FETCH_ARGS, HOST_UPLOAD_PACK_ARG, hostReceivePackArgSteps, pushEnvForReceivePack } from '../lib/host-git-env.mjs';
-import { createPrivateGitDir, INERT_CONFIG_ARGS, MAX_METADATA_BYTES, privateConfig } from './private-git-dir.mjs';
+import { createPrivateGitDir, INERT_CONFIG_ARGS, MAX_METADATA_BYTES, privateSettings } from './private-git-dir.mjs';
 
 const lines = (s) => String(s || '').split('\n').map((l) => l.trim()).filter(Boolean);
 
@@ -153,12 +153,13 @@ export function guardWorkspaceGit(git, { workTree, env, origin, _hostHttp = host
     if (head.status !== 0 && head.status !== 1) return head; // 1: no commit yet
     const settings = await local(INERT_CONFIG_ARGS, { maxStdoutBytes: MAX_METADATA_BYTES });
     if (settings.status !== 0 && settings.status !== 1) return settings;
+    const { config, parameters } = privateSettings(settings.stdout, bare.GIT_CONFIG_PARAMETERS);
     let priv;
     try {
-      priv = createPrivateGitDir({ workTree, head: String(head.stdout || '').trim(), config: privateConfig(settings.stdout) });
+      priv = createPrivateGitDir({ workTree, head: String(head.stdout || '').trim(), config });
     } catch (err) { return refused(`could not create a private git directory (${err?.message || err})`); }
     try {
-      return await runPrivate(git, verb, args, opts, { ...bare, ...priv.env, ...(opts.env?.GIT_INDEX_FILE ? { GIT_INDEX_FILE: opts.env.GIT_INDEX_FILE } : {}) });
+      return await runPrivate(git, verb, args, opts, { ...bare, GIT_CONFIG_PARAMETERS: parameters, ...priv.env, ...(opts.env?.GIT_INDEX_FILE ? { GIT_INDEX_FILE: opts.env.GIT_INDEX_FILE } : {}) });
     } finally { priv.remove(); }
   };
 }

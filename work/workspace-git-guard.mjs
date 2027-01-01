@@ -57,10 +57,32 @@ function holdsSecret(text, secrets) {
   return secrets.some((s) => text.includes(s) || text.includes(encodeURIComponent(s)) || decoded.some((d) => d.includes(s)));
 }
 
+const QUOTED = String.raw`'[^']*'(?:\\['!]'[^']*')*`; // how git quotes: `'` as `'\''` and `!` as `'\!'`
+const PARAMETER = new RegExp(String.raw`(${QUOTED})(?:(=)(${QUOTED})?)?(?:\s+|$)`, 'y');
+const unquote = (q) => (q || '').slice(1, -1).replace(/'\\(['!])'/g, '$1');
+const REWRITE = /^url\..*\.(?:push)?insteadof(?:=|$)/is;
+
+/**
+ * GIT_CONFIG_PARAMETERS (`git -c`) without the entries `drop(name, text)` picks; `name` is the setting, in the older
+ * `'key=value'` form with its value. The other entries stay byte for byte. Of a list git cannot read nothing is kept but
+ * the error: git must still refuse it, and not run without settings that decide which files it sees.
+ */
+function scrubParameters(list, drop) {
+  const kept = [];
+  PARAMETER.lastIndex = 0;
+  while (PARAMETER.lastIndex < list.length) {
+    const m = PARAMETER.exec(list);
+    if (!m) return "'";
+    const name = unquote(m[1]);
+    if (!drop(name, m[2] ? `${name}=${unquote(m[3])}` : name)) kept.push(m[0].trimEnd());
+  }
+  return kept.length ? kept.join(' ') : undefined;
+}
+
 /**
  * `env` for a command that contacts no remote: without the SSH agent and without any variable that holds the job's
  * repository token, under any name and inside any text. An environment config entry that holds it becomes an empty one,
- * because git refuses a numbered list with a gap. `keepRewrites` leaves `url.*.insteadOf` entries alone: `readOrigin`
+ * because git refuses a numbered list with a gap; GIT_CONFIG_PARAMETERS loses only the entries that hold it. `keepRewrites` leaves `url.*.insteadOf` entries alone: `readOrigin`
  * must see the same URLs as before the agent started, and the command it runs starts no program.
  */
 function withoutCredentials(env, { keepRewrites = false } = {}) {
@@ -69,9 +91,13 @@ function withoutCredentials(env, { keepRewrites = false } = {}) {
   // `undefined`, not deleted: the runner lays this over the job's environment.
   for (const k of [...TOKEN_NAMES, 'GIT_ASKPASS', 'SSH_ASKPASS', 'SSH_AUTH_SOCK', 'GIT_EXTERNAL_DIFF']) out[k] = undefined;
   for (const [k, v] of Object.entries(env)) {
+    if (k === 'GIT_CONFIG_PARAMETERS' && v) {
+      out[k] = scrubParameters(v, (name, text) => holdsSecret(text, secrets) && !(keepRewrites && REWRITE.test(name)));
+      continue;
+    }
     if (typeof v !== 'string' || !(holdsSecret(v, secrets) || holdsSecret(k, secrets) || (v && v === env.GIT_TOKEN))) continue;
     const n = /^GIT_CONFIG_(?:KEY|VALUE)_(\d+)$/.exec(k)?.[1];
-    if (keepRewrites && /insteadof/i.test((n ? env[`GIT_CONFIG_KEY_${n}`] : k === 'GIT_CONFIG_PARAMETERS' && v) || '')) continue;
+    if (keepRewrites && n && REWRITE.test(env[`GIT_CONFIG_KEY_${n}`] || '')) continue;
     if (n) Object.assign(out, { [`GIT_CONFIG_KEY_${n}`]: 'nano.removed', [`GIT_CONFIG_VALUE_${n}`]: '' });
     else out[k] = undefined;
   }

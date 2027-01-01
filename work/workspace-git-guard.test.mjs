@@ -266,6 +266,47 @@ test('local checkpoint git gets no variable that wraps the repository token, and
   }
 });
 
+test('only the GIT_CONFIG_PARAMETERS entries that hold the token are removed (#840)', posix, async (t) => {
+  const { dir, env } = repo(t);
+  const tok = ['fake', "repo'sitory", 'value!1'].join('-');
+  const q = (s) => `'${s.replace(/['!]/g, "'\\$&'")}'`;
+  const excludes = join(dir, '.git', "host's excludes!");
+  writeFileSync(excludes, 'skip\n'); writeFileSync(join(dir, 'skip'), 'x\n'); writeFileSync(join(dir, 'a.txt'), 'a\n');
+  const old = ([k, v]) => q(`${k}=${v}`);
+  const split = ([k, v]) => `${q(k)}=${q(v)}`; // git >= 2.31
+  const header = ['http.extraheader', `Authorization: Bearer ${tok}`];
+  const rewrite = [`url.https://u:${tok}@github.com/.insteadOf`, 'https://x-access-token@github.com/'];
+  for (const form of [old, split]) {
+    const jobEnv = { ...env, GIT_TOKEN: tok, GIT_CONFIG_PARAMETERS: [header, ['core.excludesFile', excludes], rewrite].map(form).join(' ') + ` ${q('core.symlinks')}${form === split ? '=' : ''}` };
+    const real = createGitRunner({ cwd: dir, env: jobEnv });
+    const origin = await readOrigin(real, jobEnv);
+    assert.match(origin.fetch[0], /^https:\/\/u:fake/);
+    const seen = [];
+    const run = guardWorkspaceGit((a, o) => {
+      if (a[0] === 'fetch') return { status: 0, stdout: '', stderr: '' };
+      seen.push([a[0], { ...jobEnv, ...o.env }.GIT_CONFIG_PARAMETERS || '']);
+      return real(a, o);
+    }, { workTree: dir, env: jobEnv, origin, _hostHttp: host });
+    const index = { env: { GIT_INDEX_FILE: join(dir, '.git', 'other-index') } };
+    assert.equal((await run(['add', '-A'], index)).status, 0);
+    assert.equal((await run(['ls-files'], index)).stdout, 'a.txt\n');
+    const fetched = await run(['fetch', 'origin']);
+    assert.equal(fetched.status, 0, fetched.stderr);
+    for (const [verb, list] of seen) {
+      assert.ok(!list.includes('extraheader') && list.includes('core.symlinks'), verb);
+      assert.equal(list.includes('insteadOf'), verb === 'remote', verb);
+    }
+    rmSync(index.env.GIT_INDEX_FILE);
+  }
+  // A list git cannot read is still refused, without the token.
+  const broken = { ...env, GIT_TOKEN: tok, GIT_CONFIG_PARAMETERS: `${old(header)}x` };
+  const seen = [];
+  const real = createGitRunner({ cwd: dir, env: broken });
+  const st = await guardWorkspaceGit((a, o) => { seen.push(o.env.GIT_CONFIG_PARAMETERS); return real(a, o); }, { workTree: dir, env: broken, origin: { fetch: [], push: [] }, _hostHttp: host })(['status']);
+  assert.notEqual(st.status, 0);
+  assert.ok(seen.length > 0 && seen.every((l) => l === "'"));
+});
+
 test('the private git directory keeps what decides which files git sees, and is removed (#840)', posix, async (t) => {
   const { dir, env, git } = repo(t);
   const dirs = new Set();

@@ -120,6 +120,9 @@ at most one per type, and the next round that asks for the type takes it over. A
 after its request; drain, a closed admission gate, a type no longer served and shutdown stop it (REST: the pool passes a late answer to `onLateJobs`; Falcon: the credit is revoked).
 A type whose last answer took longer than 1s is not probed. Once overdue it is asked AHEAD of the free slot, at varying intervals (5s, down to 1s per slot missed), and a tick that
 finds such a poll about to answer runs the longer gather. Each early answer costs a hand-back, so do not shorten the intervals lightly.
+Measured on a real engine with `scripts/bench-open-polls.mjs` (issue #846; 1, 4 and 8 one-slot workers, constant work, one run of 180s each, a new engine per
+run): 5-6 hand-backs per slot and minute (5 with one worker, 6 with eight), about 10 with a type that needs 1.2s to answer, whatever the number of workers; no
+retry is lost. Doubling both intervals (they only matter for such a slow type) saved 6-10%, in one of six runs 21%, so they stay.
 These clocks start after the admission check, which runs once for the first polls of a round.
 Elapsed time here and every tracker time is monotonic (`supervisor/src/monotonic.ts`), never the wall clock. The gather window is
 capped at a third of the initial lock.
@@ -658,7 +661,12 @@ SDK client (job workers) — do **not** add the SDK as a dependency or use raw
   `auto` (Falcon when the host SDK has `openJobStream` and the engine offers Falcon with leases,
   else REST; `falcon` fails instead). The transport in use is logged, rides the activity marker
   (`transport`) and the `supervisor status` ENGINE cell (`host [falcon]`). Drain revokes every
-  credit. Falcon is the default on Nano (issue #636): the minimum c8ctl is `4.8.0-alpha.118`
+  credit. A job the engine pushed just before it saw a revoke has no credit left, and the SDK drops it
+  (`falcon.stream.overBudget`): `reportUncredited` wraps the subscription's private `onPush` (no public report exists yet:
+  https://github.com/camunda/orchestration-cluster-api-js/issues/1187) and passes such a leased job to `onLateJobs`. For it to
+  arrive, a stream or subscription whose credits were taken back less than `revokeGraceMs` (1s) ago is closed only after
+  that time (issue #846). What is taken back is counted from grants and arrived jobs (`unmet`), not from the subscription's
+  `credits`: a job that crossed an earlier revoke uses up a later grant's credit there. Real-engine cases: the `falcon:` tests of `activation-pool-broker-e2e.test.mjs`. Falcon is the default on Nano (issue #636): the minimum c8ctl is `4.8.0-alpha.118`
   (`MIN_C8CTL_FOR_FALCON`, mirrored in package.json `c8ctl.minVersion`), the first whose bundled
   SDK detects leased activation on Nano (`nano.falconPath`); an older c8ctl falls back to REST naming
   that version — also when `openJobStream` exists but `leaseSupported` is false (alpha.104–117,

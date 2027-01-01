@@ -176,31 +176,54 @@ export const ASKPASS_JS_SOURCE = [
   'const only = process.env.NANO_ASKPASS_ONLY;',
   'const prompt = String(process.argv[2] || "");',
   'if (only && !prompt.includes(only)) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + " (answers only " + only + "); the push URL lost its per-push nonce user\\n"); process.exit(1); }',
+  'const host = process.env.NANO_ASKPASS_HOST;',
+  // The whole prompt must match: older git prints a `'`, `\` or `#` of the URL as it is, and a partial match would read another host.
+  // It also prints a `%2F` in the user name as a slash; the real host then follows an `@`, so no `@` may come after the first slash.
   'if (!process.env.GIT_TOKEN) { process.stderr.write("nano askpass: no GIT_TOKEN in the environment for prompt " + JSON.stringify(prompt) + "\\n"); process.exit(1); }',
+  'if (host || !only) { let at = null; try { at = new URL("https://" + /^(?:Username|Password) for \'https:\\/\\/(?:[^\\/@]*@)?([\\w.:[\\]-]+)(?:\\/[^@]*)?\': ?$/i.exec(prompt)[1]).host; } catch { /* not an https prompt */ } if (at !== host) { process.stderr.write("nano askpass: refused prompt " + JSON.stringify(prompt) + (host ? " (the token is only for https://" + host + ")" : " (this job has no https host for the token)") + "\\n"); process.exit(1); } }',
   'process.stdout.write(process.env.GIT_TOKEN);',
   '',
 ].join('\n');
-export function writeAskpass(dir, token) {
+export function writeAskpass(dir, token, { platform = process.platform } = {}) {
   if (!token) return null;
   const js = join(dir, 'askpass.js');
   // NANO_ASKPASS_ONLY (brokered agent pushes): answer only a prompt naming that exact
   // user@host, i.e. the per-push nonce URL the broker pinned. A URL the agent slipped into
   // its config after validation (no nonce) gets no token.
+  // NANO_ASKPASS_HOST (issue #719, set by provisioning from `askpassHost`): the token belongs to this
+  // https host, so a remote the agent pointed elsewhere gets none. With neither variable set it
+  // answers nothing: a job cloned over SSH may hold a token too.
   // Issue #472: every refusal is LOUD on stderr (git relays it; the broker logs it), so an
   // "unable to read askpass response" names its cause. The prompt never carries a secret.
   writeFileSync(js, ASKPASS_JS_SOURCE, { mode: 0o600 });
   // Launch via this process's own Node (process.execPath) rather than bare
   // `node`, which may not be on PATH when Node was invoked by absolute path.
   const node = process.execPath;
-  if (process.platform === 'win32') {
+  if (platform === 'win32') {
     const p = join(dir, 'askpass.cmd');
-    writeFileSync(p, `@"${node}" "%~dp0askpass.js"\r\n`, { mode: 0o700 });
+    // The helper checks the prompt's host. Quoted, so cmd.exe leaves its & | ^ alone.
+    writeFileSync(p, `@"${node}" "%~dp0askpass.js" "%~1"\r\n`, { mode: 0o700 });
     return p;
   }
   const p = join(dir, 'askpass.sh');
   writeFileSync(p, `#!/bin/sh\nexec "${node}" "$(dirname "$0")/askpass.js" "$@"\n`, { mode: 0o700 });
   try { chmodSync(p, 0o700); } catch { /* best effort */ }
   return p;
+}
+
+/**
+ * The https host a job's token may be sent to, or null for none. An SSH clone of github.com keeps
+ * github.com (https submodules, an operator's `insteadOf`); any other SSH host, plain http or a local
+ * path gets none, because nothing shows that the token belongs to an https server there.
+ */
+export function askpassHost(url) {
+  const s = String(url ?? '').trim();
+  if (isSshRemoteUrl(s)) {
+    let host = /^[^/@:]+@([^/:]+):/.exec(s)?.[1];
+    if (!host) { try { host = new URL(s).hostname; } catch { return null; } }
+    return /^(?:ssh\.)?github\.com$/i.test(host) ? 'github.com' : null;
+  }
+  try { const u = new URL(s); return u.protocol === 'https:' ? u.host : null; } catch { return null; }
 }
 
 // For https URLs, embed a username (no secret) so git asks GIT_ASKPASS for the

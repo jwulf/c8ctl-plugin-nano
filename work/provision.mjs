@@ -8,7 +8,7 @@ import { getLogger } from '../lib/paths.mjs';
 import { githubRepoOfUrl } from '../recovered-pr.mjs';
 import { coerceBool } from '../lib/hires.mjs';
 import { EDITOR_NOOP_ENV } from './agent-result.mjs';
-import { ProvisionError, authUrl, trackWorkBranch, credArgs, describeGitFailure, gitErrorDetail, redactToken, runGit, writeAskpass } from './git-exec.mjs';
+import { ProvisionError, askpassHost, authUrl, trackWorkBranch, credArgs, describeGitFailure, gitErrorDetail, redactToken, runGit, writeAskpass } from './git-exec.mjs';
 import { describeGhAuthToken, ghAuthTokenInfo } from './gh-auth.mjs';
 import { CONVENTIONAL_BASE_BRANCHES, isGitAuthFailure, resolveCommitterIdentity } from './git-identity.mjs';
 import { recoverGhTokenAfterAuthFailure } from './gh-token.mjs';
@@ -119,6 +119,10 @@ export function provisionRepo({ envelope, token, runDir, runId, timeoutMs = 120_
   // only when we minted our own token-backed helper.
   delete gitEnv.GIT_ASKPASS;
   delete gitEnv.SSH_ASKPASS;
+  delete gitEnv.NANO_ASKPASS_HOST;
+  delete gitEnv.NANO_ASKPASS_ONLY;
+  const tokenHost = askpassHost(repo.url);
+  if (tokenHost) gitEnv.NANO_ASKPASS_HOST = tokenHost; // unset: the askpass answers nothing
   if (askpass) {
     gitEnv.GIT_ASKPASS = askpass;
     gitEnv.GIT_TOKEN = token;

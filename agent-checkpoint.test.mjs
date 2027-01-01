@@ -1603,6 +1603,27 @@ test('setupWorkspaceCheckpoints: an un-restored (branch-mismatch) prior ref is N
   } finally { f.cleanup(); }
 });
 
+test('setupWorkspaceCheckpoints: an operator pushInsteadOf rule (push URL differs from fetch URL) keeps checkpoints and recovery working', async () => {
+  const f = fixture();
+  try {
+    const { dir } = f.clone('split');
+    sh(dir, 'checkout', '-q', '-b', 'nano/agent-work/main-x');
+    sh(dir, 'config', 'remote.origin.url', `file://${f.remote}`);
+    const gitconfig = join(f.root, 'operator.gitconfig');
+    writeFileSync(gitconfig, `[url "${f.remote}"]\n\tpushInsteadOf = file://${f.remote}\n`);
+    const provisioned = { workspaceDir: dir, gitEnv: { ...ENV, GIT_CONFIG_GLOBAL: gitconfig }, committer: { name: 'bot', email: 'bot@example.com' }, startSha: sh(dir, 'rev-parse', 'HEAD'), workingBranch: 'nano/agent-work/main-x' };
+    const s = await setupWorkspaceCheckpoints({ provisioned, job: { jobKey: '1', elementInstanceKey: '719' }, jobType: 't', runId: 'r', logger: quietLogger(), env: { NANO_AGENT_CHECKPOINT: 'on', NANO_AGENT_CHECKPOINT_INTERVAL_MS: '0' }, deps: { sweepRegistry: new Map() } });
+    writeFileSync(join(dir, 'wip.txt'), 'wip\n');
+    const res = await s.checkpointer.flush('abort', { timeoutMs: 0 });
+    assert.ok(res.sha, JSON.stringify(res));
+    assert.equal(sh(f.root, '--git-dir', f.remote, 'rev-parse', 'refs/nano/wip/719'), res.sha);
+    const rec = await s.preserveRecovery('force-stop');
+    assert.ok(rec?.sha, JSON.stringify(rec));
+    assert.equal(await s.verifyRecoveryOwnership(rec.sha), true);
+    await s.close();
+  } finally { f.cleanup(); }
+});
+
 test('#296 (r4244827082) verifyRecoveryOwnership: true only while THIS run owns the preserved recovery ref', async () => {
   const f = fixture();
   try {

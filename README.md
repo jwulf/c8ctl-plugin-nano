@@ -1209,7 +1209,9 @@ The token is delivered to git via `GIT_ASKPASS` (env), never on argv or in the
 remote URL, and is redacted from all logs/results. Credential helpers are
 **always** disabled for the clone/fetch/push (`-c credential.helper=`), even when
 a token is present, so a helper like `store`/keychain can never persist the
-job's token to disk — `GIT_ASKPASS` supplies the secret directly. When **no**
+job's token to disk — `GIT_ASKPASS` supplies the secret directly, and only to
+the repository's own `https` host (github.com for an SSH clone of github.com). For
+any other SSH, a plain `http` or a local-path repository it supplies nothing. When **no**
 token is resolved the clone is *additionally* anonymous **for HTTPS remotes**:
 inherited `GIT_ASKPASS`/`SSH_ASKPASS` are cleared, and the operator's global git
 config is neutralized (`GIT_CONFIG_GLOBAL` → the platform null device,
